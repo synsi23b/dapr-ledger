@@ -1,17 +1,14 @@
 from __future__ import annotations
 
-import copy
-import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Any
-from urllib.parse import unquote
-
-import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from _fake_dapr import FakeDaprSidecar  # noqa: E402
 
 import dapr_ledger  # noqa: E402
 from dapr_ledger import (  # noqa: E402
@@ -31,88 +28,6 @@ from dapr_ledger import (  # noqa: E402
 )
 
 
-class FakeDaprStateStore:
-    """In-memory Dapr State API v1.0 simulator via httpx.MockTransport."""
-
-    def __init__(self) -> None:
-        self.items: dict[str, tuple[Any, int]] = {}
-        self.fail_next_status: int | None = None
-        self.inject_conflict_on_next_tx: bool = False
-
-    def client(self) -> httpx.AsyncClient:
-        return httpx.AsyncClient(transport=httpx.MockTransport(self._handle))
-
-    def _apply_upsert(self, req: dict[str, Any], staging: dict[str, tuple[Any, int]]) -> bool:
-        key = req["key"]
-        val = copy.deepcopy(req["value"])
-        opts = req.get("options") or {}
-        concurrency = opts.get("concurrency")
-        etag = req.get("etag")
-        current = staging.get(key)
-        if etag is not None:
-            if current is None or str(current[1]) != str(etag):
-                return False
-        elif concurrency == "first-write":
-            if current is not None and etag is None:
-                # Dapr first-write without etag fails if key already exists
-                return False
-        next_ver = (current[1] + 1) if current is not None else 1
-        staging[key] = (val, next_ver)
-        return True
-
-    async def _handle(self, request: httpx.Request) -> httpx.Response:
-        if self.fail_next_status is not None:
-            code = self.fail_next_status
-            self.fail_next_status = None
-            return httpx.Response(code, json={"error": "injected"})
-
-        path = request.url.path
-        prefix = "/v1.0/state/statestore"
-        if not path.startswith(prefix):
-            return httpx.Response(404)
-        tail = path[len(prefix) :]
-
-        if request.method == "GET" and tail.startswith("/"):
-            key = unquote(tail[1:])
-            if key not in self.items:
-                return httpx.Response(204)
-            val, ver = self.items[key]
-            return httpx.Response(200, json=val, headers={"ETag": str(ver)})
-
-        if request.method == "POST" and tail == "":
-            payload = json.loads(request.content.decode("utf-8"))
-            staging = copy.deepcopy(self.items)
-            for item in payload:
-                if not self._apply_upsert(item, staging):
-                    return httpx.Response(409, json={"error": "etag_conflict"})
-            self.items = staging
-            return httpx.Response(204)
-
-        if request.method == "POST" and tail == "/transaction":
-            if self.inject_conflict_on_next_tx:
-                self.inject_conflict_on_next_tx = False
-                return httpx.Response(409, json={"error": "concurrent_tx"})
-            body = json.loads(request.content.decode("utf-8"))
-            staging = copy.deepcopy(self.items)
-            for op in body.get("operations", []):
-                if op.get("operation") == "upsert":
-                    if not self._apply_upsert(op["request"], staging):
-                        return httpx.Response(409, json={"error": "tx_etag_conflict"})
-            self.items = staging
-            return httpx.Response(204)
-
-        if request.method == "POST" and tail == "/bulk":
-            body = json.loads(request.content.decode("utf-8"))
-            result = []
-            for key in body.get("keys", []):
-                if key in self.items:
-                    val, ver = self.items[key]
-                    result.append({"key": key, "data": val, "etag": str(ver)})
-            return httpx.Response(200, json=result)
-
-        return httpx.Response(404)
-
-
 class _CapturingPublisher:
     def __init__(self) -> None:
         self.events: list[LedgerEntryAppendedEvent] = []
@@ -127,7 +42,7 @@ class TestDaprStateBackends(unittest.IsolatedAsyncioTestCase):
 
     async def test_dapr_state_ledger_storage_safe_tx_reads_and_conflicts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            store = FakeDaprStateStore()
+            store = FakeDaprSidecar()
             async with store.client() as client:
                 storage = DaprStateLedgerStorage("statestore", client=client)
                 signer = LocalSigner(Path(tmp) / "k.pem")
@@ -173,7 +88,7 @@ class TestDaprStateBackends(unittest.IsolatedAsyncioTestCase):
 
     async def test_unsafe_dapr_state_ledger_storage_requires_unsafe_calls(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            store = FakeDaprStateStore()
+            store = FakeDaprSidecar()
             async with store.client() as client:
                 unsafe = UnsafeDaprStateLedgerStorage("statestore", client=client)
                 signer = LocalSigner(Path(tmp) / "k.pem")
@@ -213,7 +128,7 @@ class TestDaprStateBackends(unittest.IsolatedAsyncioTestCase):
             await ledger.append("s1", {"rps": 100}, actor="alice", notes="v1")
             await ledger.append("s1", {"rps": 200}, actor="alice", notes="v2")
 
-            store = FakeDaprStateStore()
+            store = FakeDaprSidecar()
             async with store.client() as client:
                 cp_storage = DaprStateCheckpointStorage("statestore", client=client)
                 receiver = CheckpointReceiver(

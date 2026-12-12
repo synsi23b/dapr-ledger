@@ -1,11 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from types import TracebackType
+from typing import Any, Self
+from urllib.parse import quote
 
 import httpx
+
+from dapr_ledger.errors import PreconditionFailedError, StorageUnavailableError
 
 
 def resolve_dapr_http_url(dapr_http_url: str | None = None) -> str:
@@ -39,7 +45,7 @@ def inject_trace_headers(headers: dict[str, str]) -> None:
 
 
 class DaprHttpClient:
-    """Shared pooled, event-loop-aware httpx.AsyncClient wrapper for Dapr HTTP calls."""
+    """Deep Dapr v1.0 HTTP client owning pooling, headers, requests, and state error mapping."""
 
     def __init__(
         self,
@@ -48,18 +54,24 @@ class DaprHttpClient:
         api_token: str | None = None,
         timeout_seconds: float = 5.0,
         client: httpx.AsyncClient | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+        trace_injector: Callable[[dict[str, str]], None] | None = None,
     ) -> None:
+        if client is not None and transport is not None:
+            raise ValueError("Pass either client or transport, not both")
         self.dapr_http_url = resolve_dapr_http_url(dapr_http_url)
         self.api_token = resolve_dapr_api_token(api_token)
         self.timeout_seconds = timeout_seconds
         self._injected_client = client
+        self._transport = transport
+        self._trace_injector = trace_injector or inject_trace_headers
         self._owned_client: httpx.AsyncClient | None = None
         self._client_loop: asyncio.AbstractEventLoop | None = None
 
     def build_headers(self, extra_headers: Mapping[str, str] | None = None) -> dict[str, str]:
         """Build outbound Dapr headers with optional W3C trace context and dapr-api-token."""
         headers: dict[str, str] = {}
-        inject_trace_headers(headers)
+        self._trace_injector(headers)
         if extra_headers:
             headers.update(extra_headers)
         if self.api_token is not None:
@@ -76,7 +88,10 @@ class DaprHttpClient:
             or self._owned_client.is_closed
             or self._client_loop is not loop
         ):
-            self._owned_client = httpx.AsyncClient(timeout=self.timeout_seconds)
+            self._owned_client = httpx.AsyncClient(
+                timeout=self.timeout_seconds,
+                transport=self._transport,
+            )
             self._client_loop = loop
         return self._owned_client
 
@@ -86,3 +101,132 @@ class DaprHttpClient:
             await self._owned_client.aclose()
         self._owned_client = None
         self._client_loop = None
+
+    async def publish(self, pubsub_name: str, topic: str, payload: dict[str, Any]) -> None:
+        """Publish a JSON payload to a Dapr Pub/Sub topic."""
+        url = f"{self.dapr_http_url}/v1.0/publish/{pubsub_name}/{topic}"
+        client = self.get_client()
+        resp = await client.post(url, json=payload, headers=self.build_headers() or None)
+        resp.raise_for_status()
+
+    async def _state_request(
+        self,
+        method: str,
+        url: str,
+        *,
+        action: str,
+        **kwargs: Any,
+    ) -> httpx.Response:
+        client = self.get_client()
+        headers = self.build_headers() or None
+        try:
+            resp = await client.request(method, url, headers=headers, **kwargs)
+            resp.raise_for_status()
+            return resp
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code in (409, 412):
+                raise PreconditionFailedError(
+                    f"Dapr state conflict during {action}: {exc}"
+                ) from exc
+            raise StorageUnavailableError(f"Dapr state HTTP error during {action}: {exc}") from exc
+        except httpx.HTTPError as exc:
+            raise StorageUnavailableError(
+                f"Dapr state transport error during {action}: {exc}"
+            ) from exc
+
+    def _state_base(self, store_name: str) -> str:
+        return f"{self.dapr_http_url}/v1.0/state/{store_name}"
+
+    async def state_get(self, store_name: str, key: str) -> tuple[Any | None, str | None]:
+        resp = await self._state_request(
+            "GET",
+            f"{self._state_base(store_name)}/{quote(key, safe='')}",
+            action="get",
+        )
+        if resp.status_code == 204 or not resp.content:
+            return None, None
+        etag = resp.headers.get("etag") or resp.headers.get("ETag")
+        try:
+            return resp.json(), etag
+        except ValueError as exc:
+            raise StorageUnavailableError(f"Invalid JSON from Dapr state get: {exc}") from exc
+
+    async def state_save(
+        self,
+        store_name: str,
+        items: list[dict[str, Any]],
+        *,
+        metadata: dict[str, str] | None = None,
+    ) -> None:
+        params = {f"metadata.{k}": v for k, v in (metadata or {}).items()}
+        await self._state_request(
+            "POST",
+            self._state_base(store_name),
+            action="save",
+            json=items,
+            params=params or None,
+        )
+
+    async def state_transaction(
+        self,
+        store_name: str,
+        operations: list[dict[str, Any]],
+        *,
+        metadata: dict[str, str] | None = None,
+    ) -> None:
+        body: dict[str, Any] = {"operations": operations}
+        if metadata:
+            body["metadata"] = metadata
+        await self._state_request(
+            "POST",
+            f"{self._state_base(store_name)}/transaction",
+            action="transaction",
+            json=body,
+        )
+
+    async def state_bulk_get(self, store_name: str, keys: list[str]) -> dict[str, Any]:
+        if not keys:
+            return {}
+        resp = await self._state_request(
+            "POST",
+            f"{self._state_base(store_name)}/bulk",
+            action="bulk_get",
+            json={"keys": keys, "parallelism": 10},
+        )
+        try:
+            items = resp.json()
+        except ValueError as exc:
+            raise StorageUnavailableError(f"Invalid JSON from Dapr state bulk_get: {exc}") from exc
+        out: dict[str, Any] = {}
+        if isinstance(items, list):
+            for item in items:
+                if not isinstance(item, dict) or item.get("error"):
+                    continue
+                key = item.get("key")
+                if isinstance(key, str) and "data" in item and item["data"] is not None:
+                    data = item["data"]
+                    if isinstance(data, (bytes, bytearray)):
+                        data = json.loads(data.decode("utf-8"))
+                    out[key] = data
+        return out
+
+
+class _DaprClientMixin:
+    """Shared async lifecycle methods for Dapr adapters backed by DaprHttpClient."""
+
+    _http: DaprHttpClient
+
+    async def close(self) -> None:
+        """Close any internally owned HTTP client."""
+        await self._http.close()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        await self.close()
