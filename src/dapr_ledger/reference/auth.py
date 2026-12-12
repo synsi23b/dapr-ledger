@@ -4,6 +4,7 @@ import base64
 import binascii
 import json
 import os
+import threading
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -61,6 +62,7 @@ class Authenticator:
         self.issuer = issuer
         self.trust_easy_auth = trust_easy_auth
         self._jwks_client: Any = None
+        self._jwks_lock = threading.Lock()
 
         if self.mode == "local":
             if not dev_secret or len(dev_secret.encode("utf-8")) < _MIN_DEV_SECRET_BYTES:
@@ -74,7 +76,13 @@ class Authenticator:
                 if not tenant_id:
                     raise ValueError("ENTRA_TENANT_ID is required when AUTH_MODE=entra")
                 jwks_url = f"https://login.microsoftonline.com/{tenant_id}/discovery/v2.0/keys"
-                self._jwks_client = jwt.PyJWKClient(jwks_url, cache_keys=True)
+                self._jwks_client = jwt.PyJWKClient(
+                    jwks_url,
+                    cache_keys=True,
+                    cache_jwk_set=True,
+                    lifespan=300,
+                    timeout=10,
+                )
             if tenant_id and issuer == _DEFAULT_DEV_ISSUER:
                 self.issuer = f"https://login.microsoftonline.com/{tenant_id}/v2.0"
         elif self.mode not in ("easyauth", "insecure-headers"):
@@ -134,7 +142,8 @@ class Authenticator:
                 )
             else:
                 assert self._jwks_client is not None
-                signing_key = self._jwks_client.get_signing_key_from_jwt(token)
+                with self._jwks_lock:
+                    signing_key = self._jwks_client.get_signing_key_from_jwt(token)
                 claims = jwt.decode(
                     token,
                     signing_key.key,

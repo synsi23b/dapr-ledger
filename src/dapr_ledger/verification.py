@@ -44,8 +44,10 @@ def normalize_timestamp(ts: datetime | str) -> str:
     """Normalize a datetime or ISO-8601 string to canonical UTC '...Z' format."""
     if isinstance(ts, str):
         dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-    else:
+    elif isinstance(ts, datetime):
         dt = ts
+    else:
+        raise TypeError(f"Expected datetime or ISO-8601 str, got {type(ts).__name__}")
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=UTC)
     return dt.astimezone(UTC).isoformat().replace("+00:00", "Z")
@@ -145,7 +147,7 @@ async def verify_entry(
 
 def canonical_attestation_digest(data: HeadAttestationData) -> bytes:
     """Compute the SHA-256 digest over the RFC 8785 (JCS) canonical Head Attestation body."""
-    return hashlib.sha256(canonicalize(data.model_dump(mode="json"))).digest()
+    return hashlib.sha256(canonicalize(data.model_dump(mode="json", exclude_none=True))).digest()
 
 
 async def verify_head_attestation(
@@ -278,7 +280,7 @@ async def verify_chain(
                     reasons.append("schema_violation")
 
         raw_notes = doc.get("notes")
-        if not isinstance(raw_notes, str) or not raw_notes.strip():
+        if not isinstance(raw_notes, str) or not raw_notes.strip() or len(raw_notes) > 500:
             reasons.append("notes_missing_or_invalid")
 
         raw_actor = doc.get("actor")

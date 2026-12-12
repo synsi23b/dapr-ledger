@@ -210,17 +210,22 @@ class DaprHttpClient:
             items = resp.json()
         except ValueError as exc:
             raise StorageUnavailableError(f"Invalid JSON from Dapr state bulk_get: {exc}") from exc
+        if not isinstance(items, list):
+            raise StorageUnavailableError("Expected list from Dapr state bulk_get")
         out: dict[str, Any] = {}
-        if isinstance(items, list):
-            for item in items:
-                if not isinstance(item, dict) or item.get("error"):
-                    continue
-                key = item.get("key")
-                if isinstance(key, str) and "data" in item and item["data"] is not None:
-                    data = item["data"]
-                    if isinstance(data, (bytes, bytearray)):
-                        data = json.loads(data.decode("utf-8"))
-                    out[key] = data
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            if item.get("error"):
+                raise StorageUnavailableError(
+                    f"Dapr state bulk_get failed for key {item.get('key')!r}: {item['error']}"
+                )
+            key = item.get("key")
+            if isinstance(key, str) and "data" in item and item["data"] is not None:
+                data = item["data"]
+                if isinstance(data, (bytes, bytearray)):
+                    data = json.loads(data.decode("utf-8"))
+                out[key] = data
         return out
 
 

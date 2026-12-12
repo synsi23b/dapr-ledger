@@ -99,6 +99,13 @@ class InMemoryLedgerStorage:
                 doc["published"] = True
                 return
 
+    @staticmethod
+    def _version_sort_key(doc: dict[str, Any]) -> tuple[int, int]:
+        ver = doc.get("version")
+        if isinstance(ver, int) and not isinstance(ver, bool):
+            return (0, ver)
+        return (1, 0)
+
     async def list_unpublished(self, ledger_id: str) -> list[StoredEntry]:
         matches = [
             deserialize_stored_entry(d)
@@ -108,7 +115,7 @@ class InMemoryLedgerStorage:
         matches.sort(
             key=lambda e: (
                 str(e.stream_key if isinstance(e, StoredLedgerEntry) else e.get("stream_key", "")),
-                int(e.version if isinstance(e, StoredLedgerEntry) else e.get("version", 0)),
+                (0, e.version) if isinstance(e, StoredLedgerEntry) else self._version_sort_key(e),
             )
         )
         return matches
@@ -119,14 +126,14 @@ class InMemoryLedgerStorage:
         ]
         if not stream_docs:
             return None
-        latest = max(stream_docs, key=lambda d: int(d["version"]))
+        latest = max(stream_docs, key=self._version_sort_key)
         return deserialize_stored_entry(latest)
 
     async def get_history(self, ledger_id: str, stream_key: str) -> list[StoredEntry]:
         stream_docs = [
             d for d in self._docs.get(ledger_id, []) if d.get("stream_key") == stream_key
         ]
-        stream_docs.sort(key=lambda d: int(d["version"]))
+        stream_docs.sort(key=self._version_sort_key)
         return [deserialize_stored_entry(d) for d in stream_docs]
 
     async def list_stream_keys(self, ledger_id: str) -> list[str]:

@@ -77,6 +77,8 @@ class HeadAttestationData(BaseModel):
     ledger_module_version: str = Field(..., min_length=1)
     attested_at: str = Field(..., min_length=1)
     heads: list[StreamHead]
+    chunk_index: int | None = Field(default=None, ge=0)
+    total_chunks: int | None = Field(default=None, ge=1)
 
 
 class HeadAttestationEvent(BaseModel):
@@ -140,12 +142,12 @@ class VerifiedLedgerEntry(BaseModel, Generic[TPayload]):
 
 class StreamSummary(BaseModel, Generic[TPayload]):
     stream_key: str
-    latest_version: int
-    payload: TPayload | dict[str, Any]
-    actor: str
-    timestamp: datetime
-    key_id: str
-    algorithm: str
+    latest_version: int | None
+    payload: TPayload | dict[str, Any] | Any = None
+    actor: str | None = None
+    timestamp: datetime | str | None = None
+    key_id: str | None = None
+    algorithm: str | None = None
     status: Literal["unverified", "valid", "tampered"] = "unverified"
     tamper_reasons: list[str] = Field(default_factory=list)
 

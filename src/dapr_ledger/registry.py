@@ -45,7 +45,7 @@ class LedgerRuntime:
 
     def __init__(self) -> None:
         self._config: _RuntimeConfig | None = None
-        self._ledgers: dict[tuple[str, type[BaseModel] | None, str], Ledger[Any]] = {}
+        self._ledgers: dict[str, Ledger[Any]] = {}
 
     @classmethod
     def create(
@@ -237,21 +237,40 @@ class LedgerRuntime:
         if not clean_id:
             raise ValueError("ledger_id is required")
         clean_id = validate_identifier(clean_id, field_name="ledger_id", is_ledger_id=True)
+        existing = self._ledgers.get(clean_id)
+        if existing is not None:
+            if topic is not None and topic != existing.topic_name:
+                raise ValueError(
+                    f"Ledger {clean_id!r} is already configured with topic "
+                    f"{existing.topic_name!r}, got {topic!r}"
+                )
+            if (
+                schema is not None
+                and existing._schema is not None
+                and schema is not existing._schema
+            ):
+                raise ValueError(
+                    f"Ledger {clean_id!r} is already configured with schema "
+                    f"{existing._schema.__name__}, got {schema.__name__}"
+                )
+            if existing._schema is None and schema is not None:
+                existing._schema = schema
+            return existing
+
         resolved_topic = topic or self._config.topic
-        cache_key = (clean_id, schema, resolved_topic)
-        if cache_key not in self._ledgers:
-            self._ledgers[cache_key] = Ledger(
-                app_id=self._config.app_id,
-                ledger_id=clean_id,
-                storage=self._config.storage,
-                signer=self._config.signer,
-                publisher=self._config.publisher,
-                schema=schema,
-                topic_name=resolved_topic,
-                ledger_module_version=self._config.ledger_module_version,
-                key_resolver=self._config.key_resolver,
-            )
-        return self._ledgers[cache_key]
+        ledger: Ledger[Any] = Ledger(
+            app_id=self._config.app_id,
+            ledger_id=clean_id,
+            storage=self._config.storage,
+            signer=self._config.signer,
+            publisher=self._config.publisher,
+            schema=schema,
+            topic_name=resolved_topic,
+            ledger_module_version=self._config.ledger_module_version,
+            key_resolver=self._config.key_resolver,
+        )
+        self._ledgers[clean_id] = ledger
+        return ledger
 
     def reset(self) -> None:
         """Clear runtime configuration and cached Ledger instances."""

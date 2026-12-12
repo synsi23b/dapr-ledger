@@ -101,6 +101,7 @@ def create_app(
             storage=resolved_storage,
             key_resolver=resolved_key,
             policy=resolved_policy,
+            attestation_clock_skew_seconds=cfg.attestation_clock_skew_seconds,
             gap_timeout_seconds=cfg.gap_timeout_seconds,
         )
         app.state.pubsub_name = pubsub_name or cfg.pubsub_name

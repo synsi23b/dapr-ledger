@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import logging
-from typing import Any, Generic, TypeVar
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any, Generic, Literal, TypeVar
 
 from pydantic import BaseModel, ValidationError
 
@@ -40,6 +45,12 @@ StreamHeadRef = tuple[int, str]
 """(version, entry_hash) of a Ledger Stream head."""
 
 
+@dataclass
+class _StreamLock:
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    users: int = 0
+
+
 class Ledger(Generic[TPayload]):
     """Append-only, hash-chained, cryptographically signed audit ledger."""
 
@@ -68,6 +79,22 @@ class Ledger(Generic[TPayload]):
         # In-process high-water mark per stream. Storage must never show an older head,
         # or a different hash at a version this process already saw (rollback / fork).
         self._known_heads: dict[str, StreamHeadRef] = {}
+        self._stream_locks: dict[str, _StreamLock] = {}
+
+    @asynccontextmanager
+    async def _acquire_stream_lock(self, stream_key: str) -> AsyncIterator[None]:
+        entry = self._stream_locks.get(stream_key)
+        if entry is None:
+            entry = _StreamLock()
+            self._stream_locks[stream_key] = entry
+        entry.users += 1
+        try:
+            async with entry.lock:
+                yield
+        finally:
+            entry.users -= 1
+            if entry.users == 0 and self._stream_locks.get(stream_key) is entry:
+                self._stream_locks.pop(stream_key, None)
 
     @staticmethod
     def _head_of(raw: StoredEntry | None) -> StreamHeadRef | None:
@@ -168,76 +195,83 @@ class Ledger(Generic[TPayload]):
         notes: str,
     ) -> LedgerEntry[TPayload]:
         stream_clean = self._clean_stream_key(stream_key)
+        if not isinstance(actor, str):
+            raise ValueError("actor must be a string")
         actor_clean = actor.strip()
         if not actor_clean:
             raise ValueError("actor is required")
+        if not isinstance(notes, str):
+            raise ValueError("notes must be a string")
         notes_clean = notes.strip()
         if not notes_clean:
             raise ValueError("notes is required")
+        if len(notes_clean) > 500:
+            raise ValueError("notes must be <= 500 characters")
 
         validated_payload, payload_dict = self._validate_payload(payload)
-        latest = await self._storage.get_latest(self.ledger_id, stream_clean)
-        await self._guard_head(stream_clean, self._head_of(latest))
-        if latest is None:
-            version = 1
-            prev_hash: str | None = None
-        elif isinstance(latest, StoredLedgerEntry):
-            version = latest.version + 1
-            prev_hash = latest.entry_hash
-        else:
-            version = int(latest["version"]) + 1
-            prev_hash = str(latest["entry_hash"])
+        async with self._acquire_stream_lock(stream_clean):
+            latest = await self._storage.get_latest(self.ledger_id, stream_clean)
+            await self._guard_head(stream_clean, self._head_of(latest))
+            if latest is None:
+                version = 1
+                prev_hash: str | None = None
+            elif isinstance(latest, StoredLedgerEntry):
+                version = latest.version + 1
+                prev_hash = latest.entry_hash
+            else:
+                version = int(latest["version"]) + 1
+                prev_hash = str(latest["entry_hash"])
 
-        timestamp_iso = utc_now_iso()
-        digest = canonical_entry_digest(
-            {
-                "app_id": self.app_id,
-                "ledger_id": self.ledger_id,
-                "ledger_module_version": self.ledger_module_version,
-                "stream_key": stream_clean,
-                "version": version,
-                "actor": actor_clean,
-                "notes": notes_clean,
-                "timestamp": timestamp_iso,
-                "prev_hash": prev_hash,
-                "payload": payload_dict,
-            }
-        )
-        entry_hash = digest.hex()
-        sig_bytes = await self._signer.sign(digest)
-        sig_b64 = base64.b64encode(sig_bytes).decode("ascii")
+            timestamp_iso = utc_now_iso()
+            digest = canonical_entry_digest(
+                {
+                    "app_id": self.app_id,
+                    "ledger_id": self.ledger_id,
+                    "ledger_module_version": self.ledger_module_version,
+                    "stream_key": stream_clean,
+                    "version": version,
+                    "actor": actor_clean,
+                    "notes": notes_clean,
+                    "timestamp": timestamp_iso,
+                    "prev_hash": prev_hash,
+                    "payload": payload_dict,
+                }
+            )
+            entry_hash = digest.hex()
+            sig_bytes = await self._signer.sign(digest)
+            sig_b64 = base64.b64encode(sig_bytes).decode("ascii")
 
-        record = StoredLedgerEntry(
-            app_id=self.app_id,
-            ledger_id=self.ledger_id,
-            ledger_module_version=self.ledger_module_version,
-            stream_key=stream_clean,
-            version=version,
-            payload=payload_dict,
-            notes=notes_clean,
-            actor=actor_clean,
-            timestamp=timestamp_iso,
-            prev_hash=prev_hash,
-            entry_hash=entry_hash,
-            key_id=self._signer.key_id,
-            algorithm=self._signer.algorithm,
-            signature=sig_b64,
-            published=False,
-        )
-        stored = await self._storage.append_entry(self.ledger_id, record)
-        self._remember_head(stream_clean, (stored.version, stored.entry_hash))
-        event = self._build_event(stored)
-        published = False
-        try:
-            await self._publisher.publish(self.topic_name, event)
-            await self._storage.mark_published(self.ledger_id, stream_clean, stored.version)
-            published = True
-        except Exception as exc:
-            logger.warning("Deferred publish for %s v%s: %s", stream_clean, stored.version, exc)
+            record = StoredLedgerEntry(
+                app_id=self.app_id,
+                ledger_id=self.ledger_id,
+                ledger_module_version=self.ledger_module_version,
+                stream_key=stream_clean,
+                version=version,
+                payload=payload_dict,
+                notes=notes_clean,
+                actor=actor_clean,
+                timestamp=timestamp_iso,
+                prev_hash=prev_hash,
+                entry_hash=entry_hash,
+                key_id=self._signer.key_id,
+                algorithm=self._signer.algorithm,
+                signature=sig_b64,
+                published=False,
+            )
+            stored = await self._storage.append_entry(self.ledger_id, record)
+            self._remember_head(stream_clean, (stored.version, stored.entry_hash))
+            event = self._build_event(stored)
+            published = False
+            try:
+                await self._publisher.publish(self.topic_name, event)
+                await self._storage.mark_published(self.ledger_id, stream_clean, stored.version)
+                published = True
+            except Exception as exc:
+                logger.warning("Deferred publish for %s v%s: %s", stream_clean, stored.version, exc)
 
-        return self._doc_to_entry(
-            stored, validated_payload=validated_payload, published_override=published
-        )
+            return self._doc_to_entry(
+                stored, validated_payload=validated_payload, published_override=published
+            )
 
     def _validate_payload(self, payload: Any) -> tuple[Any, dict[str, Any]]:
         if self._schema is not None:
@@ -316,8 +350,8 @@ class Ledger(Generic[TPayload]):
         retried = 0
         for raw in docs:
             doc = raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else raw
-            event = self._build_event(raw)
             try:
+                event = self._build_event(raw)
                 await self._publisher.publish(self.topic_name, event)
                 await self._storage.mark_published(
                     self.ledger_id, doc["stream_key"], int(doc["version"])
@@ -326,8 +360,8 @@ class Ledger(Generic[TPayload]):
             except Exception as exc:
                 logger.warning(
                     "Retry publish failed for %s v%s: %s",
-                    doc["stream_key"],
-                    doc["version"],
+                    doc.get("stream_key"),
+                    doc.get("version"),
                     exc,
                 )
         return retried
@@ -358,10 +392,18 @@ class Ledger(Generic[TPayload]):
             if head is not None:
                 heads.append(StreamHead(stream_key=stream_key, version=head[0], entry_hash=head[1]))
 
+        chunks = [
+            heads[start : start + max_streams_per_event]
+            for start in range(0, len(heads), max_streams_per_event)
+        ] or [[]]
+        total_chunks = len(chunks)
         published = 0
-        for start in range(0, len(heads), max_streams_per_event):
+        for chunk_index, chunk in enumerate(chunks):
             event = await self._build_attestation(
-                attested_at, heads[start : start + max_streams_per_event]
+                attested_at,
+                chunk,
+                chunk_index=chunk_index,
+                total_chunks=total_chunks,
             )
             await self._publisher.publish(self.topic_name, event)
             published += 1
@@ -379,7 +421,12 @@ class Ledger(Generic[TPayload]):
         return published
 
     async def _build_attestation(
-        self, attested_at: str, heads: list[StreamHead]
+        self,
+        attested_at: str,
+        heads: list[StreamHead],
+        *,
+        chunk_index: int = 0,
+        total_chunks: int = 1,
     ) -> HeadAttestationEvent:
         data = HeadAttestationData(
             app_id=self.app_id,
@@ -387,6 +434,8 @@ class Ledger(Generic[TPayload]):
             ledger_module_version=self.ledger_module_version,
             attested_at=attested_at,
             heads=heads,
+            chunk_index=chunk_index,
+            total_chunks=total_chunks,
         )
         digest = canonical_attestation_digest(data)
         sig_bytes = await self._signer.sign(digest)
@@ -398,6 +447,30 @@ class Ledger(Generic[TPayload]):
             algorithm=self._signer.algorithm,
             signature=base64.b64encode(sig_bytes).decode("ascii"),
         )
+
+    @staticmethod
+    def _entry_version_label(entry: LedgerEntry[TPayload] | dict[str, Any]) -> Any:
+        return entry.version if isinstance(entry, LedgerEntry) else entry.get("version")
+
+    def _collect_verified_entries(
+        self, stream_key: str, verified: list[VerifiedLedgerEntry[TPayload]]
+    ) -> list[LedgerEntry[TPayload]]:
+        all_reasons = [
+            f"v{self._entry_version_label(item.entry)}:{r}"
+            for item in verified
+            for r in item.tamper_reasons
+        ]
+        entries: list[LedgerEntry[TPayload]] = []
+        for item in verified:
+            if isinstance(item.entry, LedgerEntry):
+                entries.append(item.entry)
+            else:
+                all_reasons.append(
+                    f"v{self._entry_version_label(item.entry)}:invalid_entry_envelope"
+                )
+        if all_reasons:
+            raise LedgerTamperedError(stream_key, all_reasons)
+        return entries
 
     async def get_latest(self, stream_key: str) -> LedgerEntry[TPayload] | None:
         """Safe read: replays and verifies the full stream chain before returning latest.
@@ -412,19 +485,9 @@ class Ledger(Generic[TPayload]):
         if not verified:
             await self._guard_head(stream_clean, None)
             return None
-        all_reasons = [
-            f"v{getattr(item.entry, 'version', None) or item.entry.get('version')}:{r}"
-            for item in verified
-            for r in item.tamper_reasons
-        ]
-        if all_reasons:
-            raise LedgerTamperedError(stream_clean, all_reasons)
-        latest = verified[-1].entry
-        assert isinstance(latest, LedgerEntry)
-        await self._guard_verified_history(
-            stream_clean, [item.entry for item in verified if isinstance(item.entry, LedgerEntry)]
-        )
-        return latest
+        entries = self._collect_verified_entries(stream_clean, verified)
+        await self._guard_verified_history(stream_clean, entries)
+        return entries[-1]
 
     async def get_latest_unverified(
         self, stream_key: str
@@ -436,7 +499,7 @@ class Ledger(Generic[TPayload]):
             return None
         try:
             return self._doc_to_entry(raw)
-        except ValidationError:
+        except (ValidationError, KeyError, TypeError, ValueError):
             return raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else raw
 
     async def get_history(self, stream_key: str) -> list[LedgerEntry[TPayload]]:
@@ -449,14 +512,7 @@ class Ledger(Generic[TPayload]):
         if not verified:
             await self._guard_head(stream_clean, None)
             return []
-        all_reasons = [
-            f"v{getattr(item.entry, 'version', None) or item.entry.get('version')}:{r}"
-            for item in verified
-            for r in item.tamper_reasons
-        ]
-        if all_reasons:
-            raise LedgerTamperedError(stream_clean, all_reasons)
-        entries = [item.entry for item in verified if isinstance(item.entry, LedgerEntry)]
+        entries = self._collect_verified_entries(stream_clean, verified)
         await self._guard_verified_history(stream_clean, entries)
         return entries
 
@@ -470,7 +526,7 @@ class Ledger(Generic[TPayload]):
         for raw in docs:
             try:
                 out.append(self._doc_to_entry(raw))
-            except ValidationError:
+            except (ValidationError, KeyError, TypeError, ValueError):
                 out.append(
                     raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else raw
                 )
@@ -499,7 +555,7 @@ class Ledger(Generic[TPayload]):
             doc = dict(item.doc)
             try:
                 entry: LedgerEntry[TPayload] | dict[str, Any] = self._doc_to_entry(doc)
-            except ValidationError:
+            except (ValidationError, KeyError, TypeError, ValueError):
                 entry = doc
             out.append(
                 VerifiedLedgerEntry(
@@ -510,6 +566,65 @@ class Ledger(Generic[TPayload]):
             )
         return out
 
+    def _build_stream_summary(
+        self,
+        stream_key: str,
+        raw: StoredEntry,
+        *,
+        status: Literal["unverified", "valid", "tampered"],
+        tamper_reasons: list[str],
+    ) -> StreamSummary[TPayload]:
+        reasons = list(tamper_reasons)
+        try:
+            entry = self._doc_to_entry(raw)
+            return StreamSummary(
+                stream_key=stream_key,
+                latest_version=entry.version,
+                payload=entry.payload,
+                actor=entry.actor,
+                timestamp=entry.timestamp,
+                key_id=entry.key_id,
+                algorithm=entry.algorithm,
+                status=status,
+                tamper_reasons=reasons,
+            )
+        except (ValidationError, KeyError, TypeError, ValueError):
+            doc = raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else dict(raw)
+            raw_ver = doc.get("version")
+            latest_version = (
+                raw_ver if isinstance(raw_ver, int) and not isinstance(raw_ver, bool) else None
+            )
+            raw_ts = doc.get("timestamp")
+            parsed_ts: datetime | str | None
+            if isinstance(raw_ts, datetime):
+                parsed_ts = raw_ts
+            elif isinstance(raw_ts, str):
+                try:
+                    parsed_ts = datetime.fromisoformat(
+                        normalize_timestamp(raw_ts).replace("Z", "+00:00")
+                    )
+                except ValueError:
+                    parsed_ts = raw_ts
+            else:
+                parsed_ts = None
+            raw_actor = doc.get("actor")
+            raw_key_id = doc.get("key_id")
+            raw_alg = doc.get("algorithm")
+            if status == "valid":
+                status = "tampered"
+                reasons.append(f"v{latest_version}:invalid_entry_envelope")
+            return StreamSummary(
+                stream_key=stream_key,
+                latest_version=latest_version,
+                payload=doc.get("payload"),
+                actor=raw_actor if isinstance(raw_actor, str) else None,
+                timestamp=parsed_ts,
+                key_id=raw_key_id if isinstance(raw_key_id, str) else None,
+                algorithm=raw_alg if isinstance(raw_alg, str) else None,
+                status=status,
+                tamper_reasons=reasons,
+            )
+
     async def list_streams(self) -> list[StreamSummary[TPayload]]:
         keys = await self._storage.list_stream_keys(self.ledger_id)
         summaries: list[StreamSummary[TPayload]] = []
@@ -517,45 +632,56 @@ class Ledger(Generic[TPayload]):
             raw = await self._storage.get_latest(self.ledger_id, stream_key)
             if raw is None:
                 continue
-            doc = raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else raw
             summaries.append(
-                StreamSummary(
-                    stream_key=stream_key,
-                    latest_version=int(doc["version"]),
-                    payload=doc["payload"],
-                    actor=doc["actor"],
-                    timestamp=doc["timestamp"],
-                    key_id=doc["key_id"],
-                    algorithm=doc["algorithm"],
-                    status="unverified",
-                    tamper_reasons=[],
-                )
+                self._build_stream_summary(stream_key, raw, status="unverified", tamper_reasons=[])
             )
         return summaries
 
     async def verify_all(self) -> list[StreamSummary[TPayload]]:
         keys = await self._storage.list_stream_keys(self.ledger_id)
         summaries: list[StreamSummary[TPayload]] = []
-        for stream_key in keys:
+        for stream_key in sorted(set(keys) | set(self._known_heads)):
             docs = await self._storage.get_history(self.ledger_id, stream_key)
             if not docs:
+                reason = self._regression_reason(stream_key, None)
+                if reason is not None:
+                    summaries.append(
+                        StreamSummary(
+                            stream_key=stream_key,
+                            latest_version=None,
+                            status="tampered",
+                            tamper_reasons=[reason],
+                        )
+                    )
                 continue
             verified = await self._verify_docs(stream_key, docs)
             all_reasons = [
                 f"v{item.doc.get('version')}:{r}" for item in verified for r in item.tamper_reasons
             ]
             latest_doc = verified[-1].doc
-            summaries.append(
-                StreamSummary(
-                    stream_key=stream_key,
-                    latest_version=int(latest_doc["version"]),
-                    payload=latest_doc["payload"],
-                    actor=latest_doc["actor"],
-                    timestamp=latest_doc["timestamp"],
-                    key_id=latest_doc["key_id"],
-                    algorithm=latest_doc["algorithm"],
-                    status="valid" if not all_reasons else "tampered",
-                    tamper_reasons=all_reasons,
+            try:
+                latest_head: StreamHeadRef | None = self._head_of(latest_doc)
+            except (KeyError, TypeError, ValueError):
+                latest_head = None
+
+            known = self._known_heads.get(stream_key)
+            if known is not None and latest_head is not None and latest_head[0] > known[0]:
+                at_known = next(
+                    (item.doc for item in verified if item.doc.get("version") == known[0]), None
                 )
+                if at_known is not None and at_known.get("entry_hash") != known[1]:
+                    all_reasons.append(f"fork:known_v{known[0]}_hash_changed")
+            regression = self._regression_reason(stream_key, latest_head)
+            if regression is not None:
+                all_reasons.append(regression)
+
+            summary = self._build_stream_summary(
+                stream_key,
+                latest_doc,
+                status="valid" if not all_reasons else "tampered",
+                tamper_reasons=all_reasons,
             )
+            if summary.status == "valid" and latest_head is not None:
+                self._remember_head(stream_key, latest_head)
+            summaries.append(summary)
         return summaries

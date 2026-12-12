@@ -173,6 +173,7 @@ Or run the reference FastAPI server / container image. It refuses to start with 
 | `ALLOWLIST_JSON` / `ALLOWLIST_PATH` | Required |
 | `READ_ROLE` | Optional. If set, the read API (`/metrics`, `/checkpoints`, `/incidents`) requires this role |
 | `KEY_VAULT_ALLOWED_HOSTS` | Optional, comma-separated. Limits the Key Vault hosts the resolver contacts |
+| `ATTESTATION_CLOCK_SKEW_SECONDS` | Optional, default `60.0` (`>= 0`). Allowed clock skew + commit latency before missing/older attested heads trigger `rollback_detected` |
 | `GAP_TIMEOUT_SECONDS` | Optional, default `60.0` (`none` disables). Seconds before a stuck gap or attestation lag raises a `version_gap_timeout` incident |
 
 The event route rejects bodies over 1 MiB. The container runs as a non-root user (uid 10001).

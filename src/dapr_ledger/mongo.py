@@ -21,9 +21,20 @@ class MongoLedgerStorage:
         self._db = database
         self._indexed_ledgers: set[str] = set()
 
+    def _collection(self, ledger_id: str) -> Any:
+        col = self._db[ledger_id]
+        if callable(getattr(col, "with_options", None)):
+            try:
+                from pymongo import ReadPreference
+
+                return col.with_options(read_preference=ReadPreference.PRIMARY)
+            except ImportError:
+                pass
+        return col
+
     async def ensure_indexes(self, ledger_id: str) -> None:
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
-        col = self._db[ledger_id]
+        col = self._collection(ledger_id)
         await col.create_index([("stream_key", 1), ("version", 1)], unique=True)
         await col.create_index([("published", 1)])
         self._indexed_ledgers.add(ledger_id)
@@ -41,7 +52,7 @@ class MongoLedgerStorage:
         if ledger_id not in self._indexed_ledgers:
             await self.ensure_indexes(ledger_id)
 
-        col = self._db[ledger_id]
+        col = self._collection(ledger_id)
         latest = await col.find_one(
             {"stream_key": stream_key},
             projection={"version": 1, "entry_hash": 1},
@@ -70,14 +81,14 @@ class MongoLedgerStorage:
     async def mark_published(self, ledger_id: str, stream_key: str, version: int) -> None:
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
         stream_key = validate_identifier(stream_key, field_name="stream_key")
-        await self._db[ledger_id].update_one(
+        await self._collection(ledger_id).update_one(
             {"stream_key": stream_key, "version": version},
             {"$set": {"published": True}},
         )
 
     async def list_unpublished(self, ledger_id: str) -> list[StoredEntry]:
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
-        cursor = self._db[ledger_id].find(
+        cursor = self._collection(ledger_id).find(
             {"published": False}, sort=[("stream_key", 1), ("version", 1)]
         )
         docs = await cursor.to_list(length=None)
@@ -86,17 +97,19 @@ class MongoLedgerStorage:
     async def get_latest(self, ledger_id: str, stream_key: str) -> StoredEntry | None:
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
         stream_key = validate_identifier(stream_key, field_name="stream_key")
-        doc = await self._db[ledger_id].find_one({"stream_key": stream_key}, sort=[("version", -1)])
+        doc = await self._collection(ledger_id).find_one(
+            {"stream_key": stream_key}, sort=[("version", -1)]
+        )
         return deserialize_stored_entry(doc) if doc is not None else None
 
     async def get_history(self, ledger_id: str, stream_key: str) -> list[StoredEntry]:
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
         stream_key = validate_identifier(stream_key, field_name="stream_key")
-        cursor = self._db[ledger_id].find({"stream_key": stream_key}, sort=[("version", 1)])
+        cursor = self._collection(ledger_id).find({"stream_key": stream_key}, sort=[("version", 1)])
         docs = await cursor.to_list(length=None)
         return [deserialize_stored_entry(d) for d in docs]
 
     async def list_stream_keys(self, ledger_id: str) -> list[str]:
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
-        keys = await self._db[ledger_id].distinct("stream_key")
+        keys = await self._collection(ledger_id).distinct("stream_key")
         return sorted(str(k) for k in keys)

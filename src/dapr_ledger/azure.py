@@ -17,6 +17,8 @@ from dapr_ledger.errors import (
 from dapr_ledger.models import CheckpointRecord, SecurityIncident, StreamCursor
 from dapr_ledger.storage import checkpoint_blob_name, cursor_blob_name, incident_blob_name
 
+_LIST_DOWNLOAD_CONCURRENCY = 16
+
 
 def _require_azure_keyvault():
     try:
@@ -309,14 +311,34 @@ class AzureBlobCheckpointStorage:
                 raise PreconditionFailedError(f"Cursor ETag conflict for {name}") from exc
             raise StorageUnavailableError(f"Failed writing cursor: {exc}") from exc
 
+    async def _download_blob_bytes(
+        self, container_name: str, blob_name: str, *, sem: asyncio.Semaphore
+    ) -> bytes | None:
+        blob = self._service.get_blob_client(container_name, blob_name)
+        async with sem:
+            try:
+                stream = await blob.download_blob()
+                return await stream.readall()
+            except Exception as exc:
+                if _is_azure_error(exc, "ResourceNotFoundError"):
+                    return None
+                raise StorageUnavailableError(f"Failed reading blob {blob_name}: {exc}") from exc
+
     async def list_cursors(self) -> list[StreamCursor]:
         container = self._service.get_container_client(self._state_container)
-        cursors: list[StreamCursor] = []
-        async for props in container.list_blobs(name_starts_with="cursors/"):
-            blob = self._service.get_blob_client(self._state_container, props.name)
-            stream = await blob.download_blob()
-            raw = await stream.readall()
-            cursors.append(StreamCursor.model_validate_json(raw))
+        names: list[str] = []
+        try:
+            async for props in container.list_blobs(name_starts_with="cursors/"):
+                names.append(props.name)
+        except Exception as exc:
+            raise StorageUnavailableError(f"Failed listing cursors: {exc}") from exc
+        if not names:
+            return []
+        sem = asyncio.Semaphore(_LIST_DOWNLOAD_CONCURRENCY)
+        blobs = await asyncio.gather(
+            *(self._download_blob_bytes(self._state_container, n, sem=sem) for n in names)
+        )
+        cursors = [StreamCursor.model_validate_json(raw) for raw in blobs if raw is not None]
         cursors.sort(key=lambda c: (c.app_id, c.ledger_id, c.stream_key))
         return cursors
 
@@ -335,13 +357,17 @@ class AzureBlobCheckpointStorage:
     async def list_incidents(self, limit: int = 100) -> list[SecurityIncident]:
         container = self._service.get_container_client(self._state_container)
         names: list[str] = []
-        async for props in container.list_blobs(name_starts_with="incidents/"):
-            names.append(props.name)
+        try:
+            async for props in container.list_blobs(name_starts_with="incidents/"):
+                names.append(props.name)
+        except Exception as exc:
+            raise StorageUnavailableError(f"Failed listing incidents: {exc}") from exc
         names.sort(reverse=True)
-        out: list[SecurityIncident] = []
-        for name in names[:limit]:
-            blob = self._service.get_blob_client(self._state_container, name)
-            stream = await blob.download_blob()
-            raw = await stream.readall()
-            out.append(SecurityIncident.model_validate_json(raw))
-        return out
+        target = names[:limit]
+        if not target:
+            return []
+        sem = asyncio.Semaphore(_LIST_DOWNLOAD_CONCURRENCY)
+        blobs = await asyncio.gather(
+            *(self._download_blob_bytes(self._state_container, n, sem=sem) for n in target)
+        )
+        return [SecurityIncident.model_validate_json(raw) for raw in blobs if raw is not None]

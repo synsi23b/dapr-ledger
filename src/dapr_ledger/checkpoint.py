@@ -36,7 +36,12 @@ from dapr_ledger.models import (
 )
 from dapr_ledger.signing import KeyResolver
 from dapr_ledger.storage import CheckpointStorage
-from dapr_ledger.verification import utc_now_iso, verify_entry, verify_head_attestation
+from dapr_ledger.verification import (
+    normalize_timestamp,
+    utc_now_iso,
+    verify_entry,
+    verify_head_attestation,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -144,6 +149,15 @@ def _compute_checkpoint_hash(
     return hashlib.sha256(canonicalize(payload)).hexdigest()
 
 
+def _normalized_entry_dict(entry: LedgerEntryData) -> dict[str, Any]:
+    dumped = entry.model_dump(mode="json")
+    try:
+        dumped["timestamp"] = normalize_timestamp(entry.timestamp)
+    except (TypeError, ValueError):
+        pass
+    return dumped
+
+
 def _entries_equivalent(existing: CheckpointRecord, incoming: LedgerEntryAppendedEvent) -> bool:
     """Same signed entry content. Signature bytes are ignored on purpose: ECDSA signatures are
     malleable ((r, s) and (r, n - s) are both valid), and the incoming one is already verified."""
@@ -151,17 +165,18 @@ def _entries_equivalent(existing: CheckpointRecord, incoming: LedgerEntryAppende
         existing.entry_hash == incoming.entry_hash
         and existing.key_id == incoming.key_id
         and existing.algorithm == incoming.algorithm
-        and canonicalize(existing.entry.model_dump(mode="json"))
-        == canonicalize(incoming.entry.model_dump(mode="json"))
+        and canonicalize(_normalized_entry_dict(existing.entry))
+        == canonicalize(_normalized_entry_dict(incoming.entry))
     )
 
 
 def _parse_utc(ts: str) -> datetime:
-    return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    return datetime.fromisoformat(normalize_timestamp(ts).replace("Z", "+00:00"))
 
 
 _MAX_UNTRUSTED_RAW_BYTES = 4096
 _MAX_WORM_RECOVERY_SCAN = 10_000
+_MAX_INFLIGHT_ATTESTATION_CHUNKS = 64
 
 
 def _cap_raw_event(raw_event: dict[str, Any]) -> dict[str, Any]:
@@ -217,6 +232,7 @@ class CheckpointReceiver:
         self._clock = clock
         self._stream_locks: dict[tuple[str, str, str], _StreamLock] = {}
         self._gap_states: dict[tuple[str, str, str], _GapState] = {}
+        self._attestation_chunks: dict[tuple[str, str, str, int], dict[int, set[str]]] = {}
         self._checkpoints_written = 0
         self._duplicates_accepted = 0
         self._gaps_deferred = 0
@@ -482,6 +498,10 @@ class CheckpointReceiver:
             return check.tamper_reasons[0]
         if not entry.actor.strip() or not entry.notes.strip():
             return "missing_actor_or_notes"
+        try:
+            _parse_utc(entry.timestamp)
+        except (TypeError, ValueError):
+            return "invalid_timestamp"
         return None
 
     async def _scan_worm_tip(self, start_cp: CheckpointRecord) -> CheckpointRecord:
@@ -797,9 +817,24 @@ class CheckpointReceiver:
                 )
             data = event.attestation
             reject: str | None = None
+            attested_at_dt: datetime | None = None
+            attested_at_iso = ""
             if event.event_version != 1 or event.algorithm != "ES256":
                 reject = "unsupported_attestation_version_or_algorithm"
+            elif (data.chunk_index is None) != (data.total_chunks is None) or (
+                data.chunk_index is not None
+                and data.total_chunks is not None
+                and data.chunk_index >= data.total_chunks
+            ):
+                reject = "invalid_attestation_chunks"
             else:
+                try:
+                    attested_at_iso = normalize_timestamp(data.attested_at)
+                    attested_at_dt = _parse_utc(attested_at_iso)
+                except (TypeError, ValueError):
+                    reject = "invalid_attested_at"
+
+            if reject is None:
                 authorized, auth_reason = self._policy.is_authorized(
                     data.app_id, data.ledger_id, event.key_id
                 )
@@ -825,6 +860,7 @@ class CheckpointReceiver:
                     halt_stream=False,
                 )
 
+            assert attested_at_dt is not None
             self._attestations_verified += 1
             self._last_attestation_at = utc_now_iso()
             counts: dict[str, int] = {}
@@ -836,7 +872,50 @@ class CheckpointReceiver:
                     incidents.append(outcome)
                     outcome = "incident"
                 counts[outcome] = counts.get(outcome, 0) + 1
-            summary = ",".join(f"{k}={v}" for k, v in sorted(counts.items()))
+
+            eff_index = data.chunk_index if data.chunk_index is not None else 0
+            eff_total = data.total_chunks if data.total_chunks is not None else 1
+            chunk_keys = {h.stream_key for h in data.heads}
+            complete_keys: set[str] | None
+            if eff_total == 1:
+                complete_keys = chunk_keys
+            else:
+                batch_key = (data.app_id, data.ledger_id, attested_at_iso, eff_total)
+                if (
+                    batch_key not in self._attestation_chunks
+                    and len(self._attestation_chunks) >= _MAX_INFLIGHT_ATTESTATION_CHUNKS
+                ):
+                    oldest_key = next(iter(self._attestation_chunks))
+                    self._attestation_chunks.pop(oldest_key, None)
+                chunk_map = self._attestation_chunks.setdefault(batch_key, {})
+                chunk_map[eff_index] = chunk_keys
+                if len(chunk_map) == eff_total:
+                    self._attestation_chunks.pop(batch_key, None)
+                    complete_keys = set().union(*chunk_map.values())
+                else:
+                    complete_keys = None
+
+            if complete_keys is not None:
+                cursors = await self._storage.list_cursors()
+                for cur in cursors:
+                    if (
+                        cur.app_id == data.app_id
+                        and cur.ledger_id == data.ledger_id
+                        and cur.status == "active"
+                        and cur.stream_key not in complete_keys
+                    ):
+                        async with self._acquire_stream_lock(
+                            data.app_id, data.ledger_id, cur.stream_key
+                        ):
+                            outcome = await self._check_missing_attested_stream(
+                                raw_event, event, cur.stream_key, attested_at=attested_at_dt
+                            )
+                        if isinstance(outcome, SecurityIncident):
+                            incidents.append(outcome)
+                            outcome = "incident"
+                        counts[outcome] = counts.get(outcome, 0) + 1
+
+            summary = ",".join(f"{k}={v}" for k, v in sorted(counts.items())) or "empty"
             if incidents:
                 return ProcessResult(
                     action="DROP",
@@ -943,6 +1022,50 @@ class CheckpointReceiver:
                 ),
                 raw_event=raw_event,
                 entry=checkpoint.entry,
+                key_id=event.key_id,
+                event_id=event.event_id,
+            )
+        return "stale"
+
+    async def _check_missing_attested_stream(
+        self,
+        raw_event: dict[str, Any],
+        event: HeadAttestationEvent,
+        stream_key: str,
+        *,
+        attested_at: datetime,
+    ) -> str | SecurityIncident:
+        data = event.attestation
+        stream_id = (data.app_id, data.ledger_id, stream_key)
+        cursor, etag = await self._storage.get_cursor(data.app_id, data.ledger_id, stream_key)
+        if cursor is None or cursor.status == "halted":
+            return "skipped"
+        cursor, etag = await self._fast_forward_stale_cursor(cursor, etag)
+        if cursor.status == "halted":
+            self._gap_states.pop(stream_id, None)
+            return "skipped"
+        first_cp = await self._storage.get_checkpoint(
+            data.app_id, data.ledger_id, stream_key, cursor.start_version
+        )
+        if first_cp is None:
+            return "skipped"
+        try:
+            lost_at = _parse_utc(first_cp.entry.timestamp)
+        except (TypeError, ValueError):
+            return "skipped"
+        if lost_at + self._attestation_skew <= attested_at:
+            latest_cp = (
+                await self._storage.get_checkpoint(
+                    data.app_id, data.ledger_id, stream_key, cursor.last_version
+                )
+                if cursor.last_version != cursor.start_version
+                else first_cp
+            )
+            ref_entry = (latest_cp or first_cp).entry
+            return await self._record_incident(
+                reason=f"rollback_detected:attested_missing_checkpointed_v{cursor.last_version}",
+                raw_event=raw_event,
+                entry=ref_entry,
                 key_id=event.key_id,
                 event_id=event.event_id,
             )

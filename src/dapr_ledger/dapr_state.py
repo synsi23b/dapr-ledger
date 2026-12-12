@@ -9,10 +9,22 @@ from dapr_ledger._dapr_http import DaprHttpClient, _DaprClientMixin
 from dapr_ledger.errors import (
     BlobAlreadyExistsError,
     ConcurrentWriteError,
+    LedgerTamperedError,
     PreconditionFailedError,
 )
 from dapr_ledger.models import CheckpointRecord, SecurityIncident, StoredLedgerEntry, StreamCursor
 from dapr_ledger.storage import StoredEntry, _encode_seg, deserialize_stored_entry
+
+_BULK_GET_CHUNK_SIZE = 500
+
+
+def _parse_head_version(head: Any) -> int | None:
+    if not isinstance(head, dict):
+        return None
+    ver = head.get("version")
+    if isinstance(ver, int) and not isinstance(ver, bool) and ver >= 1:
+        return ver
+    return None
 
 
 def _first_write_item(key: str, value: Any, etag: str | None) -> dict[str, Any]:
@@ -103,8 +115,11 @@ class DaprStateLedgerStorage(_DaprClientMixin):
             expected_version = 1
             expected_prev_hash: str | None = None
         else:
-            expected_version = int(head["version"]) + 1
-            expected_prev_hash = str(head["entry_hash"])
+            head_ver = _parse_head_version(head)
+            if head_ver is None or not isinstance(head.get("entry_hash"), str):
+                raise LedgerTamperedError(record.stream_key, ["corrupted_head"])
+            expected_version = head_ver + 1
+            expected_prev_hash = head["entry_hash"]
         if record.version != expected_version or record.prev_hash != expected_prev_hash:
             raise ConcurrentWriteError(
                 f"Concurrent update detected for stream {record.stream_key!r}; retry."
@@ -221,11 +236,21 @@ class DaprStateLedgerStorage(_DaprClientMixin):
         unpub_raw, _ = await self._http.state_get(self.store_name, self._unpublished_key(ledger_id))
         if not isinstance(unpub_raw, list) or not unpub_raw:
             return []
-        keys = [
-            self._entry_key(ledger_id, str(item["stream_key"]), int(item["version"]))
-            for item in unpub_raw
-        ]
-        fetched = await self._http.state_bulk_get(self.store_name, keys)
+        keys: list[str] = []
+        for item in unpub_raw:
+            if not isinstance(item, dict):
+                continue
+            sk = item.get("stream_key")
+            ver = item.get("version")
+            if isinstance(sk, str) and isinstance(ver, int) and not isinstance(ver, bool):
+                keys.append(self._entry_key(ledger_id, sk, ver))
+        fetched: dict[str, Any] = {}
+        for start in range(0, len(keys), _BULK_GET_CHUNK_SIZE):
+            fetched.update(
+                await self._http.state_bulk_get(
+                    self.store_name, keys[start : start + _BULK_GET_CHUNK_SIZE]
+                )
+            )
         entries = [
             deserialize_stored_entry(doc)
             for k in keys
@@ -234,29 +259,58 @@ class DaprStateLedgerStorage(_DaprClientMixin):
         entries.sort(
             key=lambda e: (
                 str(e.stream_key if isinstance(e, StoredLedgerEntry) else e.get("stream_key", "")),
-                int(e.version if isinstance(e, StoredLedgerEntry) else e.get("version", 0)),
+                int(e.version)
+                if isinstance(e := e, StoredLedgerEntry)
+                else (
+                    e["version"]
+                    if isinstance(e.get("version"), int) and not isinstance(e.get("version"), bool)
+                    else 0
+                ),
             )
         )
         return entries
 
     async def get_latest(self, ledger_id: str, stream_key: str) -> StoredEntry | None:
         head, _ = await self._http.state_get(self.store_name, self._head_key(ledger_id, stream_key))
-        if not isinstance(head, dict):
+        if head is None:
             return None
+        ver = _parse_head_version(head)
+        if ver is None:
+            raw_ver = head.get("version") if isinstance(head, dict) else None
+            return {"version": raw_ver, "corrupted_head": head}
         doc, _ = await self._http.state_get(
-            self.store_name, self._entry_key(ledger_id, stream_key, int(head["version"]))
+            self.store_name, self._entry_key(ledger_id, stream_key, ver)
         )
-        return deserialize_stored_entry(doc) if isinstance(doc, dict) else None
+        if not isinstance(doc, dict):
+            return {"version": ver, "missing_head_entry": True}
+        return deserialize_stored_entry(doc)
 
     async def get_history(self, ledger_id: str, stream_key: str) -> list[StoredEntry]:
         head, _ = await self._http.state_get(self.store_name, self._head_key(ledger_id, stream_key))
-        if not isinstance(head, dict):
+        if head is None:
             return []
-        max_ver = int(head["version"])
-        keys = [self._entry_key(ledger_id, stream_key, v) for v in range(1, max_ver + 1)]
-        fetched = await self._http.state_bulk_get(self.store_name, keys)
-        docs = [fetched[k] for k in keys if isinstance(fetched.get(k), dict)]
-        docs.sort(key=lambda d: int(d.get("version", 0)))
+        max_ver = _parse_head_version(head)
+        if max_ver is None:
+            raw_ver = head.get("version") if isinstance(head, dict) else None
+            return [{"version": raw_ver, "corrupted_head": head}]
+        docs: list[dict[str, Any]] = []
+        for start in range(1, max_ver + 1, _BULK_GET_CHUNK_SIZE):
+            end = min(start + _BULK_GET_CHUNK_SIZE - 1, max_ver)
+            chunk_keys = [self._entry_key(ledger_id, stream_key, v) for v in range(start, end + 1)]
+            fetched = await self._http.state_bulk_get(self.store_name, chunk_keys)
+            chunk_docs = [fetched[k] for k in chunk_keys if isinstance(fetched.get(k), dict)]
+            docs.extend(chunk_docs)
+            if not chunk_docs and end < max_ver:
+                break
+        docs.sort(
+            key=lambda d: (
+                (0, d["version"])
+                if isinstance(d.get("version"), int) and not isinstance(d.get("version"), bool)
+                else (1, 0)
+            )
+        )
+        if len(docs) < max_ver and (not docs or docs[-1].get("version") != max_ver):
+            docs.append({"version": None, "missing_head_version": max_ver})
         return [deserialize_stored_entry(d) for d in docs]
 
     async def list_stream_keys(self, ledger_id: str) -> list[str]:

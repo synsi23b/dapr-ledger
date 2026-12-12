@@ -8,9 +8,11 @@ from pathlib import Path
 from typing import Any
 
 try:
+    from pymongo import ReadPreference
     from pymongo.errors import DuplicateKeyError
 except ImportError:  # pragma: no cover
     DuplicateKeyError = None  # type: ignore[assignment,misc]
+    ReadPreference = None  # type: ignore[assignment,misc]
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -41,6 +43,11 @@ class _FakeAsyncCollection:
         self.indexes: list[tuple[list[tuple[str, int]], bool]] = []
         self.create_index_calls = 0
         self.inject_duplicate_on_next_insert = False
+        self.read_preferences_used: list[Any] = []
+
+    def with_options(self, *, read_preference: Any = None) -> _FakeAsyncCollection:
+        self.read_preferences_used.append(read_preference)
+        return self
 
     async def create_index(self, keys: list[tuple[str, int]], unique: bool = False) -> str:
         self.create_index_calls += 1
@@ -139,6 +146,8 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(col.create_index_calls, 2)
             self.assertIn(([("stream_key", 1), ("version", 1)], True), col.indexes)
             self.assertIn(([("published", 1)], False), col.indexes)
+            self.assertTrue(col.read_preferences_used)
+            self.assertTrue(all(rp == ReadPreference.PRIMARY for rp in col.read_preferences_used))
 
             latest = await ledger.get_latest("ord-1")
             assert latest is not None

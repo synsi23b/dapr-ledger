@@ -237,11 +237,25 @@ class TestReferenceFastApiApp(unittest.TestCase):
         rsa_priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         other_rsa_priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
+        # Default Entra Authenticator constructs PyJWKClient with bounded timeout
+        entra_default = Authenticator(
+            mode="entra", tenant_id="tenant-123", audience="api://checkpoint"
+        )
+        self.assertEqual(entra_default._jwks_client.timeout, 10)
+
         class _FakeJwksClient:
             def __init__(self, key: object) -> None:
                 self._key = key
+                self.max_concurrent = 0
+                self._active = 0
 
             def get_signing_key_from_jwt(self, _token: str) -> SimpleNamespace:
+                import time
+
+                self._active += 1
+                self.max_concurrent = max(self.max_concurrent, self._active)
+                time.sleep(0.01)
+                self._active -= 1
                 return SimpleNamespace(key=self._key)
 
         entra_auth = Authenticator(
@@ -267,6 +281,19 @@ class TestReferenceFastApiApp(unittest.TestCase):
         entra_actor = entra_auth.authenticate_headers({"Authorization": f"Bearer {rs_token}"})
         self.assertEqual(entra_actor.actor, "carol@contoso.com")
         self.assertEqual(entra_actor.roles, ("Auditor",))
+
+        # Concurrent authenticate() calls serialize through _jwks_lock
+        import concurrent.futures
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(
+                pool.map(
+                    lambda _: entra_auth.authenticate(rs_token).actor,
+                    range(4),
+                )
+            )
+        self.assertEqual(results, ["carol@contoso.com"] * 4)
+        self.assertEqual(entra_auth._jwks_client.max_concurrent, 1)
 
         # Wrong signing key -> AuthenticationError with Bearer challenge
         bad_rs_token = jwt.encode(
@@ -404,14 +431,51 @@ class TestReferenceFastApiApp(unittest.TestCase):
         cfg_dev = ReferenceConfig.from_env({"DAPR_LEDGER_INSECURE_DEV": "1"})
         self.assertTrue(cfg_dev.build_policy().config.allow_all_local)
 
-        # Dapr state auto-detection via DAPR_STATESTORE_NAME
-        cfg_dapr = ReferenceConfig.from_env(
-            {"DAPR_STATESTORE_NAME": "custom-store", "DAPR_HTTP_URL": "http://dapr:3500"}
+        # Dapr state auto-detection via DAPR_STATESTORE_NAME + DAPR_API_TOKEN + DAPR_HTTP_PORT
+        with patch.dict(os.environ, {"DAPR_API_TOKEN": "process-leaked-token"}):
+            cfg_dapr = ReferenceConfig.from_env(
+                {
+                    "DAPR_STATESTORE_NAME": "custom-store",
+                    "DAPR_HTTP_PORT": "3599",
+                    "DAPR_API_TOKEN": "cfg-token",
+                }
+            )
+            self.assertEqual(cfg_dapr.storage_backend, "dapr")
+            st = cfg_dapr.build_storage()
+            self.assertIsInstance(st, DaprStateCheckpointStorage)
+            self.assertEqual(st.store_name, "custom-store")
+            self.assertEqual(st._http.dapr_http_url, "http://localhost:3599")
+            self.assertEqual(st._http.api_token, "cfg-token")
+
+            # Empty DAPR_API_TOKEN in custom environ does NOT leak os.environ
+            st_no_token = ReferenceConfig.from_env(
+                {"DAPR_STATESTORE_NAME": "custom-store"}
+            ).build_storage()
+            self.assertIsInstance(st_no_token, DaprStateCheckpointStorage)
+            self.assertIsNone(st_no_token._http.api_token)
+
+        # ATTESTATION_CLOCK_SKEW_SECONDS parsed, validated, and wired into CheckpointReceiver
+        self.assertEqual(
+            ReferenceConfig.from_env(
+                {"ATTESTATION_CLOCK_SKEW_SECONDS": "12.5"}
+            ).attestation_clock_skew_seconds,
+            12.5,
         )
-        self.assertEqual(cfg_dapr.storage_backend, "dapr")
-        st = cfg_dapr.build_storage()
-        self.assertIsInstance(st, DaprStateCheckpointStorage)
-        self.assertEqual(st.store_name, "custom-store")
+        for bad_skew in ("-1", "nan", "inf"):
+            with self.assertRaises(ValueError):
+                ReferenceConfig.from_env({"ATTESTATION_CLOCK_SKEW_SECONDS": bad_skew})
+
+        skew_app = create_app(
+            storage=InMemoryCheckpointStorage(),
+            key_resolver=LocalPemKeyResolver(inline_pems={}),
+            policy=AllowlistPolicy(AllowlistConfig(allow_all_local=True)),
+            authenticator=Authenticator(mode="local", dev_secret="x" * 32),
+            config=ReferenceConfig.from_env(
+                {"DAPR_LEDGER_INSECURE_DEV": "1", "ATTESTATION_CLOCK_SKEW_SECONDS": "5"}
+            ),
+        )
+        with TestClient(skew_app):
+            self.assertEqual(skew_app.state.receiver._attestation_skew, timedelta(seconds=5))
 
         # AllowlistPolicy.from_env is strict; permissive variant is explicit
         with self.assertRaises(ValueError):

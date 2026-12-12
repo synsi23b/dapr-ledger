@@ -48,6 +48,7 @@ class ReferenceConfig:
     state_container: str = "receiver-state"
     dapr_statestore_name: str = "statestore"
     dapr_http_url: str | None = None
+    dapr_api_token: str | None = None
     key_resolver_backend: str = "local"
     local_public_key_path: Path = Path("/data/public-keys/local-es256.pub.pem")
     pubsub_name: str = "pubsub"
@@ -60,6 +61,7 @@ class ReferenceConfig:
     auth_mode: str = "local"
     read_role: str | None = None
     allowed_vault_hosts: tuple[str, ...] = ()
+    attestation_clock_skew_seconds: float = 60.0
     gap_timeout_seconds: float | None = 60.0
     insecure_dev: bool = False
     _environ: dict[str, str] = field(default_factory=dict, repr=False)
@@ -96,6 +98,11 @@ class ReferenceConfig:
         if retry_delay < 0:
             raise ValueError("STARTUP_RETRY_DELAY_SECONDS must be >= 0")
 
+        raw_skew = env.get("ATTESTATION_CLOCK_SKEW_SECONDS", "60.0").strip()
+        attestation_clock_skew_seconds = float(raw_skew or "60.0")
+        if not math.isfinite(attestation_clock_skew_seconds) or attestation_clock_skew_seconds < 0:
+            raise ValueError("ATTESTATION_CLOCK_SKEW_SECONDS must be >= 0")
+
         raw_gap_timeout = env.get("GAP_TIMEOUT_SECONDS", "60.0").strip()
         if raw_gap_timeout.lower() in ("none", "off", "disabled"):
             gap_timeout_seconds: float | None = None
@@ -103,6 +110,12 @@ class ReferenceConfig:
             gap_timeout_seconds = float(raw_gap_timeout or "60.0")
             if not math.isfinite(gap_timeout_seconds) or gap_timeout_seconds <= 0:
                 raise ValueError("GAP_TIMEOUT_SECONDS must be > 0 or 'none'")
+
+        dapr_http_url = env.get("DAPR_HTTP_URL", "").strip().rstrip("/") or None
+        if dapr_http_url is None:
+            dapr_port = env.get("DAPR_HTTP_PORT", "").strip()
+            if dapr_port:
+                dapr_http_url = f"http://localhost:{dapr_port}"
 
         return cls(
             storage_backend=storage_backend,
@@ -113,7 +126,8 @@ class ReferenceConfig:
             state_container=env.get("RECEIVER_STATE_CONTAINER", "receiver-state").strip()
             or "receiver-state",
             dapr_statestore_name=statestore or "statestore",
-            dapr_http_url=env.get("DAPR_HTTP_URL", "").strip() or None,
+            dapr_http_url=dapr_http_url,
+            dapr_api_token=env.get("DAPR_API_TOKEN", "").strip(),
             key_resolver_backend=key_resolver_backend,
             local_public_key_path=Path(
                 env.get("LOCAL_PUBLIC_KEY_PATH", "/data/public-keys/local-es256.pub.pem")
@@ -130,6 +144,7 @@ class ReferenceConfig:
             allowed_vault_hosts=tuple(
                 h.strip() for h in env.get("KEY_VAULT_ALLOWED_HOSTS", "").split(",") if h.strip()
             ),
+            attestation_clock_skew_seconds=attestation_clock_skew_seconds,
             gap_timeout_seconds=gap_timeout_seconds,
             insecure_dev=env.get(INSECURE_DEV_ENV, "").strip().lower() in ("1", "true", "yes"),
             _environ=env,
@@ -149,6 +164,7 @@ class ReferenceConfig:
             return DaprStateCheckpointStorage(
                 store_name=self.dapr_statestore_name,
                 dapr_http_url=self.dapr_http_url,
+                api_token=self.dapr_api_token,
             )
         return InMemoryCheckpointStorage()
 
