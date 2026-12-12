@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import os
 from dataclasses import dataclass
 from typing import Any, overload
@@ -46,6 +47,7 @@ def _apply_config(
     pubsub: str,
     topic: str,
     dapr_http_url: str | None,
+    dapr_api_token: str | None,
     ledger_module_version: str,
 ) -> None:
     global _config
@@ -53,6 +55,7 @@ def _apply_config(
     resolved_publisher = publisher or DaprEventPublisher(
         dapr_http_url=dapr_http_url,
         pubsub_name=pubsub,
+        api_token=dapr_api_token,
     )
     _config = _RuntimeConfig(
         app_id=resolved_app_id,
@@ -74,6 +77,7 @@ def configure(
     pubsub: str = "pubsub",
     topic: str = "ledger-entries",
     dapr_http_url: str | None = None,
+    dapr_api_token: str | None = None,
     ledger_module_version: str = __version__,
 ) -> None:
     """Configure dapr-ledger once at startup (requires a transactional storage backend)."""
@@ -90,6 +94,7 @@ def configure(
         pubsub=pubsub,
         topic=topic,
         dapr_http_url=dapr_http_url,
+        dapr_api_token=dapr_api_token,
         ledger_module_version=ledger_module_version,
     )
 
@@ -103,6 +108,7 @@ def configure_unsafe(
     pubsub: str = "pubsub",
     topic: str = "ledger-entries",
     dapr_http_url: str | None = None,
+    dapr_api_token: str | None = None,
     ledger_module_version: str = __version__,
 ) -> None:
     """Configure dapr-ledger allowing a non-transactional storage backend."""
@@ -114,6 +120,7 @@ def configure_unsafe(
         pubsub=pubsub,
         topic=topic,
         dapr_http_url=dapr_http_url,
+        dapr_api_token=dapr_api_token,
         ledger_module_version=ledger_module_version,
     )
 
@@ -171,3 +178,18 @@ def reset() -> None:
     global _config
     _config = None
     _ledgers.clear()
+
+
+async def close() -> None:
+    """Close configured publisher/storage resources (if closeable) and reset global state."""
+    cfg = _config
+    try:
+        if cfg is not None:
+            for resource in (cfg.publisher, cfg.storage):
+                close_fn = getattr(resource, "close", None)
+                if callable(close_fn):
+                    res = close_fn()
+                    if inspect.isawaitable(res):
+                        await res
+    finally:
+        reset()

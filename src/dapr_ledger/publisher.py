@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-import os
+from types import TracebackType
 from typing import Protocol
 
 import httpx
 
+from dapr_ledger._dapr_http import DaprHttpClient
 from dapr_ledger.models import LedgerEntryAppendedEvent
 
 
@@ -20,23 +21,46 @@ class DaprEventPublisher:
         dapr_http_url: str | None = None,
         pubsub_name: str = "pubsub",
         timeout_seconds: float = 5.0,
+        *,
+        api_token: str | None = None,
+        client: httpx.AsyncClient | None = None,
     ) -> None:
-        if dapr_http_url is None:
-            env_url = os.getenv("DAPR_HTTP_URL", "").strip()
-            if env_url:
-                dapr_http_url = env_url
-            else:
-                port = os.getenv("DAPR_HTTP_PORT", "3500").strip() or "3500"
-                dapr_http_url = f"http://localhost:{port}"
-        self.dapr_http_url = dapr_http_url.rstrip("/")
+        self._http = DaprHttpClient(
+            dapr_http_url=dapr_http_url,
+            api_token=api_token,
+            timeout_seconds=timeout_seconds,
+            client=client,
+        )
+        self.dapr_http_url = self._http.dapr_http_url
+        self.api_token = self._http.api_token
         self.pubsub_name = pubsub_name
         self.timeout_seconds = timeout_seconds
 
     async def publish(self, topic: str, event: LedgerEntryAppendedEvent) -> None:
         url = f"{self.dapr_http_url}/v1.0/publish/{self.pubsub_name}/{topic}"
-        async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
-            resp = await client.post(url, json=event.model_dump(mode="json"))
-            resp.raise_for_status()
+        client = self._http.get_client()
+        headers = self._http.build_headers() or None
+        resp = await client.post(
+            url,
+            json=event.model_dump(mode="json"),
+            headers=headers,
+        )
+        resp.raise_for_status()
+
+    async def close(self) -> None:
+        """Close any internally owned HTTP client."""
+        await self._http.close()
+
+    async def __aenter__(self) -> DaprEventPublisher:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        await self.close()
 
 
 class NullPublisher:

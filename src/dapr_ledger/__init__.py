@@ -34,7 +34,7 @@ from dapr_ledger.models import (
     VerifiedLedgerEntry,
 )
 from dapr_ledger.publisher import DaprEventPublisher, EventPublisher, NullPublisher
-from dapr_ledger.registry import configure, configure_unsafe, get_ledger, reset
+from dapr_ledger.registry import close, configure, configure_unsafe, get_ledger, reset
 from dapr_ledger.signing import (
     AllowlistPolicy,
     KeyResolver,
@@ -95,6 +95,7 @@ __all__ = [
     "UnsafeStorageError",
     "VerifiedLedgerEntry",
     "canonicalize",
+    "close",
     "configure",
     "configure_unsafe",
     "get_ledger",

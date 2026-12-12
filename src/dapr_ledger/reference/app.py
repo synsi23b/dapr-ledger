@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -62,6 +63,18 @@ def _build_storage_from_env() -> CheckpointStorage:
     )
 
 
+def _verify_dapr_app_token(request: Request) -> None:
+    expected = getattr(request.app.state, "app_api_token", None)
+    if not expected:
+        return
+    provided = request.headers.get("dapr-api-token", "")
+    if not hmac.compare_digest(provided, expected):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing dapr-api-token header",
+        )
+
+
 def create_app(
     *,
     storage: CheckpointStorage | None = None,
@@ -70,8 +83,14 @@ def create_app(
     authenticator: Authenticator | None = None,
     pubsub_name: str | None = None,
     ledger_topic: str | None = None,
+    app_api_token: str | None = None,
 ) -> FastAPI:
     """Create the reference FastAPI Checkpoint Receiver application."""
+    resolved_app_api_token = (
+        app_api_token.strip() or None
+        if app_api_token is not None
+        else os.getenv("APP_API_TOKEN", "").strip() or None
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -109,12 +128,13 @@ def create_app(
         version="0.1.0",
         lifespan=lifespan,
     )
+    app.state.app_api_token = resolved_app_api_token
 
     @app.get("/health")
     async def health():
         return {"status": "ok", "service": "dapr-ledger-checkpoint"}
 
-    @app.get("/dapr/subscribe")
+    @app.get("/dapr/subscribe", dependencies=[Depends(_verify_dapr_app_token)])
     async def dapr_subscribe(request: Request):
         return [
             {
@@ -124,7 +144,7 @@ def create_app(
             }
         ]
 
-    @app.post("/events/ledger-entries")
+    @app.post("/events/ledger-entries", dependencies=[Depends(_verify_dapr_app_token)])
     async def on_ledger_entry(request: Request):
         body = await request.json()
         receiver: CheckpointReceiver = request.app.state.receiver

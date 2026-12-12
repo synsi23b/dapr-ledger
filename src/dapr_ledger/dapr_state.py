@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import copy
 import json
-import os
 from collections.abc import Awaitable, Callable
+from types import TracebackType
 from typing import Any
 from urllib.parse import quote
 
 import httpx
+
+from dapr_ledger._dapr_http import DaprHttpClient
 
 from dapr_ledger.errors import (
     BlobAlreadyExistsError,
@@ -16,16 +18,6 @@ from dapr_ledger.errors import (
     StorageUnavailableError,
 )
 from dapr_ledger.models import CheckpointRecord, SecurityIncident, StreamCursor
-
-
-def _resolve_dapr_http_url(dapr_http_url: str | None) -> str:
-    if dapr_http_url is not None and dapr_http_url.strip():
-        return dapr_http_url.strip().rstrip("/")
-    env_url = os.getenv("DAPR_HTTP_URL", "").strip()
-    if env_url:
-        return env_url.rstrip("/")
-    port = os.getenv("DAPR_HTTP_PORT", "3500").strip() or "3500"
-    return f"http://localhost:{port}"
 
 
 def _encode_seg(segment: str) -> str:
@@ -40,31 +32,31 @@ class _DaprStateHttpClient:
         store_name: str,
         *,
         dapr_http_url: str | None = None,
+        api_token: str | None = None,
         timeout_seconds: float = 5.0,
         client: httpx.AsyncClient | None = None,
     ) -> None:
         self.store_name = store_name
-        self.base_url = f"{_resolve_dapr_http_url(dapr_http_url)}/v1.0/state/{store_name}"
-        self._timeout = timeout_seconds
-        self._injected_client = client
+        self._http = DaprHttpClient(
+            dapr_http_url=dapr_http_url,
+            api_token=api_token,
+            timeout_seconds=timeout_seconds,
+            client=client,
+        )
+        self.base_url = f"{self._http.dapr_http_url}/v1.0/state/{store_name}"
 
-    def _client_ctx(self) -> tuple[httpx.AsyncClient, bool]:
-        if self._injected_client is not None:
-            return self._injected_client, False
-        return httpx.AsyncClient(timeout=self._timeout), True
+    async def close(self) -> None:
+        await self._http.close()
 
     async def get(self, key: str) -> tuple[Any | None, str | None]:
-        client, owns = self._client_ctx()
-        try:
-            resp = await client.get(f"{self.base_url}/{quote(key, safe='')}")
-            if resp.status_code == 204 or not resp.content:
-                return None, None
-            resp.raise_for_status()
-            etag = resp.headers.get("etag") or resp.headers.get("ETag")
-            return resp.json(), etag
-        finally:
-            if owns:
-                await client.aclose()
+        client = self._http.get_client()
+        headers = self._http.build_headers() or None
+        resp = await client.get(f"{self.base_url}/{quote(key, safe='')}", headers=headers)
+        if resp.status_code == 204 or not resp.content:
+            return None, None
+        resp.raise_for_status()
+        etag = resp.headers.get("etag") or resp.headers.get("ETag")
+        return resp.json(), etag
 
     async def save(
         self,
@@ -72,14 +64,16 @@ class _DaprStateHttpClient:
         *,
         metadata: dict[str, str] | None = None,
     ) -> None:
-        client, owns = self._client_ctx()
-        try:
-            params = {f"metadata.{k}": v for k, v in (metadata or {}).items()}
-            resp = await client.post(self.base_url, json=items, params=params or None)
-            resp.raise_for_status()
-        finally:
-            if owns:
-                await client.aclose()
+        client = self._http.get_client()
+        headers = self._http.build_headers() or None
+        params = {f"metadata.{k}": v for k, v in (metadata or {}).items()}
+        resp = await client.post(
+            self.base_url,
+            json=items,
+            params=params or None,
+            headers=headers,
+        )
+        resp.raise_for_status()
 
     async def transaction(
         self,
@@ -87,43 +81,38 @@ class _DaprStateHttpClient:
         *,
         metadata: dict[str, str] | None = None,
     ) -> None:
-        client, owns = self._client_ctx()
-        try:
-            body: dict[str, Any] = {"operations": operations}
-            if metadata:
-                body["metadata"] = metadata
-            resp = await client.post(f"{self.base_url}/transaction", json=body)
-            resp.raise_for_status()
-        finally:
-            if owns:
-                await client.aclose()
+        client = self._http.get_client()
+        headers = self._http.build_headers() or None
+        body: dict[str, Any] = {"operations": operations}
+        if metadata:
+            body["metadata"] = metadata
+        resp = await client.post(f"{self.base_url}/transaction", json=body, headers=headers)
+        resp.raise_for_status()
 
     async def bulk_get(self, keys: list[str]) -> dict[str, Any]:
         if not keys:
             return {}
-        client, owns = self._client_ctx()
-        try:
-            resp = await client.post(
-                f"{self.base_url}/bulk",
-                json={"keys": keys, "parallelism": 10},
-            )
-            resp.raise_for_status()
-            items = resp.json()
-            out: dict[str, Any] = {}
-            if isinstance(items, list):
-                for item in items:
-                    if not isinstance(item, dict) or item.get("error"):
-                        continue
-                    key = item.get("key")
-                    if isinstance(key, str) and "data" in item and item["data"] is not None:
-                        data = item["data"]
-                        if isinstance(data, (bytes, bytearray)):
-                            data = json.loads(data.decode("utf-8"))
-                        out[key] = data
-            return out
-        finally:
-            if owns:
-                await client.aclose()
+        client = self._http.get_client()
+        headers = self._http.build_headers() or None
+        resp = await client.post(
+            f"{self.base_url}/bulk",
+            json={"keys": keys, "parallelism": 10},
+            headers=headers,
+        )
+        resp.raise_for_status()
+        items = resp.json()
+        out: dict[str, Any] = {}
+        if isinstance(items, list):
+            for item in items:
+                if not isinstance(item, dict) or item.get("error"):
+                    continue
+                key = item.get("key")
+                if isinstance(key, str) and "data" in item and item["data"] is not None:
+                    data = item["data"]
+                    if isinstance(data, (bytes, bytearray)):
+                        data = json.loads(data.decode("utf-8"))
+                    out[key] = data
+        return out
 
 
 class DaprStateLedgerStorage:
@@ -136,6 +125,7 @@ class DaprStateLedgerStorage:
         store_name: str = "statestore",
         *,
         dapr_http_url: str | None = None,
+        api_token: str | None = None,
         key_prefix: str = "dapr-ledger",
         timeout_seconds: float = 5.0,
         client: httpx.AsyncClient | None = None,
@@ -145,9 +135,25 @@ class DaprStateLedgerStorage:
         self._http = _DaprStateHttpClient(
             store_name,
             dapr_http_url=dapr_http_url,
+            api_token=api_token,
             timeout_seconds=timeout_seconds,
             client=client,
         )
+
+    async def close(self) -> None:
+        """Close any internally owned HTTP client."""
+        await self._http.close()
+
+    async def __aenter__(self) -> DaprStateLedgerStorage:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        await self.close()
 
     def _head_key(self, ledger_id: str, stream_key: str) -> str:
         return f"{self.key_prefix}:head:{_encode_seg(ledger_id)}:{_encode_seg(stream_key)}"
@@ -355,6 +361,7 @@ class DaprStateCheckpointStorage:
         store_name: str = "statestore",
         *,
         dapr_http_url: str | None = None,
+        api_token: str | None = None,
         key_prefix: str = "dapr-ledger-cp",
         timeout_seconds: float = 5.0,
         client: httpx.AsyncClient | None = None,
@@ -364,9 +371,21 @@ class DaprStateCheckpointStorage:
         self._http = _DaprStateHttpClient(
             store_name,
             dapr_http_url=dapr_http_url,
+            api_token=api_token,
             timeout_seconds=timeout_seconds,
             client=client,
         )
+
+    async def __aenter__(self) -> DaprStateCheckpointStorage:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        await self.close()
 
     def _cp_key(self, app_id: str, ledger_id: str, stream_key: str, version: int) -> str:
         return (
@@ -391,7 +410,8 @@ class DaprStateCheckpointStorage:
         return f"{self.key_prefix}:incidents:index"
 
     async def close(self) -> None:
-        return None
+        """Close any internally owned HTTP client."""
+        await self._http.close()
 
     async def ensure_containers(self) -> None:
         return None

@@ -68,9 +68,15 @@ fast_latest = await ledger.get_latest_unverified("rate-limits")
 ```
 
 # Or run with zero extra DB packages using Dapr State Store (base install)
-```pythonßß
+```python
 from dapr_ledger import DaprStateLedgerStorage, UnsafeDaprStateLedgerStorage
 ```
+
+### Dapr HTTP client behavior (tokens, pooling, tracing)
+
+- **Sidecar authentication**: Set `DAPR_API_TOKEN` (or pass `dapr_api_token=...` / `api_token=...`) to attach `dapr-api-token` to all outbound Dapr Pub/Sub and State Store requests. Set `APP_API_TOKEN` (or `app_api_token=...` on `create_app()`) on the reference FastAPI server to require `dapr-api-token` on `/dapr/subscribe` and `/events/ledger-entries` (`/health` stays open for probes).
+- **Connection pooling**: `DaprEventPublisher`, `DaprStateLedgerStorage`, and `DaprStateCheckpointStorage` reuse a pooled `httpx.AsyncClient` per event loop. Call `await dapr_ledger.close()`, `await storage.close()`, or `async with storage:` on shutdown.
+- **W3C trace propagation**: When `opentelemetry` is loaded in the process, `traceparent` / `tracestate` headers are automatically injected into outbound Dapr HTTP requests with no extra package dependencies.
 
 ### Safe vs unsafe storage and reads
 
