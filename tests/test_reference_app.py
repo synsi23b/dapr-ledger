@@ -4,7 +4,7 @@ import os
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -68,7 +68,7 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 authenticator=Authenticator(mode="local", dev_secret=secret),
             )
 
-            now = datetime.now(timezone.utc)
+            now = datetime.now(UTC)
             token = jwt.encode(
                 {
                     "sub": "auditor@example.com",

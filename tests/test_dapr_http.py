@@ -42,10 +42,7 @@ def _stub_otel(traceparent: str, tracestate: str | None = None):
     prop_mod.inject = inject  # type: ignore[attr-defined]
     otel_mod.propagate = prop_mod  # type: ignore[attr-defined]
 
-    saved = {
-        name: sys.modules.get(name)
-        for name in ("opentelemetry", "opentelemetry.propagate")
-    }
+    saved = {name: sys.modules.get(name) for name in ("opentelemetry", "opentelemetry.propagate")}
     sys.modules["opentelemetry"] = otel_mod
     sys.modules["opentelemetry.propagate"] = prop_mod
     try:
@@ -143,9 +140,7 @@ class TestDaprHttpFeatures(unittest.IsolatedAsyncioTestCase):
 
             class _FakeClient(real_async_client):
                 def __init__(self, *args: Any, **kwargs: Any) -> None:
-                    kwargs["transport"] = httpx.MockTransport(
-                        lambda _req: httpx.Response(204)
-                    )
+                    kwargs["transport"] = httpx.MockTransport(lambda _req: httpx.Response(204))
                     super().__init__(*args, **kwargs)
                     created_clients.append(self)
 
@@ -230,7 +225,7 @@ class TestDaprHttpFeatures(unittest.IsolatedAsyncioTestCase):
                         ledger = dapr_ledger.get_ledger("orders")
                         await ledger.append("ord-1", {"x": 1}, actor="alice", notes="v1")
                         await ledger.get_history("ord-1")
-                        # Only one pooled client created for GET, POST /transaction, POST save, POST /bulk
+                        # One pooled client reused across GET, /transaction, save, and /bulk
                         self.assertEqual(len(created_clients), 1)
                         self.assertFalse(created_clients[0].is_closed)
 
@@ -255,7 +250,9 @@ class TestDaprHttpFeatures(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(created_clients[1].is_closed)
 
             # Injected client is NOT closed by storage.close()
-            async with httpx.AsyncClient(transport=httpx.MockTransport(state_handler)) as ext_client:
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(state_handler)
+            ) as ext_client:
                 ext_storage = DaprStateLedgerStorage("statestore", client=ext_client)
                 await ext_storage.close()
                 self.assertFalse(ext_client.is_closed)

@@ -1,15 +1,12 @@
 from __future__ import annotations
 
 import base64
-import hashlib
 import logging
-from datetime import datetime, timezone
 from typing import Any, Generic, TypeVar
 
 from pydantic import BaseModel, ValidationError
 
 from dapr_ledger.errors import LedgerTamperedError, UnsafeStorageError
-from dapr_ledger.jcs import canonicalize
 from dapr_ledger.models import (
     LedgerEntry,
     LedgerEntryAppendedEvent,
@@ -18,8 +15,14 @@ from dapr_ledger.models import (
     VerifiedLedgerEntry,
 )
 from dapr_ledger.publisher import EventPublisher
-from dapr_ledger.signing import Signer
+from dapr_ledger.signing import KeyResolver, Signer, SignerKeyResolver
 from dapr_ledger.storage import LedgerStorage
+from dapr_ledger.verification import (
+    canonical_entry_digest,
+    normalize_timestamp,
+    utc_now_iso,
+    verify_chain,
+)
 from dapr_ledger.version import __version__
 
 logger = logging.getLogger(__name__)
@@ -41,11 +44,13 @@ class Ledger(Generic[TPayload]):
         schema: type[BaseModel] | None = None,
         topic_name: str = "ledger-entries",
         ledger_module_version: str = __version__,
+        key_resolver: KeyResolver | None = None,
     ) -> None:
         self.app_id = app_id
         self.ledger_id = ledger_id
         self._storage = storage
         self._signer = signer
+        self._key_resolver = key_resolver or SignerKeyResolver(signer)
         self._publisher = publisher
         self._schema = schema
         self.topic_name = topic_name
@@ -102,19 +107,20 @@ class Ledger(Generic[TPayload]):
         validated_payload, payload_dict = self._validate_payload(payload)
 
         async def _build_doc(version: int, prev_hash: str | None) -> dict[str, Any]:
-            now = datetime.now(timezone.utc).replace(microsecond=0)
-            timestamp_iso = self._normalize_timestamp(now)
-            digest = self._compute_digest(
-                app_id=self.app_id,
-                ledger_id=self.ledger_id,
-                ledger_module_version=self.ledger_module_version,
-                stream_key=stream_clean,
-                version=version,
-                payload=payload_dict,
-                notes=notes_clean,
-                actor=actor_clean,
-                timestamp_iso=timestamp_iso,
-                prev_hash=prev_hash,
+            timestamp_iso = utc_now_iso()
+            digest = canonical_entry_digest(
+                {
+                    "app_id": self.app_id,
+                    "ledger_id": self.ledger_id,
+                    "ledger_module_version": self.ledger_module_version,
+                    "stream_key": stream_clean,
+                    "version": version,
+                    "actor": actor_clean,
+                    "notes": notes_clean,
+                    "timestamp": timestamp_iso,
+                    "prev_hash": prev_hash,
+                    "payload": payload_dict,
+                }
             )
             entry_hash = digest.hex()
             sig_bytes = await self._signer.sign(digest)
@@ -163,7 +169,9 @@ class Ledger(Generic[TPayload]):
             )
         return dict(payload), dict(payload)
 
-    def _doc_to_entry(self, doc: dict[str, Any], *, validated_payload: Any = None) -> LedgerEntry[TPayload]:
+    def _doc_to_entry(
+        self, doc: dict[str, Any], *, validated_payload: Any = None
+    ) -> LedgerEntry[TPayload]:
         raw_payload = validated_payload if validated_payload is not None else doc["payload"]
         if self._schema is not None and not isinstance(raw_payload, self._schema):
             raw_payload = self._schema.model_validate(raw_payload)
@@ -186,7 +194,7 @@ class Ledger(Generic[TPayload]):
         )
 
     def _build_event(self, doc: dict[str, Any]) -> LedgerEntryAppendedEvent:
-        ts_iso = self._normalize_timestamp(doc["timestamp"])
+        ts_iso = normalize_timestamp(doc["timestamp"])
         entry_data = LedgerEntryData(
             app_id=doc.get("app_id", self.app_id),
             ledger_id=doc.get("ledger_id", self.ledger_id),
@@ -209,44 +217,6 @@ class Ledger(Generic[TPayload]):
             signature=doc["signature"],
         )
 
-    @staticmethod
-    def _normalize_timestamp(ts: datetime | str) -> str:
-        if isinstance(ts, str):
-            dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-        else:
-            dt = ts
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
-
-    @staticmethod
-    def _compute_digest(
-        *,
-        app_id: str,
-        ledger_id: str,
-        ledger_module_version: str,
-        stream_key: str,
-        version: int,
-        payload: dict[str, Any],
-        notes: str,
-        actor: str,
-        timestamp_iso: str,
-        prev_hash: str | None,
-    ) -> bytes:
-        entry_obj = {
-            "app_id": app_id,
-            "ledger_id": ledger_id,
-            "ledger_module_version": ledger_module_version,
-            "stream_key": stream_key,
-            "version": version,
-            "actor": actor,
-            "notes": notes,
-            "timestamp": timestamp_iso,
-            "prev_hash": prev_hash,
-            "payload": payload,
-        }
-        return hashlib.sha256(canonicalize(entry_obj)).digest()
-
     async def retry_unpublished(self) -> int:
         docs = await self._storage.list_unpublished(self.ledger_id)
         retried = 0
@@ -266,78 +236,6 @@ class Ledger(Generic[TPayload]):
                     exc,
                 )
         return retried
-
-    async def _verify_chain(self, docs: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        results: list[dict[str, Any]] = []
-        expected_version = 1
-        expected_prev_hash: str | None = None
-
-        for doc in docs:
-            reasons: list[str] = []
-            version = doc.get("version")
-            if version != expected_version:
-                reasons.append(f"version_gap:expected_{expected_version}_got_{version}")
-
-            if doc.get("prev_hash") != expected_prev_hash:
-                reasons.append("prev_hash_mismatch")
-
-            raw_payload = doc.get("payload")
-            canonical_payload: dict[str, Any] = (
-                raw_payload if isinstance(raw_payload, dict) else {}
-            )
-            if self._schema is not None:
-                try:
-                    validated = self._schema.model_validate(raw_payload)
-                    canonical_payload = validated.model_dump(mode="json")
-                except ValidationError:
-                    reasons.append("schema_violation")
-            elif not isinstance(raw_payload, dict):
-                reasons.append("schema_violation")
-
-            raw_notes = doc.get("notes")
-            if not isinstance(raw_notes, str) or not raw_notes.strip():
-                reasons.append("notes_missing_or_invalid")
-
-            raw_actor = doc.get("actor")
-            if not isinstance(raw_actor, str) or not raw_actor.strip():
-                reasons.append("actor_missing_or_invalid")
-
-            ts_iso = self._normalize_timestamp(doc["timestamp"])
-            digest = self._compute_digest(
-                app_id=doc.get("app_id", self.app_id),
-                ledger_id=doc.get("ledger_id", self.ledger_id),
-                ledger_module_version=doc.get("ledger_module_version", self.ledger_module_version),
-                stream_key=doc["stream_key"],
-                version=doc["version"],
-                payload=canonical_payload,
-                notes=raw_notes if isinstance(raw_notes, str) else "",
-                actor=raw_actor if isinstance(raw_actor, str) else "",
-                timestamp_iso=ts_iso,
-                prev_hash=doc.get("prev_hash"),
-            )
-            computed_hash = digest.hex()
-
-            if doc.get("entry_hash") != computed_hash:
-                reasons.append("entry_hash_mismatch")
-
-            if doc.get("key_id") != self._signer.key_id:
-                reasons.append("key_id_mismatch")
-            else:
-                try:
-                    sig_bytes = base64.b64decode(doc["signature"], validate=True)
-                    sig_ok = await self._signer.verify(digest, sig_bytes)
-                except Exception:
-                    sig_ok = False
-                if not sig_ok:
-                    reasons.append("signature_invalid")
-
-            status = "valid" if not reasons else "tampered"
-            results.append({"doc": doc, "status": status, "tamper_reasons": reasons})
-
-            expected_version = (version + 1) if isinstance(version, int) else expected_version + 1
-            expected_prev_hash = doc.get("entry_hash")
-
-        return results
 
     async def get_latest(self, stream_key: str) -> LedgerEntry[TPayload] | None:
         """Safe read: replays and verifies the full stream chain before returning latest."""
@@ -398,10 +296,17 @@ class Ledger(Generic[TPayload]):
         docs = await self._storage.get_history(self.ledger_id, stream_key)
         if not docs:
             return []
-        verified = await self._verify_chain(docs)
+        verified = await verify_chain(
+            docs,
+            key_resolver=self._key_resolver,
+            schema=self._schema,
+            default_app_id=self.app_id,
+            default_ledger_id=self.ledger_id,
+            default_ledger_module_version=self.ledger_module_version,
+        )
         out: list[VerifiedLedgerEntry[TPayload]] = []
         for item in verified:
-            doc = dict(item["doc"])
+            doc = dict(item.doc)
             try:
                 entry: LedgerEntry[TPayload] | dict[str, Any] = self._doc_to_entry(doc)
             except ValidationError:
@@ -409,8 +314,8 @@ class Ledger(Generic[TPayload]):
             out.append(
                 VerifiedLedgerEntry(
                     entry=entry,
-                    status=item["status"],
-                    tamper_reasons=item["tamper_reasons"],
+                    status=item.status,
+                    tamper_reasons=item.tamper_reasons,
                 )
             )
         return out
@@ -444,13 +349,18 @@ class Ledger(Generic[TPayload]):
             docs = await self._storage.get_history(self.ledger_id, stream_key)
             if not docs:
                 continue
-            verified = await self._verify_chain(docs)
+            verified = await verify_chain(
+                docs,
+                key_resolver=self._key_resolver,
+                schema=self._schema,
+                default_app_id=self.app_id,
+                default_ledger_id=self.ledger_id,
+                default_ledger_module_version=self.ledger_module_version,
+            )
             all_reasons = [
-                f"v{item['doc'].get('version')}:{r}"
-                for item in verified
-                for r in item["tamper_reasons"]
+                f"v{item.doc.get('version')}:{r}" for item in verified for r in item.tamper_reasons
             ]
-            latest_doc = verified[-1]["doc"]
+            latest_doc = verified[-1].doc
             summaries.append(
                 StreamSummary(
                     stream_key=stream_key,

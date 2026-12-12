@@ -1,0 +1,238 @@
+from __future__ import annotations
+
+import base64
+import hashlib
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any, Literal
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec, utils
+from pydantic import BaseModel, ValidationError
+
+from dapr_ledger.errors import KeyNotFoundError
+from dapr_ledger.jcs import canonicalize
+from dapr_ledger.models import LedgerEntryData
+from dapr_ledger.signing import KeyResolver
+
+
+@dataclass(frozen=True)
+class EntryVerificationResult:
+    """Outcome of canonical hashing and ES256 proof verification for one Ledger Entry."""
+
+    entry_hash: str
+    digest: bytes
+    tamper_reasons: list[str]
+
+    @property
+    def is_valid(self) -> bool:
+        return not self.tamper_reasons
+
+
+@dataclass(frozen=True)
+class ChainEntryResult:
+    """Outcome of Chain Verification for one stored Ledger Entry in a Ledger Stream."""
+
+    doc: dict[str, Any]
+    status: Literal["valid", "tampered"]
+    tamper_reasons: list[str]
+
+
+def normalize_timestamp(ts: datetime | str) -> str:
+    """Normalize a datetime or ISO-8601 string to canonical UTC '...Z' format."""
+    if isinstance(ts, str):
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    else:
+        dt = ts
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+def utc_now_iso() -> str:
+    """Return the current UTC timestamp truncated to seconds in canonical '...Z' format."""
+    return normalize_timestamp(datetime.now(UTC).replace(microsecond=0))
+
+
+def _entry_to_canonical_dict(entry: LedgerEntryData | Mapping[str, Any]) -> dict[str, Any]:
+    if isinstance(entry, LedgerEntryData):
+        return {
+            "app_id": entry.app_id,
+            "ledger_id": entry.ledger_id,
+            "ledger_module_version": entry.ledger_module_version,
+            "stream_key": entry.stream_key,
+            "version": entry.version,
+            "actor": entry.actor,
+            "notes": entry.notes,
+            "timestamp": normalize_timestamp(entry.timestamp),
+            "prev_hash": entry.prev_hash,
+            "payload": entry.payload,
+        }
+    return {
+        "app_id": entry["app_id"],
+        "ledger_id": entry["ledger_id"],
+        "ledger_module_version": entry["ledger_module_version"],
+        "stream_key": entry["stream_key"],
+        "version": entry["version"],
+        "actor": entry["actor"],
+        "notes": entry["notes"],
+        "timestamp": normalize_timestamp(entry["timestamp"]),
+        "prev_hash": entry.get("prev_hash"),
+        "payload": entry["payload"],
+    }
+
+
+def canonical_entry_digest(entry: LedgerEntryData | Mapping[str, Any]) -> bytes:
+    """Compute the SHA-256 digest over the RFC 8785 (JCS) canonical Ledger Entry."""
+    entry_obj = _entry_to_canonical_dict(entry)
+    return hashlib.sha256(canonicalize(entry_obj)).digest()
+
+
+def verify_es256_signature(
+    public_key: ec.EllipticCurvePublicKey, digest: bytes, sig_b64: str
+) -> bool:
+    """Verify a base64-encoded 64-byte IEEE P1363 (r || s) ES256 proof."""
+    try:
+        signature = base64.b64decode(sig_b64, validate=True)
+    except Exception:
+        return False
+    if len(signature) != 64:
+        return False
+    r = int.from_bytes(signature[:32], "big")
+    s = int.from_bytes(signature[32:], "big")
+    der_sig = utils.encode_dss_signature(r, s)
+    try:
+        public_key.verify(der_sig, digest, ec.ECDSA(utils.Prehashed(hashes.SHA256())))
+        return True
+    except InvalidSignature:
+        return False
+
+
+async def verify_entry(
+    entry: LedgerEntryData | Mapping[str, Any],
+    *,
+    entry_hash: str,
+    key_id: str,
+    algorithm: str,
+    signature: str,
+    key_resolver: KeyResolver,
+) -> EntryVerificationResult:
+    """Verify a single Ledger Entry's canonical SHA-256 hash and ES256 proof."""
+    digest = canonical_entry_digest(entry)
+    computed_hash = digest.hex()
+
+    if algorithm != "ES256":
+        return EntryVerificationResult(
+            entry_hash=computed_hash,
+            digest=digest,
+            tamper_reasons=["unsupported_algorithm"],
+        )
+
+    if entry_hash != computed_hash:
+        return EntryVerificationResult(
+            entry_hash=computed_hash,
+            digest=digest,
+            tamper_reasons=["entry_hash_mismatch"],
+        )
+
+    try:
+        pub_key = await key_resolver.get_public_key(key_id)
+    except KeyNotFoundError:
+        return EntryVerificationResult(
+            entry_hash=computed_hash,
+            digest=digest,
+            tamper_reasons=["unknown_signing_key"],
+        )
+
+    if not verify_es256_signature(pub_key, digest, signature):
+        return EntryVerificationResult(
+            entry_hash=computed_hash,
+            digest=digest,
+            tamper_reasons=["signature_invalid"],
+        )
+
+    return EntryVerificationResult(
+        entry_hash=computed_hash,
+        digest=digest,
+        tamper_reasons=[],
+    )
+
+
+async def verify_chain(
+    docs: Sequence[Mapping[str, Any]],
+    *,
+    key_resolver: KeyResolver,
+    schema: type[BaseModel] | None = None,
+    expected_start_version: int = 1,
+    default_app_id: str | None = None,
+    default_ledger_id: str | None = None,
+    default_ledger_module_version: str | None = None,
+) -> list[ChainEntryResult]:
+    """Replay and verify version continuity, prev_hash links, schema, and proofs."""
+    results: list[ChainEntryResult] = []
+    expected_version = expected_start_version
+    expected_prev_hash: str | None = None
+    seen_any = False
+
+    for doc in docs:
+        reasons: list[str] = []
+        version = doc.get("version")
+        if version != expected_version:
+            reasons.append(f"version_gap:expected_{expected_version}_got_{version}")
+
+        if (seen_any or expected_start_version == 1) and doc.get("prev_hash") != expected_prev_hash:
+            reasons.append("prev_hash_mismatch")
+
+        raw_payload = doc.get("payload")
+        canonical_payload: dict[str, Any] = raw_payload if isinstance(raw_payload, dict) else {}
+        if schema is not None:
+            try:
+                validated = schema.model_validate(raw_payload)
+                canonical_payload = validated.model_dump(mode="json")
+            except ValidationError:
+                reasons.append("schema_violation")
+        elif not isinstance(raw_payload, dict):
+            reasons.append("schema_violation")
+
+        raw_notes = doc.get("notes")
+        if not isinstance(raw_notes, str) or not raw_notes.strip():
+            reasons.append("notes_missing_or_invalid")
+
+        raw_actor = doc.get("actor")
+        if not isinstance(raw_actor, str) or not raw_actor.strip():
+            reasons.append("actor_missing_or_invalid")
+
+        canonical_entry = {
+            "app_id": doc.get("app_id", default_app_id),
+            "ledger_id": doc.get("ledger_id", default_ledger_id),
+            "ledger_module_version": doc.get(
+                "ledger_module_version", default_ledger_module_version
+            ),
+            "stream_key": doc.get("stream_key"),
+            "version": version,
+            "actor": raw_actor if isinstance(raw_actor, str) else "",
+            "notes": raw_notes if isinstance(raw_notes, str) else "",
+            "timestamp": doc["timestamp"],
+            "prev_hash": doc.get("prev_hash"),
+            "payload": canonical_payload,
+        }
+        check = await verify_entry(
+            canonical_entry,
+            entry_hash=str(doc.get("entry_hash", "")),
+            key_id=str(doc.get("key_id", "")),
+            algorithm=str(doc.get("algorithm", "")),
+            signature=str(doc.get("signature", "")),
+            key_resolver=key_resolver,
+        )
+        reasons.extend(check.tamper_reasons)
+
+        status: Literal["valid", "tampered"] = "valid" if not reasons else "tampered"
+        results.append(ChainEntryResult(doc=dict(doc), status=status, tamper_reasons=reasons))
+
+        seen_any = True
+        expected_version = (version + 1) if isinstance(version, int) else expected_version + 1
+        expected_prev_hash = doc.get("entry_hash")
+
+    return results

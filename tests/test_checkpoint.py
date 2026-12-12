@@ -81,8 +81,12 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(dup.action, "SUCCESS")
             self.assertEqual(dup.detail, "duplicate_accepted")
 
-            cp1 = await receiver.get_checkpoint("config-ledger", "app_config_ledger", "rate-limits", 1)
-            cp2 = await receiver.get_checkpoint("config-ledger", "app_config_ledger", "rate-limits", 2)
+            cp1 = await receiver.get_checkpoint(
+                "config-ledger", "app_config_ledger", "rate-limits", 1
+            )
+            cp2 = await receiver.get_checkpoint(
+                "config-ledger", "app_config_ledger", "rate-limits", 2
+            )
             assert cp1 and cp2
             self.assertEqual(cp2.prev_checkpoint_hash, cp1.checkpoint_hash)
 

@@ -8,11 +8,11 @@ from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Request, status
 
-from dapr_ledger.checkpoint import CheckpointReceiver
+from dapr_ledger.checkpoint import AllowlistPolicy, CheckpointReceiver
 from dapr_ledger.dapr_state import DaprStateCheckpointStorage
 from dapr_ledger.models import CheckpointRecord, MetricsSummary, SecurityIncident, StreamCursor
 from dapr_ledger.reference.auth import AuthenticatedActor, Authenticator, get_current_actor
-from dapr_ledger.signing import AllowlistPolicy, KeyResolver, LocalPemKeyResolver
+from dapr_ledger.signing import KeyResolver, LocalPemKeyResolver
 from dapr_ledger.storage import CheckpointStorage, InMemoryCheckpointStorage
 
 
@@ -59,7 +59,8 @@ def _build_storage_from_env() -> CheckpointStorage:
     if backend == "memory":
         return InMemoryCheckpointStorage()
     raise ValueError(
-        f"Unsupported CHECKPOINT_STORAGE_BACKEND: {backend!r} (expected 'azure', 'dapr', or 'memory')"
+        f"Unsupported CHECKPOINT_STORAGE_BACKEND: {backend!r} "
+        "(expected 'azure', 'dapr', or 'memory')"
     )
 
 

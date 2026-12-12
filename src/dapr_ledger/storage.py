@@ -85,9 +85,7 @@ class InMemoryLedgerStorage:
 
     async def list_unpublished(self, ledger_id: str) -> list[dict[str, Any]]:
         matches = [
-            copy.deepcopy(d)
-            for d in self._docs.get(ledger_id, [])
-            if d.get("published") is False
+            copy.deepcopy(d) for d in self._docs.get(ledger_id, []) if d.get("published") is False
         ]
         matches.sort(key=lambda d: (str(d.get("stream_key", "")), int(d.get("version", 0))))
         return matches

@@ -44,6 +44,9 @@ fastapi = [
   "pyjwt[crypto]>=2.10.1",
   "uvicorn[standard]>=0.34.0",
 ]
+dev = [
+  "ruff>=0.9.0",
+]
 all = [
   "dapr-ledger[mongo,azure,fastapi]",
 ]
@@ -63,3 +66,13 @@ include = [
   "README.md",
   "pyproject.toml",
 ]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["fastapi.Depends"]

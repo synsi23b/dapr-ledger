@@ -180,7 +180,9 @@ class TestDaprStateBackends(unittest.IsolatedAsyncioTestCase):
                 pub = _CapturingPublisher()
 
                 with self.assertRaises(UnsafeStorageError):
-                    dapr_ledger.configure(app_id="svc", storage=unsafe, signer=signer, publisher=pub)
+                    dapr_ledger.configure(
+                        app_id="svc", storage=unsafe, signer=signer, publisher=pub
+                    )
 
                 dapr_ledger.configure_unsafe(
                     app_id="svc", storage=unsafe, signer=signer, publisher=pub

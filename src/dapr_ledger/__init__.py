@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dapr_ledger.checkpoint import CheckpointReceiver, ProcessResult
+from dapr_ledger.checkpoint import AllowlistPolicy, CheckpointReceiver, ProcessResult
 from dapr_ledger.dapr_state import (
     DaprStateCheckpointStorage,
     DaprStateLedgerStorage,
@@ -36,12 +36,11 @@ from dapr_ledger.models import (
 from dapr_ledger.publisher import DaprEventPublisher, EventPublisher, NullPublisher
 from dapr_ledger.registry import close, configure, configure_unsafe, get_ledger, reset
 from dapr_ledger.signing import (
-    AllowlistPolicy,
     KeyResolver,
     LocalPemKeyResolver,
     LocalSigner,
     Signer,
-    verify_es256_signature,
+    SignerKeyResolver,
 )
 from dapr_ledger.storage import (
     CheckpointStorage,
@@ -49,6 +48,15 @@ from dapr_ledger.storage import (
     InMemoryLedgerStorage,
     LedgerStorage,
     UnsafeInMemoryLedgerStorage,
+)
+from dapr_ledger.verification import (
+    ChainEntryResult,
+    EntryVerificationResult,
+    canonical_entry_digest,
+    normalize_timestamp,
+    verify_chain,
+    verify_entry,
+    verify_es256_signature,
 )
 from dapr_ledger.version import __version__
 
@@ -58,6 +66,7 @@ __all__ = [
     "AllowlistPolicy",
     "AppAllowlistEntry",
     "BlobAlreadyExistsError",
+    "ChainEntryResult",
     "CheckpointReceiver",
     "CheckpointRecord",
     "CheckpointStorage",
@@ -65,6 +74,7 @@ __all__ = [
     "DaprEventPublisher",
     "DaprStateCheckpointStorage",
     "DaprStateLedgerStorage",
+    "EntryVerificationResult",
     "EventPublisher",
     "InMemoryCheckpointStorage",
     "InMemoryLedgerStorage",
@@ -87,6 +97,7 @@ __all__ = [
     "ProcessResult",
     "SecurityIncident",
     "Signer",
+    "SignerKeyResolver",
     "StorageUnavailableError",
     "StreamCursor",
     "StreamSummary",
@@ -94,11 +105,15 @@ __all__ = [
     "UnsafeInMemoryLedgerStorage",
     "UnsafeStorageError",
     "VerifiedLedgerEntry",
+    "canonical_entry_digest",
     "canonicalize",
     "close",
     "configure",
     "configure_unsafe",
     "get_ledger",
+    "normalize_timestamp",
     "reset",
+    "verify_chain",
+    "verify_entry",
     "verify_es256_signature",
 ]

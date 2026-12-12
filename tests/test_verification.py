@@ -1,0 +1,205 @@
+from __future__ import annotations
+
+import base64
+import sys
+import tempfile
+import unittest
+from datetime import UTC, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from cryptography.hazmat.primitives.asymmetric import ec
+from pydantic import BaseModel
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+import dapr_ledger  # noqa: E402
+from dapr_ledger import (  # noqa: E402
+    InMemoryLedgerStorage,
+    KeyNotFoundError,
+    KeyResolutionTransientError,
+    LedgerEntryData,
+    LocalPemKeyResolver,
+    LocalSigner,
+    NullPublisher,
+    canonical_entry_digest,
+    normalize_timestamp,
+    verify_chain,
+    verify_entry,
+)
+
+
+class _StrictPayload(BaseModel):
+    rps: int
+
+
+class _TransientKeyResolver:
+    async def get_public_key(self, key_id: str) -> ec.EllipticCurvePublicKey:
+        raise KeyResolutionTransientError("key backend temporarily down")
+
+
+class TestVerificationModule(unittest.IsolatedAsyncioTestCase):
+    def tearDown(self) -> None:
+        dapr_ledger.reset()
+
+    def test_normalize_timestamp_and_digest_consistency(self) -> None:
+        plus_two = datetime(2026, 12, 12, 14, 30, 0, tzinfo=timezone(timedelta(hours=2)))
+        naive = datetime(2026, 12, 12, 12, 30, 0)
+        self.assertEqual(normalize_timestamp(plus_two), "2026-12-12T12:30:00Z")
+        self.assertEqual(normalize_timestamp(naive), "2026-12-12T12:30:00Z")
+        self.assertEqual(normalize_timestamp("2026-12-12T14:30:00+02:00"), "2026-12-12T12:30:00Z")
+
+        entry_dict = {
+            "app_id": "cfg",
+            "ledger_id": "app_cfg",
+            "ledger_module_version": "0.1.0",
+            "stream_key": "s1",
+            "version": 1,
+            "actor": "alice",
+            "notes": "init",
+            "timestamp": "2026-12-12T12:30:00Z",
+            "prev_hash": None,
+            "payload": {"rps": 100.0},
+        }
+        entry_model = LedgerEntryData.model_validate(entry_dict)
+        self.assertEqual(
+            canonical_entry_digest(entry_dict),
+            canonical_entry_digest(entry_model),
+        )
+
+    async def test_verify_entry_outcomes_and_strict_local_resolver(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pub1 = Path(tmp) / "k1.pub.pem"
+            s1 = LocalSigner(Path(tmp) / "k1.pem", public_key_export_path=pub1)
+            s2 = LocalSigner(Path(tmp) / "k2.pem")
+            resolver = LocalPemKeyResolver(key_path=pub1)
+
+            with self.assertRaises(KeyNotFoundError):
+                await resolver.get_public_key("non-existent-key-id")
+
+            entry = LedgerEntryData(
+                app_id="cfg",
+                ledger_id="app_cfg",
+                ledger_module_version="0.1.0",
+                stream_key="s1",
+                version=1,
+                actor="alice",
+                notes="init",
+                timestamp=datetime(2026, 12, 12, 12, 0, 0, tzinfo=UTC)
+                .isoformat()
+                .replace("+00:00", "Z"),
+                prev_hash=None,
+                payload={"rps": 100},
+            )
+            digest = canonical_entry_digest(entry)
+            sig = base64.b64encode(await s1.sign(digest)).decode("ascii")
+
+            ok = await verify_entry(
+                entry,
+                entry_hash=digest.hex(),
+                key_id=s1.key_id,
+                algorithm="ES256",
+                signature=sig,
+                key_resolver=resolver,
+            )
+            self.assertTrue(ok.is_valid)
+
+            bad_alg = await verify_entry(
+                entry,
+                entry_hash=digest.hex(),
+                key_id=s1.key_id,
+                algorithm="RS256",
+                signature=sig,
+                key_resolver=resolver,
+            )
+            self.assertEqual(bad_alg.tamper_reasons, ["unsupported_algorithm"])
+
+            bad_hash = await verify_entry(
+                entry,
+                entry_hash="0" * 64,
+                key_id=s1.key_id,
+                algorithm="ES256",
+                signature=sig,
+                key_resolver=resolver,
+            )
+            self.assertEqual(bad_hash.tamper_reasons, ["entry_hash_mismatch"])
+
+            unknown_key = await verify_entry(
+                entry,
+                entry_hash=digest.hex(),
+                key_id=s2.key_id,
+                algorithm="ES256",
+                signature=sig,
+                key_resolver=resolver,
+            )
+            self.assertEqual(unknown_key.tamper_reasons, ["unknown_signing_key"])
+
+            bad_sig = await verify_entry(
+                entry,
+                entry_hash=digest.hex(),
+                key_id=s1.key_id,
+                algorithm="ES256",
+                signature=base64.b64encode(b"x" * 64).decode("ascii"),
+                key_resolver=resolver,
+            )
+            self.assertEqual(bad_sig.tamper_reasons, ["signature_invalid"])
+
+            with self.assertRaises(KeyResolutionTransientError):
+                await verify_entry(
+                    entry,
+                    entry_hash=digest.hex(),
+                    key_id=s1.key_id,
+                    algorithm="ES256",
+                    signature=sig,
+                    key_resolver=_TransientKeyResolver(),
+                )
+
+    async def test_verify_chain_rotated_keys_and_tamper_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p1 = Path(tmp) / "k1.pub.pem"
+            p2 = Path(tmp) / "k2.pub.pem"
+            s1 = LocalSigner(Path(tmp) / "k1.pem", public_key_export_path=p1)
+            s2 = LocalSigner(Path(tmp) / "k2.pem", public_key_export_path=p2)
+            storage = InMemoryLedgerStorage()
+            pub = NullPublisher()
+
+            dapr_ledger.configure(app_id="cfg", storage=storage, signer=s1, publisher=pub)
+            await dapr_ledger.get_ledger("l1").append("s1", {"rps": 10}, actor="a", notes="v1")
+            dapr_ledger.configure(app_id="cfg", storage=storage, signer=s2, publisher=pub)
+            await dapr_ledger.get_ledger("l1").append("s1", {"rps": 20}, actor="a", notes="v2")
+            await dapr_ledger.get_ledger("l1").append("s1", {"rps": 30}, actor="a", notes="v3")
+
+            docs = await storage.get_history("l1", "s1")
+            resolver = LocalPemKeyResolver(keys_by_id={s1.key_id: p1, s2.key_id: p2})
+
+            ok_chain = await verify_chain(docs, key_resolver=resolver, schema=_StrictPayload)
+            self.assertEqual([c.status for c in ok_chain], ["valid", "valid", "valid"])
+
+            # Anchored partial chain starting at v2
+            anchored = await verify_chain(
+                docs[1:], key_resolver=resolver, schema=_StrictPayload, expected_start_version=2
+            )
+            self.assertEqual([c.status for c in anchored], ["valid", "valid"])
+
+            # Inject version gap, prev_hash mismatch, schema violation, missing actor/notes
+            broken: list[dict[str, Any]] = [
+                dict(docs[0]),
+                {
+                    **docs[2],
+                    "payload": {"rps": "not-an-int"},
+                    "actor": " ",
+                    "notes": "",
+                },
+            ]
+            bad_chain = await verify_chain(broken, key_resolver=resolver, schema=_StrictPayload)
+            self.assertEqual(bad_chain[1].status, "tampered")
+            reasons = bad_chain[1].tamper_reasons
+            self.assertIn("version_gap:expected_2_got_3", reasons)
+            self.assertIn("prev_hash_mismatch", reasons)
+            self.assertIn("schema_violation", reasons)
+            self.assertIn("notes_missing_or_invalid", reasons)
+            self.assertIn("actor_missing_or_invalid", reasons)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -10,7 +10,7 @@ from pydantic import BaseModel
 from dapr_ledger.errors import LedgerNotConfiguredError, UnsafeStorageError
 from dapr_ledger.ledger import Ledger
 from dapr_ledger.publisher import DaprEventPublisher, EventPublisher
-from dapr_ledger.signing import Signer
+from dapr_ledger.signing import KeyResolver, Signer
 from dapr_ledger.storage import LedgerStorage
 from dapr_ledger.version import __version__
 
@@ -23,6 +23,7 @@ class _RuntimeConfig:
     publisher: EventPublisher
     topic: str
     ledger_module_version: str
+    key_resolver: KeyResolver | None = None
 
 
 _config: _RuntimeConfig | None = None
@@ -49,6 +50,7 @@ def _apply_config(
     dapr_http_url: str | None,
     dapr_api_token: str | None,
     ledger_module_version: str,
+    key_resolver: KeyResolver | None,
 ) -> None:
     global _config
     resolved_app_id = _resolve_app_id(app_id)
@@ -64,6 +66,7 @@ def _apply_config(
         publisher=resolved_publisher,
         topic=topic,
         ledger_module_version=ledger_module_version,
+        key_resolver=key_resolver,
     )
     _ledgers.clear()
 
@@ -79,6 +82,7 @@ def configure(
     dapr_http_url: str | None = None,
     dapr_api_token: str | None = None,
     ledger_module_version: str = __version__,
+    key_resolver: KeyResolver | None = None,
 ) -> None:
     """Configure dapr-ledger once at startup (requires a transactional storage backend)."""
     if not storage.is_transactional:
@@ -96,6 +100,7 @@ def configure(
         dapr_http_url=dapr_http_url,
         dapr_api_token=dapr_api_token,
         ledger_module_version=ledger_module_version,
+        key_resolver=key_resolver,
     )
 
 
@@ -110,6 +115,7 @@ def configure_unsafe(
     dapr_http_url: str | None = None,
     dapr_api_token: str | None = None,
     ledger_module_version: str = __version__,
+    key_resolver: KeyResolver | None = None,
 ) -> None:
     """Configure dapr-ledger allowing a non-transactional storage backend."""
     _apply_config(
@@ -122,6 +128,7 @@ def configure_unsafe(
         dapr_http_url=dapr_http_url,
         dapr_api_token=dapr_api_token,
         ledger_module_version=ledger_module_version,
+        key_resolver=key_resolver,
     )
 
 
@@ -169,6 +176,7 @@ def get_ledger(
             schema=schema,
             topic_name=resolved_topic,
             ledger_module_version=_config.ledger_module_version,
+            key_resolver=_config.key_resolver,
         )
     return _ledgers[cache_key]
 

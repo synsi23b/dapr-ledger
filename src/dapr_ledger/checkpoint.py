@@ -2,23 +2,25 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
+import os
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import ValidationError
 
 from dapr_ledger.errors import (
     BlobAlreadyExistsError,
-    KeyNotFoundError,
     KeyResolutionTransientError,
     PreconditionFailedError,
     StorageUnavailableError,
 )
 from dapr_ledger.jcs import canonicalize
 from dapr_ledger.models import (
+    AllowlistConfig,
     CheckpointRecord,
     LedgerEntryAppendedEvent,
     LedgerEntryData,
@@ -26,8 +28,9 @@ from dapr_ledger.models import (
     SecurityIncident,
     StreamCursor,
 )
-from dapr_ledger.signing import AllowlistPolicy, KeyResolver, verify_es256_signature
+from dapr_ledger.signing import KeyResolver
 from dapr_ledger.storage import CheckpointStorage
+from dapr_ledger.verification import utc_now_iso, verify_entry
 
 logger = logging.getLogger(__name__)
 
@@ -39,8 +42,51 @@ class ProcessResult:
     incident: SecurityIncident | None = None
 
 
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+class AllowlistPolicy:
+    """Enforces app_id -> (ledgers + key_ids) authorization and optional start version pins."""
+
+    def __init__(self, config: AllowlistConfig) -> None:
+        self.config = config
+
+    def is_authorized(self, app_id: str, ledger_id: str, key_id: str) -> tuple[bool, str | None]:
+        if self.config.allow_all_local and not self.config.apps:
+            return True, None
+        entry = self.config.apps.get(app_id)
+        if entry is None:
+            return False, f"unauthorized_app_id:{app_id}"
+        if ledger_id not in entry.ledgers:
+            return False, f"unauthorized_ledger_id:{app_id}/{ledger_id}"
+        if key_id not in entry.key_ids:
+            return False, f"unauthorized_key_id:{key_id}"
+        return True, None
+
+    def expected_start_version(self, app_id: str, ledger_id: str, stream_key: str) -> int | None:
+        pins = self.config.expected_start_versions
+        for candidate in (
+            f"{app_id}/{ledger_id}/{stream_key}",
+            f"{app_id}/{ledger_id}/*",
+            f"{app_id}/*/*",
+        ):
+            if candidate in pins:
+                return pins[candidate]
+        return None
+
+    @classmethod
+    def from_env(cls) -> AllowlistPolicy:
+        raw_json = os.getenv("ALLOWLIST_JSON", "").strip()
+        raw_path = os.getenv("ALLOWLIST_PATH", "").strip()
+        backend = os.getenv("KEY_RESOLVER_BACKEND", "local").strip().lower()
+
+        if raw_json:
+            return cls(AllowlistConfig.model_validate_json(raw_json))
+        if raw_path:
+            data = json.loads(Path(raw_path).read_text(encoding="utf-8"))
+            return cls(AllowlistConfig.model_validate(data))
+        if backend == "azure":
+            raise ValueError(
+                "ALLOWLIST_JSON or ALLOWLIST_PATH is required when KEY_RESOLVER_BACKEND=azure"
+            )
+        return cls(AllowlistConfig(allow_all_local=True))
 
 
 def _compute_checkpoint_hash(
@@ -113,7 +159,7 @@ class CheckpointReceiver:
         event_id: str | None = None,
         halt_stream: bool = True,
     ) -> SecurityIncident:
-        now = _utc_now_iso()
+        now = utc_now_iso()
         incident = SecurityIncident(
             incident_id=uuid.uuid4().hex,
             detected_at=now,
@@ -228,34 +274,21 @@ class CheckpointReceiver:
             )
             return ProcessResult(action="DROP", detail=incident.reason, incident=incident)
 
-        digest = hashlib.sha256(canonicalize(entry.model_dump(mode="json"))).digest()
-        if digest.hex() != event.entry_hash:
-            incident = await self._record_incident(
-                reason="entry_hash_mismatch",
-                raw_event=raw_event,
-                entry=entry,
-                key_id=event.key_id,
-                event_id=event.event_id,
-            )
-            return ProcessResult(action="DROP", detail=incident.reason, incident=incident)
-
         try:
-            pub_key = await self._key_resolver.get_public_key(event.key_id)
+            check = await verify_entry(
+                entry,
+                entry_hash=event.entry_hash,
+                key_id=event.key_id,
+                algorithm=event.algorithm,
+                signature=event.signature,
+                key_resolver=self._key_resolver,
+            )
         except KeyResolutionTransientError as exc:
             return ProcessResult(action="RETRY", detail=str(exc))
-        except KeyNotFoundError as exc:
-            incident = await self._record_incident(
-                reason=f"unknown_signing_key:{exc}",
-                raw_event=raw_event,
-                entry=entry,
-                key_id=event.key_id,
-                event_id=event.event_id,
-            )
-            return ProcessResult(action="DROP", detail=incident.reason, incident=incident)
 
-        if not verify_es256_signature(pub_key, digest, event.signature):
+        if not check.is_valid:
             incident = await self._record_incident(
-                reason="signature_invalid",
+                reason=check.tamper_reasons[0],
                 raw_event=raw_event,
                 entry=entry,
                 key_id=event.key_id,
@@ -392,7 +425,7 @@ class CheckpointReceiver:
         etag: str | None,
     ) -> ProcessResult:
         entry = event.entry
-        now = _utc_now_iso()
+        now = utc_now_iso()
         checkpoint_hash = _compute_checkpoint_hash(
             entry_hash=event.entry_hash,
             prev_checkpoint_hash=prev_checkpoint_hash,
@@ -454,9 +487,7 @@ class CheckpointReceiver:
         self._duplicates_accepted += 1
         return ProcessResult(action="SUCCESS", detail="recovered_existing_checkpoint")
 
-    async def get_cursor(
-        self, app_id: str, ledger_id: str, stream_key: str
-    ) -> StreamCursor | None:
+    async def get_cursor(self, app_id: str, ledger_id: str, stream_key: str) -> StreamCursor | None:
         cursor, _ = await self._storage.get_cursor(app_id, ledger_id, stream_key)
         return cursor
 

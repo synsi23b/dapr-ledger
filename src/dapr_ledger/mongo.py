@@ -77,15 +77,11 @@ class MongoLedgerStorage:
         return [self._clean(d) for d in docs]
 
     async def get_latest(self, ledger_id: str, stream_key: str) -> dict[str, Any] | None:
-        doc = await self._db[ledger_id].find_one(
-            {"stream_key": stream_key}, sort=[("version", -1)]
-        )
+        doc = await self._db[ledger_id].find_one({"stream_key": stream_key}, sort=[("version", -1)])
         return self._clean(doc) if doc is not None else None
 
     async def get_history(self, ledger_id: str, stream_key: str) -> list[dict[str, Any]]:
-        cursor = self._db[ledger_id].find(
-            {"stream_key": stream_key}, sort=[("version", 1)]
-        )
+        cursor = self._db[ledger_id].find({"stream_key": stream_key}, sort=[("version", 1)])
         docs = await cursor.to_list(length=None)
         return [self._clean(d) for d in docs]
 

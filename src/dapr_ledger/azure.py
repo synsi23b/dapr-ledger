@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 from urllib.parse import urlparse
 
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -28,6 +29,15 @@ def _require_azure_keyvault():
     return DefaultAzureCredential, KeyClient, CryptographyClient, SignatureAlgorithm
 
 
+def _jwk_to_ec_public_key(kv_key: Any, key_id: str) -> ec.EllipticCurvePublicKey:
+    jwk = getattr(kv_key, "key", None)
+    if not jwk or not jwk.x or not jwk.y:
+        raise KeyNotFoundError(f"Key Vault key {key_id} has no EC public coordinates")
+    x = int.from_bytes(jwk.x, "big")
+    y = int.from_bytes(jwk.y, "big")
+    return ec.EllipticCurvePublicNumbers(x, y, ec.SECP256R1()).public_key()
+
+
 class AzureKeyVaultSigner:
     """ECDSA P-256 (ES256) signer backed by Azure Key Vault CryptographyClient."""
 
@@ -39,19 +49,13 @@ class AzureKeyVaultSigner:
         key_client = KeyClient(vault_url=vault_url, credential=credential)
         key = key_client.get_key(key_name)
         self.key_id = str(key.id)
+        self.public_key = _jwk_to_ec_public_key(key, self.key_id)
         self._crypto = CryptographyClient(key, credential=credential)
 
     async def sign(self, digest: bytes) -> bytes:
         _, _, _, SignatureAlgorithm = _require_azure_keyvault()
         result = await asyncio.to_thread(self._crypto.sign, SignatureAlgorithm.es256, digest)
         return result.signature
-
-    async def verify(self, digest: bytes, signature: bytes) -> bool:
-        _, _, _, SignatureAlgorithm = _require_azure_keyvault()
-        result = await asyncio.to_thread(
-            self._crypto.verify, SignatureAlgorithm.es256, digest, signature
-        )
-        return bool(result.is_valid)
 
 
 class AzureKeyVaultKeyResolver:
@@ -97,13 +101,7 @@ class AzureKeyVaultKeyResolver:
         except Exception as exc:
             raise KeyResolutionTransientError(f"Key Vault unavailable for {key_id}: {exc}") from exc
 
-        jwk = kv_key.key
-        if not jwk or not jwk.x or not jwk.y:
-            raise KeyNotFoundError(f"Key Vault key {key_id} has no EC public coordinates")
-
-        x = int.from_bytes(jwk.x, "big")
-        y = int.from_bytes(jwk.y, "big")
-        pub_key = ec.EllipticCurvePublicNumbers(x, y, ec.SECP256R1()).public_key()
+        pub_key = _jwk_to_ec_public_key(kv_key, key_id)
         self._cache[key_id] = pub_key
         return pub_key
 
@@ -123,7 +121,8 @@ class AzureBlobCheckpointStorage:
             from azure.storage.blob.aio import BlobServiceClient
         except ImportError as exc:
             raise ImportError(
-                'AzureBlobCheckpointStorage requires the "azure" extra: pip install "dapr-ledger[azure]"'
+                'AzureBlobCheckpointStorage requires the "azure" extra: '
+                'pip install "dapr-ledger[azure]"'
             ) from exc
 
         if connection_string:

@@ -208,9 +208,7 @@ class Authenticator:
         lower = {k.lower(): v for k, v in headers.items()}
         principal = lower.get("x-ms-client-principal")
         auth_header = lower.get("authorization", "")
-        bearer_token = (
-            auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
-        )
+        bearer_token = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
 
         if self.mode == "easyauth":
             if not principal:
@@ -242,7 +240,9 @@ class Authenticator:
             return self.authenticate(bearer_token)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Missing local dev auth header (X-MS-CLIENT-PRINCIPAL, X-Actor, or Bearer token)",
+            detail=(
+                "Missing local dev auth header (X-MS-CLIENT-PRINCIPAL, X-Actor, or Bearer token)"
+            ),
         )
 
 

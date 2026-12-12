@@ -9,6 +9,19 @@ permissions:
   contents: read
 
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Run Ruff lint and format checks
+        run: |
+          pip install ruff
+          ruff check src tests
+          ruff format --check src tests
+
   test:
     runs-on: ubuntu-latest
     strategy:
@@ -22,7 +35,7 @@ jobs:
       - name: Test base package without optional extras
         run: |
           pip install -e .
-          python -m unittest tests/test_jcs.py tests/test_ledger.py tests/test_checkpoint.py tests/test_dapr_state.py -v
+          python -m unittest tests/test_jcs.py tests/test_ledger.py tests/test_checkpoint.py tests/test_dapr_state.py tests/test_dapr_http.py tests/test_verification.py -v
       - name: Test all extras including reference FastAPI server
         run: |
           pip install -e ".[all]"

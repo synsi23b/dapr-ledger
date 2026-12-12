@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from cryptography.hazmat.primitives.asymmetric import ec
 from pydantic import BaseModel
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -12,9 +13,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import dapr_ledger  # noqa: E402
 from dapr_ledger import (  # noqa: E402
     InMemoryLedgerStorage,
+    KeyResolutionTransientError,
     LedgerEntryAppendedEvent,
     LedgerNotConfiguredError,
     LedgerTamperedError,
+    LocalPemKeyResolver,
     LocalSigner,
     UnsafeInMemoryLedgerStorage,
     UnsafeStorageError,
@@ -165,6 +168,59 @@ class TestLoggingStyleLedger(unittest.IsolatedAsyncioTestCase):
             latest = await ledger.get_latest("ord-1")
             assert latest is not None
             self.assertTrue(latest.published)
+
+    async def test_ledger_reads_support_key_rotation_and_surface_transient_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p1 = Path(tmp) / "k1.pub.pem"
+            p2 = Path(tmp) / "k2.pub.pem"
+            s1 = LocalSigner(Path(tmp) / "k1.pem", public_key_export_path=p1)
+            s2 = LocalSigner(Path(tmp) / "k2.pem", public_key_export_path=p2)
+            storage = InMemoryLedgerStorage()
+            pub = RecordingPublisher()
+
+            dapr_ledger.configure(app_id="orders", storage=storage, signer=s1, publisher=pub)
+            await dapr_ledger.get_ledger("orders_ledger").append(
+                "ord-1", {"total": 10}, actor="svc", notes="v1"
+            )
+
+            # Rotate active signing key without key_resolver -> v1 fails with unknown_signing_key
+            dapr_ledger.configure(app_id="orders", storage=storage, signer=s2, publisher=pub)
+            await dapr_ledger.get_ledger("orders_ledger").append(
+                "ord-1", {"total": 20}, actor="svc", notes="v2"
+            )
+            with self.assertRaises(LedgerTamperedError) as ctx:
+                await dapr_ledger.get_ledger("orders_ledger").get_latest("ord-1")
+            self.assertIn("v1:unknown_signing_key", ctx.exception.reasons)
+
+            # Configure with KeyResolver holding both keys -> full Chain Verification succeeds
+            resolver = LocalPemKeyResolver(keys_by_id={s1.key_id: p1, s2.key_id: p2})
+            dapr_ledger.configure(
+                app_id="orders",
+                storage=storage,
+                signer=s2,
+                publisher=pub,
+                key_resolver=resolver,
+            )
+            ledger = dapr_ledger.get_ledger("orders_ledger")
+            latest = await ledger.get_latest("ord-1")
+            assert latest is not None
+            self.assertEqual(latest.version, 2)
+            self.assertEqual(len(await ledger.get_history("ord-1")), 2)
+
+            # Transient key backend outage propagates KeyResolutionTransientError
+            class _OutageResolver:
+                async def get_public_key(self, key_id: str) -> ec.EllipticCurvePublicKey:
+                    raise KeyResolutionTransientError("kv unreachable")
+
+            dapr_ledger.configure(
+                app_id="orders",
+                storage=storage,
+                signer=s2,
+                publisher=pub,
+                key_resolver=_OutageResolver(),
+            )
+            with self.assertRaises(KeyResolutionTransientError):
+                await dapr_ledger.get_ledger("orders_ledger").get_latest("ord-1")
 
 
 if __name__ == "__main__":

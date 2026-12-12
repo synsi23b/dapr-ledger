@@ -10,7 +10,6 @@ from urllib.parse import quote
 import httpx
 
 from dapr_ledger._dapr_http import DaprHttpClient
-
 from dapr_ledger.errors import (
     BlobAlreadyExistsError,
     ConcurrentWriteError,
@@ -296,9 +295,7 @@ class DaprStateLedgerStorage:
         head, _ = await self._http.get(self._head_key(ledger_id, stream_key))
         if not isinstance(head, dict):
             return None
-        doc, _ = await self._http.get(
-            self._entry_key(ledger_id, stream_key, int(head["version"]))
-        )
+        doc, _ = await self._http.get(self._entry_key(ledger_id, stream_key, int(head["version"])))
         return copy.deepcopy(doc) if isinstance(doc, dict) else None
 
     async def get_history(self, ledger_id: str, stream_key: str) -> list[dict[str, Any]]:
@@ -330,9 +327,7 @@ class UnsafeDaprStateLedgerStorage(DaprStateLedgerStorage):
         stream_key: str,
         build_doc: Callable[[int, str | None], Awaitable[dict[str, Any]]],
     ) -> dict[str, Any]:
-        doc, _, streams, unpub = await self._build_append_state(
-            ledger_id, stream_key, build_doc
-        )
+        doc, _, streams, unpub = await self._build_append_state(ledger_id, stream_key, build_doc)
         version = int(doc["version"])
         await self._http.save(
             [
@@ -420,11 +415,11 @@ class DaprStateCheckpointStorage:
         self, app_id: str, ledger_id: str, stream_key: str, version: int
     ) -> CheckpointRecord | None:
         try:
-            data, _ = await self._http.get(
-                self._cp_key(app_id, ledger_id, stream_key, version)
-            )
+            data, _ = await self._http.get(self._cp_key(app_id, ledger_id, stream_key, version))
         except Exception as exc:
-            raise StorageUnavailableError(f"Failed reading checkpoint from Dapr state: {exc}") from exc
+            raise StorageUnavailableError(
+                f"Failed reading checkpoint from Dapr state: {exc}"
+            ) from exc
         if data is None:
             return None
         return CheckpointRecord.model_validate(data)
@@ -439,7 +434,9 @@ class DaprStateCheckpointStorage:
         try:
             existing, _ = await self._http.get(key)
         except Exception as exc:
-            raise StorageUnavailableError(f"Failed checking checkpoint in Dapr state: {exc}") from exc
+            raise StorageUnavailableError(
+                f"Failed checking checkpoint in Dapr state: {exc}"
+            ) from exc
         if existing is not None:
             raise BlobAlreadyExistsError(f"Checkpoint already exists: {key}")
 
@@ -456,9 +453,13 @@ class DaprStateCheckpointStorage:
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code in (409, 412):
                 raise BlobAlreadyExistsError(f"Checkpoint already exists: {key}") from exc
-            raise StorageUnavailableError(f"Failed writing checkpoint to Dapr state: {exc}") from exc
+            raise StorageUnavailableError(
+                f"Failed writing checkpoint to Dapr state: {exc}"
+            ) from exc
         except Exception as exc:
-            raise StorageUnavailableError(f"Failed writing checkpoint to Dapr state: {exc}") from exc
+            raise StorageUnavailableError(
+                f"Failed writing checkpoint to Dapr state: {exc}"
+            ) from exc
 
     async def get_cursor(
         self, app_id: str, ledger_id: str, stream_key: str
@@ -522,9 +523,7 @@ class DaprStateCheckpointStorage:
         except Exception as exc:
             raise StorageUnavailableError(f"Failed listing cursors from Dapr state: {exc}") from exc
         cursors = [
-            StreamCursor.model_validate(data)
-            for data in fetched.values()
-            if isinstance(data, dict)
+            StreamCursor.model_validate(data) for data in fetched.values() if isinstance(data, dict)
         ]
         cursors.sort(key=lambda c: (c.app_id, c.ledger_id, c.stream_key))
         return cursors
@@ -551,7 +550,9 @@ class DaprStateCheckpointStorage:
             keys = sorted((str(k) for k in idx_raw), reverse=True)[:limit]
             fetched = await self._http.bulk_get(keys)
         except Exception as exc:
-            raise StorageUnavailableError(f"Failed listing incidents from Dapr state: {exc}") from exc
+            raise StorageUnavailableError(
+                f"Failed listing incidents from Dapr state: {exc}"
+            ) from exc
         return [
             SecurityIncident.model_validate(fetched[k])
             for k in keys
