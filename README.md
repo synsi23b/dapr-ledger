@@ -1,1 +1,146 @@
 # dapr-ledger
+
+Dapr-first tamper-evident audit ledger and independent WORM checkpoint receiver for Python microservices.
+
+- **Minimal base dependencies**: `cryptography`, `httpx`, and `pydantic` only (no FastAPI, Motor, or Azure SDKs required in the base install).
+- **Deterministic cross-language hashing**: Built-in RFC 8785 (JCS) canonicalizer (`dapr_ledger.jcs.canonicalize`) and `ES256` (`IEEE P1363`) signing.
+- **Logging-style producer ergonomics**: Configure once at startup (`dapr_ledger.configure(...)`), retrieve ledgers with `dapr_ledger.get_ledger(...)`, append entries, and read the latest verified state.
+- **Explicit safe vs unsafe seams**: Non-transactional storage adapters require `configure_unsafe()` and `append_unsafe()`; reads are safe by default (`get_latest()` replays the full chain and raises `LedgerTamperedError` on tampering), with explicit `get_latest_unverified()` / `get_history_unverified()` for fast unverified reads.
+- **Checkpoint receiver in the same package**: Embed `CheckpointReceiver` directly in any async worker or run the reference FastAPI server (`dapr-ledger[fastapi,azure]`) and GHCR container image.
+
+## Installation
+
+```bash
+# Base library (JCS + ES256 + Dapr HTTP publisher + in-memory adapters + CheckpointReceiver)
+pip install dapr-ledger
+
+# Optional integrations
+pip install "dapr-ledger[mongo]"          # MongoLedgerStorage (Motor)
+pip install "dapr-ledger[azure]"          # Azure Key Vault + Azure Blob WORM storage
+pip install "dapr-ledger[fastapi]"        # Reference FastAPI Checkpoint Receiver + JWT auth
+pip install "dapr-ledger[all]"            # Everything
+```
+
+## Producer usage (logging style)
+
+```python
+import dapr_ledger
+from motor.motor_asyncio import AsyncIOMotorClient
+from dapr_ledger.mongo import MongoLedgerStorage
+from dapr_ledger.azure import AzureKeyVaultSigner
+from pydantic import BaseModel
+
+
+class AppConfig(BaseModel):
+    enabled: bool = True
+    rate_limit_rps: float = 100.0
+
+
+client = AsyncIOMotorClient("mongodb://localhost:27017/?replicaSet=rs0")
+db = client["app_db"]
+
+dapr_ledger.configure(
+    app_id="config-ledger",  # optional if DAPR_APP_ID / APP_ID is set
+    storage=MongoLedgerStorage(db),
+    signer=AzureKeyVaultSigner(
+        vault_url="https://my-vault.vault.azure.net/",
+        key_name="config-ledger-signing",
+    ),
+    pubsub="pubsub",
+    topic="ledger-entries",
+)
+
+# Typed Pydantic ledger or untyped dict ledger (omit schema=)
+ledger = dapr_ledger.get_ledger("app_config_ledger", schema=AppConfig)
+
+await ledger.append(
+    "rate-limits",
+    AppConfig(rate_limit_rps=250.0),
+    actor="alice@example.com",
+    notes="raise limit for peak traffic",
+)
+
+# Safe read (replays and verifies full chain; raises LedgerTamperedError if altered)
+latest = await ledger.get_latest("rate-limits")
+
+# Fast unverified read (returns latest stored entry without replaying chain)
+fast_latest = await ledger.get_latest_unverified("rate-limits")
+```
+
+# Or run with zero extra DB packages using Dapr State Store (base install)
+```pythonßß
+from dapr_ledger import DaprStateLedgerStorage, UnsafeDaprStateLedgerStorage
+```
+
+### Safe vs unsafe storage and reads
+
+- `configure(...)` and `ledger.append(...)` require a transactional storage backend (`storage.is_transactional == True`), such as `MongoLedgerStorage`, `DaprStateLedgerStorage` (requires a transaction-capable Dapr state store like Postgres, Cosmos DB, or Redis with `actorStateStore`/transactions), or `InMemoryLedgerStorage`. Passing a non-transactional backend (`UnsafeDaprStateLedgerStorage` or `UnsafeInMemoryLedgerStorage`) raises `UnsafeStorageError`.
+- To opt in explicitly for a non-transactional backend (for example local tests or a non-transactional Dapr state store), use `configure_unsafe(...)` and `ledger.append_unsafe(...)`.
+- `get_latest()` and `get_history()` verify the full stream chain from `v1` and raise `LedgerTamperedError`. Use `get_latest_unverified()` and `get_history_unverified()` when you explicitly want unverified speed.
+
+## Checkpoint receiver usage (same library)
+
+Use `CheckpointReceiver` directly without FastAPI (with `AzureBlobCheckpointStorage` for WORM retention, or `DaprStateCheckpointStorage` for local/Dapr-only setups):
+
+```python
+from dapr_ledger import AllowlistPolicy, CheckpointReceiver, DaprStateCheckpointStorage
+from dapr_ledger.azure import AzureBlobCheckpointStorage, AzureKeyVaultKeyResolver
+
+receiver = CheckpointReceiver(
+    storage=AzureBlobCheckpointStorage(account_url="https://myworm.blob.core.windows.net"),
+    key_resolver=AzureKeyVaultKeyResolver(),
+    policy=AllowlistPolicy.from_env(),
+)
+
+# Pass a Dapr CloudEvent or unwrapped LedgerEntryAppended dict
+result = await receiver.handle_event(cloudevent_body)
+# result.action is "SUCCESS", "RETRY" (for version gaps), or "DROP" (security incident)
+```
+
+> Note: `DaprStateCheckpointStorage` uses application-level `first-write` / ETag checks rather than cloud/hardware locked WORM retention. Use `AzureBlobCheckpointStorage` with a locked time-based immutability policy for production tamper-witnessing.
+
+Or run the reference FastAPI server / container image (set `CHECKPOINT_STORAGE_BACKEND=azure|dapr|memory`):
+
+```bash
+pip install "dapr-ledger[azure,fastapi]"
+dapr-ledger-checkpoint
+```
+
+```bash
+docker build -t dapr-ledger-checkpoint .
+docker run -p 8000:8000 dapr-ledger-checkpoint
+```
+
+## Unified plain-JSON event format
+
+Producers publish `LedgerEntryAppendedEvent` to the unified `ledger-entries` Dapr topic:
+
+```json
+{
+  "event_version": 1,
+  "event_id": "<entry_hash>",
+  "entry": {
+    "app_id": "config-ledger",
+    "ledger_id": "app_config_ledger",
+    "ledger_module_version": "0.1.0",
+    "stream_key": "rate-limits",
+    "version": 1,
+    "actor": "alice@example.com",
+    "notes": "initial rollout",
+    "timestamp": "2026-12-12T15:30:00Z",
+    "prev_hash": null,
+    "payload": {
+      "enabled": true,
+      "rate_limit_rps": 100
+    }
+  },
+  "entry_hash": "<sha256-of-rfc8785-jcs(entry)>",
+  "key_id": "https://my-vault.vault.azure.net/keys/config-ledger-signing/version",
+  "algorithm": "ES256",
+  "signature": "<base64-ieee-p1363-64-bytes>"
+}
+```
+
+## License
+
+MIT — Copyright (c) 2026 Johannes Völker.

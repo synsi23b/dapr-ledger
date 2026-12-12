@@ -1,0 +1,15 @@
+{
+  "allow_all_local": false,
+  "apps": {
+    "config-ledger": {
+      "ledgers": ["app_config_ledger"],
+      "key_ids": [
+        "https://<your-vault>.vault.azure.net/keys/config-ledger-signing/<version-id>"
+      ]
+    }
+  },
+  "expected_start_versions": {
+    "config-ledger/app_config_ledger/*": 1,
+    "config-ledger/app_config_ledger/legacy-stream": 50
+  }
+}

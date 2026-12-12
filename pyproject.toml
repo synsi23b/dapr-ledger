@@ -1,0 +1,65 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "dapr-ledger"
+version = "0.1.0"
+description = "Dapr-first tamper-evident audit ledger and WORM checkpoint receiver with RFC 8785 (JCS) canonicalization and ES256 signing."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+authors = [{ name = "Johannes Völker" }]
+keywords = ["dapr", "ledger", "audit-log", "worm", "jcs", "rfc8785", "azure", "cryptography"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Typing :: Typed",
+]
+dependencies = [
+  "cryptography>=44.0.0",
+  "httpx>=0.28.1",
+  "pydantic>=2.10.4",
+]
+
+[project.optional-dependencies]
+mongo = [
+  "motor>=3.6.0",
+]
+azure = [
+  "aiohttp>=3.11.0",
+  "azure-identity>=1.19.0",
+  "azure-keyvault-keys>=4.10.0",
+  "azure-storage-blob>=12.24.0",
+]
+fastapi = [
+  "fastapi>=0.115.6",
+  "pyjwt[crypto]>=2.10.1",
+  "uvicorn[standard]>=0.34.0",
+]
+all = [
+  "dapr-ledger[mongo,azure,fastapi]",
+]
+
+[project.scripts]
+dapr-ledger-checkpoint = "dapr_ledger.reference.app:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/dapr_ledger"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+  "src/",
+  "tests/",
+  "dapr/",
+  "LICENSE",
+  "README.md",
+  "pyproject.toml",
+]

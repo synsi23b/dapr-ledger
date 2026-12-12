@@ -1,0 +1,20 @@
+apiVersion: dapr.io/v1alpha1
+kind: Component
+metadata:
+  name: pubsub
+spec:
+  type: pubsub.azure.servicebus.topics
+  version: v1
+  metadata:
+    - name: namespaceName
+      value: "<your-servicebus-namespace>.servicebus.windows.net"
+    - name: lockDurationInSec
+      value: "300"
+    - name: lockRenewalInSec
+      value: "60"
+    - name: maxDeliveryCount
+      value: "10"
+    - name: maxConcurrentHandlers
+      value: "4"
+    - name: enableDeadLettering
+      value: "true"

@@ -1,0 +1,483 @@
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import logging
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any, Literal
+
+from pydantic import ValidationError
+
+from dapr_ledger.errors import (
+    BlobAlreadyExistsError,
+    KeyNotFoundError,
+    KeyResolutionTransientError,
+    PreconditionFailedError,
+    StorageUnavailableError,
+)
+from dapr_ledger.jcs import canonicalize
+from dapr_ledger.models import (
+    CheckpointRecord,
+    LedgerEntryAppendedEvent,
+    LedgerEntryData,
+    MetricsSummary,
+    SecurityIncident,
+    StreamCursor,
+)
+from dapr_ledger.signing import AllowlistPolicy, KeyResolver, verify_es256_signature
+from dapr_ledger.storage import CheckpointStorage
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ProcessResult:
+    action: Literal["SUCCESS", "RETRY", "DROP"]
+    detail: str
+    incident: SecurityIncident | None = None
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _compute_checkpoint_hash(
+    *,
+    entry_hash: str,
+    prev_checkpoint_hash: str | None,
+    start_version: int,
+    key_id: str,
+    algorithm: str,
+    signature: str,
+) -> str:
+    payload = {
+        "format_version": 1,
+        "entry_hash": entry_hash,
+        "prev_checkpoint_hash": prev_checkpoint_hash,
+        "start_version": start_version,
+        "key_id": key_id,
+        "algorithm": algorithm,
+        "signature": signature,
+    }
+    return hashlib.sha256(canonicalize(payload)).hexdigest()
+
+
+def _entries_equivalent(existing: CheckpointRecord, incoming: LedgerEntryAppendedEvent) -> bool:
+    return (
+        existing.entry_hash == incoming.entry_hash
+        and existing.key_id == incoming.key_id
+        and existing.algorithm == incoming.algorithm
+        and existing.signature == incoming.signature
+        and canonicalize(existing.entry.model_dump(mode="json"))
+        == canonicalize(incoming.entry.model_dump(mode="json"))
+    )
+
+
+class CheckpointReceiver:
+    """Framework-agnostic WORM Checkpoint Receiver verifying LedgerEntryAppended events."""
+
+    def __init__(
+        self,
+        *,
+        storage: CheckpointStorage,
+        key_resolver: KeyResolver,
+        policy: AllowlistPolicy,
+    ) -> None:
+        self._storage = storage
+        self._key_resolver = key_resolver
+        self._policy = policy
+        self._stream_locks: dict[tuple[str, str, str], asyncio.Lock] = {}
+        self._checkpoints_written = 0
+        self._duplicates_accepted = 0
+        self._gaps_deferred = 0
+        self._incidents_recorded = 0
+        self._last_accepted_at: str | None = None
+
+    def _get_stream_lock(self, app_id: str, ledger_id: str, stream_key: str) -> asyncio.Lock:
+        key = (app_id, ledger_id, stream_key)
+        lock = self._stream_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._stream_locks[key] = lock
+        return lock
+
+    async def _record_incident(
+        self,
+        *,
+        reason: str,
+        raw_event: dict[str, Any],
+        entry: LedgerEntryData | None = None,
+        key_id: str | None = None,
+        event_id: str | None = None,
+        halt_stream: bool = True,
+    ) -> SecurityIncident:
+        now = _utc_now_iso()
+        incident = SecurityIncident(
+            incident_id=uuid.uuid4().hex,
+            detected_at=now,
+            reason=reason,
+            app_id=entry.app_id if entry else None,
+            ledger_id=entry.ledger_id if entry else None,
+            stream_key=entry.stream_key if entry else None,
+            version=entry.version if entry else None,
+            key_id=key_id,
+            event_id=event_id,
+            raw_event=raw_event,
+        )
+        await self._storage.put_incident(incident)
+        self._incidents_recorded += 1
+        logger.error("Security incident recorded (%s): %s", incident.incident_id, reason)
+
+        if halt_stream and entry is not None:
+            cursor, etag = await self._storage.get_cursor(
+                entry.app_id, entry.ledger_id, entry.stream_key
+            )
+            if cursor is None:
+                halted = StreamCursor(
+                    app_id=entry.app_id,
+                    ledger_id=entry.ledger_id,
+                    stream_key=entry.stream_key,
+                    start_version=entry.version,
+                    last_version=0,
+                    last_entry_hash="",
+                    last_checkpoint_hash="",
+                    status="halted",
+                    halted_reason=reason,
+                    halted_at=now,
+                    updated_at=now,
+                )
+            else:
+                halted = cursor.model_copy(
+                    update={
+                        "status": "halted",
+                        "halted_reason": cursor.halted_reason or reason,
+                        "halted_at": cursor.halted_at or now,
+                        "updated_at": now,
+                    }
+                )
+            try:
+                await self._storage.put_cursor(halted, etag)
+            except PreconditionFailedError:
+                pass
+        return incident
+
+    async def handle_event(self, payload: dict[str, Any]) -> ProcessResult:
+        """Process a Dapr CloudEvent envelope or unwrapped LedgerEntryAppendedEvent dict."""
+        raw_event = payload.get("data", payload) if isinstance(payload, dict) else payload
+        if not isinstance(raw_event, dict):
+            incident = await self._record_incident(
+                reason="invalid_event_payload",
+                raw_event={"raw": payload},
+                halt_stream=False,
+            )
+            return ProcessResult(action="DROP", detail=incident.reason, incident=incident)
+        return await self.process_raw_event(raw_event)
+
+    async def process_raw_event(self, raw_event: dict[str, Any]) -> ProcessResult:
+        try:
+            event = LedgerEntryAppendedEvent.model_validate(raw_event)
+        except ValidationError as exc:
+            incident = await self._record_incident(
+                reason=f"invalid_event_schema:{exc.error_count()}",
+                raw_event=raw_event,
+                event_id=raw_event.get("event_id") if isinstance(raw_event, dict) else None,
+                halt_stream=False,
+            )
+            return ProcessResult(action="DROP", detail=incident.reason, incident=incident)
+
+        entry = event.entry
+        async with self._get_stream_lock(entry.app_id, entry.ledger_id, entry.stream_key):
+            return await self._process_validated_event(raw_event, event)
+
+    async def _process_validated_event(
+        self, raw_event: dict[str, Any], event: LedgerEntryAppendedEvent
+    ) -> ProcessResult:
+        entry = event.entry
+        if event.event_version != 1 or event.algorithm != "ES256":
+            incident = await self._record_incident(
+                reason="unsupported_event_version_or_algorithm",
+                raw_event=raw_event,
+                entry=entry,
+                key_id=event.key_id,
+                event_id=event.event_id,
+            )
+            return ProcessResult(action="DROP", detail=incident.reason, incident=incident)
+
+        if not entry.actor.strip() or not entry.notes.strip():
+            incident = await self._record_incident(
+                reason="missing_actor_or_notes",
+                raw_event=raw_event,
+                entry=entry,
+                key_id=event.key_id,
+                event_id=event.event_id,
+            )
+            return ProcessResult(action="DROP", detail=incident.reason, incident=incident)
+
+        authorized, auth_reason = self._policy.is_authorized(
+            entry.app_id, entry.ledger_id, event.key_id
+        )
+        if not authorized:
+            incident = await self._record_incident(
+                reason=auth_reason or "unauthorized_producer",
+                raw_event=raw_event,
+                entry=entry,
+                key_id=event.key_id,
+                event_id=event.event_id,
+            )
+            return ProcessResult(action="DROP", detail=incident.reason, incident=incident)
+
+        digest = hashlib.sha256(canonicalize(entry.model_dump(mode="json"))).digest()
+        if digest.hex() != event.entry_hash:
+            incident = await self._record_incident(
+                reason="entry_hash_mismatch",
+                raw_event=raw_event,
+                entry=entry,
+                key_id=event.key_id,
+                event_id=event.event_id,
+            )
+            return ProcessResult(action="DROP", detail=incident.reason, incident=incident)
+
+        try:
+            pub_key = await self._key_resolver.get_public_key(event.key_id)
+        except KeyResolutionTransientError as exc:
+            return ProcessResult(action="RETRY", detail=str(exc))
+        except KeyNotFoundError as exc:
+            incident = await self._record_incident(
+                reason=f"unknown_signing_key:{exc}",
+                raw_event=raw_event,
+                entry=entry,
+                key_id=event.key_id,
+                event_id=event.event_id,
+            )
+            return ProcessResult(action="DROP", detail=incident.reason, incident=incident)
+
+        if not verify_es256_signature(pub_key, digest, event.signature):
+            incident = await self._record_incident(
+                reason="signature_invalid",
+                raw_event=raw_event,
+                entry=entry,
+                key_id=event.key_id,
+                event_id=event.event_id,
+            )
+            return ProcessResult(action="DROP", detail=incident.reason, incident=incident)
+
+        try:
+            return await self._apply_state_machine(raw_event, event)
+        except (StorageUnavailableError, PreconditionFailedError) as exc:
+            return ProcessResult(action="RETRY", detail=str(exc))
+
+    async def _apply_state_machine(
+        self, raw_event: dict[str, Any], event: LedgerEntryAppendedEvent
+    ) -> ProcessResult:
+        entry = event.entry
+        cursor, etag = await self._storage.get_cursor(
+            entry.app_id, entry.ledger_id, entry.stream_key
+        )
+
+        if cursor is not None and cursor.status == "halted":
+            incident = await self._record_incident(
+                reason=f"stream_halted:{cursor.halted_reason}",
+                raw_event=raw_event,
+                entry=entry,
+                key_id=event.key_id,
+                event_id=event.event_id,
+                halt_stream=False,
+            )
+            return ProcessResult(action="DROP", detail=incident.reason, incident=incident)
+
+        if cursor is None:
+            return await self._handle_empty_stream(raw_event, event)
+
+        if entry.version < cursor.start_version:
+            incident = await self._record_incident(
+                reason=f"version_before_start:{entry.version}<{cursor.start_version}",
+                raw_event=raw_event,
+                entry=entry,
+                key_id=event.key_id,
+                event_id=event.event_id,
+            )
+            return ProcessResult(action="DROP", detail=incident.reason, incident=incident)
+
+        if entry.version <= cursor.last_version:
+            existing = await self._storage.get_checkpoint(
+                entry.app_id, entry.ledger_id, entry.stream_key, entry.version
+            )
+            if existing is not None and _entries_equivalent(existing, event):
+                self._duplicates_accepted += 1
+                return ProcessResult(action="SUCCESS", detail="duplicate_accepted")
+            incident = await self._record_incident(
+                reason="conflicting_duplicate_version",
+                raw_event=raw_event,
+                entry=entry,
+                key_id=event.key_id,
+                event_id=event.event_id,
+            )
+            return ProcessResult(action="DROP", detail=incident.reason, incident=incident)
+
+        if entry.version > cursor.last_version + 1:
+            self._gaps_deferred += 1
+            return ProcessResult(
+                action="RETRY",
+                detail=f"version_gap:expected_{cursor.last_version + 1}_got_{entry.version}",
+            )
+
+        if entry.prev_hash != cursor.last_entry_hash:
+            incident = await self._record_incident(
+                reason="prev_hash_mismatch",
+                raw_event=raw_event,
+                entry=entry,
+                key_id=event.key_id,
+                event_id=event.event_id,
+            )
+            return ProcessResult(action="DROP", detail=incident.reason, incident=incident)
+
+        return await self._persist_checkpoint_and_cursor(
+            raw_event=raw_event,
+            event=event,
+            start_version=cursor.start_version,
+            prev_checkpoint_hash=cursor.last_checkpoint_hash,
+            etag=etag,
+        )
+
+    async def _handle_empty_stream(
+        self, raw_event: dict[str, Any], event: LedgerEntryAppendedEvent
+    ) -> ProcessResult:
+        entry = event.entry
+        pinned = self._policy.expected_start_version(
+            entry.app_id, entry.ledger_id, entry.stream_key
+        )
+        if pinned is not None and entry.version != pinned:
+            if entry.version > pinned:
+                self._gaps_deferred += 1
+                return ProcessResult(
+                    action="RETRY",
+                    detail=f"waiting_for_pinned_start_version:{pinned}",
+                )
+            incident = await self._record_incident(
+                reason=f"start_version_below_pin:{entry.version}<{pinned}",
+                raw_event=raw_event,
+                entry=entry,
+                key_id=event.key_id,
+                event_id=event.event_id,
+            )
+            return ProcessResult(action="DROP", detail=incident.reason, incident=incident)
+
+        if entry.version == 1 and entry.prev_hash is not None:
+            incident = await self._record_incident(
+                reason="invalid_genesis_prev_hash",
+                raw_event=raw_event,
+                entry=entry,
+                key_id=event.key_id,
+                event_id=event.event_id,
+            )
+            return ProcessResult(action="DROP", detail=incident.reason, incident=incident)
+
+        return await self._persist_checkpoint_and_cursor(
+            raw_event=raw_event,
+            event=event,
+            start_version=entry.version,
+            prev_checkpoint_hash=None,
+            etag=None,
+        )
+
+    async def _persist_checkpoint_and_cursor(
+        self,
+        *,
+        raw_event: dict[str, Any],
+        event: LedgerEntryAppendedEvent,
+        start_version: int,
+        prev_checkpoint_hash: str | None,
+        etag: str | None,
+    ) -> ProcessResult:
+        entry = event.entry
+        now = _utc_now_iso()
+        checkpoint_hash = _compute_checkpoint_hash(
+            entry_hash=event.entry_hash,
+            prev_checkpoint_hash=prev_checkpoint_hash,
+            start_version=start_version,
+            key_id=event.key_id,
+            algorithm=event.algorithm,
+            signature=event.signature,
+        )
+        record = CheckpointRecord(
+            format_version=1,
+            entry=entry,
+            entry_hash=event.entry_hash,
+            checkpoint_hash=checkpoint_hash,
+            prev_checkpoint_hash=prev_checkpoint_hash,
+            start_version=start_version,
+            key_id=event.key_id,
+            algorithm=event.algorithm,
+            signature=event.signature,
+            accepted_at=now,
+        )
+
+        created_blob = False
+        try:
+            await self._storage.put_checkpoint_if_absent(record)
+            created_blob = True
+        except BlobAlreadyExistsError:
+            existing = await self._storage.get_checkpoint(
+                entry.app_id, entry.ledger_id, entry.stream_key, entry.version
+            )
+            if existing is None or not _entries_equivalent(existing, event):
+                incident = await self._record_incident(
+                    reason="conflicting_existing_checkpoint",
+                    raw_event=raw_event,
+                    entry=entry,
+                    key_id=event.key_id,
+                    event_id=event.event_id,
+                )
+                return ProcessResult(action="DROP", detail=incident.reason, incident=incident)
+            record = existing
+
+        new_cursor = StreamCursor(
+            app_id=entry.app_id,
+            ledger_id=entry.ledger_id,
+            stream_key=entry.stream_key,
+            start_version=record.start_version,
+            last_version=entry.version,
+            last_entry_hash=record.entry_hash,
+            last_checkpoint_hash=record.checkpoint_hash,
+            status="active",
+            updated_at=now,
+        )
+        await self._storage.put_cursor(new_cursor, etag)
+
+        if created_blob:
+            self._checkpoints_written += 1
+            self._last_accepted_at = now
+            return ProcessResult(action="SUCCESS", detail="checkpoint_created")
+
+        self._duplicates_accepted += 1
+        return ProcessResult(action="SUCCESS", detail="recovered_existing_checkpoint")
+
+    async def get_cursor(
+        self, app_id: str, ledger_id: str, stream_key: str
+    ) -> StreamCursor | None:
+        cursor, _ = await self._storage.get_cursor(app_id, ledger_id, stream_key)
+        return cursor
+
+    async def get_checkpoint(
+        self, app_id: str, ledger_id: str, stream_key: str, version: int
+    ) -> CheckpointRecord | None:
+        return await self._storage.get_checkpoint(app_id, ledger_id, stream_key, version)
+
+    async def list_incidents(self, limit: int = 100) -> list[SecurityIncident]:
+        return await self._storage.list_incidents(limit=limit)
+
+    async def get_metrics(self) -> MetricsSummary:
+        cursors = await self._storage.list_cursors()
+        halted = sum(1 for c in cursors if c.status == "halted")
+        return MetricsSummary(
+            total_streams=len(cursors),
+            active_streams=len(cursors) - halted,
+            halted_streams=halted,
+            checkpoints_written=self._checkpoints_written,
+            duplicates_accepted=self._duplicates_accepted,
+            gaps_deferred=self._gaps_deferred,
+            incidents_recorded=self._incidents_recorded,
+            last_accepted_at=self._last_accepted_at,
+        )
