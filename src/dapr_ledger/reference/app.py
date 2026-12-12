@@ -13,7 +13,8 @@ from dapr_ledger.dapr_state import DaprStateCheckpointStorage
 from dapr_ledger.models import CheckpointRecord, MetricsSummary, SecurityIncident, StreamCursor
 from dapr_ledger.reference.auth import AuthenticatedActor, Authenticator, get_current_actor
 from dapr_ledger.signing import KeyResolver, LocalPemKeyResolver
-from dapr_ledger.storage import CheckpointStorage, InMemoryCheckpointStorage
+from dapr_ledger.storage import CheckpointStorage
+from dapr_ledger.testing import InMemoryCheckpointStorage
 
 
 def _build_key_resolver_from_env() -> KeyResolver:

@@ -13,38 +13,29 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-import dapr_ledger  # noqa: E402
 from dapr_ledger import (  # noqa: E402
-    AllowlistConfig,
     AllowlistPolicy,
-    InMemoryCheckpointStorage,
-    InMemoryLedgerStorage,
-    LedgerEntryAppendedEvent,
+    LedgerRuntime,
     LocalPemKeyResolver,
     LocalSigner,
 )
+from dapr_ledger.models import AllowlistConfig  # noqa: E402
 from dapr_ledger.reference.app import create_app  # noqa: E402
 from dapr_ledger.reference.auth import Authenticator  # noqa: E402
-
-
-class _CapturingPublisher:
-    def __init__(self) -> None:
-        self.events: list[LedgerEntryAppendedEvent] = []
-
-    async def publish(self, topic: str, event: LedgerEntryAppendedEvent) -> None:
-        self.events.append(event)
+from dapr_ledger.testing import (  # noqa: E402
+    InMemoryCheckpointStorage,
+    InMemoryEventPublisher,
+    InMemoryLedgerStorage,
+)
 
 
 class TestReferenceFastApiApp(unittest.TestCase):
-    def tearDown(self) -> None:
-        dapr_ledger.reset()
-
     def test_reference_server_routes_and_auth(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             pub_path = Path(tmp) / "local.pub.pem"
             signer = LocalSigner(Path(tmp) / "local.pem", public_key_export_path=pub_path)
-            pub = _CapturingPublisher()
-            dapr_ledger.configure(
+            pub = InMemoryEventPublisher()
+            runtime = LedgerRuntime.create(
                 app_id="config-ledger",
                 storage=InMemoryLedgerStorage(),
                 signer=signer,
@@ -54,7 +45,7 @@ class TestReferenceFastApiApp(unittest.TestCase):
             import asyncio
 
             asyncio.run(
-                dapr_ledger.get_ledger("app_config_ledger").append(
+                runtime.get_ledger("app_config_ledger").append(
                     "rate-limits", {"rps": 100}, actor="alice@example.com", notes="init"
                 )
             )
@@ -108,8 +99,8 @@ class TestReferenceFastApiApp(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             pub_path = Path(tmp) / "local.pub.pem"
             signer = LocalSigner(Path(tmp) / "local.pem", public_key_export_path=pub_path)
-            pub = _CapturingPublisher()
-            dapr_ledger.configure(
+            pub = InMemoryEventPublisher()
+            runtime = LedgerRuntime.create(
                 app_id="config-ledger",
                 storage=InMemoryLedgerStorage(),
                 signer=signer,
@@ -119,7 +110,7 @@ class TestReferenceFastApiApp(unittest.TestCase):
             import asyncio
 
             asyncio.run(
-                dapr_ledger.get_ledger("app_config_ledger").append(
+                runtime.get_ledger("app_config_ledger").append(
                     "rate-limits", {"rps": 100}, actor="alice@example.com", notes="init"
                 )
             )

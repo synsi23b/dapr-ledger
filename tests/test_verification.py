@@ -13,15 +13,16 @@ from pydantic import BaseModel
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-import dapr_ledger  # noqa: E402
 from dapr_ledger import (  # noqa: E402
-    InMemoryLedgerStorage,
-    KeyNotFoundError,
-    KeyResolutionTransientError,
-    LedgerEntryData,
+    LedgerRuntime,
     LocalPemKeyResolver,
     LocalSigner,
     NullPublisher,
+)
+from dapr_ledger.errors import KeyNotFoundError, KeyResolutionTransientError  # noqa: E402
+from dapr_ledger.models import LedgerEntryData  # noqa: E402
+from dapr_ledger.testing import InMemoryLedgerStorage  # noqa: E402
+from dapr_ledger.verification import (  # noqa: E402
     canonical_entry_digest,
     normalize_timestamp,
     verify_chain,
@@ -39,9 +40,6 @@ class _TransientKeyResolver:
 
 
 class TestVerificationModule(unittest.IsolatedAsyncioTestCase):
-    def tearDown(self) -> None:
-        dapr_ledger.reset()
-
     def test_normalize_timestamp_and_digest_consistency(self) -> None:
         plus_two = datetime(2026, 12, 12, 14, 30, 0, tzinfo=timezone(timedelta(hours=2)))
         naive = datetime(2026, 12, 12, 12, 30, 0)
@@ -163,11 +161,11 @@ class TestVerificationModule(unittest.IsolatedAsyncioTestCase):
             storage = InMemoryLedgerStorage()
             pub = NullPublisher()
 
-            dapr_ledger.configure(app_id="cfg", storage=storage, signer=s1, publisher=pub)
-            await dapr_ledger.get_ledger("l1").append("s1", {"rps": 10}, actor="a", notes="v1")
-            dapr_ledger.configure(app_id="cfg", storage=storage, signer=s2, publisher=pub)
-            await dapr_ledger.get_ledger("l1").append("s1", {"rps": 20}, actor="a", notes="v2")
-            await dapr_ledger.get_ledger("l1").append("s1", {"rps": 30}, actor="a", notes="v3")
+            rt1 = LedgerRuntime.create(app_id="cfg", storage=storage, signer=s1, publisher=pub)
+            await rt1.get_ledger("l1").append("s1", {"rps": 10}, actor="a", notes="v1")
+            rt2 = LedgerRuntime.create(app_id="cfg", storage=storage, signer=s2, publisher=pub)
+            await rt2.get_ledger("l1").append("s1", {"rps": 20}, actor="a", notes="v2")
+            await rt2.get_ledger("l1").append("s1", {"rps": 30}, actor="a", notes="v3")
 
             docs = await storage.get_history("l1", "s1")
             resolver = LocalPemKeyResolver(keys_by_id={s1.key_id: p1, s2.key_id: p2})

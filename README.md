@@ -75,12 +75,12 @@ from dapr_ledger import DaprStateLedgerStorage, UnsafeDaprStateLedgerStorage
 ### Dapr HTTP client behavior (tokens, pooling, tracing)
 
 - **Sidecar authentication**: Set `DAPR_API_TOKEN` (or pass `dapr_api_token=...` / `api_token=...`) to attach `dapr-api-token` to all outbound Dapr Pub/Sub and State Store requests. Set `APP_API_TOKEN` (or `app_api_token=...` on `create_app()`) on the reference FastAPI server to require `dapr-api-token` on `/dapr/subscribe` and `/events/ledger-entries` (`/health` stays open for probes).
-- **Connection pooling**: `DaprEventPublisher`, `DaprStateLedgerStorage`, and `DaprStateCheckpointStorage` reuse a pooled `httpx.AsyncClient` per event loop. Call `await dapr_ledger.close()`, `await storage.close()`, or `async with storage:` on shutdown.
+- **Connection pooling**: `DaprEventPublisher`, `DaprStateLedgerStorage`, and `DaprStateCheckpointStorage` reuse a pooled `httpx.AsyncClient` per event loop. `await dapr_ledger.close()` (or `await runtime.close()`) closes runtime-owned publishers, while callers close injected storage/publisher adapters directly (`await storage.close()` or `async with storage:`). For isolated non-global instances, use `LedgerRuntime.create(...)` / `LedgerRuntime.create_unsafe(...)`.
 - **W3C trace propagation**: When `opentelemetry` is loaded in the process, `traceparent` / `tracestate` headers are automatically injected into outbound Dapr HTTP requests with no extra package dependencies.
 
 ### Safe vs unsafe storage and reads
 
-- `configure(...)` and `ledger.append(...)` require a transactional storage backend (`storage.is_transactional == True`), such as `MongoLedgerStorage`, `DaprStateLedgerStorage` (requires a transaction-capable Dapr state store like Postgres, Cosmos DB, or Redis with `actorStateStore`/transactions), or `InMemoryLedgerStorage`. Passing a non-transactional backend (`UnsafeDaprStateLedgerStorage` or `UnsafeInMemoryLedgerStorage`) raises `UnsafeStorageError`.
+- `configure(...)` and `ledger.append(...)` require a transactional storage backend (`storage.is_transactional == True`), such as `MongoLedgerStorage`, `DaprStateLedgerStorage` (requires a transaction-capable Dapr state store like Postgres, Cosmos DB, or Redis with `actorStateStore`/transactions), or `InMemoryLedgerStorage` (from `dapr_ledger.testing`). Passing a non-transactional backend (`UnsafeDaprStateLedgerStorage` or `UnsafeInMemoryLedgerStorage`) raises `UnsafeStorageError`.
 - To opt in explicitly for a non-transactional backend (for example local tests or a non-transactional Dapr state store), use `configure_unsafe(...)` and `ledger.append_unsafe(...)`.
 - `get_latest()` and `get_history()` verify the full stream chain from `v1` and raise `LedgerTamperedError`. Use `get_latest_unverified()` and `get_history_unverified()` when you explicitly want unverified speed.
 

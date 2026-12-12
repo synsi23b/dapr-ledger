@@ -5,7 +5,6 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Any
 from unittest.mock import patch
 
 import httpx
@@ -16,20 +15,22 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _fake_dapr import FakeDaprSidecar  # noqa: E402
 
 import dapr_ledger  # noqa: E402
+import dapr_ledger.registry as registry  # noqa: E402
 from dapr_ledger import (  # noqa: E402
-    AllowlistConfig,
     AllowlistPolicy,
     CheckpointReceiver,
     DaprEventPublisher,
     DaprStateCheckpointStorage,
     DaprStateLedgerStorage,
-    InMemoryLedgerStorage,
+    LedgerRuntime,
     LocalPemKeyResolver,
     LocalSigner,
     NullPublisher,
-    StorageUnavailableError,
 )
 from dapr_ledger._dapr_http import DaprHttpClient  # noqa: E402
+from dapr_ledger.errors import StorageUnavailableError  # noqa: E402
+from dapr_ledger.models import AllowlistConfig  # noqa: E402
+from dapr_ledger.testing import InMemoryEventPublisher, InMemoryLedgerStorage  # noqa: E402
 
 
 class TestDaprHttpFeatures(unittest.IsolatedAsyncioTestCase):
@@ -39,22 +40,16 @@ class TestDaprHttpFeatures(unittest.IsolatedAsyncioTestCase):
     async def _make_sample_event(self, tmp: str):
         pub_path = Path(tmp) / "pub.pem"
         signer = LocalSigner(Path(tmp) / "priv.pem", public_key_export_path=pub_path)
-        events = []
-
-        class _Capture:
-            async def publish(self, topic: str, event: Any) -> None:
-                events.append(event)
-
-        dapr_ledger.configure(
+        pub = InMemoryEventPublisher()
+        runtime = LedgerRuntime.create(
             app_id="orders-svc",
             storage=InMemoryLedgerStorage(),
             signer=signer,
-            publisher=_Capture(),
+            publisher=pub,
         )
-        ledger = dapr_ledger.get_ledger("orders")
+        ledger = runtime.get_ledger("orders")
         await ledger.append("ord-1", {"total": 12}, actor="alice", notes="init")
-        dapr_ledger.reset()
-        return events[0], pub_path
+        return pub.events[0], pub_path
 
     async def test_publisher_token_precedence_and_errors(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -209,7 +204,7 @@ class TestDaprHttpFeatures(unittest.IsolatedAsyncioTestCase):
 
             signer = LocalSigner(Path(tmp) / "reg.pem")
 
-            # Verify configure(..., dapr_api_token=...) wires token onto default DaprEventPublisher
+            # Verify configure(..., dapr_api_token=...) owns & closes its default publisher only
             dapr_ledger.configure(
                 app_id="cfg-svc",
                 storage=_CloseableStorage(),
@@ -217,13 +212,17 @@ class TestDaprHttpFeatures(unittest.IsolatedAsyncioTestCase):
                 dapr_http_url="http://dapr:3500",
                 dapr_api_token="reg-token",
             )
-            assert dapr_ledger.registry._config is not None
-            self.assertIsInstance(dapr_ledger.registry._config.publisher, DaprEventPublisher)
-            self.assertEqual(dapr_ledger.registry._config.publisher.api_token, "reg-token")
+            cfg = registry._default_runtime._config
+            assert cfg is not None
+            self.assertTrue(cfg.owns_publisher)
+            self.assertIsInstance(cfg.publisher, DaprEventPublisher)
+            self.assertEqual(cfg.publisher.api_token, "reg-token")
+            owned_http_client = cfg.publisher._http.get_client()
             await dapr_ledger.close()
-            self.assertTrue(closed_storage)
+            self.assertTrue(owned_http_client.is_closed)
+            self.assertFalse(closed_storage)
 
-            # Verify dapr_ledger.close() closes configured publisher transport & storage
+            # Caller-injected publisher and storage are NOT closed by dapr_ledger.close()
             closed_storage = False
             pub = DaprEventPublisher(
                 "http://dapr:3500",
@@ -243,8 +242,10 @@ class TestDaprHttpFeatures(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(sidecar.aclose_count, 0)
 
             await dapr_ledger.close()
+            self.assertEqual(sidecar.aclose_count, 0)
+            self.assertFalse(closed_storage)
+            await pub.close()
             self.assertEqual(sidecar.aclose_count, 1)
-            self.assertTrue(closed_storage)
 
             with self.assertRaises(dapr_ledger.LedgerNotConfiguredError):
                 dapr_ledger.get_ledger("cfg")

@@ -1,0 +1,194 @@
+from __future__ import annotations
+
+import asyncio
+import uuid
+from typing import Any
+
+from dapr_ledger.errors import (
+    BlobAlreadyExistsError,
+    ConcurrentWriteError,
+    PreconditionFailedError,
+)
+from dapr_ledger.models import (
+    CheckpointRecord,
+    LedgerEntryAppendedEvent,
+    SecurityIncident,
+    StoredLedgerEntry,
+    StreamCursor,
+)
+from dapr_ledger.storage import (
+    StoredEntry,
+    checkpoint_blob_name,
+    cursor_blob_name,
+    deserialize_stored_entry,
+    incident_blob_name,
+)
+
+__all__ = [
+    "InMemoryCheckpointStorage",
+    "InMemoryEventPublisher",
+    "InMemoryLedgerStorage",
+    "UnsafeInMemoryLedgerStorage",
+]
+
+
+class InMemoryEventPublisher:
+    """In-memory EventPublisher fake recording published (topic, event) pairs."""
+
+    def __init__(self) -> None:
+        self.records: list[tuple[str, LedgerEntryAppendedEvent]] = []
+
+    @property
+    def events(self) -> list[LedgerEntryAppendedEvent]:
+        return [event for _, event in self.records]
+
+    async def publish(self, topic: str, event: LedgerEntryAppendedEvent) -> None:
+        self.records.append((topic, event))
+
+    def clear(self) -> None:
+        self.records.clear()
+
+
+class InMemoryLedgerStorage:
+    """Transactional in-memory LedgerStorage adapter for testing and ephemeral ledgers."""
+
+    is_transactional: bool = True
+
+    def __init__(self) -> None:
+        self._docs: dict[str, list[dict[str, Any]]] = {}
+        self._locks: dict[tuple[str, str], asyncio.Lock] = {}
+
+    def _get_lock(self, ledger_id: str, stream_key: str) -> asyncio.Lock:
+        key = (ledger_id, stream_key)
+        if key not in self._locks:
+            self._locks[key] = asyncio.Lock()
+        return self._locks[key]
+
+    async def ensure_indexes(self, ledger_id: str) -> None:
+        self._docs.setdefault(ledger_id, [])
+
+    async def append_entry(self, ledger_id: str, record: StoredLedgerEntry) -> StoredLedgerEntry:
+        async with self._get_lock(ledger_id, record.stream_key):
+            docs = self._docs.setdefault(ledger_id, [])
+            stream_docs = [d for d in docs if d.get("stream_key") == record.stream_key]
+            if not stream_docs:
+                expected_version = 1
+                expected_prev_hash: str | None = None
+            else:
+                latest = max(stream_docs, key=lambda d: int(d["version"]))
+                expected_version = int(latest["version"]) + 1
+                expected_prev_hash = str(latest["entry_hash"])
+            if record.version != expected_version or record.prev_hash != expected_prev_hash:
+                raise ConcurrentWriteError(
+                    f"Concurrent update detected for stream {record.stream_key!r}; retry."
+                )
+            docs.append(record.model_dump(mode="json"))
+            return record
+
+    async def mark_published(self, ledger_id: str, stream_key: str, version: int) -> None:
+        for doc in self._docs.get(ledger_id, []):
+            if doc.get("stream_key") == stream_key and doc.get("version") == version:
+                doc["published"] = True
+                return
+
+    async def list_unpublished(self, ledger_id: str) -> list[StoredEntry]:
+        matches = [
+            deserialize_stored_entry(d)
+            for d in self._docs.get(ledger_id, [])
+            if d.get("published") is False
+        ]
+        matches.sort(
+            key=lambda e: (
+                str(e.stream_key if isinstance(e, StoredLedgerEntry) else e.get("stream_key", "")),
+                int(e.version if isinstance(e, StoredLedgerEntry) else e.get("version", 0)),
+            )
+        )
+        return matches
+
+    async def get_latest(self, ledger_id: str, stream_key: str) -> StoredEntry | None:
+        stream_docs = [
+            d for d in self._docs.get(ledger_id, []) if d.get("stream_key") == stream_key
+        ]
+        if not stream_docs:
+            return None
+        latest = max(stream_docs, key=lambda d: int(d["version"]))
+        return deserialize_stored_entry(latest)
+
+    async def get_history(self, ledger_id: str, stream_key: str) -> list[StoredEntry]:
+        stream_docs = [
+            d for d in self._docs.get(ledger_id, []) if d.get("stream_key") == stream_key
+        ]
+        stream_docs.sort(key=lambda d: int(d["version"]))
+        return [deserialize_stored_entry(d) for d in stream_docs]
+
+    async def list_stream_keys(self, ledger_id: str) -> list[str]:
+        return sorted({str(d["stream_key"]) for d in self._docs.get(ledger_id, [])})
+
+
+class UnsafeInMemoryLedgerStorage(InMemoryLedgerStorage):
+    """Non-transactional LedgerStorage variant requiring configure_unsafe() and append_unsafe()."""
+
+    is_transactional: bool = False
+
+
+class InMemoryCheckpointStorage:
+    """In-memory two-container CheckpointStorage fake for unit tests."""
+
+    def __init__(self) -> None:
+        self.checkpoints: dict[str, str] = {}
+        self.cursors: dict[str, tuple[str, str]] = {}
+        self.incidents: dict[str, str] = {}
+
+    async def ensure_containers(self) -> None:
+        return None
+
+    async def get_checkpoint(
+        self, app_id: str, ledger_id: str, stream_key: str, version: int
+    ) -> CheckpointRecord | None:
+        raw = self.checkpoints.get(checkpoint_blob_name(app_id, ledger_id, stream_key, version))
+        return CheckpointRecord.model_validate_json(raw) if raw is not None else None
+
+    async def put_checkpoint_if_absent(self, record: CheckpointRecord) -> None:
+        name = checkpoint_blob_name(
+            record.entry.app_id,
+            record.entry.ledger_id,
+            record.entry.stream_key,
+            record.entry.version,
+        )
+        if name in self.checkpoints:
+            raise BlobAlreadyExistsError(f"Checkpoint already exists: {name}")
+        self.checkpoints[name] = record.model_dump_json()
+
+    async def get_cursor(
+        self, app_id: str, ledger_id: str, stream_key: str
+    ) -> tuple[StreamCursor | None, str | None]:
+        item = self.cursors.get(cursor_blob_name(app_id, ledger_id, stream_key))
+        if item is None:
+            return None, None
+        raw, etag = item
+        return StreamCursor.model_validate_json(raw), etag
+
+    async def put_cursor(self, cursor: StreamCursor, etag: str | None) -> None:
+        name = cursor_blob_name(cursor.app_id, cursor.ledger_id, cursor.stream_key)
+        existing = self.cursors.get(name)
+        if etag is None:
+            if existing is not None:
+                raise PreconditionFailedError(f"Cursor already exists: {name}")
+        else:
+            if existing is None or existing[1] != etag:
+                raise PreconditionFailedError(f"Cursor ETag mismatch for {name}")
+        new_etag = f'"{uuid.uuid4().hex}"'
+        self.cursors[name] = (cursor.model_dump_json(), new_etag)
+
+    async def list_cursors(self) -> list[StreamCursor]:
+        out = [StreamCursor.model_validate_json(raw) for raw, _ in self.cursors.values()]
+        out.sort(key=lambda c: (c.app_id, c.ledger_id, c.stream_key))
+        return out
+
+    async def put_incident(self, incident: SecurityIncident) -> None:
+        name = incident_blob_name(incident.detected_at, incident.incident_id)
+        self.incidents[name] = incident.model_dump_json()
+
+    async def list_incidents(self, limit: int = 100) -> list[SecurityIncident]:
+        names = sorted(self.incidents.keys(), reverse=True)[:limit]
+        return [SecurityIncident.model_validate_json(self.incidents[n]) for n in names]

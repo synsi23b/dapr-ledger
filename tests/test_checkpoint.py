@@ -10,30 +10,29 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 import dapr_ledger  # noqa: E402
 from dapr_ledger import (  # noqa: E402
-    AllowlistConfig,
     AllowlistPolicy,
-    AppAllowlistEntry,
-    BlobAlreadyExistsError,
     CheckpointReceiver,
-    InMemoryCheckpointStorage,
-    InMemoryLedgerStorage,
-    LedgerEntryAppendedEvent,
+    LedgerRuntime,
     LocalPemKeyResolver,
     LocalSigner,
+)
+from dapr_ledger.errors import (  # noqa: E402
+    BlobAlreadyExistsError,
     PreconditionFailedError,
-    SecurityIncident,
     StorageUnavailableError,
+)
+from dapr_ledger.models import (  # noqa: E402
+    AllowlistConfig,
+    AppAllowlistEntry,
+    SecurityIncident,
     StreamCursor,
 )
 from dapr_ledger.storage import checkpoint_blob_name, cursor_blob_name  # noqa: E402
-
-
-class _CapturingPublisher:
-    def __init__(self) -> None:
-        self.events: list[LedgerEntryAppendedEvent] = []
-
-    async def publish(self, topic: str, event: LedgerEntryAppendedEvent) -> None:
-        self.events.append(event)
+from dapr_ledger.testing import (  # noqa: E402
+    InMemoryCheckpointStorage,
+    InMemoryEventPublisher,
+    InMemoryLedgerStorage,
+)
 
 
 class _FaultyCheckpointStorage(InMemoryCheckpointStorage):
@@ -63,14 +62,14 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             pub_path = Path(tmp) / "producer.pub.pem"
             signer = LocalSigner(Path(tmp) / "producer.pem", public_key_export_path=pub_path)
-            pub = _CapturingPublisher()
-            dapr_ledger.configure(
+            pub = InMemoryEventPublisher()
+            runtime = LedgerRuntime.create(
                 app_id="config-ledger",
                 storage=InMemoryLedgerStorage(),
                 signer=signer,
                 publisher=pub,
             )
-            ledger = dapr_ledger.get_ledger("app_config_ledger")
+            ledger = runtime.get_ledger("app_config_ledger")
 
             await ledger.append("rate-limits", {"rps": 100.0}, actor="alice", notes="v1")
             await ledger.append("rate-limits", {"rps": 250.0}, actor="bob", notes="v2")
@@ -117,16 +116,16 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             s1 = LocalSigner(Path(tmp) / "k1.pem", public_key_export_path=Path(tmp) / "k1.pub.pem")
             s2 = LocalSigner(Path(tmp) / "k2.pem", public_key_export_path=Path(tmp) / "k2.pub.pem")
-            pub = _CapturingPublisher()
+            pub = InMemoryEventPublisher()
             storage = InMemoryLedgerStorage()
 
-            dapr_ledger.configure(app_id="orders", storage=storage, signer=s1, publisher=pub)
-            await dapr_ledger.get_ledger("orders_ledger").append(
+            rt1 = LedgerRuntime.create(app_id="orders", storage=storage, signer=s1, publisher=pub)
+            await rt1.get_ledger("orders_ledger").append(
                 "ord-1", {"total": 10}, actor="svc", notes="created"
             )
             # Rotate key on producer
-            dapr_ledger.configure(app_id="orders", storage=storage, signer=s2, publisher=pub)
-            await dapr_ledger.get_ledger("orders_ledger").append(
+            rt2 = LedgerRuntime.create(app_id="orders", storage=storage, signer=s2, publisher=pub)
+            await rt2.get_ledger("orders_ledger").append(
                 "ord-1", {"total": 20}, actor="svc", notes="updated"
             )
 
@@ -171,11 +170,11 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
     async def test_crash_recovery_between_blob_and_cursor(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             s1 = LocalSigner(Path(tmp) / "k1.pem", public_key_export_path=Path(tmp) / "k1.pub.pem")
-            pub = _CapturingPublisher()
-            dapr_ledger.configure(
+            pub = InMemoryEventPublisher()
+            runtime = LedgerRuntime.create(
                 app_id="orders", storage=InMemoryLedgerStorage(), signer=s1, publisher=pub
             )
-            await dapr_ledger.get_ledger("orders_ledger").append(
+            await runtime.get_ledger("orders_ledger").append(
                 "ord-1", {"ok": True}, actor="svc", notes="v1"
             )
 
@@ -202,11 +201,11 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             pub_path = Path(tmp) / "k1.pub.pem"
             s1 = LocalSigner(Path(tmp) / "k1.pem", public_key_export_path=pub_path)
-            pub = _CapturingPublisher()
-            dapr_ledger.configure(
+            pub = InMemoryEventPublisher()
+            runtime = LedgerRuntime.create(
                 app_id="orders", storage=InMemoryLedgerStorage(), signer=s1, publisher=pub
             )
-            await dapr_ledger.get_ledger("orders_ledger").append(
+            await runtime.get_ledger("orders_ledger").append(
                 "ord-1", {"ok": True}, actor="svc", notes="v1"
             )
             ev = pub.events[0].model_dump(mode="json")

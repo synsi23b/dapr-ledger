@@ -12,28 +12,21 @@ from _fake_dapr import FakeDaprSidecar  # noqa: E402
 
 import dapr_ledger  # noqa: E402
 from dapr_ledger import (  # noqa: E402
-    AllowlistConfig,
     AllowlistPolicy,
-    BlobAlreadyExistsError,
     CheckpointReceiver,
     ConcurrentWriteError,
     DaprStateCheckpointStorage,
     DaprStateLedgerStorage,
-    LedgerEntryAppendedEvent,
+    LedgerRuntime,
     LedgerTamperedError,
     LocalPemKeyResolver,
     LocalSigner,
     UnsafeDaprStateLedgerStorage,
     UnsafeStorageError,
 )
-
-
-class _CapturingPublisher:
-    def __init__(self) -> None:
-        self.events: list[LedgerEntryAppendedEvent] = []
-
-    async def publish(self, topic: str, event: LedgerEntryAppendedEvent) -> None:
-        self.events.append(event)
+from dapr_ledger.errors import BlobAlreadyExistsError  # noqa: E402
+from dapr_ledger.models import AllowlistConfig  # noqa: E402
+from dapr_ledger.testing import InMemoryEventPublisher, InMemoryLedgerStorage  # noqa: E402
 
 
 class TestDaprStateBackends(unittest.IsolatedAsyncioTestCase):
@@ -46,7 +39,7 @@ class TestDaprStateBackends(unittest.IsolatedAsyncioTestCase):
             async with store.client() as client:
                 storage = DaprStateLedgerStorage("statestore", client=client)
                 signer = LocalSigner(Path(tmp) / "k.pem")
-                pub = _CapturingPublisher()
+                pub = InMemoryEventPublisher()
 
                 dapr_ledger.configure(
                     app_id="orders-svc",
@@ -135,7 +128,7 @@ class TestDaprStateBackends(unittest.IsolatedAsyncioTestCase):
             async with store.client() as client:
                 unsafe = UnsafeDaprStateLedgerStorage("statestore", client=client)
                 signer = LocalSigner(Path(tmp) / "k.pem")
-                pub = _CapturingPublisher()
+                pub = InMemoryEventPublisher()
 
                 with self.assertRaises(UnsafeStorageError):
                     dapr_ledger.configure(
@@ -160,14 +153,14 @@ class TestDaprStateBackends(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             pub_path = Path(tmp) / "k.pub.pem"
             signer = LocalSigner(Path(tmp) / "k.pem", public_key_export_path=pub_path)
-            pub = _CapturingPublisher()
-            dapr_ledger.configure(
+            pub = InMemoryEventPublisher()
+            runtime = LedgerRuntime.create(
                 app_id="config-ledger",
-                storage=dapr_ledger.InMemoryLedgerStorage(),
+                storage=InMemoryLedgerStorage(),
                 signer=signer,
                 publisher=pub,
             )
-            ledger = dapr_ledger.get_ledger("app_config_ledger")
+            ledger = runtime.get_ledger("app_config_ledger")
             await ledger.append("s1", {"rps": 100}, actor="alice", notes="v1")
             await ledger.append("s1", {"rps": 200}, actor="alice", notes="v2")
 

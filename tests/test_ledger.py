@@ -13,16 +13,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import dapr_ledger  # noqa: E402
 from dapr_ledger import (  # noqa: E402
     ConcurrentWriteError,
-    InMemoryLedgerStorage,
-    KeyResolutionTransientError,
-    LedgerEntryAppendedEvent,
     LedgerNotConfiguredError,
+    LedgerRuntime,
     LedgerTamperedError,
     LocalPemKeyResolver,
     LocalSigner,
-    StoredLedgerEntry,
-    UnsafeInMemoryLedgerStorage,
     UnsafeStorageError,
+)
+from dapr_ledger.errors import KeyResolutionTransientError  # noqa: E402
+from dapr_ledger.models import LedgerEntryAppendedEvent, StoredLedgerEntry  # noqa: E402
+from dapr_ledger.testing import (  # noqa: E402
+    InMemoryEventPublisher,
+    InMemoryLedgerStorage,
+    UnsafeInMemoryLedgerStorage,
 )
 
 
@@ -38,9 +41,9 @@ class SampleConfig(BaseModel):
     rate_limit_rps: float = 100.0
 
 
-class RecordingPublisher:
+class _FailingPublisher(InMemoryEventPublisher):
     def __init__(self) -> None:
-        self.events: list[tuple[str, LedgerEntryAppendedEvent]] = []
+        super().__init__()
         self.fail_next: Exception | None = None
 
     async def publish(self, topic: str, event: LedgerEntryAppendedEvent) -> None:
@@ -48,7 +51,7 @@ class RecordingPublisher:
             err = self.fail_next
             self.fail_next = None
             raise err
-        self.events.append((topic, event))
+        await super().publish(topic, event)
 
 
 class TestLoggingStyleLedger(unittest.IsolatedAsyncioTestCase):
@@ -64,7 +67,7 @@ class TestLoggingStyleLedger(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             signer = LocalSigner(Path(tmp) / "k.pem")
             unsafe_storage = UnsafeInMemoryLedgerStorage()
-            pub = RecordingPublisher()
+            pub = InMemoryEventPublisher()
 
             with self.assertRaises(UnsafeStorageError):
                 dapr_ledger.configure(
@@ -93,7 +96,7 @@ class TestLoggingStyleLedger(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             signer = LocalSigner(Path(tmp) / "k.pem")
             storage = _TamperableInMemoryLedgerStorage()
-            pub = RecordingPublisher()
+            pub = InMemoryEventPublisher()
 
             dapr_ledger.configure(
                 app_id="config-ledger",
@@ -118,8 +121,8 @@ class TestLoggingStyleLedger(unittest.IsolatedAsyncioTestCase):
             )
             self.assertTrue(v1.published and v2.published)
             self.assertEqual(len(pub.events), 2)
-            self.assertEqual(pub.events[1][0], "ledger-entries")
-            self.assertEqual(pub.events[1][1].entry.ledger_module_version, dapr_ledger.__version__)
+            self.assertEqual(pub.records[1][0], "ledger-entries")
+            self.assertEqual(pub.records[1][1].entry.ledger_module_version, dapr_ledger.__version__)
 
             # Untyped dict ledger works alongside typed ledger
             a1 = await audit_ledger.append(
@@ -170,7 +173,7 @@ class TestLoggingStyleLedger(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             signer = LocalSigner(Path(tmp) / "k.pem")
             storage = _TamperableInMemoryLedgerStorage()
-            pub = RecordingPublisher()
+            pub = _FailingPublisher()
             dapr_ledger.configure(
                 app_id="orders",
                 storage=storage,
@@ -196,7 +199,7 @@ class TestLoggingStyleLedger(unittest.IsolatedAsyncioTestCase):
             s1 = LocalSigner(Path(tmp) / "k1.pem", public_key_export_path=p1)
             s2 = LocalSigner(Path(tmp) / "k2.pem", public_key_export_path=p2)
             storage = InMemoryLedgerStorage()
-            pub = RecordingPublisher()
+            pub = InMemoryEventPublisher()
 
             dapr_ledger.configure(app_id="orders", storage=storage, signer=s1, publisher=pub)
             await dapr_ledger.get_ledger("orders_ledger").append(
@@ -241,6 +244,56 @@ class TestLoggingStyleLedger(unittest.IsolatedAsyncioTestCase):
             )
             with self.assertRaises(KeyResolutionTransientError):
                 await dapr_ledger.get_ledger("orders_ledger").get_latest("ord-1")
+
+    async def test_isolated_ledger_runtime_and_ownership_close(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            s_a = LocalSigner(Path(tmp) / "a.pem")
+            s_b = LocalSigner(Path(tmp) / "b.pem")
+
+            class _TrackedStorage(InMemoryLedgerStorage):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.closed = False
+
+                async def close(self) -> None:
+                    self.closed = True
+
+            class _TrackedPublisher(InMemoryEventPublisher):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.closed = False
+
+                async def close(self) -> None:
+                    self.closed = True
+
+            st_a = _TrackedStorage()
+            pub_a = _TrackedPublisher()
+            st_b = UnsafeInMemoryLedgerStorage()
+            pub_b = _TrackedPublisher()
+
+            async with LedgerRuntime.create(
+                app_id="svc-a", storage=st_a, signer=s_a, publisher=pub_a
+            ) as rt_a:
+                rt_b = LedgerRuntime.create_unsafe(
+                    app_id="svc-b", storage=st_b, signer=s_b, publisher=pub_b
+                )
+                l_a = rt_a.get_ledger("cfg", schema=SampleConfig)
+                l_b = rt_b.get_ledger("cfg")
+
+                e_a = await l_a.append(
+                    "k1", SampleConfig(rate_limit_rps=50.0), actor="alice", notes="a"
+                )
+                e_b = await l_b.append_unsafe("k1", {"other": True}, actor="bob", notes="b")
+                self.assertEqual(e_a.app_id, "svc-a")
+                self.assertEqual(e_b.app_id, "svc-b")
+                await rt_b.close()
+
+            # Caller-injected storage and publisher are NOT closed by runtime.close()
+            self.assertFalse(st_a.closed)
+            self.assertFalse(pub_a.closed)
+            self.assertFalse(pub_b.closed)
+            with self.assertRaises(LedgerNotConfiguredError):
+                rt_a.get_ledger("cfg")
 
 
 if __name__ == "__main__":

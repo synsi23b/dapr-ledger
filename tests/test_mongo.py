@@ -14,14 +14,14 @@ except ImportError:  # pragma: no cover
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-import dapr_ledger  # noqa: E402
 from dapr_ledger import (  # noqa: E402
     ConcurrentWriteError,
+    LedgerRuntime,
     LedgerTamperedError,
     LocalSigner,
     NullPublisher,
-    StoredLedgerEntry,
 )
+from dapr_ledger.models import StoredLedgerEntry  # noqa: E402
 from dapr_ledger.mongo import MongoLedgerStorage  # noqa: E402
 
 
@@ -116,22 +116,19 @@ class _FakeAsyncDatabase:
 
 @unittest.skipIf(DuplicateKeyError is None, "pymongo extra is not installed")
 class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
-    def tearDown(self) -> None:
-        dapr_ledger.reset()
-
     async def test_standalone_append_lazy_indexes_reads_and_conflicts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db = _FakeAsyncDatabase()
             storage = MongoLedgerStorage(db)
             signer = LocalSigner(Path(tmp) / "k.pem")
 
-            dapr_ledger.configure(
+            runtime = LedgerRuntime.create(
                 app_id="orders-svc",
                 storage=storage,
                 signer=signer,
                 publisher=NullPublisher(),
             )
-            ledger = dapr_ledger.get_ledger("orders")
+            ledger = runtime.get_ledger("orders")
 
             v1 = await ledger.append("ord-1", {"total": 10}, actor="alice", notes="created")
             v2 = await ledger.append("ord-1", {"total": 25}, actor="bob", notes="updated")
