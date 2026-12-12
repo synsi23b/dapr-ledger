@@ -217,11 +217,20 @@ async def verify_chain(
     key_resolver: KeyResolver,
     schema: type[BaseModel] | None = None,
     expected_start_version: int = 1,
-    default_app_id: str | None = None,
-    default_ledger_id: str | None = None,
-    default_ledger_module_version: str | None = None,
+    expected_app_id: str | None = None,
+    expected_ledger_id: str | None = None,
+    expected_stream_key: str | None = None,
 ) -> list[ChainEntryResult]:
-    """Replay and verify version continuity, prev_hash links, schema, and proofs."""
+    """Replay and verify version continuity, prev_hash links, schema, and proofs.
+
+    `expected_*` bind every entry to the ledger/stream being read, so a validly signed chain
+    copied from another app, ledger or stream (same signing key) is reported as tampered.
+    """
+    expected_context = {
+        "app_id": expected_app_id,
+        "ledger_id": expected_ledger_id,
+        "stream_key": expected_stream_key,
+    }
     results: list[ChainEntryResult] = []
     expected_version = expected_start_version
     expected_prev_hash: str | None = None
@@ -229,7 +238,11 @@ async def verify_chain(
 
     for raw in docs:
         doc = raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else dict(raw)
-        reasons: list[str] = []
+        reasons: list[str] = [
+            f"context_mismatch:{field}"
+            for field, expected in expected_context.items()
+            if expected is not None and doc.get(field) != expected
+        ]
         version = doc.get("version")
         if version != expected_version:
             reasons.append(f"version_gap:expected_{expected_version}_got_{version}")
@@ -265,11 +278,9 @@ async def verify_chain(
 
         if ts_iso:
             canonical_entry = {
-                "app_id": doc.get("app_id", default_app_id),
-                "ledger_id": doc.get("ledger_id", default_ledger_id),
-                "ledger_module_version": doc.get(
-                    "ledger_module_version", default_ledger_module_version
-                ),
+                "app_id": doc.get("app_id"),
+                "ledger_id": doc.get("ledger_id"),
+                "ledger_module_version": doc.get("ledger_module_version"),
                 "stream_key": doc.get("stream_key"),
                 "version": version,
                 "actor": raw_actor if isinstance(raw_actor, str) else "",

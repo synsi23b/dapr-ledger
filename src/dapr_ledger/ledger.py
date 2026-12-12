@@ -22,6 +22,7 @@ from dapr_ledger.publisher import EventPublisher
 from dapr_ledger.signing import KeyResolver, Signer, SignerKeyResolver
 from dapr_ledger.storage import LedgerStorage, StoredEntry
 from dapr_ledger.verification import (
+    ChainEntryResult,
     canonical_attestation_digest,
     canonical_entry_digest,
     normalize_timestamp,
@@ -463,18 +464,33 @@ class Ledger(Generic[TPayload]):
                 )
         return out
 
+    async def _verify_docs(
+        self, stream_key: str, docs: list[StoredEntry]
+    ) -> list[ChainEntryResult]:
+        return await verify_chain(
+            docs,
+            key_resolver=self._key_resolver,
+            schema=self._schema,
+            expected_app_id=self.app_id,
+            expected_ledger_id=self.ledger_id,
+            expected_stream_key=stream_key,
+        )
+
+    async def _verify_docs(self, stream_key: str, docs: list[StoredEntry]) -> list[ChainEntryResult]:
+        return await verify_chain(
+            docs,
+            key_resolver=self._key_resolver,
+            schema=self._schema,
+            expected_app_id=self.app_id,
+            expected_ledger_id=self.ledger_id,
+            expected_stream_key=stream_key,
+        )
+
     async def verify_stream(self, stream_key: str) -> list[VerifiedLedgerEntry[TPayload]]:
         docs = await self._storage.get_history(self.ledger_id, stream_key)
         if not docs:
             return []
-        verified = await verify_chain(
-            docs,
-            key_resolver=self._key_resolver,
-            schema=self._schema,
-            default_app_id=self.app_id,
-            default_ledger_id=self.ledger_id,
-            default_ledger_module_version=self.ledger_module_version,
-        )
+        verified = await self._verify_docs(stream_key, docs)
         out: list[VerifiedLedgerEntry[TPayload]] = []
         for item in verified:
             doc = dict(item.doc)
@@ -521,14 +537,7 @@ class Ledger(Generic[TPayload]):
             docs = await self._storage.get_history(self.ledger_id, stream_key)
             if not docs:
                 continue
-            verified = await verify_chain(
-                docs,
-                key_resolver=self._key_resolver,
-                schema=self._schema,
-                default_app_id=self.app_id,
-                default_ledger_id=self.ledger_id,
-                default_ledger_module_version=self.ledger_module_version,
-            )
+            verified = await self._verify_docs(stream_key, docs)
             all_reasons = [
                 f"v{item.doc.get('version')}:{r}" for item in verified for r in item.tamper_reasons
             ]

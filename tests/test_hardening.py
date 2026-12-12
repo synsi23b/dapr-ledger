@@ -14,6 +14,7 @@ from dapr_ledger import (  # noqa: E402
     AllowlistPolicy,
     CheckpointReceiver,
     Ledger,
+    LedgerTamperedError,
     LocalPemKeyResolver,
     LocalSigner,
 )
@@ -25,6 +26,7 @@ from dapr_ledger.testing import (  # noqa: E402
     InMemoryEventPublisher,
     InMemoryLedgerStorage,
 )
+from dapr_ledger.verification import verify_chain  # noqa: E402
 
 APP, LEDGER, STREAM = "victim", "flags", "s"
 
@@ -107,6 +109,53 @@ class TestReceiverHaltsOnlyOnSignedConflicts(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(raw["size_bytes"], 100_000)
         self.assertEqual(len(raw["sha256"]), 64)
         self.assertLessEqual(len(raw["prefix"]), 4096)
+
+
+class TestChainContextBinding(unittest.IsolatedAsyncioTestCase):
+    """A validly signed chain copied from another ledger/stream (same key) is tampered."""
+
+    async def test_cross_ledger_and_cross_stream_copies_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            signer = LocalSigner(Path(tmp) / "k.pem")
+            storage = InMemoryLedgerStorage()
+
+            def ledger(ledger_id: str) -> Ledger:
+                return Ledger(
+                    app_id=APP,
+                    ledger_id=ledger_id,
+                    storage=storage,
+                    signer=signer,
+                    publisher=InMemoryEventPublisher(),
+                )
+
+            prod, staging = ledger("prod"), ledger("staging")
+            await prod.append("a", {"admin": False}, actor="x", notes="prod")
+            await staging.append("a", {"admin": True}, actor="x", notes="staging")
+            await staging.append("b", {"admin": True}, actor="x", notes="staging b")
+
+            # Mongo-style: copy staging's documents into prod's collection
+            storage._docs["prod"] = copy.deepcopy(storage._docs["staging"])
+            with self.assertRaises(LedgerTamperedError) as ctx:
+                await Ledger(
+                    app_id=APP,
+                    ledger_id="prod",
+                    storage=storage,
+                    signer=signer,
+                    publisher=InMemoryEventPublisher(),
+                ).get_latest("a")
+            self.assertIn("v1:context_mismatch:ledger_id", ctx.exception.reasons)
+
+            # Dapr-style: stream b's documents served under stream key a
+            docs_b = await storage.get_history("staging", "b")
+            resolver = LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
+            results = await verify_chain(
+                docs_b,
+                key_resolver=resolver,
+                expected_app_id=APP,
+                expected_ledger_id="staging",
+                expected_stream_key="a",
+            )
+            self.assertEqual(results[0].tamper_reasons, ["context_mismatch:stream_key"])
 
 
 class TestKeyVaultHostAllowlist(unittest.TestCase):
