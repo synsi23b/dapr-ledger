@@ -496,8 +496,8 @@ class CheckpointReceiver:
             tip = nxt
         return tip
 
-    async def _restore_cursor_from_checkpoint(
-        self, tip: CheckpointRecord
+    async def _advance_cursor_to_checkpoint(
+        self, tip: CheckpointRecord, etag: str | None = None
     ) -> tuple[StreamCursor | None, str | None]:
         restored = StreamCursor(
             app_id=tip.entry.app_id,
@@ -511,12 +511,27 @@ class CheckpointReceiver:
             updated_at=utc_now_iso(),
         )
         try:
-            await self._storage.put_cursor(restored, None)
+            await self._storage.put_cursor(restored, etag)
+            self._gap_states.pop(
+                (tip.entry.app_id, tip.entry.ledger_id, tip.entry.stream_key), None
+            )
         except PreconditionFailedError:
             pass
         return await self._storage.get_cursor(
             tip.entry.app_id, tip.entry.ledger_id, tip.entry.stream_key
         )
+
+    async def _fast_forward_stale_cursor(
+        self, cursor: StreamCursor, etag: str | None
+    ) -> tuple[StreamCursor, str | None]:
+        nxt = await self._storage.get_checkpoint(
+            cursor.app_id, cursor.ledger_id, cursor.stream_key, cursor.last_version + 1
+        )
+        if nxt is None:
+            return cursor, etag
+        tip = await self._scan_worm_tip(nxt)
+        updated, new_etag = await self._advance_cursor_to_checkpoint(tip, etag)
+        return (updated, new_etag) if updated is not None else (cursor, etag)
 
     async def _recover_cursor_if_worm_exists(
         self,
@@ -530,7 +545,7 @@ class CheckpointReceiver:
             cp = await self._storage.get_checkpoint(app_id, ledger_id, stream_key, ver)
             if cp is not None:
                 tip = await self._scan_worm_tip(cp)
-                return await self._restore_cursor_from_checkpoint(tip)
+                return await self._advance_cursor_to_checkpoint(tip, None)
         return None, None
 
     async def _apply_state_machine(
@@ -564,6 +579,18 @@ class CheckpointReceiver:
 
         if cursor is None:
             return await self._handle_empty_stream(raw_event, event)
+
+        if entry.version > cursor.last_version + 1:
+            cursor, etag = await self._fast_forward_stale_cursor(cursor, etag)
+            if cursor.status == "halted":
+                return await self._drop_with_incident(
+                    reason=f"stream_halted:{cursor.halted_reason}",
+                    raw_event=raw_event,
+                    entry=entry,
+                    key_id=event.key_id,
+                    event_id=event.event_id,
+                    halt_stream=False,
+                )
 
         if entry.version < cursor.start_version:
             return await self._drop_with_incident(
@@ -717,8 +744,8 @@ class CheckpointReceiver:
                 )
             tip = await self._scan_worm_tip(existing)
             if not _entries_equivalent(existing, event):
-                if etag is None:
-                    await self._restore_cursor_from_checkpoint(tip)
+                if etag is None or tip.entry.version > entry.version:
+                    await self._advance_cursor_to_checkpoint(tip, etag)
                 return await self._drop_with_incident(
                     reason=f"fork_detected:v{entry.version}",
                     raw_event=raw_event,
@@ -829,7 +856,7 @@ class CheckpointReceiver:
     ) -> str | SecurityIncident:
         data = event.attestation
         stream_id = (data.app_id, data.ledger_id, head.stream_key)
-        cursor, _ = await self._storage.get_cursor(data.app_id, data.ledger_id, head.stream_key)
+        cursor, etag = await self._storage.get_cursor(data.app_id, data.ledger_id, head.stream_key)
         if cursor is None:
             pinned = self._policy.expected_start_version(
                 data.app_id, data.ledger_id, head.stream_key
@@ -837,7 +864,7 @@ class CheckpointReceiver:
             probes = [1, head.version]
             if pinned is not None and pinned > 1:
                 probes.append(pinned)
-            cursor, _ = await self._recover_cursor_if_worm_exists(
+            cursor, etag = await self._recover_cursor_if_worm_exists(
                 data.app_id, data.ledger_id, head.stream_key, probe_versions=probes
             )
         if cursor is None:
@@ -858,6 +885,8 @@ class CheckpointReceiver:
                 event_id=event.event_id,
             )
             return incident if incident is not None else "unknown_stream"
+        if cursor.status != "halted":
+            cursor, etag = await self._fast_forward_stale_cursor(cursor, etag)
         if cursor.status == "halted":
             self._gap_states.pop(stream_id, None)
             return "skipped"

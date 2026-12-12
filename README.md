@@ -27,7 +27,7 @@ pip install "dapr-ledger[all]"            # Everything
 import dapr_ledger
 from pymongo import AsyncMongoClient
 from dapr_ledger.mongo import MongoLedgerStorage
-from dapr_ledger.azure import AzureKeyVaultSigner
+from dapr_ledger.azure import AzureKeyVaultKeyResolver, AzureKeyVaultSigner
 from pydantic import BaseModel
 
 
@@ -46,6 +46,7 @@ dapr_ledger.configure(
         vault_url="https://my-vault.vault.azure.net/",
         key_name="config-ledger-signing",
     ),
+    key_resolver=AzureKeyVaultKeyResolver(allowed_vault_hosts=["my-vault.vault.azure.net"]),
     pubsub="pubsub",
     topic="ledger-entries",
 )
@@ -120,6 +121,13 @@ The receiver compares each attested head with its checkpoints:
 - Older version than checkpointed: `rollback_detected`, stream halted, but only if the first missing entry was signed more than `attestation_clock_skew_seconds` (default 60) before `attested_at`. Otherwise the attestation is stale or replayed and is ignored. Set the skew larger than producer clock skew plus your worst append latency (including Key Vault signing).
 
 Attestations with a bad signature, an unknown key or an unauthorized producer are recorded as incidents but never halt a stream. Every node can attest; no leader is needed. Use `max_streams_per_event` (default 500) to split large ledgers.
+
+### Production startup & key-rotation checklist
+
+1. **Verify chains and drain the outbox on startup.** Call `await ledger.verify_all()` (or `get_latest()` on critical streams) at startup to verify persisted entries and warm the in-process rollback high-water mark. Run `await ledger.retry_unpublished()` on startup and periodically alongside `publish_head_attestation()` so entries whose publish failed before a crash still reach the receiver.
+2. **Configure a multi-version `key_resolver` on producers.** Always pass `key_resolver=AzureKeyVaultKeyResolver(...)` (or `LocalPemKeyResolver`) to `dapr_ledger.configure(...)`. If omitted, `Ledger` defaults to `SignerKeyResolver(signer)`, which only knows the currently active key version and fails safe reads (`unknown_signing_key`) on pre-rotation entries after a rotation and pod restart.
+3. **Two-step allowlist rotation.** `AllowlistConfig.apps[app_id].key_ids` pins exact versioned Key Vault `key_id` URLs. Add the new key version URL alongside existing version URLs in the receiver allowlist *before* rolling producer pods, and retain historical version URLs so outbox retries (`retry_unpublished()`) and historical checks stay authorized.
+4. **Prevent key deletion in Azure Key Vault.** Enable Soft Delete + Purge Protection with retention at least as long as your WORM retention period, and deny `Microsoft.KeyVault/vaults/keys/delete` via RBAC / Azure Policy. Retire old key versions by disabling signing (`enabled=false`, which still serves the public JWK on `get_key`) rather than soft-deleting them (`404` -> `unknown_signing_key`).
 
 ## Checkpoint receiver usage (same library)
 
