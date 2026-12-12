@@ -7,7 +7,7 @@ import logging
 import os
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -161,6 +161,7 @@ def _parse_utc(ts: str) -> datetime:
 
 
 _MAX_UNTRUSTED_RAW_BYTES = 4096
+_MAX_WORM_RECOVERY_SCAN = 10_000
 
 
 def _cap_raw_event(raw_event: dict[str, Any]) -> dict[str, Any]:
@@ -483,6 +484,55 @@ class CheckpointReceiver:
             return "missing_actor_or_notes"
         return None
 
+    async def _scan_worm_tip(self, start_cp: CheckpointRecord) -> CheckpointRecord:
+        tip = start_cp
+        base_ver = start_cp.entry.version
+        for ver in range(base_ver + 1, base_ver + _MAX_WORM_RECOVERY_SCAN + 1):
+            nxt = await self._storage.get_checkpoint(
+                start_cp.entry.app_id, start_cp.entry.ledger_id, start_cp.entry.stream_key, ver
+            )
+            if nxt is None:
+                break
+            tip = nxt
+        return tip
+
+    async def _restore_cursor_from_checkpoint(
+        self, tip: CheckpointRecord
+    ) -> tuple[StreamCursor | None, str | None]:
+        restored = StreamCursor(
+            app_id=tip.entry.app_id,
+            ledger_id=tip.entry.ledger_id,
+            stream_key=tip.entry.stream_key,
+            start_version=tip.start_version,
+            last_version=tip.entry.version,
+            last_entry_hash=tip.entry_hash,
+            last_checkpoint_hash=tip.checkpoint_hash,
+            status="active",
+            updated_at=utc_now_iso(),
+        )
+        try:
+            await self._storage.put_cursor(restored, None)
+        except PreconditionFailedError:
+            pass
+        return await self._storage.get_cursor(
+            tip.entry.app_id, tip.entry.ledger_id, tip.entry.stream_key
+        )
+
+    async def _recover_cursor_if_worm_exists(
+        self,
+        app_id: str,
+        ledger_id: str,
+        stream_key: str,
+        *,
+        probe_versions: Iterable[int],
+    ) -> tuple[StreamCursor | None, str | None]:
+        for ver in sorted({v for v in probe_versions if v >= 1}):
+            cp = await self._storage.get_checkpoint(app_id, ledger_id, stream_key, ver)
+            if cp is not None:
+                tip = await self._scan_worm_tip(cp)
+                return await self._restore_cursor_from_checkpoint(tip)
+        return None, None
+
     async def _apply_state_machine(
         self, raw_event: dict[str, Any], event: LedgerEntryAppendedEvent
     ) -> ProcessResult:
@@ -490,6 +540,17 @@ class CheckpointReceiver:
         cursor, etag = await self._storage.get_cursor(
             entry.app_id, entry.ledger_id, entry.stream_key
         )
+
+        if cursor is None and entry.version > 1:
+            pinned = self._policy.expected_start_version(
+                entry.app_id, entry.ledger_id, entry.stream_key
+            )
+            probes = [1, entry.version - 1, entry.version]
+            if pinned is not None and pinned > 1:
+                probes.append(pinned)
+            cursor, etag = await self._recover_cursor_if_worm_exists(
+                entry.app_id, entry.ledger_id, entry.stream_key, probe_versions=probes
+            )
 
         if cursor is not None and cursor.status == "halted":
             return await self._drop_with_incident(
@@ -646,26 +707,33 @@ class CheckpointReceiver:
             existing = await self._storage.get_checkpoint(
                 entry.app_id, entry.ledger_id, entry.stream_key, entry.version
             )
-            if existing is None or not _entries_equivalent(existing, event):
+            if existing is None:
                 return await self._drop_with_incident(
-                    reason=(
-                        f"fork_detected:v{entry.version}"
-                        if existing is not None
-                        else f"checkpoint_missing_for_known_version:v{entry.version}"
-                    ),
+                    reason=f"checkpoint_missing_for_known_version:v{entry.version}",
                     raw_event=raw_event,
                     entry=entry,
                     key_id=event.key_id,
                     event_id=event.event_id,
                 )
-            record = existing
+            tip = await self._scan_worm_tip(existing)
+            if not _entries_equivalent(existing, event):
+                if etag is None:
+                    await self._restore_cursor_from_checkpoint(tip)
+                return await self._drop_with_incident(
+                    reason=f"fork_detected:v{entry.version}",
+                    raw_event=raw_event,
+                    entry=entry,
+                    key_id=event.key_id,
+                    event_id=event.event_id,
+                )
+            record = tip
 
         new_cursor = StreamCursor(
             app_id=entry.app_id,
             ledger_id=entry.ledger_id,
             stream_key=entry.stream_key,
             start_version=record.start_version,
-            last_version=entry.version,
+            last_version=record.entry.version,
             last_entry_hash=record.entry_hash,
             last_checkpoint_hash=record.checkpoint_hash,
             status="active",
@@ -762,6 +830,16 @@ class CheckpointReceiver:
         data = event.attestation
         stream_id = (data.app_id, data.ledger_id, head.stream_key)
         cursor, _ = await self._storage.get_cursor(data.app_id, data.ledger_id, head.stream_key)
+        if cursor is None:
+            pinned = self._policy.expected_start_version(
+                data.app_id, data.ledger_id, head.stream_key
+            )
+            probes = [1, head.version]
+            if pinned is not None and pinned > 1:
+                probes.append(pinned)
+            cursor, _ = await self._recover_cursor_if_worm_exists(
+                data.app_id, data.ledger_id, head.stream_key, probe_versions=probes
+            )
         if cursor is None:
             pinned = self._policy.expected_start_version(
                 data.app_id, data.ledger_id, head.stream_key

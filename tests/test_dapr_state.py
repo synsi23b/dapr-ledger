@@ -204,6 +204,24 @@ class TestDaprStateBackends(unittest.IsolatedAsyncioTestCase):
                 metrics = await receiver.get_metrics()
                 self.assertEqual(metrics.halted_streams, 0)
 
+                # Rolling incident index cap (L2) keeps newest N entries in index
+                bounded = DaprStateCheckpointStorage(
+                    "statestore", client=client, key_prefix="bounded-cp", max_indexed_incidents=3
+                )
+                from dapr_ledger.models import SecurityIncident
+
+                for i in range(5):
+                    await bounded.put_incident(
+                        SecurityIncident(
+                            incident_id=f"inc-{i}",
+                            detected_at=f"2026-12-12T00:00:0{i}Z",
+                            reason="test",
+                            raw_event={},
+                        )
+                    )
+                listed = await bounded.list_incidents(limit=10)
+                self.assertEqual([inc.incident_id for inc in listed], ["inc-4", "inc-3", "inc-2"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -325,11 +325,15 @@ class DaprStateCheckpointStorage(_DaprClientMixin):
         api_token: str | None = None,
         key_prefix: str = "dapr-ledger-cp",
         timeout_seconds: float = 5.0,
+        max_indexed_incidents: int = 1000,
         client: httpx.AsyncClient | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
+        if max_indexed_incidents < 1:
+            raise ValueError("max_indexed_incidents must be >= 1")
         self.store_name = store_name
         self.key_prefix = key_prefix
+        self.max_indexed_incidents = max_indexed_incidents
         self._http = DaprHttpClient(
             dapr_http_url=dapr_http_url,
             api_token=api_token,
@@ -380,6 +384,8 @@ class DaprStateCheckpointStorage(_DaprClientMixin):
             record.entry.stream_key,
             record.entry.version,
         )
+        # Pre-check existence before save: some Dapr state stores (e.g. state.redis) ignore
+        # concurrency="first-write" when no ETag is supplied, treating it as a blind upsert.
         existing, _ = await self._http.state_get(self.store_name, key)
         if existing is not None:
             raise BlobAlreadyExistsError(f"Checkpoint already exists: {key}")
@@ -405,6 +411,7 @@ class DaprStateCheckpointStorage(_DaprClientMixin):
     async def put_cursor(self, cursor: StreamCursor, etag: str | None) -> None:
         key = self._cursor_key(cursor.app_id, cursor.ledger_id, cursor.stream_key)
         if etag is None:
+            # Pre-check existence before save (see put_checkpoint_if_absent note).
             existing, _ = await self._http.state_get(self.store_name, key)
             if existing is not None:
                 raise PreconditionFailedError(f"Cursor already exists: {key}")
@@ -445,7 +452,8 @@ class DaprStateCheckpointStorage(_DaprClientMixin):
         def _add_incident(idx: list[Any]) -> list[Any] | None:
             if key in idx:
                 return None
-            return sorted([*idx, key], reverse=True)
+            updated = sorted([*idx, key], reverse=True)[: self.max_indexed_incidents]
+            return updated if updated != idx else None
 
         await _update_index_list(
             self._http, self.store_name, self._incidents_index_key(), _add_incident

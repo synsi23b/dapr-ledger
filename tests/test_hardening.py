@@ -23,6 +23,7 @@ from dapr_ledger import (  # noqa: E402
 from dapr_ledger.azure import AzureKeyVaultKeyResolver  # noqa: E402
 from dapr_ledger.errors import KeyNotFoundError  # noqa: E402
 from dapr_ledger.models import AllowlistConfig, AppAllowlistEntry  # noqa: E402
+from dapr_ledger.storage import cursor_blob_name  # noqa: E402
 from dapr_ledger.testing import (  # noqa: E402
     InMemoryCheckpointStorage,
     InMemoryEventPublisher,
@@ -206,6 +207,145 @@ class TestRawPayloadHashing(unittest.IsolatedAsyncioTestCase):
             self.assertIn("entry_hash_mismatch", verified[0].tamper_reasons)
             with self.assertRaises(LedgerTamperedError):
                 await led_v1.get_latest("s")
+
+
+class TestWormCursorReconciliation(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.signer = LocalSigner(Path(self._tmp.name) / "k.pem")
+        self.storage = InMemoryLedgerStorage()
+        self.pub = InMemoryEventPublisher()
+        self.ledger = Ledger(
+            app_id=APP,
+            ledger_id=LEDGER,
+            storage=self.storage,
+            signer=self.signer,
+            publisher=self.pub,
+        )
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _receiver(
+        self, *, expected_start_versions: dict[str, int | str] | None = None
+    ) -> CheckpointReceiver:
+        self.cp = InMemoryCheckpointStorage()
+        return CheckpointReceiver(
+            storage=self.cp,
+            key_resolver=LocalPemKeyResolver(
+                inline_pems={self.signer.key_id: self.signer.public_pem}
+            ),
+            policy=AllowlistPolicy(
+                AllowlistConfig(
+                    apps={APP: AppAllowlistEntry(ledgers=[LEDGER], key_ids=[self.signer.key_id])},
+                    expected_start_versions=expected_start_versions or {},
+                )
+            ),
+            attestation_clock_skew_seconds=0.0,
+        )
+
+    async def test_deleted_cursor_rebuilt_from_worm_on_next_append(self) -> None:
+        for i in range(1, 4):
+            await self.ledger.append(STREAM, {"n": i}, actor="a", notes=f"v{i}")
+        ev1, ev2, ev3 = [e.model_dump(mode="json") for e in self.pub.events]
+
+        rcv = self._receiver()
+        self.assertEqual((await rcv.handle_event(ev1)).action, "SUCCESS")
+        self.assertEqual((await rcv.handle_event(ev2)).action, "SUCCESS")
+        cp2 = await rcv.get_checkpoint(APP, LEDGER, STREAM, 2)
+        assert cp2 is not None
+
+        # Attacker deletes cursor in mutable receiver-state
+        self.cp.cursors.pop(cursor_blob_name(APP, LEDGER, STREAM))
+        res_v3 = await rcv.handle_event(ev3)
+        self.assertEqual((res_v3.action, res_v3.detail), ("SUCCESS", "checkpoint_created"))
+        cp3 = await rcv.get_checkpoint(APP, LEDGER, STREAM, 3)
+        assert cp3 is not None
+        self.assertEqual(cp3.start_version, 1)
+        self.assertEqual(cp3.prev_checkpoint_hash, cp2.checkpoint_hash)
+
+    async def test_deleted_cursor_with_any_pin_blocks_silent_regenesis_on_gap(self) -> None:
+        for i in range(1, 6):
+            await self.ledger.append(STREAM, {"n": i}, actor="a", notes=f"v{i}")
+        evs = [e.model_dump(mode="json") for e in self.pub.events]
+
+        rcv = self._receiver(expected_start_versions={f"{APP}/*/*": "any"})
+        await rcv.handle_event(evs[0])
+        await rcv.handle_event(evs[1])
+        self.cp.cursors.pop(cursor_blob_name(APP, LEDGER, STREAM))
+
+        # v5 arrives with gap v3..v4: must recover cursor at v2 and RETRY, not re-genesis at v5
+        res_v5 = await rcv.handle_event(evs[4])
+        self.assertEqual((res_v5.action, res_v5.detail), ("RETRY", "version_gap:expected_3_got_5"))
+        cursor = await rcv.get_cursor(APP, LEDGER, STREAM)
+        assert cursor is not None
+        self.assertEqual(cursor.last_version, 2)
+
+    async def test_deleted_cursor_replay_restores_tip_and_fork_halts_at_tip(self) -> None:
+        for i in range(1, 4):
+            await self.ledger.append(STREAM, {"n": i}, actor="a", notes=f"v{i}")
+        evs = [e.model_dump(mode="json") for e in self.pub.events]
+
+        rcv = self._receiver()
+        for ev in evs:
+            await rcv.handle_event(ev)
+        self.cp.cursors.pop(cursor_blob_name(APP, LEDGER, STREAM))
+
+        # Replaying v1 must restore cursor to v3 (true WORM tip), not rewind to v1
+        res_dup = await rcv.handle_event(evs[0])
+        self.assertEqual(
+            (res_dup.action, res_dup.detail), ("SUCCESS", "recovered_existing_checkpoint")
+        )
+        cursor = await rcv.get_cursor(APP, LEDGER, STREAM)
+        assert cursor is not None
+        self.assertEqual(cursor.last_version, 3)
+
+        # Delete cursor again and send a forked v1' -> halts stream with last_version=3
+        self.cp.cursors.pop(cursor_blob_name(APP, LEDGER, STREAM))
+        fork_pub = InMemoryEventPublisher()
+        fork_led = Ledger(
+            app_id=APP,
+            ledger_id=LEDGER,
+            storage=InMemoryLedgerStorage(),
+            signer=self.signer,
+            publisher=fork_pub,
+        )
+        await fork_led.append(STREAM, {"n": 999}, actor="x", notes="fork v1")
+        res_fork = await rcv.handle_event(fork_pub.events[0].model_dump(mode="json"))
+        self.assertEqual((res_fork.action, res_fork.detail), ("DROP", "fork_detected:v1"))
+        halted = await rcv.get_cursor(APP, LEDGER, STREAM)
+        assert halted is not None
+        self.assertEqual((halted.status, halted.last_version), ("halted", 3))
+
+    async def test_deleted_cursor_still_catches_rollback_via_attestation(self) -> None:
+        for i in range(1, 4):
+            await self.ledger.append(STREAM, {"n": i}, actor="a", notes=f"v{i}")
+        evs = [e.model_dump(mode="json") for e in self.pub.events]
+
+        rcv = self._receiver()
+        for ev in evs:
+            await rcv.handle_event(ev)
+
+        # Roll back producer storage to v1 AND delete receiver cursor
+        self.storage._docs[LEDGER] = [d for d in self.storage._docs[LEDGER] if d["version"] == 1]
+        self.cp.cursors.pop(cursor_blob_name(APP, LEDGER, STREAM))
+        self.pub.records.clear()
+
+        fresh = Ledger(
+            app_id=APP,
+            ledger_id=LEDGER,
+            storage=self.storage,
+            signer=self.signer,
+            publisher=self.pub,
+        )
+        await fresh.publish_head_attestation()
+        res = await rcv.handle_event(self.pub.attestations[0].model_dump(mode="json"))
+        self.assertEqual(res.action, "DROP")
+        assert res.incident is not None
+        self.assertEqual(res.incident.reason, "rollback_detected:attested_v1_checkpointed_v3")
+        halted = await rcv.get_cursor(APP, LEDGER, STREAM)
+        assert halted is not None
+        self.assertEqual(halted.status, "halted")
 
 
 class TestKeyVaultHostAllowlist(unittest.TestCase):
