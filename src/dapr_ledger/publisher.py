@@ -24,6 +24,7 @@ class DaprEventPublisher(_DaprClientMixin):
         timeout_seconds: float = 5.0,
         *,
         api_token: str | None = None,
+        ordering_metadata_key: str | None = None,
         client: httpx.AsyncClient | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
@@ -38,9 +39,26 @@ class DaprEventPublisher(_DaprClientMixin):
         self.api_token = self._http.api_token
         self.pubsub_name = pubsub_name
         self.timeout_seconds = timeout_seconds
+        self.ordering_metadata_key = (
+            ordering_metadata_key.strip() or None if ordering_metadata_key is not None else None
+        )
+
+    def _ordering_metadata(self, event: PublishableEvent) -> dict[str, str] | None:
+        if not self.ordering_metadata_key:
+            return None
+        if isinstance(event, LedgerEntryAppendedEvent):
+            key = f"{event.entry.app_id}/{event.entry.ledger_id}/{event.entry.stream_key}"
+        else:
+            key = f"{event.attestation.app_id}/{event.attestation.ledger_id}"
+        return {self.ordering_metadata_key: key}
 
     async def publish(self, topic: str, event: PublishableEvent) -> None:
-        await self._http.publish(self.pubsub_name, topic, event.model_dump(mode="json"))
+        await self._http.publish(
+            self.pubsub_name,
+            topic,
+            event.model_dump(mode="json"),
+            metadata=self._ordering_metadata(event),
+        )
 
 
 class NullPublisher:

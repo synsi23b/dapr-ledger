@@ -5,8 +5,9 @@ import hashlib
 import json
 import logging
 import os
+import time
 import uuid
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -71,10 +72,12 @@ class AllowlistPolicy:
             f"{app_id}/{ledger_id}/{stream_key}",
             f"{app_id}/{ledger_id}/*",
             f"{app_id}/*/*",
+            "*/*/*",
         ):
             if candidate in pins:
-                return pins[candidate]
-        return None
+                pin = pins[candidate]
+                return None if pin == "any" else pin
+        return 1
 
     @staticmethod
     def _load_allowlist_from_env(
@@ -179,6 +182,13 @@ class _StreamLock:
     users: int = 0
 
 
+@dataclass
+class _GapState:
+    expected_version: int
+    first_seen: float
+    incident_recorded: bool = False
+
+
 class CheckpointReceiver:
     """Framework-agnostic WORM Checkpoint Receiver verifying LedgerEntryAppended events."""
 
@@ -189,19 +199,27 @@ class CheckpointReceiver:
         key_resolver: KeyResolver,
         policy: AllowlistPolicy,
         attestation_clock_skew_seconds: float = 60.0,
+        gap_timeout_seconds: float | None = 60.0,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         """`attestation_clock_skew_seconds` must exceed producer clock skew plus the time
         between taking an entry timestamp and committing the entry (includes signing)."""
         if attestation_clock_skew_seconds < 0:
             raise ValueError("attestation_clock_skew_seconds must be >= 0")
+        if gap_timeout_seconds is not None and gap_timeout_seconds <= 0:
+            raise ValueError("gap_timeout_seconds must be > 0 or None")
         self._storage = storage
         self._key_resolver = key_resolver
         self._policy = policy
         self._attestation_skew = timedelta(seconds=attestation_clock_skew_seconds)
+        self._gap_timeout_seconds = gap_timeout_seconds
+        self._clock = clock
         self._stream_locks: dict[tuple[str, str, str], _StreamLock] = {}
+        self._gap_states: dict[tuple[str, str, str], _GapState] = {}
         self._checkpoints_written = 0
         self._duplicates_accepted = 0
         self._gaps_deferred = 0
+        self._gap_timeouts = 0
         self._incidents_recorded = 0
         self._last_accepted_at: str | None = None
         self._attestations_verified = 0
@@ -273,6 +291,10 @@ class CheckpointReceiver:
         reason: str,
         raw_event: dict[str, Any],
         entry: LedgerEntryData | None = None,
+        app_id: str | None = None,
+        ledger_id: str | None = None,
+        stream_key: str | None = None,
+        version: int | None = None,
         key_id: str | None = None,
         event_id: str | None = None,
         halt_stream: bool = True,
@@ -284,10 +306,10 @@ class CheckpointReceiver:
             incident_id=uuid.uuid4().hex,
             detected_at=now,
             reason=reason,
-            app_id=entry.app_id if entry else None,
-            ledger_id=entry.ledger_id if entry else None,
-            stream_key=entry.stream_key if entry else None,
-            version=entry.version if entry else None,
+            app_id=entry.app_id if entry is not None else app_id,
+            ledger_id=entry.ledger_id if entry is not None else ledger_id,
+            stream_key=entry.stream_key if entry is not None else stream_key,
+            version=entry.version if entry is not None else version,
             key_id=key_id,
             event_id=event_id,
             raw_event=raw_event if halt_stream else _cap_raw_event(raw_event),
@@ -298,7 +320,68 @@ class CheckpointReceiver:
 
         if halt_stream and entry is not None:
             await self._halt_stream(entry, reason=reason, now=now)
+            self._gap_states.pop((entry.app_id, entry.ledger_id, entry.stream_key), None)
         return incident
+
+    async def _maybe_record_gap_timeout(
+        self,
+        *,
+        stream_id: tuple[str, str, str],
+        expected_version: int,
+        reason: str,
+        raw_event: dict[str, Any],
+        entry: LedgerEntryData | None = None,
+        version: int | None = None,
+        key_id: str | None = None,
+        event_id: str | None = None,
+    ) -> SecurityIncident | None:
+        now = self._clock()
+        state = self._gap_states.get(stream_id)
+        if state is None or state.expected_version != expected_version:
+            state = _GapState(expected_version=expected_version, first_seen=now)
+            self._gap_states[stream_id] = state
+        if (
+            self._gap_timeout_seconds is None
+            or state.incident_recorded
+            or (now - state.first_seen) < self._gap_timeout_seconds
+        ):
+            return None
+        incident = await self._record_incident(
+            reason=reason,
+            raw_event=raw_event,
+            entry=entry,
+            app_id=stream_id[0],
+            ledger_id=stream_id[1],
+            stream_key=stream_id[2],
+            version=version,
+            key_id=key_id,
+            event_id=event_id,
+            halt_stream=False,
+        )
+        state.incident_recorded = True
+        self._gap_timeouts += 1
+        return incident
+
+    async def _defer_version_gap(
+        self,
+        *,
+        raw_event: dict[str, Any],
+        event: LedgerEntryAppendedEvent,
+        expected_version: int,
+        detail: str,
+    ) -> ProcessResult:
+        self._gaps_deferred += 1
+        entry = event.entry
+        incident = await self._maybe_record_gap_timeout(
+            stream_id=(entry.app_id, entry.ledger_id, entry.stream_key),
+            expected_version=expected_version,
+            reason=f"version_gap_timeout:expected_{expected_version}_got_{entry.version}",
+            raw_event=raw_event,
+            entry=entry,
+            key_id=event.key_id,
+            event_id=event.event_id,
+        )
+        return ProcessResult(action="RETRY", detail=detail, incident=incident)
 
     async def _drop_with_incident(
         self,
@@ -450,9 +533,10 @@ class CheckpointReceiver:
             )
 
         if entry.version > cursor.last_version + 1:
-            self._gaps_deferred += 1
-            return ProcessResult(
-                action="RETRY",
+            return await self._defer_version_gap(
+                raw_event=raw_event,
+                event=event,
+                expected_version=cursor.last_version + 1,
                 detail=f"version_gap:expected_{cursor.last_version + 1}_got_{entry.version}",
             )
 
@@ -482,9 +566,10 @@ class CheckpointReceiver:
         )
         if pinned is not None and entry.version != pinned:
             if entry.version > pinned:
-                self._gaps_deferred += 1
-                return ProcessResult(
-                    action="RETRY",
+                return await self._defer_version_gap(
+                    raw_event=raw_event,
+                    event=event,
+                    expected_version=pinned,
                     detail=f"waiting_for_pinned_start_version:{pinned}",
                 )
             return await self._drop_with_incident(
@@ -498,6 +583,15 @@ class CheckpointReceiver:
         if entry.version == 1 and entry.prev_hash is not None:
             return await self._drop_with_incident(
                 reason="invalid_genesis_prev_hash",
+                raw_event=raw_event,
+                entry=entry,
+                key_id=event.key_id,
+                event_id=event.event_id,
+            )
+
+        if entry.version > 1 and entry.prev_hash is None:
+            return await self._drop_with_incident(
+                reason="invalid_non_genesis_prev_hash",
                 raw_event=raw_event,
                 entry=entry,
                 key_id=event.key_id,
@@ -578,6 +672,7 @@ class CheckpointReceiver:
             updated_at=now,
         )
         await self._storage.put_cursor(new_cursor, etag)
+        self._gap_states.pop((entry.app_id, entry.ledger_id, entry.stream_key), None)
 
         if created_blob:
             self._checkpoints_written += 1
@@ -665,13 +760,43 @@ class CheckpointReceiver:
         self, raw_event: dict[str, Any], event: HeadAttestationEvent, head: StreamHead
     ) -> str | SecurityIncident:
         data = event.attestation
+        stream_id = (data.app_id, data.ledger_id, head.stream_key)
         cursor, _ = await self._storage.get_cursor(data.app_id, data.ledger_id, head.stream_key)
         if cursor is None:
-            return "unknown_stream"
-        if cursor.status == "halted" or head.version < cursor.start_version:
+            pinned = self._policy.expected_start_version(
+                data.app_id, data.ledger_id, head.stream_key
+            )
+            if pinned is not None and head.version < pinned:
+                return "skipped"
+            expected_v = pinned if pinned is not None else 0
+            exp_label = str(expected_v) if expected_v >= 1 else "start"
+            incident = await self._maybe_record_gap_timeout(
+                stream_id=stream_id,
+                expected_version=expected_v,
+                reason=f"version_gap_timeout:expected_{exp_label}_attested_{head.version}",
+                raw_event=raw_event,
+                version=head.version,
+                key_id=event.key_id,
+                event_id=event.event_id,
+            )
+            return incident if incident is not None else "unknown_stream"
+        if cursor.status == "halted":
+            self._gap_states.pop(stream_id, None)
+            return "skipped"
+        if head.version < cursor.start_version:
             return "skipped"
         if head.version > cursor.last_version:
-            return "producer_ahead"
+            expected_v = cursor.last_version + 1
+            incident = await self._maybe_record_gap_timeout(
+                stream_id=stream_id,
+                expected_version=expected_v,
+                reason=f"version_gap_timeout:expected_{expected_v}_attested_{head.version}",
+                raw_event=raw_event,
+                version=head.version,
+                key_id=event.key_id,
+                event_id=event.event_id,
+            )
+            return incident if incident is not None else "producer_ahead"
 
         checkpoint = await self._storage.get_checkpoint(
             data.app_id, data.ledger_id, head.stream_key, head.version
@@ -687,6 +812,7 @@ class CheckpointReceiver:
                 event_id=event.event_id,
             )
         if head.version == cursor.last_version:
+            self._gap_states.pop(stream_id, None)
             return "in_sync"
 
         # The producer attests an older head than we checkpointed. That is a rollback only if
@@ -737,6 +863,7 @@ class CheckpointReceiver:
             checkpoints_written=self._checkpoints_written,
             duplicates_accepted=self._duplicates_accepted,
             gaps_deferred=self._gaps_deferred,
+            gap_timeouts=self._gap_timeouts,
             incidents_recorded=self._incidents_recorded,
             last_accepted_at=self._last_accepted_at,
             attestations_verified=self._attestations_verified,

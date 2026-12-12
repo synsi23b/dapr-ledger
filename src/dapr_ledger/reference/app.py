@@ -95,6 +95,7 @@ def create_app(
             storage=resolved_storage,
             key_resolver=resolved_key,
             policy=resolved_policy,
+            gap_timeout_seconds=cfg.gap_timeout_seconds,
         )
         app.state.pubsub_name = pubsub_name or cfg.pubsub_name
         app.state.ledger_topic = ledger_topic or cfg.ledger_topic

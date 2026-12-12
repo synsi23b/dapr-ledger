@@ -455,6 +455,15 @@ class TestReferenceFastApiApp(unittest.TestCase):
             ReferenceConfig.from_env({"CHECKPOINT_STORAGE_BACKEND": "sqlite"})
         with self.assertRaises(ValueError):
             ReferenceConfig.from_env({"KEY_RESOLVER_BACKEND": "kms"})
+        self.assertIsNone(
+            ReferenceConfig.from_env({"GAP_TIMEOUT_SECONDS": "none"}).gap_timeout_seconds
+        )
+        self.assertEqual(
+            ReferenceConfig.from_env({"GAP_TIMEOUT_SECONDS": "15.5"}).gap_timeout_seconds, 15.5
+        )
+        for bad_gap in ("0", "-5", "nan", "inf"):
+            with self.assertRaises(ValueError):
+                ReferenceConfig.from_env({"GAP_TIMEOUT_SECONDS": bad_gap})
 
 
 if __name__ == "__main__":

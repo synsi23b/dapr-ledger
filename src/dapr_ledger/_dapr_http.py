@@ -102,11 +102,24 @@ class DaprHttpClient:
         self._owned_client = None
         self._client_loop = None
 
-    async def publish(self, pubsub_name: str, topic: str, payload: dict[str, Any]) -> None:
+    async def publish(
+        self,
+        pubsub_name: str,
+        topic: str,
+        payload: dict[str, Any],
+        *,
+        metadata: Mapping[str, str] | None = None,
+    ) -> None:
         """Publish a JSON payload to a Dapr Pub/Sub topic."""
         url = f"{self.dapr_http_url}/v1.0/publish/{pubsub_name}/{topic}"
+        params = {f"metadata.{k}": v for k, v in (metadata or {}).items()}
         client = self.get_client()
-        resp = await client.post(url, json=payload, headers=self.build_headers() or None)
+        resp = await client.post(
+            url,
+            json=payload,
+            params=params or None,
+            headers=self.build_headers() or None,
+        )
         resp.raise_for_status()
 
     async def _state_request(

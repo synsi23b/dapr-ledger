@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Generic, Literal, TypeVar
+from typing import Annotated, Any, Generic, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -170,9 +170,12 @@ class AppAllowlistEntry(BaseModel):
     key_ids: list[str] = Field(default_factory=list)
 
 
+StartVersionPin = Annotated[int, Field(strict=True, ge=1)] | Literal["any"]
+
+
 class AllowlistConfig(BaseModel):
     apps: dict[str, AppAllowlistEntry] = Field(default_factory=dict)
-    expected_start_versions: dict[str, int] = Field(default_factory=dict)
+    expected_start_versions: dict[str, StartVersionPin] = Field(default_factory=dict)
     allow_all_local: bool = False
 
 
@@ -183,6 +186,7 @@ class MetricsSummary(BaseModel):
     checkpoints_written: int
     duplicates_accepted: int
     gaps_deferred: int
+    gap_timeouts: int = 0
     incidents_recorded: int
     last_accepted_at: str | None = None
     attestations_verified: int = 0

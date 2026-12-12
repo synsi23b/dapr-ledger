@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -59,6 +60,7 @@ class ReferenceConfig:
     auth_mode: str = "local"
     read_role: str | None = None
     allowed_vault_hosts: tuple[str, ...] = ()
+    gap_timeout_seconds: float | None = 60.0
     insecure_dev: bool = False
     _environ: dict[str, str] = field(default_factory=dict, repr=False)
 
@@ -94,6 +96,14 @@ class ReferenceConfig:
         if retry_delay < 0:
             raise ValueError("STARTUP_RETRY_DELAY_SECONDS must be >= 0")
 
+        raw_gap_timeout = env.get("GAP_TIMEOUT_SECONDS", "60.0").strip()
+        if raw_gap_timeout.lower() in ("none", "off", "disabled"):
+            gap_timeout_seconds: float | None = None
+        else:
+            gap_timeout_seconds = float(raw_gap_timeout or "60.0")
+            if not math.isfinite(gap_timeout_seconds) or gap_timeout_seconds <= 0:
+                raise ValueError("GAP_TIMEOUT_SECONDS must be > 0 or 'none'")
+
         return cls(
             storage_backend=storage_backend,
             azure_connection_string=conn_str,
@@ -120,6 +130,7 @@ class ReferenceConfig:
             allowed_vault_hosts=tuple(
                 h.strip() for h in env.get("KEY_VAULT_ALLOWED_HOSTS", "").split(",") if h.strip()
             ),
+            gap_timeout_seconds=gap_timeout_seconds,
             insecure_dev=env.get(INSECURE_DEV_ENV, "").strip().lower() in ("1", "true", "yes"),
             _environ=env,
         )

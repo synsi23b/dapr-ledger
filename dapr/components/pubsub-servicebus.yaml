@@ -18,3 +18,6 @@ spec:
       value: "4"
     - name: enableDeadLettering
       value: "true"
+    # For strict per-stream ordering, create the Service Bus subscription with sessions
+    # enabled, set requireSessions: "true" in the subscription metadata, and configure the
+    # producer with DaprEventPublisher(..., ordering_metadata_key="SessionId").

@@ -148,6 +148,7 @@ result = await receiver.handle_event(cloudevent_body)
 - **Only validly signed conflicts halt a stream.** These are a fork, a `prev_hash` mismatch, a version before the start or below the pin, and a bad genesis. Anything not validly signed by a key allowlisted for its `app_id` is recorded as an incident and dropped, but never halts a stream. Examples: bad schema, unknown or unauthorized key, invalid signature. Untrusted events are stored in incidents capped at 4 KB (with size and SHA-256).
 - **The allowlist fails closed.** `AllowlistPolicy.from_env()` raises if no allowlist is configured, or if `allow_all_local` is set without apps. `AllowlistPolicy.from_env_insecure_dev()` accepts any producer and is meant for local development only.
 - **Key Vault host allowlist.** `AzureKeyVaultKeyResolver(allowed_vault_hosts=...)` never contacts other hosts.
+- **Delivery ordering and gap timeouts.** Unpinned streams require `v1` by default so out-of-order delivery (`v2` before `v1`) returns `RETRY` instead of starting mid-stream. Use `expected_start_versions` with a positive integer or `"any"` to onboard an existing stream mid-history (entries with `version > 1` starting a stream must still carry a non-null `prev_hash`). When a version gap or head-attestation lag stays stuck at the same expected version for `gap_timeout_seconds` (default 60s), the receiver records a non-halting `version_gap_timeout` incident once while continuing to return `RETRY` so late delivery can still recover. For broker-level per-stream ordering, pass `ordering_metadata_key="SessionId"` (session-enabled Azure Service Bus) or `ordering_metadata_key="partitionKey"` (Kafka) to `DaprEventPublisher`.
 
 > Note: `DaprStateCheckpointStorage` uses application-level `first-write` / ETag checks rather than cloud/hardware locked WORM retention. Use `AzureBlobCheckpointStorage` with a locked time-based immutability policy for production tamper-witnessing.
 
@@ -161,6 +162,7 @@ Or run the reference FastAPI server / container image. It refuses to start with 
 | `ALLOWLIST_JSON` / `ALLOWLIST_PATH` | Required |
 | `READ_ROLE` | Optional. If set, the read API (`/metrics`, `/checkpoints`, `/incidents`) requires this role |
 | `KEY_VAULT_ALLOWED_HOSTS` | Optional, comma-separated. Limits the Key Vault hosts the resolver contacts |
+| `GAP_TIMEOUT_SECONDS` | Optional, default `60.0` (`none` disables). Seconds before a stuck gap or attestation lag raises a `version_gap_timeout` incident |
 
 The event route rejects bodies over 1 MiB. The container runs as a non-root user (uid 10001).
 

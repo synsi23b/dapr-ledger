@@ -476,7 +476,9 @@ class Ledger(Generic[TPayload]):
             expected_stream_key=stream_key,
         )
 
-    async def _verify_docs(self, stream_key: str, docs: list[StoredEntry]) -> list[ChainEntryResult]:
+    async def _verify_docs(
+        self, stream_key: str, docs: list[StoredEntry]
+    ) -> list[ChainEntryResult]:
         return await verify_chain(
             docs,
             key_resolver=self._key_resolver,

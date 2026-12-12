@@ -8,7 +8,9 @@ spec:
       ledgerGapRetry:
         policy: exponential
         maxInterval: 30s
-        maxRetries: 5
+        # > 60s default gap_timeout_seconds so lost messages raise a version_gap_timeout
+        # incident before dead-lettering.
+        maxRetries: 10
   targets:
     components:
       pubsub:
