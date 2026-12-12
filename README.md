@@ -131,15 +131,21 @@ Attestations with a bad signature, an unknown key or an unauthorized producer ar
 
 ## Checkpoint receiver usage (same library)
 
-Use `CheckpointReceiver` directly without FastAPI (with `AzureBlobCheckpointStorage` for WORM retention, or `DaprStateCheckpointStorage` for local/Dapr-only setups):
+Use `CheckpointReceiver` directly without FastAPI (with `AzureBlobCheckpointStorage` for cloud WORM retention, `FileCheckpointStorage` for append-only local JSONL files, or `DaprStateCheckpointStorage` for Dapr-backed state stores):
 
 ```python
-from dapr_ledger import AllowlistPolicy, CheckpointReceiver, DaprStateCheckpointStorage
-from dapr_ledger.azure import AzureBlobCheckpointStorage, AzureKeyVaultKeyResolver
+from dapr_ledger import (
+    AllowlistPolicy,
+    CheckpointReceiver,
+    FileCheckpointStorage,
+    LocalPemKeyResolver,
+)
 
+# Standalone Linux VM without Azure: pre-create checkpoints.jsonl + incidents.jsonl with
+# `chattr +a` in a root-owned 0750 directory so the non-root receiver can append only.
 receiver = CheckpointReceiver(
-    storage=AzureBlobCheckpointStorage(account_url="https://myworm.blob.core.windows.net"),
-    key_resolver=AzureKeyVaultKeyResolver(allowed_vault_hosts=["my-vault.vault.azure.net"]),
+    storage=FileCheckpointStorage("/var/lib/dapr-ledger"),
+    key_resolver=LocalPemKeyResolver(key_path="/etc/dapr-ledger/keys"),
     policy=AllowlistPolicy.from_env(),  # requires ALLOWLIST_JSON or ALLOWLIST_PATH
 )
 
@@ -161,13 +167,22 @@ result = await receiver.handle_event(cloudevent_body)
 - **Trust boundaries (`actor` and checkpoints).** `actor` is asserted by the calling service and authenticated under that service's signing key, not end-user non-repudiation. `CheckpointRecord` blobs are not re-signed by the receiver and rely on locked WORM storage for post-acceptance immutability.
 - **Ingress isolation with Easy Auth.** Setting `AUTH_MODE=easyauth` or `TRUST_EASY_AUTH=true` in `entra` mode requires network/ingress isolation so external callers cannot reach the app directly and spoof `X-MS-CLIENT-PRINCIPAL`.
 
-> Note: `DaprStateCheckpointStorage` uses application-level `first-write` / ETag checks rather than cloud/hardware locked WORM retention. Use `AzureBlobCheckpointStorage` with a locked time-based immutability policy for production tamper-witnessing.
+> Note: `DaprStateCheckpointStorage` uses application-level `first-write` / ETag checks rather than WORM retention. `FileCheckpointStorage` opens existing `.jsonl` logs with `O_WRONLY | O_APPEND` + `fsync`, so on Linux you can lock them kernel-side against tampering even if the non-root receiver process is compromised:
+> ```bash
+> sudo mkdir -p /var/lib/dapr-ledger/worm /var/lib/dapr-ledger/state && sudo touch /var/lib/dapr-ledger/worm/{checkpoints,incidents}.jsonl
+> sudo chown root:ledger-cp /var/lib/dapr-ledger/worm && sudo chmod 0750 /var/lib/dapr-ledger/worm
+> sudo chown ledger-cp:ledger-cp /var/lib/dapr-ledger/state /var/lib/dapr-ledger/worm/*.jsonl && sudo chmod 0640 /var/lib/dapr-ledger/worm/*.jsonl
+> sudo chattr +a /var/lib/dapr-ledger/worm/checkpoints.jsonl /var/lib/dapr-ledger/worm/incidents.jsonl
+> ```
+> Then run with `CHECKPOINT_STORAGE_BACKEND=file`, `CHECKPOINT_DIR=/var/lib/dapr-ledger/state`, `CHECKPOINT_WORM_FILE=/var/lib/dapr-ledger/worm/checkpoints.jsonl`, and `CHECKPOINT_INCIDENTS_FILE=/var/lib/dapr-ledger/worm/incidents.jsonl`.
 
 Or run the reference FastAPI server / container image. It refuses to start with insecure settings unless `DAPR_LEDGER_INSECURE_DEV=1` is set:
 
 | Setting | Production requirement |
 |---|---|
-| `CHECKPOINT_STORAGE_BACKEND` | `azure` or `dapr` (`memory` loses all state on restart) |
+| `CHECKPOINT_STORAGE_BACKEND` | `azure`, `file`, or `dapr` (`memory` loses all state on restart) |
+| `CHECKPOINT_DIR` | Directory for `FileCheckpointStorage` state/logs (default `/data/checkpoint-store`) |
+| `CHECKPOINT_WORM_FILE` / `CHECKPOINT_INCIDENTS_FILE` | Optional separate append-only `.jsonl` paths (e.g. a `chattr +a` mount) |
 | `AUTH_MODE` | `entra` or `easyauth` (`local` = HS256 with `DEV_JWT_SECRET` of at least 32 bytes; `insecure-headers` = trusts `X-Actor`; both are dev only) |
 | `APP_API_TOKEN` | Required. Dapr must send it as `dapr-api-token` on the event route |
 | `ALLOWLIST_JSON` / `ALLOWLIST_PATH` | Required |

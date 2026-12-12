@@ -8,6 +8,7 @@ from pathlib import Path
 
 from dapr_ledger.checkpoint import AllowlistPolicy
 from dapr_ledger.dapr_state import DaprStateCheckpointStorage
+from dapr_ledger.file_storage import FileCheckpointStorage
 from dapr_ledger.reference.auth import Authenticator
 from dapr_ledger.signing import KeyResolver, LocalPemKeyResolver
 from dapr_ledger.storage import CheckpointStorage
@@ -29,7 +30,9 @@ def insecure_settings(
     if isinstance(storage, InMemoryCheckpointStorage) or (
         storage is None and storage_backend == "memory"
     ):
-        problems.append("in-memory checkpoint storage (set CHECKPOINT_STORAGE_BACKEND=azure|dapr)")
+        problems.append(
+            "in-memory checkpoint storage (set CHECKPOINT_STORAGE_BACKEND=azure|file|dapr)"
+        )
     if auth_mode not in PRODUCTION_AUTH_MODES:
         problems.append(f"AUTH_MODE={auth_mode} (use entra or easyauth)")
     if not app_api_token:
@@ -46,6 +49,9 @@ class ReferenceConfig:
     azure_account_url: str | None = None
     checkpoints_container: str = "checkpoints"
     state_container: str = "receiver-state"
+    checkpoint_dir: Path = Path("/data/checkpoint-store")
+    checkpoint_worm_file: Path | None = None
+    checkpoint_incidents_file: Path | None = None
     dapr_statestore_name: str = "statestore"
     dapr_http_url: str | None = None
     dapr_api_token: str | None = None
@@ -72,19 +78,24 @@ class ReferenceConfig:
 
         conn_str = env.get("AZURE_STORAGE_CONNECTION_STRING", "").strip() or None
         account_url = env.get("AZURE_STORAGE_ACCOUNT_URL", "").strip() or None
+        checkpoint_dir_raw = env.get("CHECKPOINT_DIR", "").strip()
+        worm_file_raw = env.get("CHECKPOINT_WORM_FILE", "").strip()
+        incidents_file_raw = env.get("CHECKPOINT_INCIDENTS_FILE", "").strip()
         statestore = env.get("DAPR_STATESTORE_NAME", "").strip()
         storage_backend = env.get("CHECKPOINT_STORAGE_BACKEND", "").strip().lower()
         if not storage_backend:
             if conn_str or account_url:
                 storage_backend = "azure"
+            elif checkpoint_dir_raw or worm_file_raw:
+                storage_backend = "file"
             elif statestore:
                 storage_backend = "dapr"
             else:
                 storage_backend = "memory"
-        if storage_backend not in ("azure", "dapr", "memory"):
+        if storage_backend not in ("azure", "file", "dapr", "memory"):
             raise ValueError(
                 f"Unsupported CHECKPOINT_STORAGE_BACKEND: {storage_backend!r} "
-                "(expected 'azure', 'dapr', or 'memory')"
+                "(expected 'azure', 'file', 'dapr', or 'memory')"
             )
 
         key_resolver_backend = env.get("KEY_RESOLVER_BACKEND", "local").strip().lower()
@@ -125,6 +136,9 @@ class ReferenceConfig:
             or "checkpoints",
             state_container=env.get("RECEIVER_STATE_CONTAINER", "receiver-state").strip()
             or "receiver-state",
+            checkpoint_dir=Path(checkpoint_dir_raw or "/data/checkpoint-store"),
+            checkpoint_worm_file=Path(worm_file_raw) if worm_file_raw else None,
+            checkpoint_incidents_file=Path(incidents_file_raw) if incidents_file_raw else None,
             dapr_statestore_name=statestore or "statestore",
             dapr_http_url=dapr_http_url,
             dapr_api_token=env.get("DAPR_API_TOKEN", "").strip(),
@@ -159,6 +173,12 @@ class ReferenceConfig:
                 account_url=self.azure_account_url,
                 checkpoints_container=self.checkpoints_container,
                 state_container=self.state_container,
+            )
+        if self.storage_backend == "file":
+            return FileCheckpointStorage(
+                self.checkpoint_dir,
+                checkpoints_path=self.checkpoint_worm_file,
+                incidents_path=self.checkpoint_incidents_file,
             )
         if self.storage_backend == "dapr":
             return DaprStateCheckpointStorage(

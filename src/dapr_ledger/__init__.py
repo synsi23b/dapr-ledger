@@ -14,6 +14,7 @@ from dapr_ledger.errors import (
     LedgerTamperedError,
     UnsafeStorageError,
 )
+from dapr_ledger.file_storage import FileCheckpointStorage
 from dapr_ledger.jcs import canonicalize
 from dapr_ledger.ledger import Ledger
 from dapr_ledger.models import LedgerEntry
@@ -37,6 +38,7 @@ __all__ = [
     "DaprEventPublisher",
     "DaprStateCheckpointStorage",
     "DaprStateLedgerStorage",
+    "FileCheckpointStorage",
     "Ledger",
     "LedgerEntry",
     "LedgerError",

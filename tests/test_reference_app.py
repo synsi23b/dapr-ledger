@@ -22,6 +22,7 @@ import dapr_ledger  # noqa: E402
 from dapr_ledger import (  # noqa: E402
     AllowlistPolicy,
     DaprStateCheckpointStorage,
+    FileCheckpointStorage,
     LedgerRuntime,
     LocalPemKeyResolver,
     LocalSigner,
@@ -453,6 +454,34 @@ class TestReferenceFastApiApp(unittest.TestCase):
             ).build_storage()
             self.assertIsInstance(st_no_token, DaprStateCheckpointStorage)
             self.assertIsNone(st_no_token._http.api_token)
+
+        # File storage auto-detection via CHECKPOINT_DIR / CHECKPOINT_WORM_FILE and prod startup
+        with tempfile.TemporaryDirectory() as tmp:
+            cp_dir = Path(tmp) / "cp-state"
+            worm_file = Path(tmp) / "checkpoints.jsonl"
+            cfg_file = ReferenceConfig.from_env(
+                {"CHECKPOINT_DIR": str(cp_dir), "CHECKPOINT_WORM_FILE": str(worm_file)}
+            )
+            self.assertEqual(cfg_file.storage_backend, "file")
+            built_file = cfg_file.build_storage()
+            self.assertIsInstance(built_file, FileCheckpointStorage)
+            self.assertEqual(built_file.checkpoints_path, worm_file)
+
+            file_prod_env = {
+                "CHECKPOINT_STORAGE_BACKEND": "file",
+                "CHECKPOINT_DIR": str(cp_dir),
+                "AUTH_MODE": "easyauth",
+                "APP_API_TOKEN": "prod-token",
+                "ALLOWLIST_JSON": json.dumps(
+                    {"apps": {"cfg": {"ledgers": ["l1"], "key_ids": ["k1"]}}}
+                ),
+            }
+            file_app = create_app(
+                key_resolver=LocalPemKeyResolver(inline_pems={}),
+                config=ReferenceConfig.from_env(file_prod_env),
+            )
+            with TestClient(file_app) as client:
+                self.assertEqual(client.get("/health").status_code, 200)
 
         # ATTESTATION_CLOCK_SKEW_SECONDS parsed, validated, and wired into CheckpointReceiver
         self.assertEqual(
