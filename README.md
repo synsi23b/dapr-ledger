@@ -131,20 +131,38 @@ from dapr_ledger.azure import AzureBlobCheckpointStorage, AzureKeyVaultKeyResolv
 
 receiver = CheckpointReceiver(
     storage=AzureBlobCheckpointStorage(account_url="https://myworm.blob.core.windows.net"),
-    key_resolver=AzureKeyVaultKeyResolver(),
-    policy=AllowlistPolicy.from_env(),
+    key_resolver=AzureKeyVaultKeyResolver(allowed_vault_hosts=["my-vault.vault.azure.net"]),
+    policy=AllowlistPolicy.from_env(),  # requires ALLOWLIST_JSON or ALLOWLIST_PATH
 )
 
-# Pass a Dapr CloudEvent or unwrapped LedgerEntryAppended dict
+# Pass a Dapr CloudEvent or unwrapped event dict
 result = await receiver.handle_event(cloudevent_body)
 # result.action is "SUCCESS", "RETRY" (for version gaps), or "DROP" (security incident)
 # Head Attestations (event_type="head_attestation") arrive on the same topic and are
-# routed automatically by handle_event().
+# routed automatically.
 ```
+
+### Receiver security model
+
+- **Producers are authenticated by their signing key.** Give every app its own key and list it under that app in the allowlist (`apps.<app_id>.key_ids`). An event is accepted only if it is signed by a key allowlisted for its own `app_id`. A compromised pod can then only write to its own app's streams. A shared key, or `from_env_insecure_dev()`, lets any producer impersonate any app.
+- **Only validly signed conflicts halt a stream.** These are a fork, a `prev_hash` mismatch, a version before the start or below the pin, and a bad genesis. Anything not validly signed by a key allowlisted for its `app_id` is recorded as an incident and dropped, but never halts a stream. Examples: bad schema, unknown or unauthorized key, invalid signature. Untrusted events are stored in incidents capped at 4 KB (with size and SHA-256).
+- **The allowlist fails closed.** `AllowlistPolicy.from_env()` raises if no allowlist is configured, or if `allow_all_local` is set without apps. `AllowlistPolicy.from_env_insecure_dev()` accepts any producer and is meant for local development only.
+- **Key Vault host allowlist.** `AzureKeyVaultKeyResolver(allowed_vault_hosts=...)` never contacts other hosts.
 
 > Note: `DaprStateCheckpointStorage` uses application-level `first-write` / ETag checks rather than cloud/hardware locked WORM retention. Use `AzureBlobCheckpointStorage` with a locked time-based immutability policy for production tamper-witnessing.
 
-Or run the reference FastAPI server / container image (set `CHECKPOINT_STORAGE_BACKEND=azure|dapr|memory`):
+Or run the reference FastAPI server / container image. It refuses to start with insecure settings unless `DAPR_LEDGER_INSECURE_DEV=1` is set:
+
+| Setting | Production requirement |
+|---|---|
+| `CHECKPOINT_STORAGE_BACKEND` | `azure` or `dapr` (`memory` loses all state on restart) |
+| `AUTH_MODE` | `entra` or `easyauth` (`local` = HS256 with `DEV_JWT_SECRET` of at least 32 bytes; `insecure-headers` = trusts `X-Actor`; both are dev only) |
+| `APP_API_TOKEN` | Required. Dapr must send it as `dapr-api-token` on the event route |
+| `ALLOWLIST_JSON` / `ALLOWLIST_PATH` | Required |
+| `READ_ROLE` | Optional. If set, the read API (`/metrics`, `/checkpoints`, `/incidents`) requires this role |
+| `KEY_VAULT_ALLOWED_HOSTS` | Optional, comma-separated. Limits the Key Vault hosts the resolver contacts |
+
+The event route rejects bodies over 1 MiB. The container runs as a non-root user (uid 10001).
 
 ```bash
 pip install "dapr-ledger[azure,fastapi]"
@@ -153,7 +171,9 @@ dapr-ledger-checkpoint
 
 ```bash
 docker build -t dapr-ledger-checkpoint .
-docker run -p 8000:8000 dapr-ledger-checkpoint
+docker run -p 8000:8000 --env-file checkpoint.env dapr-ledger-checkpoint
+# local try-out only:
+docker run -p 8000:8000 -e DAPR_LEDGER_INSECURE_DEV=1 -e AUTH_MODE=insecure-headers dapr-ledger-checkpoint
 ```
 
 ## Unified plain-JSON event format

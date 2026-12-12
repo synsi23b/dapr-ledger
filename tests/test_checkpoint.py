@@ -112,7 +112,7 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
             assert cp1 and cp2
             self.assertEqual(cp2.prev_checkpoint_hash, cp1.checkpoint_hash)
 
-    async def test_incident_halts_stream_and_allows_key_rotation(self) -> None:
+    async def test_unsigned_tamper_never_halts_and_key_rotation_works(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             s1 = LocalSigner(Path(tmp) / "k1.pem", public_key_export_path=Path(tmp) / "k1.pub.pem")
             s2 = LocalSigner(Path(tmp) / "k2.pem", public_key_export_path=Path(tmp) / "k2.pub.pem")
@@ -158,14 +158,16 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
                 "SUCCESS",
             )
 
-            # Tamper a copy of event 1 -> DROP & halt stream
+            # Tampered copy of event 1 -> DROP + incident, but an unsigned (invalid) event must
+            # never halt a stream: anyone on the topic could otherwise freeze any stream.
             tampered = pub.events[0].model_dump(mode="json")
             tampered["entry"]["notes"] = "evil"
             res = await receiver.handle_event(tampered)
             self.assertEqual(res.action, "DROP")
+            self.assertEqual(res.detail, "entry_hash_mismatch")
             cursor = await receiver.get_cursor("orders", "orders_ledger", "ord-1")
             assert cursor
-            self.assertEqual(cursor.status, "halted")
+            self.assertEqual(cursor.status, "active")
 
     async def test_crash_recovery_between_blob_and_cursor(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -229,21 +231,30 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
             cp_storage.put_incident_errors.append(StorageUnavailableError("state down"))
             self.assertEqual((await receiver.handle_event(bad)).action, "RETRY")
 
-            # Exhausted halt ETag conflicts -> RETRY (never leave tampered stream active)
+            # Exhausted halt ETag conflicts on a validly signed fork -> RETRY
+            # (never leave a forked stream active)
+            fork_pub = InMemoryEventPublisher()
+            fork_rt = LedgerRuntime.create(
+                app_id="orders", storage=InMemoryLedgerStorage(), signer=s1, publisher=fork_pub
+            )
+            await fork_rt.get_ledger("orders_ledger").append(
+                "ord-1", {"ok": False}, actor="svc", notes="forked v1"
+            )
+            fork = fork_pub.events[0].model_dump(mode="json")
             cp_storage.put_cursor_errors = [
                 PreconditionFailedError("c1"),
                 PreconditionFailedError("c2"),
                 PreconditionFailedError("c3"),
             ]
-            self.assertEqual((await receiver.handle_event(bad)).action, "RETRY")
+            self.assertEqual((await receiver.handle_event(fork)).action, "RETRY")
             cur_before = await receiver.get_cursor("orders", "orders_ledger", "ord-1")
             assert cur_before is not None
             self.assertEqual(cur_before.status, "active")
 
             # Transient halt conflict recovers via bounded CAS retry and halts stream
             cp_storage.put_cursor_errors = [PreconditionFailedError("c1")]
-            res = await receiver.handle_event(bad)
-            self.assertEqual(res.action, "DROP")
+            res = await receiver.handle_event(fork)
+            self.assertEqual((res.action, res.detail), ("DROP", "fork_detected:v1"))
             cur_after = await receiver.get_cursor("orders", "orders_ledger", "ord-1")
             assert cur_after is not None
             self.assertEqual(cur_after.status, "halted")

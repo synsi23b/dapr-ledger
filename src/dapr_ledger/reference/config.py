@@ -12,6 +12,29 @@ from dapr_ledger.signing import KeyResolver, LocalPemKeyResolver
 from dapr_ledger.storage import CheckpointStorage
 from dapr_ledger.testing import InMemoryCheckpointStorage
 
+INSECURE_DEV_ENV = "DAPR_LEDGER_INSECURE_DEV"
+PRODUCTION_AUTH_MODES = ("entra", "easyauth")
+
+
+def insecure_settings(
+    *,
+    storage: CheckpointStorage | None,
+    storage_backend: str,
+    auth_mode: str,
+    app_api_token: str | None,
+) -> list[str]:
+    """List settings that are unsafe outside local development."""
+    problems: list[str] = []
+    if isinstance(storage, InMemoryCheckpointStorage) or (
+        storage is None and storage_backend == "memory"
+    ):
+        problems.append("in-memory checkpoint storage (set CHECKPOINT_STORAGE_BACKEND=azure|dapr)")
+    if auth_mode not in PRODUCTION_AUTH_MODES:
+        problems.append(f"AUTH_MODE={auth_mode} (use entra or easyauth)")
+    if not app_api_token:
+        problems.append("no APP_API_TOKEN (event route would accept events from anyone)")
+    return problems
+
 
 @dataclass(frozen=True)
 class ReferenceConfig:
@@ -33,6 +56,10 @@ class ReferenceConfig:
     startup_retry_delay_seconds: float = 1.0
     host: str = "0.0.0.0"
     port: int = 8000
+    auth_mode: str = "local"
+    read_role: str | None = None
+    allowed_vault_hosts: tuple[str, ...] = ()
+    insecure_dev: bool = False
     _environ: dict[str, str] = field(default_factory=dict, repr=False)
 
     @classmethod
@@ -88,6 +115,12 @@ class ReferenceConfig:
             startup_retry_delay_seconds=retry_delay,
             host=env.get("HOST", "0.0.0.0").strip() or "0.0.0.0",
             port=int(env.get("PORT", "8000").strip() or "8000"),
+            auth_mode=env.get("AUTH_MODE", "local").strip().lower() or "local",
+            read_role=env.get("READ_ROLE", "").strip() or None,
+            allowed_vault_hosts=tuple(
+                h.strip() for h in env.get("KEY_VAULT_ALLOWED_HOSTS", "").split(",") if h.strip()
+            ),
+            insecure_dev=env.get(INSECURE_DEV_ENV, "").strip().lower() in ("1", "true", "yes"),
             _environ=env,
         )
 
@@ -112,12 +145,12 @@ class ReferenceConfig:
         if self.key_resolver_backend == "azure":
             from dapr_ledger.azure import AzureKeyVaultKeyResolver
 
-            return AzureKeyVaultKeyResolver()
+            return AzureKeyVaultKeyResolver(allowed_vault_hosts=self.allowed_vault_hosts or None)
         return LocalPemKeyResolver(key_path=self.local_public_key_path)
 
     def build_policy(self) -> AllowlistPolicy:
-        if self.key_resolver_backend == "azure":
-            return AllowlistPolicy.from_env_strict(self._environ)
+        if self.insecure_dev:
+            return AllowlistPolicy.from_env_insecure_dev(self._environ)
         return AllowlistPolicy.from_env(self._environ)
 
     def build_authenticator(self) -> Authenticator:

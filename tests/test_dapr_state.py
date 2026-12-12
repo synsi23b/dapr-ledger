@@ -192,7 +192,8 @@ class TestDaprStateBackends(unittest.IsolatedAsyncioTestCase):
                 dup_or_retry = await receiver.handle_event(pub.events[1].model_dump(mode="json"))
                 self.assertEqual(dup_or_retry.action, "RETRY")
 
-                # Tampered event -> DROP, incident persisted & stream halted
+                # Tampered event -> DROP and incident persisted, but the stream keeps running:
+                # only validly signed conflicts may halt a stream.
                 bad = pub.events[0].model_dump(mode="json")
                 bad["entry"]["notes"] = "tampered"
                 res_bad = await receiver.handle_event(bad)
@@ -201,7 +202,7 @@ class TestDaprStateBackends(unittest.IsolatedAsyncioTestCase):
                 incidents = await receiver.list_incidents()
                 self.assertEqual(len(incidents), 1)
                 metrics = await receiver.get_metrics()
-                self.assertEqual(metrics.halted_streams, 1)
+                self.assertEqual(metrics.halted_streams, 0)
 
 
 if __name__ == "__main__":

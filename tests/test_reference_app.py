@@ -26,7 +26,7 @@ from dapr_ledger import (  # noqa: E402
     LocalPemKeyResolver,
     LocalSigner,
 )
-from dapr_ledger.models import AllowlistConfig  # noqa: E402
+from dapr_ledger.models import AllowlistConfig, AppAllowlistEntry  # noqa: E402
 from dapr_ledger.reference.app import create_app  # noqa: E402
 from dapr_ledger.reference.auth import AuthenticationError, Authenticator  # noqa: E402
 from dapr_ledger.reference.config import ReferenceConfig  # noqa: E402
@@ -40,6 +40,10 @@ from dapr_ledger.testing import (  # noqa: E402
 def _encode_principal(payload: dict[str, object]) -> str:
     raw = json.dumps(payload).encode("utf-8")
     return base64.b64encode(raw).decode("ascii")
+
+
+def _cloudevent(data: dict[str, object]) -> dict[str, object]:
+    return {"specversion": "1.0", "source": "config-ledger", "data": data}
 
 
 class TestReferenceFastApiApp(unittest.TestCase):
@@ -76,6 +80,7 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 key_resolver=LocalPemKeyResolver(key_path=pub_path),
                 policy=AllowlistPolicy(AllowlistConfig(allow_all_local=True)),
                 authenticator=Authenticator(mode="local", dev_secret=secret),
+                config=ReferenceConfig.from_env({"DAPR_LEDGER_INSECURE_DEV": "1"}),
             )
             self.assertEqual(app.version, dapr_ledger.__version__)
 
@@ -105,7 +110,7 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 self.assertEqual(bad_bearer.status_code, 401)
                 self.assertEqual(bad_bearer.headers.get("www-authenticate"), "Bearer")
 
-                r = client.post("/events/ledger-entries", json={"data": ev1})
+                r = client.post("/events/ledger-entries", json=_cloudevent(ev1))
                 self.assertEqual(r.json(), {"status": "SUCCESS"})
 
                 headers = {"Authorization": f"Bearer {token}"}
@@ -140,7 +145,8 @@ class TestReferenceFastApiApp(unittest.TestCase):
             )
             ev1 = pub.events[0].model_dump(mode="json")
 
-            with patch.dict(os.environ, {"APP_API_TOKEN": "env-app-secret"}):
+            dev_env = {"APP_API_TOKEN": "env-app-secret", "DAPR_LEDGER_INSECURE_DEV": "1"}
+            with patch.dict(os.environ, dev_env):
                 app_env = create_app(
                     storage=InMemoryCheckpointStorage(),
                     key_resolver=LocalPemKeyResolver(key_path=pub_path),
@@ -156,17 +162,17 @@ class TestReferenceFastApiApp(unittest.TestCase):
                     401,
                 )
                 self.assertEqual(
-                    client.post("/events/ledger-entries", json={"data": ev1}).status_code,
+                    client.post("/events/ledger-entries", json=_cloudevent(ev1)).status_code,
                     401,
                 )
 
                 good = {"dapr-api-token": "env-app-secret"}
                 self.assertEqual(client.get("/dapr/subscribe", headers=good).status_code, 200)
-                res = client.post("/events/ledger-entries", json={"data": ev1}, headers=good)
+                res = client.post("/events/ledger-entries", json=_cloudevent(ev1), headers=good)
                 self.assertEqual(res.status_code, 200)
                 self.assertEqual(res.json(), {"status": "SUCCESS"})
 
-            with patch.dict(os.environ, {"APP_API_TOKEN": "env-app-secret"}):
+            with patch.dict(os.environ, dev_env):
                 app_arg = create_app(
                     storage=InMemoryCheckpointStorage(),
                     key_resolver=LocalPemKeyResolver(key_path=pub_path),
@@ -190,9 +196,17 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 )
 
     def test_pure_authenticator_local_easyauth_and_entra_modes(self) -> None:
-        # Local mode: X-Actor / X-Roles and error cases raise domain AuthenticationError
-        local_auth = Authenticator.from_env({})
-        self.assertEqual(local_auth.audience, "dapr-ledger-checkpoint")
+        # Local mode needs an explicit, long DEV_JWT_SECRET and only accepts Bearer tokens
+        with self.assertRaises(ValueError):
+            Authenticator.from_env({})
+        with self.assertRaises(ValueError):
+            Authenticator.from_env({"DEV_JWT_SECRET": "short"})
+        local_jwt = Authenticator.from_env({"DEV_JWT_SECRET": "y" * 32})
+        with self.assertRaises(AuthenticationError):
+            local_jwt.authenticate_headers({"X-Actor": "alice"})
+
+        # insecure-headers mode: X-Actor / X-Roles (development only)
+        local_auth = Authenticator.from_env({"AUTH_MODE": "insecure-headers"})
         actor = local_auth.authenticate_headers({"X-Actor": "alice", "X-Roles": "auditor, reader"})
         self.assertEqual(actor.actor, "alice")
         self.assertEqual(actor.roles, ("auditor", "reader"))
@@ -292,13 +306,103 @@ class TestReferenceFastApiApp(unittest.TestCase):
         with self.assertRaises(ValueError):
             Authenticator.from_env({"AUTH_MODE": "bogus"})
 
+    def test_insecure_settings_refused_and_production_hardening(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pub_path = Path(tmp) / "local.pub.pem"
+            signer = LocalSigner(Path(tmp) / "local.pem", public_key_export_path=pub_path)
+            pub = InMemoryEventPublisher()
+            runtime = LedgerRuntime.create(
+                app_id="config-ledger",
+                storage=InMemoryLedgerStorage(),
+                signer=signer,
+                publisher=pub,
+            )
+            asyncio.run(
+                runtime.get_ledger("app_config_ledger").append(
+                    "rate-limits", {"rps": 100}, actor="alice@example.com", notes="init"
+                )
+            )
+            ev1 = pub.events[0].model_dump(mode="json")
+            policy = AllowlistPolicy(
+                AllowlistConfig(
+                    apps={
+                        "config-ledger": AppAllowlistEntry(
+                            ledgers=["app_config_ledger"], key_ids=[signer.key_id]
+                        )
+                    }
+                )
+            )
+            resolver = LocalPemKeyResolver(key_path=pub_path)
+
+            # Defaults refuse to start and say why
+            with self.assertRaises(ValueError) as ctx:
+                create_app(config=ReferenceConfig.from_env({}))
+            for needle in ("in-memory", "AUTH_MODE=local", "APP_API_TOKEN"):
+                self.assertIn(needle, str(ctx.exception))
+
+            class _DurableStorage:
+                """Stands in for a durable backend (not an InMemoryCheckpointStorage)."""
+
+                def __init__(self) -> None:
+                    self._inner = InMemoryCheckpointStorage()
+
+                def __getattr__(self, name: str) -> object:
+                    return getattr(self._inner, name)
+
+            app = create_app(
+                storage=_DurableStorage(),
+                key_resolver=resolver,
+                policy=policy,
+                authenticator=Authenticator(mode="easyauth", trust_easy_auth=True),
+                app_api_token="app-secret",
+                read_role="Checkpoint.Reader",
+                config=ReferenceConfig.from_env({}),
+            )
+            token = {"dapr-api-token": "app-secret"}
+            reader = _encode_principal(
+                {
+                    "claims": [
+                        {"typ": "preferred_username", "val": "bob@example.com"},
+                        {"typ": "roles", "val": "Checkpoint.Reader"},
+                    ]
+                }
+            )
+            no_role = _encode_principal({"claims": [{"typ": "name", "val": "eve"}]})
+
+            with TestClient(app) as client:
+                ok = client.post("/events/ledger-entries", json=_cloudevent(ev1), headers=token)
+                self.assertEqual(ok.json(), {"status": "SUCCESS"})
+
+                too_big = client.post(
+                    "/events/ledger-entries",
+                    content=b"{" + b" " * (1024 * 1024 + 1) + b"}",
+                    headers={**token, "content-type": "application/json"},
+                )
+                self.assertEqual(too_big.status_code, 413)
+
+                # READ_ROLE enforced on read API
+                denied = client.get("/metrics", headers={"X-MS-CLIENT-PRINCIPAL": no_role})
+                self.assertEqual(denied.status_code, 403)
+                allowed = client.get("/metrics", headers={"X-MS-CLIENT-PRINCIPAL": reader})
+                self.assertEqual(allowed.status_code, 200)
+                self.assertEqual(
+                    client.get(
+                        "/incidents?limit=5000", headers={"X-MS-CLIENT-PRINCIPAL": reader}
+                    ).status_code,
+                    422,
+                )
+
     def test_reference_config_and_allowlist_env_assembly(self) -> None:
-        # Default empty env -> memory storage + local key resolver + allow_all_local policy
+        # Default empty env -> memory storage + local key resolver; policy fails closed
         cfg_default = ReferenceConfig.from_env({})
         self.assertEqual(cfg_default.storage_backend, "memory")
+        self.assertFalse(cfg_default.insecure_dev)
         self.assertIsInstance(cfg_default.build_storage(), InMemoryCheckpointStorage)
         self.assertIsInstance(cfg_default.build_key_resolver(), LocalPemKeyResolver)
-        self.assertTrue(cfg_default.build_policy().config.allow_all_local)
+        with self.assertRaises(ValueError):
+            cfg_default.build_policy()
+        cfg_dev = ReferenceConfig.from_env({"DAPR_LEDGER_INSECURE_DEV": "1"})
+        self.assertTrue(cfg_dev.build_policy().config.allow_all_local)
 
         # Dapr state auto-detection via DAPR_STATESTORE_NAME
         cfg_dapr = ReferenceConfig.from_env(
@@ -309,9 +413,12 @@ class TestReferenceFastApiApp(unittest.TestCase):
         self.assertIsInstance(st, DaprStateCheckpointStorage)
         self.assertEqual(st.store_name, "custom-store")
 
-        # AllowlistPolicy.from_env vs from_env_strict
+        # AllowlistPolicy.from_env is strict; permissive variant is explicit
         with self.assertRaises(ValueError):
-            AllowlistPolicy.from_env_strict({})
+            AllowlistPolicy.from_env({})
+        with self.assertRaises(ValueError):
+            AllowlistPolicy.from_env({"ALLOWLIST_JSON": '{"allow_all_local": true}'})
+        self.assertTrue(AllowlistPolicy.from_env_insecure_dev({}).config.allow_all_local)
 
         with tempfile.TemporaryDirectory() as tmp:
             allow_path = Path(tmp) / "allowlist.json"
@@ -319,7 +426,7 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 json.dumps({"apps": {"orders": {"ledgers": ["orders_ledger"], "key_ids": ["k1"]}}}),
                 encoding="utf-8",
             )
-            strict_policy = AllowlistPolicy.from_env_strict({"ALLOWLIST_PATH": str(allow_path)})
+            strict_policy = AllowlistPolicy.from_env({"ALLOWLIST_PATH": str(allow_path)})
             self.assertTrue(strict_policy.is_authorized("orders", "orders_ledger", "k1")[0])
             self.assertFalse(strict_policy.is_authorized("orders", "orders_ledger", "k2")[0])
 

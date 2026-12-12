@@ -13,9 +13,9 @@ from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 _bearer = HTTPBearer(auto_error=False)
-_DEFAULT_DEV_SECRET = "dev-local-secret-change-me-32-bytes!"
 _DEFAULT_DEV_AUDIENCE = "dapr-ledger-checkpoint"
 _DEFAULT_DEV_ISSUER = "https://dev-local-issuer"
+_MIN_DEV_SECRET_BYTES = 32
 
 
 class AuthenticationError(Exception):
@@ -34,13 +34,21 @@ class AuthenticatedActor:
 
 
 class Authenticator:
-    """Verifies Bearer JWTs (AKS/local) or ACA Easy Auth headers and resolves AuthenticatedActor."""
+    """Verifies Bearer JWTs or ACA Easy Auth headers and resolves AuthenticatedActor.
+
+    Modes:
+    - `entra`: RS256 Bearer tokens from Microsoft Entra ID (production).
+    - `easyauth`: X-MS-CLIENT-PRINCIPAL injected by Azure Container Apps Easy Auth
+      (production, only if the app is reachable exclusively through Easy Auth).
+    - `local`: HS256 Bearer tokens signed with an explicit DEV_JWT_SECRET (development).
+    - `insecure-headers`: trusts raw X-Actor / X-MS-CLIENT-PRINCIPAL headers (development).
+    """
 
     def __init__(
         self,
         *,
         mode: str,
-        dev_secret: str = _DEFAULT_DEV_SECRET,
+        dev_secret: str | None = None,
         audience: str = _DEFAULT_DEV_AUDIENCE,
         issuer: str = _DEFAULT_DEV_ISSUER,
         tenant_id: str | None = None,
@@ -54,7 +62,12 @@ class Authenticator:
         self.trust_easy_auth = trust_easy_auth
         self._jwks_client: Any = None
 
-        if self.mode == "entra":
+        if self.mode == "local":
+            if not dev_secret or len(dev_secret.encode("utf-8")) < _MIN_DEV_SECRET_BYTES:
+                raise ValueError(
+                    f"AUTH_MODE=local requires DEV_JWT_SECRET of >= {_MIN_DEV_SECRET_BYTES} bytes"
+                )
+        elif self.mode == "entra":
             if jwks_client is not None:
                 self._jwks_client = jwks_client
             else:
@@ -64,9 +77,10 @@ class Authenticator:
                 self._jwks_client = jwt.PyJWKClient(jwks_url, cache_keys=True)
             if tenant_id and issuer == _DEFAULT_DEV_ISSUER:
                 self.issuer = f"https://login.microsoftonline.com/{tenant_id}/v2.0"
-        elif self.mode not in ("local", "easyauth"):
+        elif self.mode not in ("easyauth", "insecure-headers"):
             raise ValueError(
-                f"Unsupported AUTH_MODE: {mode!r} (expected 'local', 'entra', or 'easyauth')"
+                f"Unsupported AUTH_MODE: {mode!r} "
+                "(expected 'entra', 'easyauth', 'local', or 'insecure-headers')"
             )
 
     @classmethod
@@ -97,9 +111,11 @@ class Authenticator:
             )
         if mode == "easyauth":
             return cls(mode="easyauth", trust_easy_auth=True)
+        if mode == "insecure-headers":
+            return cls(mode="insecure-headers")
         return cls(
             mode=mode,
-            dev_secret=env.get("DEV_JWT_SECRET", _DEFAULT_DEV_SECRET),
+            dev_secret=env.get("DEV_JWT_SECRET", "").strip() or None,
             audience=env.get("DEV_JWT_AUDIENCE", _DEFAULT_DEV_AUDIENCE),
             issuer=env.get("DEV_JWT_ISSUER", _DEFAULT_DEV_ISSUER),
             trust_easy_auth=trust_easy_auth,
@@ -108,6 +124,7 @@ class Authenticator:
     def authenticate(self, token: str) -> AuthenticatedActor:
         try:
             if self.mode == "local":
+                assert self.dev_secret is not None
                 claims: dict[str, Any] = jwt.decode(
                     token,
                     self.dev_secret,
@@ -234,6 +251,15 @@ class Authenticator:
                 www_authenticate="Bearer",
             )
 
+        if self.mode == "local":
+            if bearer_token:
+                return self.authenticate(bearer_token)
+            raise AuthenticationError(
+                "Missing Authorization: Bearer <token>",
+                www_authenticate="Bearer",
+            )
+
+        # insecure-headers: development only, trusts whatever the caller sends.
         if principal:
             return self._parse_easy_auth_principal(principal)
         x_actor = lower.get("x-actor", "").strip()
@@ -241,10 +267,8 @@ class Authenticator:
             raw_roles = lower.get("x-roles", "")
             roles = tuple(r.strip() for r in raw_roles.split(",") if r.strip())
             return AuthenticatedActor(actor=x_actor, roles=roles)
-        if bearer_token:
-            return self.authenticate(bearer_token)
         raise AuthenticationError(
-            "Missing local dev auth header (X-MS-CLIENT-PRINCIPAL, X-Actor, or Bearer token)"
+            "Missing insecure-headers dev auth header (X-MS-CLIENT-PRINCIPAL or X-Actor)"
         )
 
 
@@ -254,7 +278,7 @@ def get_current_actor(
 ) -> AuthenticatedActor:
     authenticator: Authenticator = request.app.state.authenticator
     try:
-        return authenticator.authenticate_headers(request.headers)
+        actor = authenticator.authenticate_headers(request.headers)
     except AuthenticationError as exc:
         headers = {"WWW-Authenticate": exc.www_authenticate} if exc.www_authenticate else None
         raise HTTPException(
@@ -262,3 +286,10 @@ def get_current_actor(
             detail=exc.detail,
             headers=headers,
         ) from exc
+    read_role: str | None = getattr(request.app.state, "read_role", None)
+    if read_role and read_role not in actor.roles:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Role {read_role!r} required",
+        )
+    return actor

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any
 from urllib.parse import urlparse
 
@@ -114,10 +114,24 @@ class AzureKeyVaultSigner:
 
 
 class AzureKeyVaultKeyResolver:
-    """Resolves ES256 public keys from Azure Key Vault by exact versioned key_id."""
+    """Resolves ES256 public keys from Azure Key Vault by exact versioned key_id.
 
-    def __init__(self, *, key_client_factory: Callable[[str], Any] | None = None) -> None:
+    `allowed_vault_hosts` (for example {"my-vault.vault.azure.net"}) limits which hosts the
+    resolver will ever contact, as defence in depth next to the AllowlistPolicy key_ids.
+    """
+
+    def __init__(
+        self,
+        *,
+        key_client_factory: Callable[[str], Any] | None = None,
+        allowed_vault_hosts: Iterable[str] | None = None,
+    ) -> None:
         self._key_client_factory = key_client_factory
+        self._allowed_hosts = (
+            frozenset(h.strip().lower() for h in allowed_vault_hosts if h.strip())
+            if allowed_vault_hosts is not None
+            else None
+        )
         self._credential: Any = None
         if key_client_factory is None:
             DefaultAzureCredential, _, _, _ = _require_azure_keyvault()
@@ -125,12 +139,13 @@ class AzureKeyVaultKeyResolver:
         self._clients: dict[str, Any] = {}
         self._cache: dict[str, ec.EllipticCurvePublicKey] = {}
 
-    @staticmethod
-    def _parse_key_id(key_id: str) -> tuple[str, str, str]:
+    def _parse_key_id(self, key_id: str) -> tuple[str, str, str]:
         parsed = urlparse(key_id)
         parts = [p for p in parsed.path.split("/") if p]
         if parsed.scheme != "https" or not parsed.netloc or len(parts) != 3 or parts[0] != "keys":
             raise KeyNotFoundError(f"Invalid versioned Key Vault key_id: {key_id}")
+        if self._allowed_hosts is not None and parsed.netloc.lower() not in self._allowed_hosts:
+            raise KeyNotFoundError(f"Key Vault host not allowed: {parsed.netloc}")
         return f"https://{parsed.netloc}", parts[1], parts[2]
 
     def _get_client(self, vault_url: str) -> Any:

@@ -93,16 +93,30 @@ class AllowlistPolicy:
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> AllowlistPolicy:
-        """Build AllowlistPolicy from env, defaulting to allow_all_local=True if unset."""
-        cfg = cls._load_allowlist_from_env(environ)
-        return cls(cfg if cfg is not None else AllowlistConfig(allow_all_local=True))
-
-    @classmethod
-    def from_env_strict(cls, environ: Mapping[str, str] | None = None) -> AllowlistPolicy:
         """Build AllowlistPolicy from env, requiring ALLOWLIST_JSON or ALLOWLIST_PATH."""
         cfg = cls._load_allowlist_from_env(environ)
         if cfg is None:
-            raise ValueError("ALLOWLIST_JSON or ALLOWLIST_PATH is required")
+            raise ValueError(
+                "ALLOWLIST_JSON or ALLOWLIST_PATH is required "
+                "(use AllowlistPolicy.from_env_insecure_dev() for local development)"
+            )
+        if cfg.allow_all_local and not cfg.apps:
+            raise ValueError(
+                "allow_all_local without apps accepts any producer; "
+                "use AllowlistPolicy.from_env_insecure_dev() for local development"
+            )
+        return cls(cfg)
+
+    @classmethod
+    def from_env_insecure_dev(cls, environ: Mapping[str, str] | None = None) -> AllowlistPolicy:
+        """Build AllowlistPolicy from env, accepting ANY producer if no allowlist is set.
+
+        Local development only: any key the resolver knows may then sign for any app_id.
+        """
+        cfg = cls._load_allowlist_from_env(environ)
+        if cfg is None:
+            logger.warning("No allowlist configured: accepting any producer (insecure dev mode)")
+            cfg = AllowlistConfig(allow_all_local=True)
         return cls(cfg)
 
 
@@ -141,6 +155,22 @@ def _entries_equivalent(existing: CheckpointRecord, incoming: LedgerEntryAppende
 
 def _parse_utc(ts: str) -> datetime:
     return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+
+
+_MAX_UNTRUSTED_RAW_BYTES = 4096
+
+
+def _cap_raw_event(raw_event: dict[str, Any]) -> dict[str, Any]:
+    """Bound what an unauthenticated sender can make us persist per incident."""
+    encoded = json.dumps(raw_event, default=str, separators=(",", ":")).encode("utf-8")
+    if len(encoded) <= _MAX_UNTRUSTED_RAW_BYTES:
+        return raw_event
+    return {
+        "truncated": True,
+        "size_bytes": len(encoded),
+        "sha256": hashlib.sha256(encoded).hexdigest(),
+        "prefix": encoded[:_MAX_UNTRUSTED_RAW_BYTES].decode("utf-8", errors="replace"),
+    }
 
 
 @dataclass
@@ -247,6 +277,8 @@ class CheckpointReceiver:
         event_id: str | None = None,
         halt_stream: bool = True,
     ) -> SecurityIncident:
+        """Record an incident. Only callers holding a validly signed event may halt a stream;
+        non-halting incidents store a size-capped summary of the (untrusted) raw event."""
         now = utc_now_iso()
         incident = SecurityIncident(
             incident_id=uuid.uuid4().hex,
@@ -258,7 +290,7 @@ class CheckpointReceiver:
             version=entry.version if entry else None,
             key_id=key_id,
             event_id=event_id,
-            raw_event=raw_event,
+            raw_event=raw_event if halt_stream else _cap_raw_event(raw_event),
         )
         await self._storage.put_incident(incident)
         self._incidents_recorded += 1
@@ -289,7 +321,7 @@ class CheckpointReceiver:
         return ProcessResult(action="DROP", detail=incident.reason, incident=incident)
 
     async def handle_event(self, payload: dict[str, Any]) -> ProcessResult:
-        """Process a Dapr CloudEvent envelope or unwrapped LedgerEntryAppendedEvent dict."""
+        """Process a Dapr CloudEvent envelope or unwrapped event dict."""
         raw_event = payload.get("data", payload) if isinstance(payload, dict) else payload
         if not isinstance(raw_event, dict):
             try:
@@ -309,6 +341,7 @@ class CheckpointReceiver:
         return await self.process_raw_event(raw_event)
 
     async def process_raw_event(self, raw_event: dict[str, Any]) -> ProcessResult:
+        """Process an unwrapped LedgerEntryAppendedEvent dict."""
         try:
             try:
                 event = LedgerEntryAppendedEvent.model_validate(raw_event)
@@ -320,9 +353,22 @@ class CheckpointReceiver:
                     halt_stream=False,
                 )
 
+            # Authenticate before touching stream state: nothing below may halt a stream
+            # unless the event is validly signed by a key allowlisted for its app_id.
+            reject = await self._authenticate_entry(event)
+            if reject is not None:
+                return await self._drop_with_incident(
+                    reason=reject,
+                    raw_event=raw_event,
+                    entry=event.entry,
+                    key_id=event.key_id,
+                    event_id=event.event_id,
+                    halt_stream=False,
+                )
+
             entry = event.entry
             async with self._acquire_stream_lock(entry.app_id, entry.ledger_id, entry.stream_key):
-                return await self._process_validated_event(raw_event, event)
+                return await self._apply_state_machine(raw_event, event)
         except (
             StorageUnavailableError,
             PreconditionFailedError,
@@ -330,40 +376,16 @@ class CheckpointReceiver:
         ) as exc:
             return ProcessResult(action="RETRY", detail=str(exc))
 
-    async def _process_validated_event(
-        self, raw_event: dict[str, Any], event: LedgerEntryAppendedEvent
-    ) -> ProcessResult:
+    async def _authenticate_entry(self, event: LedgerEntryAppendedEvent) -> str | None:
+        """Return a rejection reason, or None if the event is authentic and well-formed."""
         entry = event.entry
         if event.event_version != 1 or event.algorithm != "ES256":
-            return await self._drop_with_incident(
-                reason="unsupported_event_version_or_algorithm",
-                raw_event=raw_event,
-                entry=entry,
-                key_id=event.key_id,
-                event_id=event.event_id,
-            )
-
-        if not entry.actor.strip() or not entry.notes.strip():
-            return await self._drop_with_incident(
-                reason="missing_actor_or_notes",
-                raw_event=raw_event,
-                entry=entry,
-                key_id=event.key_id,
-                event_id=event.event_id,
-            )
-
+            return "unsupported_event_version_or_algorithm"
         authorized, auth_reason = self._policy.is_authorized(
             entry.app_id, entry.ledger_id, event.key_id
         )
         if not authorized:
-            return await self._drop_with_incident(
-                reason=auth_reason or "unauthorized_producer",
-                raw_event=raw_event,
-                entry=entry,
-                key_id=event.key_id,
-                event_id=event.event_id,
-            )
-
+            return auth_reason or "unauthorized_producer"
         check = await verify_entry(
             entry,
             entry_hash=event.entry_hash,
@@ -373,15 +395,10 @@ class CheckpointReceiver:
             key_resolver=self._key_resolver,
         )
         if not check.is_valid:
-            return await self._drop_with_incident(
-                reason=check.tamper_reasons[0],
-                raw_event=raw_event,
-                entry=entry,
-                key_id=event.key_id,
-                event_id=event.event_id,
-            )
-
-        return await self._apply_state_machine(raw_event, event)
+            return check.tamper_reasons[0]
+        if not entry.actor.strip() or not entry.notes.strip():
+            return "missing_actor_or_notes"
+        return None
 
     async def _apply_state_machine(
         self, raw_event: dict[str, Any], event: LedgerEntryAppendedEvent

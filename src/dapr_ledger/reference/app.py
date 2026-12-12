@@ -3,20 +3,23 @@ from __future__ import annotations
 import asyncio
 import hmac
 import inspect
+import json
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, HTTPException, Request, status
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 
 from dapr_ledger.checkpoint import AllowlistPolicy, CheckpointReceiver
 from dapr_ledger.models import CheckpointRecord, MetricsSummary, SecurityIncident, StreamCursor
 from dapr_ledger.reference.auth import AuthenticatedActor, Authenticator, get_current_actor
-from dapr_ledger.reference.config import ReferenceConfig
+from dapr_ledger.reference.config import INSECURE_DEV_ENV, ReferenceConfig, insecure_settings
 from dapr_ledger.signing import KeyResolver
 from dapr_ledger.storage import CheckpointStorage
 from dapr_ledger.version import __version__
 
 logger = logging.getLogger(__name__)
+
+MAX_EVENT_BYTES = 1024 * 1024
 
 
 def _verify_dapr_app_token(request: Request) -> None:
@@ -40,13 +43,32 @@ def create_app(
     pubsub_name: str | None = None,
     ledger_topic: str | None = None,
     app_api_token: str | None = None,
+    read_role: str | None = None,
     config: ReferenceConfig | None = None,
 ) -> FastAPI:
-    """Create the reference FastAPI Checkpoint Receiver application."""
+    """Create the reference FastAPI Checkpoint Receiver application.
+
+    Refuses insecure settings (in-memory storage, dev auth modes, no APP_API_TOKEN) unless
+    DAPR_LEDGER_INSECURE_DEV=1 is set.
+    """
     cfg = config or ReferenceConfig.from_env()
     resolved_app_api_token = (
         app_api_token.strip() or None if app_api_token is not None else cfg.app_api_token
     )
+    problems = insecure_settings(
+        storage=storage,
+        storage_backend=cfg.storage_backend,
+        auth_mode=authenticator.mode if authenticator is not None else cfg.auth_mode,
+        app_api_token=resolved_app_api_token,
+    )
+    if problems and not cfg.insecure_dev:
+        raise ValueError(
+            "Refusing to start with insecure settings: "
+            + "; ".join(problems)
+            + f". Set {INSECURE_DEV_ENV}=1 for local development only."
+        )
+    for problem in problems:
+        logger.warning("INSECURE (dev mode): %s", problem)
     owns_storage = storage is None
 
     @asynccontextmanager
@@ -95,6 +117,7 @@ def create_app(
         lifespan=lifespan,
     )
     app.state.app_api_token = resolved_app_api_token
+    app.state.read_role = (read_role.strip() or None) if read_role is not None else cfg.read_role
 
     @app.get("/health")
     async def health():
@@ -112,7 +135,17 @@ def create_app(
 
     @app.post("/events/ledger-entries", dependencies=[Depends(_verify_dapr_app_token)])
     async def on_ledger_entry(request: Request):
-        body = await request.json()
+        declared = request.headers.get("content-length")
+        if declared is not None and declared.isdigit() and int(declared) > MAX_EVENT_BYTES:
+            raise HTTPException(status_code=413)
+        raw = await request.body()
+        if len(raw) > MAX_EVENT_BYTES:
+            raise HTTPException(status_code=413)
+        try:
+            body = json.loads(raw)
+        except (ValueError, RecursionError):
+            # Not retryable: tell Dapr to drop it.
+            return {"status": "DROP"}
         receiver: CheckpointReceiver = request.app.state.receiver
         result = await receiver.handle_event(body)
         return {"status": result.action}
@@ -166,7 +199,7 @@ def create_app(
     @app.get("/incidents", response_model=list[SecurityIncident])
     async def list_incidents(
         request: Request,
-        limit: int = 100,
+        limit: int = Query(100, ge=1, le=1000),
         _actor: AuthenticatedActor = Depends(get_current_actor),
     ):
         receiver: CheckpointReceiver = request.app.state.receiver
