@@ -11,6 +11,7 @@ from dapr_ledger.errors import (
 )
 from dapr_ledger.models import (
     CheckpointRecord,
+    HeadAttestationEvent,
     LedgerEntryAppendedEvent,
     SecurityIncident,
     StoredLedgerEntry,
@@ -36,13 +37,20 @@ class InMemoryEventPublisher:
     """In-memory EventPublisher fake recording published (topic, event) pairs."""
 
     def __init__(self) -> None:
-        self.records: list[tuple[str, LedgerEntryAppendedEvent]] = []
+        self.records: list[tuple[str, LedgerEntryAppendedEvent | HeadAttestationEvent]] = []
 
     @property
     def events(self) -> list[LedgerEntryAppendedEvent]:
-        return [event for _, event in self.records]
+        """Published LedgerEntryAppendedEvents (Head Attestations are in `attestations`)."""
+        return [e for _, e in self.records if isinstance(e, LedgerEntryAppendedEvent)]
 
-    async def publish(self, topic: str, event: LedgerEntryAppendedEvent) -> None:
+    @property
+    def attestations(self) -> list[HeadAttestationEvent]:
+        return [e for _, e in self.records if isinstance(e, HeadAttestationEvent)]
+
+    async def publish(
+        self, topic: str, event: LedgerEntryAppendedEvent | HeadAttestationEvent
+    ) -> None:
         self.records.append((topic, event))
 
     def clear(self) -> None:

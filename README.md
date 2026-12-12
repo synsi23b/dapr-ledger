@@ -84,6 +84,43 @@ from dapr_ledger import DaprStateLedgerStorage, UnsafeDaprStateLedgerStorage
 - To opt in explicitly for a non-transactional backend (for example local tests or a non-transactional Dapr state store), use `configure_unsafe(...)` and `ledger.append_unsafe(...)`.
 - `get_latest()` and `get_history()` verify the full stream chain from `v1` and raise `LedgerTamperedError`. Use `get_latest_unverified()` and `get_history_unverified()` when you explicitly want unverified speed.
 
+### What safe reads guarantee (and what they don't)
+
+`get_latest()` / `get_history()` guarantee **integrity**: every returned entry is signed, hash-chained and unmodified. They do **not** guarantee **freshness**. Someone with write access to producer storage cannot forge entries, but they can delete the newest ones (rollback). The library detects a rollback in three places:
+
+| Where | When | Signal |
+|---|---|---|
+| In-process high-water mark | Immediately, on any process that already saw the newer head (reads and appends) | `LedgerRollbackError` (a `LedgerTamperedError`); `append()` refuses to write on top of a rolled-back head |
+| Checkpoint Receiver, next append | When any node appends to the rolled-back stream again | `fork_detected:vN` incident, stream halted |
+| Checkpoint Receiver, Head Attestation | On the next periodic attestation, even if the stream is never written again | `rollback_detected:...` incident, stream halted |
+
+The high-water mark lives in memory: it is per process and is lost on restart. Another node advancing the stream is accepted, as long as the entry at the remembered version still has the remembered hash. Read from the primary (for example Mongo `readPreference=primary`, Dapr `consistency=strong`) so replica lag is not reported as a rollback.
+
+### Head Attestation (periodic, fire-and-forget)
+
+Publish a signed statement of every stream head on a timer. Nothing is read back from the receiver:
+
+```python
+async def attest_forever(ledger, interval_seconds: float = 300.0) -> None:
+    while True:
+        try:
+            await ledger.publish_head_attestation()
+        except dapr_ledger.LedgerRollbackError:
+            logger.exception("Ledger storage rolled back")  # also reported to the receiver
+        except Exception:
+            logger.exception("Head attestation failed")
+        await asyncio.sleep(interval_seconds)
+```
+
+The receiver compares each attested head with its checkpoints:
+
+- Same version and hash as the newest checkpoint: in sync.
+- Producer ahead (entries not yet delivered) or stream unknown: counted, no incident.
+- Different hash at a checkpointed version: `fork_detected`, stream halted.
+- Older version than checkpointed: `rollback_detected`, stream halted, but only if the first missing entry was signed more than `attestation_clock_skew_seconds` (default 60) before `attested_at`. Otherwise the attestation is stale or replayed and is ignored. Set the skew larger than producer clock skew plus your worst append latency (including Key Vault signing).
+
+Attestations with a bad signature, an unknown key or an unauthorized producer are recorded as incidents but never halt a stream. Every node can attest; no leader is needed. Use `max_streams_per_event` (default 500) to split large ledgers.
+
 ## Checkpoint receiver usage (same library)
 
 Use `CheckpointReceiver` directly without FastAPI (with `AzureBlobCheckpointStorage` for WORM retention, or `DaprStateCheckpointStorage` for local/Dapr-only setups):
@@ -101,6 +138,8 @@ receiver = CheckpointReceiver(
 # Pass a Dapr CloudEvent or unwrapped LedgerEntryAppended dict
 result = await receiver.handle_event(cloudevent_body)
 # result.action is "SUCCESS", "RETRY" (for version gaps), or "DROP" (security incident)
+# Head Attestations (event_type="head_attestation") arrive on the same topic and are
+# routed automatically by handle_event().
 ```
 
 > Note: `DaprStateCheckpointStorage` uses application-level `first-write` / ETag checks rather than cloud/hardware locked WORM retention. Use `AzureBlobCheckpointStorage` with a locked time-based immutability policy for production tamper-witnessing.
@@ -123,6 +162,7 @@ Producers publish `LedgerEntryAppendedEvent` to the unified `ledger-entries` Dap
 
 ```json
 {
+  "event_type": "ledger_entry_appended",
   "event_version": 1,
   "event_id": "<entry_hash>",
   "entry": {

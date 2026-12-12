@@ -6,12 +6,15 @@ from typing import Any, Generic, TypeVar
 
 from pydantic import BaseModel, ValidationError
 
-from dapr_ledger.errors import LedgerTamperedError, UnsafeStorageError
+from dapr_ledger.errors import LedgerRollbackError, LedgerTamperedError, UnsafeStorageError
 from dapr_ledger.models import (
+    HeadAttestationData,
+    HeadAttestationEvent,
     LedgerEntry,
     LedgerEntryAppendedEvent,
     LedgerEntryData,
     StoredLedgerEntry,
+    StreamHead,
     StreamSummary,
     VerifiedLedgerEntry,
 )
@@ -19,6 +22,7 @@ from dapr_ledger.publisher import EventPublisher
 from dapr_ledger.signing import KeyResolver, Signer, SignerKeyResolver
 from dapr_ledger.storage import LedgerStorage, StoredEntry
 from dapr_ledger.verification import (
+    canonical_attestation_digest,
     canonical_entry_digest,
     normalize_timestamp,
     utc_now_iso,
@@ -29,6 +33,9 @@ from dapr_ledger.version import __version__
 logger = logging.getLogger(__name__)
 
 TPayload = TypeVar("TPayload")
+
+StreamHeadRef = tuple[int, str]
+"""(version, entry_hash) of a Ledger Stream head."""
 
 
 class Ledger(Generic[TPayload]):
@@ -56,6 +63,60 @@ class Ledger(Generic[TPayload]):
         self._schema = schema
         self.topic_name = topic_name
         self.ledger_module_version = ledger_module_version
+        # In-process high-water mark per stream. Storage must never show an older head,
+        # or a different hash at a version this process already saw (rollback / fork).
+        self._known_heads: dict[str, StreamHeadRef] = {}
+
+    @staticmethod
+    def _head_of(raw: StoredEntry | None) -> StreamHeadRef | None:
+        if raw is None:
+            return None
+        if isinstance(raw, StoredLedgerEntry):
+            return raw.version, raw.entry_hash
+        return int(raw["version"]), str(raw["entry_hash"])
+
+    def _regression_reason(self, stream_key: str, head: StreamHeadRef | None) -> str | None:
+        known = self._known_heads.get(stream_key)
+        if known is None:
+            return None
+        known_version, known_hash = known
+        if head is None:
+            return f"rollback:known_v{known_version}_got_empty"
+        version, entry_hash = head
+        if version < known_version:
+            return f"rollback:known_v{known_version}_got_v{version}"
+        if version == known_version and entry_hash != known_hash:
+            return f"fork:known_v{known_version}_hash_changed"
+        return None
+
+    async def _guard_head(self, stream_key: str, head: StreamHeadRef | None) -> None:
+        """Raise LedgerRollbackError if storage regressed behind this process's high-water mark."""
+        if self._regression_reason(stream_key, head) is None:
+            return
+        # Re-read once: a concurrent in-process append may have finished after `head` was read.
+        fresh = self._head_of(await self._storage.get_latest(self.ledger_id, stream_key))
+        reason = self._regression_reason(stream_key, fresh)
+        if reason is not None:
+            raise LedgerRollbackError(stream_key, [reason])
+
+    async def _guard_verified_history(
+        self, stream_key: str, entries: list[LedgerEntry[TPayload]]
+    ) -> None:
+        """Guard a verified full history, including that it still extends the known head."""
+        known = self._known_heads.get(stream_key)
+        if known is not None and entries and entries[-1].version > known[0]:
+            at_known = next((e for e in entries if e.version == known[0]), None)
+            if at_known is not None and at_known.entry_hash != known[1]:
+                raise LedgerRollbackError(stream_key, [f"fork:known_v{known[0]}_hash_changed"])
+        head = (entries[-1].version, entries[-1].entry_hash) if entries else None
+        await self._guard_head(stream_key, head)
+        if head is not None:
+            self._remember_head(stream_key, head)
+
+    def _remember_head(self, stream_key: str, head: StreamHeadRef) -> None:
+        known = self._known_heads.get(stream_key)
+        if known is None or head[0] > known[0]:
+            self._known_heads[stream_key] = head
 
     async def ensure_indexes(self) -> None:
         await self._storage.ensure_indexes(self.ledger_id)
@@ -107,6 +168,7 @@ class Ledger(Generic[TPayload]):
 
         validated_payload, payload_dict = self._validate_payload(payload)
         latest = await self._storage.get_latest(self.ledger_id, stream_clean)
+        await self._guard_head(stream_clean, self._head_of(latest))
         if latest is None:
             version = 1
             prev_hash: str | None = None
@@ -154,6 +216,7 @@ class Ledger(Generic[TPayload]):
             published=False,
         )
         stored = await self._storage.append_entry(self.ledger_id, record)
+        self._remember_head(stream_clean, (stored.version, stored.entry_hash))
         event = self._build_event(stored)
         published = False
         try:
@@ -260,10 +323,84 @@ class Ledger(Generic[TPayload]):
                 )
         return retried
 
+    async def publish_head_attestation(self, *, max_streams_per_event: int = 500) -> int:
+        """Publish signed Head Attestation event(s) listing every stream head in storage.
+
+        Fire-and-forget: call it periodically (for example every few minutes). The Checkpoint
+        Receiver compares the attested heads with its checkpoints and records a
+        `rollback_detected` / `fork_detected` incident if storage went backwards, even for
+        streams that are never written again.
+
+        Returns the number of events published. After publishing, raises LedgerRollbackError
+        if storage also regressed behind this process's in-memory high-water mark.
+        """
+        if max_streams_per_event < 1:
+            raise ValueError("max_streams_per_event must be >= 1")
+        # Taken before reading storage: entries signed earlier than this must be visible.
+        attested_at = utc_now_iso()
+        heads: list[StreamHead] = []
+        for stream_key in await self._storage.list_stream_keys(self.ledger_id):
+            raw = await self._storage.get_latest(self.ledger_id, stream_key)
+            try:
+                head = self._head_of(raw)
+            except (KeyError, TypeError, ValueError):
+                logger.warning("Skipping unreadable head for %s in attestation", stream_key)
+                continue
+            if head is not None:
+                heads.append(StreamHead(stream_key=stream_key, version=head[0], entry_hash=head[1]))
+
+        published = 0
+        for start in range(0, len(heads), max_streams_per_event):
+            event = await self._build_attestation(
+                attested_at, heads[start : start + max_streams_per_event]
+            )
+            await self._publisher.publish(self.topic_name, event)
+            published += 1
+
+        # Local check last, so the receiver also gets the regressed heads.
+        attested = {h.stream_key: (h.version, h.entry_hash) for h in heads}
+        reasons: list[str] = []
+        for stream_key in sorted(set(attested) | set(self._known_heads)):
+            try:
+                await self._guard_head(stream_key, attested.get(stream_key))
+            except LedgerRollbackError as exc:
+                reasons.extend(f"{stream_key}:{r}" for r in exc.reasons)
+        if reasons:
+            raise LedgerRollbackError(self.ledger_id, reasons)
+        return published
+
+    async def _build_attestation(
+        self, attested_at: str, heads: list[StreamHead]
+    ) -> HeadAttestationEvent:
+        data = HeadAttestationData(
+            app_id=self.app_id,
+            ledger_id=self.ledger_id,
+            ledger_module_version=self.ledger_module_version,
+            attested_at=attested_at,
+            heads=heads,
+        )
+        digest = canonical_attestation_digest(data)
+        sig_bytes = await self._signer.sign(digest)
+        return HeadAttestationEvent(
+            event_id=digest.hex(),
+            attestation=data,
+            attestation_hash=digest.hex(),
+            key_id=self._signer.key_id,
+            algorithm=self._signer.algorithm,
+            signature=base64.b64encode(sig_bytes).decode("ascii"),
+        )
+
     async def get_latest(self, stream_key: str) -> LedgerEntry[TPayload] | None:
-        """Safe read: replays and verifies the full stream chain before returning latest."""
+        """Safe read: replays and verifies the full stream chain before returning latest.
+
+        Guarantees integrity (every entry is signed and chained), not freshness: an attacker
+        with storage write access can delete the newest entries. This process detects that if
+        it already saw a newer head (LedgerRollbackError); otherwise the Checkpoint Receiver
+        detects it on the next append or Head Attestation.
+        """
         verified = await self.verify_stream(stream_key)
         if not verified:
+            await self._guard_head(stream_key, None)
             return None
         all_reasons = [
             f"v{getattr(item.entry, 'version', None) or item.entry.get('version')}:{r}"
@@ -274,6 +411,9 @@ class Ledger(Generic[TPayload]):
             raise LedgerTamperedError(stream_key, all_reasons)
         latest = verified[-1].entry
         assert isinstance(latest, LedgerEntry)
+        await self._guard_verified_history(
+            stream_key, [item.entry for item in verified if isinstance(item.entry, LedgerEntry)]
+        )
         return latest
 
     async def get_latest_unverified(
@@ -289,9 +429,13 @@ class Ledger(Generic[TPayload]):
             return raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else raw
 
     async def get_history(self, stream_key: str) -> list[LedgerEntry[TPayload]]:
-        """Safe read: verifies the full stream chain and raises LedgerTamperedError if invalid."""
+        """Safe read: verifies the full stream chain and raises LedgerTamperedError if invalid.
+
+        Same freshness caveat as get_latest().
+        """
         verified = await self.verify_stream(stream_key)
         if not verified:
+            await self._guard_head(stream_key, None)
             return []
         all_reasons = [
             f"v{getattr(item.entry, 'version', None) or item.entry.get('version')}:{r}"
@@ -300,7 +444,9 @@ class Ledger(Generic[TPayload]):
         ]
         if all_reasons:
             raise LedgerTamperedError(stream_key, all_reasons)
-        return [item.entry for item in verified if isinstance(item.entry, LedgerEntry)]
+        entries = [item.entry for item in verified if isinstance(item.entry, LedgerEntry)]
+        await self._guard_verified_history(stream_key, entries)
+        return entries
 
     async def get_history_unverified(
         self, stream_key: str

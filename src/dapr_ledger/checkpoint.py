@@ -9,6 +9,7 @@ import uuid
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
@@ -24,15 +25,17 @@ from dapr_ledger.jcs import canonicalize
 from dapr_ledger.models import (
     AllowlistConfig,
     CheckpointRecord,
+    HeadAttestationEvent,
     LedgerEntryAppendedEvent,
     LedgerEntryData,
     MetricsSummary,
     SecurityIncident,
     StreamCursor,
+    StreamHead,
 )
 from dapr_ledger.signing import KeyResolver
 from dapr_ledger.storage import CheckpointStorage
-from dapr_ledger.verification import utc_now_iso, verify_entry
+from dapr_ledger.verification import utc_now_iso, verify_entry, verify_head_attestation
 
 logger = logging.getLogger(__name__)
 
@@ -125,14 +128,19 @@ def _compute_checkpoint_hash(
 
 
 def _entries_equivalent(existing: CheckpointRecord, incoming: LedgerEntryAppendedEvent) -> bool:
+    """Same signed entry content. Signature bytes are ignored on purpose: ECDSA signatures are
+    malleable ((r, s) and (r, n - s) are both valid), and the incoming one is already verified."""
     return (
         existing.entry_hash == incoming.entry_hash
         and existing.key_id == incoming.key_id
         and existing.algorithm == incoming.algorithm
-        and existing.signature == incoming.signature
         and canonicalize(existing.entry.model_dump(mode="json"))
         == canonicalize(incoming.entry.model_dump(mode="json"))
     )
+
+
+def _parse_utc(ts: str) -> datetime:
+    return datetime.fromisoformat(ts.replace("Z", "+00:00"))
 
 
 @dataclass
@@ -150,16 +158,24 @@ class CheckpointReceiver:
         storage: CheckpointStorage,
         key_resolver: KeyResolver,
         policy: AllowlistPolicy,
+        attestation_clock_skew_seconds: float = 60.0,
     ) -> None:
+        """`attestation_clock_skew_seconds` must exceed producer clock skew plus the time
+        between taking an entry timestamp and committing the entry (includes signing)."""
+        if attestation_clock_skew_seconds < 0:
+            raise ValueError("attestation_clock_skew_seconds must be >= 0")
         self._storage = storage
         self._key_resolver = key_resolver
         self._policy = policy
+        self._attestation_skew = timedelta(seconds=attestation_clock_skew_seconds)
         self._stream_locks: dict[tuple[str, str, str], _StreamLock] = {}
         self._checkpoints_written = 0
         self._duplicates_accepted = 0
         self._gaps_deferred = 0
         self._incidents_recorded = 0
         self._last_accepted_at: str | None = None
+        self._attestations_verified = 0
+        self._last_attestation_at: str | None = None
 
     @asynccontextmanager
     async def _acquire_stream_lock(
@@ -288,6 +304,8 @@ class CheckpointReceiver:
                 KeyResolutionTransientError,
             ) as exc:
                 return ProcessResult(action="RETRY", detail=str(exc))
+        if raw_event.get("event_type") == "head_attestation":
+            return await self.process_head_attestation(raw_event)
         return await self.process_raw_event(raw_event)
 
     async def process_raw_event(self, raw_event: dict[str, Any]) -> ProcessResult:
@@ -403,7 +421,11 @@ class CheckpointReceiver:
                 self._duplicates_accepted += 1
                 return ProcessResult(action="SUCCESS", detail="duplicate_accepted")
             return await self._drop_with_incident(
-                reason="conflicting_duplicate_version",
+                reason=(
+                    f"fork_detected:v{entry.version}"
+                    if existing is not None
+                    else f"checkpoint_missing_for_known_version:v{entry.version}"
+                ),
                 raw_event=raw_event,
                 entry=entry,
                 key_id=event.key_id,
@@ -515,7 +537,11 @@ class CheckpointReceiver:
             )
             if existing is None or not _entries_equivalent(existing, event):
                 return await self._drop_with_incident(
-                    reason="conflicting_existing_checkpoint",
+                    reason=(
+                        f"fork_detected:v{entry.version}"
+                        if existing is not None
+                        else f"checkpoint_missing_for_known_version:v{entry.version}"
+                    ),
                     raw_event=raw_event,
                     entry=entry,
                     key_id=event.key_id,
@@ -544,6 +570,134 @@ class CheckpointReceiver:
         self._duplicates_accepted += 1
         return ProcessResult(action="SUCCESS", detail="recovered_existing_checkpoint")
 
+    async def process_head_attestation(self, raw_event: dict[str, Any]) -> ProcessResult:
+        """Compare a producer's signed Head Attestation with the checkpointed stream state.
+
+        Unauthenticated or invalid attestations are recorded as incidents but never halt a
+        stream. A validly signed attestation that shows an older head than the receiver has
+        checkpointed (`rollback_detected`) or a different hash at a checkpointed version
+        (`fork_detected`) records an incident and halts that stream.
+        """
+        try:
+            try:
+                event = HeadAttestationEvent.model_validate(raw_event)
+            except ValidationError as exc:
+                return await self._drop_with_incident(
+                    reason=f"invalid_attestation_schema:{exc.error_count()}",
+                    raw_event=raw_event,
+                    event_id=raw_event.get("event_id"),
+                    halt_stream=False,
+                )
+            data = event.attestation
+            reject: str | None = None
+            if event.event_version != 1 or event.algorithm != "ES256":
+                reject = "unsupported_attestation_version_or_algorithm"
+            else:
+                authorized, auth_reason = self._policy.is_authorized(
+                    data.app_id, data.ledger_id, event.key_id
+                )
+                if not authorized:
+                    reject = auth_reason or "unauthorized_producer"
+                else:
+                    check = await verify_head_attestation(
+                        data,
+                        attestation_hash=event.attestation_hash,
+                        key_id=event.key_id,
+                        algorithm=event.algorithm,
+                        signature=event.signature,
+                        key_resolver=self._key_resolver,
+                    )
+                    if not check.is_valid:
+                        reject = check.tamper_reasons[0]
+            if reject is not None:
+                return await self._drop_with_incident(
+                    reason=f"attestation_rejected:{reject}",
+                    raw_event=raw_event,
+                    key_id=event.key_id,
+                    event_id=event.event_id,
+                    halt_stream=False,
+                )
+
+            self._attestations_verified += 1
+            self._last_attestation_at = utc_now_iso()
+            counts: dict[str, int] = {}
+            incidents: list[SecurityIncident] = []
+            for head in data.heads:
+                async with self._acquire_stream_lock(data.app_id, data.ledger_id, head.stream_key):
+                    outcome = await self._check_attested_head(raw_event, event, head)
+                if isinstance(outcome, SecurityIncident):
+                    incidents.append(outcome)
+                    outcome = "incident"
+                counts[outcome] = counts.get(outcome, 0) + 1
+            summary = ",".join(f"{k}={v}" for k, v in sorted(counts.items()))
+            if incidents:
+                return ProcessResult(
+                    action="DROP",
+                    detail=f"attestation_incidents:{len(incidents)}:{summary}",
+                    incident=incidents[0],
+                )
+            return ProcessResult(action="SUCCESS", detail=f"attestation_checked:{summary}")
+        except (
+            StorageUnavailableError,
+            PreconditionFailedError,
+            KeyResolutionTransientError,
+        ) as exc:
+            return ProcessResult(action="RETRY", detail=str(exc))
+
+    async def _check_attested_head(
+        self, raw_event: dict[str, Any], event: HeadAttestationEvent, head: StreamHead
+    ) -> str | SecurityIncident:
+        data = event.attestation
+        cursor, _ = await self._storage.get_cursor(data.app_id, data.ledger_id, head.stream_key)
+        if cursor is None:
+            return "unknown_stream"
+        if cursor.status == "halted" or head.version < cursor.start_version:
+            return "skipped"
+        if head.version > cursor.last_version:
+            return "producer_ahead"
+
+        checkpoint = await self._storage.get_checkpoint(
+            data.app_id, data.ledger_id, head.stream_key, head.version
+        )
+        if checkpoint is None:
+            return "skipped"
+        if checkpoint.entry_hash != head.entry_hash:
+            return await self._record_incident(
+                reason=f"fork_detected:attested_v{head.version}_hash_differs",
+                raw_event=raw_event,
+                entry=checkpoint.entry,
+                key_id=event.key_id,
+                event_id=event.event_id,
+            )
+        if head.version == cursor.last_version:
+            return "in_sync"
+
+        # The producer attests an older head than we checkpointed. That is a rollback only if
+        # the next entry was signed before the attestation was taken; otherwise this is just a
+        # stale or replayed attestation.
+        next_cp = await self._storage.get_checkpoint(
+            data.app_id, data.ledger_id, head.stream_key, head.version + 1
+        )
+        if next_cp is None:
+            return "skipped"
+        try:
+            lost_at = _parse_utc(next_cp.entry.timestamp)
+            attested_at = _parse_utc(data.attested_at)
+        except ValueError:
+            return "skipped"
+        if lost_at + self._attestation_skew <= attested_at:
+            return await self._record_incident(
+                reason=(
+                    f"rollback_detected:attested_v{head.version}"
+                    f"_checkpointed_v{cursor.last_version}"
+                ),
+                raw_event=raw_event,
+                entry=checkpoint.entry,
+                key_id=event.key_id,
+                event_id=event.event_id,
+            )
+        return "stale"
+
     async def get_cursor(self, app_id: str, ledger_id: str, stream_key: str) -> StreamCursor | None:
         cursor, _ = await self._storage.get_cursor(app_id, ledger_id, stream_key)
         return cursor
@@ -568,4 +722,6 @@ class CheckpointReceiver:
             gaps_deferred=self._gaps_deferred,
             incidents_recorded=self._incidents_recorded,
             last_accepted_at=self._last_accepted_at,
+            attestations_verified=self._attestations_verified,
+            last_attestation_at=self._last_attestation_at,
         )

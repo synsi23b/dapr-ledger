@@ -5,11 +5,13 @@ from typing import Protocol
 import httpx
 
 from dapr_ledger._dapr_http import DaprHttpClient, _DaprClientMixin
-from dapr_ledger.models import LedgerEntryAppendedEvent
+from dapr_ledger.models import HeadAttestationEvent, LedgerEntryAppendedEvent
+
+PublishableEvent = LedgerEntryAppendedEvent | HeadAttestationEvent
 
 
 class EventPublisher(Protocol):
-    async def publish(self, topic: str, event: LedgerEntryAppendedEvent) -> None: ...
+    async def publish(self, topic: str, event: PublishableEvent) -> None: ...
 
 
 class DaprEventPublisher(_DaprClientMixin):
@@ -37,12 +39,12 @@ class DaprEventPublisher(_DaprClientMixin):
         self.pubsub_name = pubsub_name
         self.timeout_seconds = timeout_seconds
 
-    async def publish(self, topic: str, event: LedgerEntryAppendedEvent) -> None:
+    async def publish(self, topic: str, event: PublishableEvent) -> None:
         await self._http.publish(self.pubsub_name, topic, event.model_dump(mode="json"))
 
 
 class NullPublisher:
     """No-op EventPublisher for local or publish-disabled usage."""
 
-    async def publish(self, topic: str, event: LedgerEntryAppendedEvent) -> None:
+    async def publish(self, topic: str, event: PublishableEvent) -> None:
         return None

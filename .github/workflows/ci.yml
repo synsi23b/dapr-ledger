@@ -35,7 +35,7 @@ jobs:
       - name: Test base package without optional extras
         run: |
           pip install -e .
-          python -m unittest tests/test_jcs.py tests/test_ledger.py tests/test_checkpoint.py tests/test_dapr_state.py tests/test_dapr_http.py tests/test_verification.py tests/test_azure.py -v
+          python -m unittest tests/test_jcs.py tests/test_ledger.py tests/test_checkpoint.py tests/test_dapr_state.py tests/test_dapr_http.py tests/test_verification.py tests/test_azure.py tests/test_rollback.py -v
       - name: Test all extras including reference FastAPI server
         run: |
           pip install -e ".[all]"

@@ -26,6 +26,10 @@ class LedgerTamperedError(LedgerError):
         super().__init__(f"Ledger stream {stream_key!r} failed verification: {', '.join(reasons)}")
 
 
+class LedgerRollbackError(LedgerTamperedError):
+    """Raised when storage shows an older or forked stream head than this process already saw."""
+
+
 class BlobAlreadyExistsError(LedgerError):
     """Raised when conditional checkpoint creation finds an existing blob."""
 

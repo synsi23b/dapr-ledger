@@ -14,7 +14,7 @@ from pydantic import BaseModel, ValidationError
 
 from dapr_ledger.errors import KeyNotFoundError
 from dapr_ledger.jcs import canonicalize
-from dapr_ledger.models import LedgerEntryData, StoredLedgerEntry
+from dapr_ledger.models import HeadAttestationData, LedgerEntryData, StoredLedgerEntry
 from dapr_ledger.signing import KeyResolver
 
 
@@ -125,6 +125,53 @@ async def verify_entry(
 ) -> EntryVerificationResult:
     """Verify a single Ledger Entry's canonical SHA-256 hash and ES256 proof."""
     digest = canonical_entry_digest(entry)
+    return await _verify_digest(
+        digest,
+        claimed_hash=entry_hash,
+        hash_mismatch_reason="entry_hash_mismatch",
+        key_id=key_id,
+        algorithm=algorithm,
+        signature=signature,
+        key_resolver=key_resolver,
+    )
+
+
+def canonical_attestation_digest(data: HeadAttestationData) -> bytes:
+    """Compute the SHA-256 digest over the RFC 8785 (JCS) canonical Head Attestation body."""
+    return hashlib.sha256(canonicalize(data.model_dump(mode="json"))).digest()
+
+
+async def verify_head_attestation(
+    data: HeadAttestationData,
+    *,
+    attestation_hash: str,
+    key_id: str,
+    algorithm: str,
+    signature: str,
+    key_resolver: KeyResolver,
+) -> EntryVerificationResult:
+    """Verify a Head Attestation's canonical SHA-256 hash and ES256 proof."""
+    return await _verify_digest(
+        canonical_attestation_digest(data),
+        claimed_hash=attestation_hash,
+        hash_mismatch_reason="attestation_hash_mismatch",
+        key_id=key_id,
+        algorithm=algorithm,
+        signature=signature,
+        key_resolver=key_resolver,
+    )
+
+
+async def _verify_digest(
+    digest: bytes,
+    *,
+    claimed_hash: str,
+    hash_mismatch_reason: str,
+    key_id: str,
+    algorithm: str,
+    signature: str,
+    key_resolver: KeyResolver,
+) -> EntryVerificationResult:
     computed_hash = digest.hex()
 
     if algorithm != "ES256":
@@ -134,11 +181,11 @@ async def verify_entry(
             tamper_reasons=["unsupported_algorithm"],
         )
 
-    if entry_hash != computed_hash:
+    if claimed_hash != computed_hash:
         return EntryVerificationResult(
             entry_hash=computed_hash,
             digest=digest,
-            tamper_reasons=["entry_hash_mismatch"],
+            tamper_reasons=[hash_mismatch_reason],
         )
 
     try:
