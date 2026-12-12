@@ -1,7 +1,6 @@
 from __future__ import annotations
 
-import copy
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import quote
 
@@ -13,11 +12,51 @@ from dapr_ledger.errors import (
     ConcurrentWriteError,
     PreconditionFailedError,
 )
-from dapr_ledger.models import CheckpointRecord, SecurityIncident, StreamCursor
+from dapr_ledger.models import CheckpointRecord, SecurityIncident, StoredLedgerEntry, StreamCursor
+from dapr_ledger.storage import StoredEntry, deserialize_stored_entry
 
 
 def _encode_seg(segment: str) -> str:
     return quote(segment, safe="-_.~")
+
+
+def _first_write_item(key: str, value: Any, etag: str | None) -> dict[str, Any]:
+    item: dict[str, Any] = {
+        "key": key,
+        "value": value,
+        "options": {"concurrency": "first-write", "consistency": "strong"},
+    }
+    if etag is not None:
+        item["etag"] = etag
+    return item
+
+
+async def _update_index_list(
+    http: DaprHttpClient,
+    store_name: str,
+    index_key: str,
+    mutate: Callable[[list[Any]], list[Any] | None],
+    *,
+    metadata: dict[str, str] | None = None,
+    max_retries: int = 5,
+) -> None:
+    """Apply a conditional ETag compare-and-swap update to a JSON list index key."""
+    for attempt in range(max_retries):
+        raw, etag = await http.state_get(store_name, index_key)
+        current: list[Any] = list(raw) if isinstance(raw, list) else []
+        updated = mutate(current)
+        if updated is None:
+            return
+        try:
+            await http.state_save(
+                store_name,
+                [_first_write_item(index_key, updated, etag)],
+                metadata=metadata,
+            )
+            return
+        except PreconditionFailedError:
+            if attempt == max_retries - 1:
+                raise
 
 
 class DaprStateLedgerStorage(_DaprClientMixin):
@@ -64,115 +103,126 @@ class DaprStateLedgerStorage(_DaprClientMixin):
     async def ensure_indexes(self, ledger_id: str) -> None:
         return None
 
-    async def _build_append_state(
-        self,
-        ledger_id: str,
-        stream_key: str,
-        build_doc: Callable[[int, str | None], Awaitable[dict[str, Any]]],
-    ) -> tuple[dict[str, Any], str | None, list[str], list[dict[str, Any]]]:
-        head, head_etag = await self._http.state_get(
-            self.store_name, self._head_key(ledger_id, stream_key)
-        )
+    def _check_head_continuity(self, head: Any, record: StoredLedgerEntry) -> None:
         if head is None:
-            version = 1
-            prev_hash: str | None = None
+            expected_version = 1
+            expected_prev_hash: str | None = None
         else:
-            version = int(head["version"]) + 1
-            prev_hash = str(head["entry_hash"])
-
-        doc = await build_doc(version, prev_hash)
-
-        streams_raw, _ = await self._http.state_get(self.store_name, self._streams_key(ledger_id))
-        streams: list[str] = list(streams_raw) if isinstance(streams_raw, list) else []
-        if stream_key not in streams:
-            streams.append(stream_key)
-            streams.sort()
-
-        unpub_raw, _ = await self._http.state_get(self.store_name, self._unpublished_key(ledger_id))
-        unpub: list[dict[str, Any]] = list(unpub_raw) if isinstance(unpub_raw, list) else []
-        if not any(
-            item.get("stream_key") == stream_key and item.get("version") == version
-            for item in unpub
-        ):
-            unpub.append({"stream_key": stream_key, "version": version})
-
-        return doc, head_etag, streams, unpub
-
-    async def append_entry(
-        self,
-        ledger_id: str,
-        stream_key: str,
-        build_doc: Callable[[int, str | None], Awaitable[dict[str, Any]]],
-    ) -> dict[str, Any]:
-        doc, head_etag, streams, unpub = await self._build_append_state(
-            ledger_id, stream_key, build_doc
-        )
-        version = int(doc["version"])
-        head_req: dict[str, Any] = {
-            "key": self._head_key(ledger_id, stream_key),
-            "value": {"version": version, "entry_hash": doc["entry_hash"]},
-            "options": {"concurrency": "first-write", "consistency": "strong"},
-        }
-        if head_etag is not None:
-            head_req["etag"] = head_etag
-
-        ops = [
-            {
-                "operation": "upsert",
-                "request": {
-                    "key": self._entry_key(ledger_id, stream_key, version),
-                    "value": doc,
-                    "options": {"concurrency": "first-write", "consistency": "strong"},
-                },
-            },
-            {"operation": "upsert", "request": head_req},
-            {
-                "operation": "upsert",
-                "request": {"key": self._streams_key(ledger_id), "value": streams},
-            },
-            {
-                "operation": "upsert",
-                "request": {"key": self._unpublished_key(ledger_id), "value": unpub},
-            },
-        ]
-        try:
-            await self._http.state_transaction(
-                self.store_name, ops, metadata={"partitionKey": ledger_id}
-            )
-        except PreconditionFailedError as exc:
+            expected_version = int(head["version"]) + 1
+            expected_prev_hash = str(head["entry_hash"])
+        if record.version != expected_version or record.prev_hash != expected_prev_hash:
             raise ConcurrentWriteError(
-                f"Concurrent update detected for stream {stream_key!r}; retry."
-            ) from exc
-        return copy.deepcopy(doc)
+                f"Concurrent update detected for stream {record.stream_key!r}; retry."
+            )
+
+    async def append_entry(self, ledger_id: str, record: StoredLedgerEntry) -> StoredLedgerEntry:
+        max_retries = 5
+        doc = record.model_dump(mode="json")
+        hkey = self._head_key(ledger_id, record.stream_key)
+        skey = self._streams_key(ledger_id)
+        ukey = self._unpublished_key(ledger_id)
+
+        for attempt in range(max_retries):
+            head, head_etag = await self._http.state_get(self.store_name, hkey)
+            self._check_head_continuity(head, record)
+
+            streams_raw, streams_etag = await self._http.state_get(self.store_name, skey)
+            streams: list[str] = list(streams_raw) if isinstance(streams_raw, list) else []
+            include_streams = record.stream_key not in streams
+            if include_streams:
+                streams.append(record.stream_key)
+                streams.sort()
+
+            unpub_raw, unpub_etag = await self._http.state_get(self.store_name, ukey)
+            unpub: list[dict[str, Any]] = list(unpub_raw) if isinstance(unpub_raw, list) else []
+            if not any(
+                item.get("stream_key") == record.stream_key
+                and item.get("version") == record.version
+                for item in unpub
+            ):
+                unpub.append({"stream_key": record.stream_key, "version": record.version})
+
+            ops: list[dict[str, Any]] = [
+                {
+                    "operation": "upsert",
+                    "request": _first_write_item(
+                        self._entry_key(ledger_id, record.stream_key, record.version),
+                        doc,
+                        None,
+                    ),
+                },
+                {
+                    "operation": "upsert",
+                    "request": _first_write_item(
+                        hkey,
+                        {"version": record.version, "entry_hash": record.entry_hash},
+                        head_etag,
+                    ),
+                },
+                {
+                    "operation": "upsert",
+                    "request": _first_write_item(ukey, unpub, unpub_etag),
+                },
+            ]
+            if include_streams:
+                ops.append(
+                    {
+                        "operation": "upsert",
+                        "request": _first_write_item(skey, streams, streams_etag),
+                    }
+                )
+
+            try:
+                await self._http.state_transaction(
+                    self.store_name, ops, metadata={"partitionKey": ledger_id}
+                )
+                return record
+            except PreconditionFailedError as exc:
+                current_head, _ = await self._http.state_get(self.store_name, hkey)
+                if current_head != head or attempt == max_retries - 1:
+                    raise ConcurrentWriteError(
+                        f"Concurrent update detected for stream {record.stream_key!r}; retry."
+                    ) from exc
+
+        raise ConcurrentWriteError(  # pragma: no cover
+            f"Concurrent update detected for stream {record.stream_key!r}; retry."
+        )
 
     async def mark_published(self, ledger_id: str, stream_key: str, version: int) -> None:
         ekey = self._entry_key(ledger_id, stream_key, version)
-        doc, etag = await self._http.state_get(self.store_name, ekey)
-        if isinstance(doc, dict):
+        for attempt in range(5):
+            doc, etag = await self._http.state_get(self.store_name, ekey)
+            if not isinstance(doc, dict) or doc.get("published") is True:
+                break
             doc["published"] = True
-            item: dict[str, Any] = {"key": ekey, "value": doc}
-            if etag is not None:
-                item["etag"] = etag
-                item["options"] = {"concurrency": "first-write", "consistency": "strong"}
-            await self._http.state_save(
-                self.store_name, [item], metadata={"partitionKey": ledger_id}
-            )
+            try:
+                await self._http.state_save(
+                    self.store_name,
+                    [_first_write_item(ekey, doc, etag)],
+                    metadata={"partitionKey": ledger_id},
+                )
+                break
+            except PreconditionFailedError:
+                if attempt == 4:
+                    raise
 
-        ukey = self._unpublished_key(ledger_id)
-        unpub_raw, _ = await self._http.state_get(self.store_name, ukey)
-        if isinstance(unpub_raw, list):
+        def _remove_published(unpub: list[Any]) -> list[Any] | None:
             filtered = [
                 x
-                for x in unpub_raw
+                for x in unpub
                 if not (x.get("stream_key") == stream_key and x.get("version") == version)
             ]
-            await self._http.state_save(
-                self.store_name,
-                [{"key": ukey, "value": filtered}],
-                metadata={"partitionKey": ledger_id},
-            )
+            return filtered if len(filtered) != len(unpub) else None
 
-    async def list_unpublished(self, ledger_id: str) -> list[dict[str, Any]]:
+        await _update_index_list(
+            self._http,
+            self.store_name,
+            self._unpublished_key(ledger_id),
+            _remove_published,
+            metadata={"partitionKey": ledger_id},
+        )
+
+    async def list_unpublished(self, ledger_id: str) -> list[StoredEntry]:
         unpub_raw, _ = await self._http.state_get(self.store_name, self._unpublished_key(ledger_id))
         if not isinstance(unpub_raw, list) or not unpub_raw:
             return []
@@ -181,33 +231,38 @@ class DaprStateLedgerStorage(_DaprClientMixin):
             for item in unpub_raw
         ]
         fetched = await self._http.state_bulk_get(self.store_name, keys)
-        docs = [
-            copy.deepcopy(doc)
+        entries = [
+            deserialize_stored_entry(doc)
             for k in keys
             if isinstance((doc := fetched.get(k)), dict) and doc.get("published") is False
         ]
-        docs.sort(key=lambda d: (str(d.get("stream_key", "")), int(d.get("version", 0))))
-        return docs
+        entries.sort(
+            key=lambda e: (
+                str(e.stream_key if isinstance(e, StoredLedgerEntry) else e.get("stream_key", "")),
+                int(e.version if isinstance(e, StoredLedgerEntry) else e.get("version", 0)),
+            )
+        )
+        return entries
 
-    async def get_latest(self, ledger_id: str, stream_key: str) -> dict[str, Any] | None:
+    async def get_latest(self, ledger_id: str, stream_key: str) -> StoredEntry | None:
         head, _ = await self._http.state_get(self.store_name, self._head_key(ledger_id, stream_key))
         if not isinstance(head, dict):
             return None
         doc, _ = await self._http.state_get(
             self.store_name, self._entry_key(ledger_id, stream_key, int(head["version"]))
         )
-        return copy.deepcopy(doc) if isinstance(doc, dict) else None
+        return deserialize_stored_entry(doc) if isinstance(doc, dict) else None
 
-    async def get_history(self, ledger_id: str, stream_key: str) -> list[dict[str, Any]]:
+    async def get_history(self, ledger_id: str, stream_key: str) -> list[StoredEntry]:
         head, _ = await self._http.state_get(self.store_name, self._head_key(ledger_id, stream_key))
         if not isinstance(head, dict):
             return []
         max_ver = int(head["version"])
         keys = [self._entry_key(ledger_id, stream_key, v) for v in range(1, max_ver + 1)]
         fetched = await self._http.state_bulk_get(self.store_name, keys)
-        docs = [copy.deepcopy(fetched[k]) for k in keys if isinstance(fetched.get(k), dict)]
+        docs = [fetched[k] for k in keys if isinstance(fetched.get(k), dict)]
         docs.sort(key=lambda d: int(d.get("version", 0)))
-        return docs
+        return [deserialize_stored_entry(d) for d in docs]
 
     async def list_stream_keys(self, ledger_id: str) -> list[str]:
         streams_raw, _ = await self._http.state_get(self.store_name, self._streams_key(ledger_id))
@@ -221,27 +276,37 @@ class UnsafeDaprStateLedgerStorage(DaprStateLedgerStorage):
 
     is_transactional: bool = False
 
-    async def append_entry(
-        self,
-        ledger_id: str,
-        stream_key: str,
-        build_doc: Callable[[int, str | None], Awaitable[dict[str, Any]]],
-    ) -> dict[str, Any]:
-        doc, _, streams, unpub = await self._build_append_state(ledger_id, stream_key, build_doc)
-        version = int(doc["version"])
+    async def append_entry(self, ledger_id: str, record: StoredLedgerEntry) -> StoredLedgerEntry:
+        streams_raw, _ = await self._http.state_get(self.store_name, self._streams_key(ledger_id))
+        streams: list[str] = list(streams_raw) if isinstance(streams_raw, list) else []
+        if record.stream_key not in streams:
+            streams.append(record.stream_key)
+            streams.sort()
+
+        unpub_raw, _ = await self._http.state_get(self.store_name, self._unpublished_key(ledger_id))
+        unpub: list[dict[str, Any]] = list(unpub_raw) if isinstance(unpub_raw, list) else []
+        if not any(
+            item.get("stream_key") == record.stream_key and item.get("version") == record.version
+            for item in unpub
+        ):
+            unpub.append({"stream_key": record.stream_key, "version": record.version})
+
         await self._http.state_save(
             self.store_name,
             [
-                {"key": self._entry_key(ledger_id, stream_key, version), "value": doc},
                 {
-                    "key": self._head_key(ledger_id, stream_key),
-                    "value": {"version": version, "entry_hash": doc["entry_hash"]},
+                    "key": self._entry_key(ledger_id, record.stream_key, record.version),
+                    "value": record.model_dump(mode="json"),
+                },
+                {
+                    "key": self._head_key(ledger_id, record.stream_key),
+                    "value": {"version": record.version, "entry_hash": record.entry_hash},
                 },
                 {"key": self._streams_key(ledger_id), "value": streams},
                 {"key": self._unpublished_key(ledger_id), "value": unpub},
             ],
         )
-        return copy.deepcopy(doc)
+        return record
 
 
 class DaprStateCheckpointStorage(_DaprClientMixin):
@@ -322,13 +387,7 @@ class DaprStateCheckpointStorage(_DaprClientMixin):
         try:
             await self._http.state_save(
                 self.store_name,
-                [
-                    {
-                        "key": key,
-                        "value": record.model_dump(mode="json"),
-                        "options": {"concurrency": "first-write", "consistency": "strong"},
-                    }
-                ],
+                [_first_write_item(key, record.model_dump(mode="json"), None)],
             )
         except PreconditionFailedError as exc:
             raise BlobAlreadyExistsError(f"Checkpoint already exists: {key}") from exc
@@ -349,27 +408,22 @@ class DaprStateCheckpointStorage(_DaprClientMixin):
             existing, _ = await self._http.state_get(self.store_name, key)
             if existing is not None:
                 raise PreconditionFailedError(f"Cursor already exists: {key}")
-            item: dict[str, Any] = {
-                "key": key,
-                "value": cursor.model_dump(mode="json"),
-                "options": {"concurrency": "first-write", "consistency": "strong"},
-            }
-        else:
-            item = {
-                "key": key,
-                "value": cursor.model_dump(mode="json"),
-                "etag": etag,
-                "options": {"concurrency": "first-write", "consistency": "strong"},
-            }
-        await self._http.state_save(self.store_name, [item])
+        await self._http.state_save(
+            self.store_name,
+            [_first_write_item(key, cursor.model_dump(mode="json"), etag)],
+        )
 
-        idx_key = self._cursors_index_key()
-        idx_raw, _ = await self._http.state_get(self.store_name, idx_key)
-        idx: list[str] = list(idx_raw) if isinstance(idx_raw, list) else []
-        if key not in idx:
-            idx.append(key)
-            idx.sort()
-            await self._http.state_save(self.store_name, [{"key": idx_key, "value": idx}])
+        def _add_cursor(idx: list[Any]) -> list[Any] | None:
+            if key in idx:
+                return None
+            return sorted([*idx, key])
+
+        await _update_index_list(
+            self._http,
+            self.store_name,
+            self._cursors_index_key(),
+            _add_cursor,
+        )
         _, new_etag = await self._http.state_get(self.store_name, key)
         return new_etag or ""
 
@@ -389,13 +443,15 @@ class DaprStateCheckpointStorage(_DaprClientMixin):
         await self._http.state_save(
             self.store_name, [{"key": key, "value": incident.model_dump(mode="json")}]
         )
-        idx_key = self._incidents_index_key()
-        idx_raw, _ = await self._http.state_get(self.store_name, idx_key)
-        idx: list[str] = list(idx_raw) if isinstance(idx_raw, list) else []
-        if key not in idx:
-            idx.append(key)
-            idx.sort(reverse=True)
-            await self._http.state_save(self.store_name, [{"key": idx_key, "value": idx}])
+
+        def _add_incident(idx: list[Any]) -> list[Any] | None:
+            if key in idx:
+                return None
+            return sorted([*idx, key], reverse=True)
+
+        await _update_index_list(
+            self._http, self.store_name, self._incidents_index_key(), _add_incident
+        )
 
     async def list_incidents(self, limit: int = 100) -> list[SecurityIncident]:
         idx_raw, _ = await self._http.state_get(self.store_name, self._incidents_index_key())

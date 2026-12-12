@@ -1,36 +1,59 @@
 from __future__ import annotations
 
 import asyncio
-import copy
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Mapping
+from datetime import datetime
 from typing import Any, Protocol
 
-from dapr_ledger.errors import BlobAlreadyExistsError, PreconditionFailedError
-from dapr_ledger.models import CheckpointRecord, SecurityIncident, StreamCursor
+from pydantic import ValidationError
+
+from dapr_ledger.errors import (
+    BlobAlreadyExistsError,
+    ConcurrentWriteError,
+    PreconditionFailedError,
+)
+from dapr_ledger.models import (
+    CheckpointRecord,
+    SecurityIncident,
+    StoredLedgerEntry,
+    StreamCursor,
+)
+from dapr_ledger.verification import normalize_timestamp
+
+StoredEntry = StoredLedgerEntry | dict[str, Any]
+
+
+def deserialize_stored_entry(raw: Mapping[str, Any]) -> StoredEntry:
+    """Convert raw storage mapping to StoredLedgerEntry, falling back to dict on corruption."""
+    data = dict(raw)
+    data.pop("_id", None)
+    if isinstance(data.get("timestamp"), datetime):
+        data["timestamp"] = normalize_timestamp(data["timestamp"])
+    try:
+        return StoredLedgerEntry.model_validate(data)
+    except ValidationError:
+        return data
 
 
 class LedgerStorage(Protocol):
-    """Persistence seam for producer ledger streams."""
+    """Persistence seam for Ledger Streams."""
 
     is_transactional: bool
 
     async def ensure_indexes(self, ledger_id: str) -> None: ...
 
     async def append_entry(
-        self,
-        ledger_id: str,
-        stream_key: str,
-        build_doc: Callable[[int, str | None], Awaitable[dict[str, Any]]],
-    ) -> dict[str, Any]: ...
+        self, ledger_id: str, record: StoredLedgerEntry
+    ) -> StoredLedgerEntry: ...
 
     async def mark_published(self, ledger_id: str, stream_key: str, version: int) -> None: ...
 
-    async def list_unpublished(self, ledger_id: str) -> list[dict[str, Any]]: ...
+    async def list_unpublished(self, ledger_id: str) -> list[StoredEntry]: ...
 
-    async def get_latest(self, ledger_id: str, stream_key: str) -> dict[str, Any] | None: ...
+    async def get_latest(self, ledger_id: str, stream_key: str) -> StoredEntry | None: ...
 
-    async def get_history(self, ledger_id: str, stream_key: str) -> list[dict[str, Any]]: ...
+    async def get_history(self, ledger_id: str, stream_key: str) -> list[StoredEntry]: ...
 
     async def list_stream_keys(self, ledger_id: str) -> list[str]: ...
 
@@ -50,32 +73,26 @@ class InMemoryLedgerStorage:
             self._locks[key] = asyncio.Lock()
         return self._locks[key]
 
-    def raw_docs(self, ledger_id: str) -> list[dict[str, Any]]:
-        """Direct mutable reference for simulating out-of-band tampering in tests."""
-        return self._docs.setdefault(ledger_id, [])
-
     async def ensure_indexes(self, ledger_id: str) -> None:
         self._docs.setdefault(ledger_id, [])
 
-    async def append_entry(
-        self,
-        ledger_id: str,
-        stream_key: str,
-        build_doc: Callable[[int, str | None], Awaitable[dict[str, Any]]],
-    ) -> dict[str, Any]:
-        async with self._get_lock(ledger_id, stream_key):
+    async def append_entry(self, ledger_id: str, record: StoredLedgerEntry) -> StoredLedgerEntry:
+        async with self._get_lock(ledger_id, record.stream_key):
             docs = self._docs.setdefault(ledger_id, [])
-            stream_docs = [d for d in docs if d.get("stream_key") == stream_key]
+            stream_docs = [d for d in docs if d.get("stream_key") == record.stream_key]
             if not stream_docs:
-                version = 1
-                prev_hash: str | None = None
+                expected_version = 1
+                expected_prev_hash: str | None = None
             else:
                 latest = max(stream_docs, key=lambda d: int(d["version"]))
-                version = int(latest["version"]) + 1
-                prev_hash = str(latest["entry_hash"])
-            doc = await build_doc(version, prev_hash)
-            docs.append(copy.deepcopy(doc))
-            return copy.deepcopy(doc)
+                expected_version = int(latest["version"]) + 1
+                expected_prev_hash = str(latest["entry_hash"])
+            if record.version != expected_version or record.prev_hash != expected_prev_hash:
+                raise ConcurrentWriteError(
+                    f"Concurrent update detected for stream {record.stream_key!r}; retry."
+                )
+            docs.append(record.model_dump(mode="json"))
+            return record
 
     async def mark_published(self, ledger_id: str, stream_key: str, version: int) -> None:
         for doc in self._docs.get(ledger_id, []):
@@ -83,30 +100,35 @@ class InMemoryLedgerStorage:
                 doc["published"] = True
                 return
 
-    async def list_unpublished(self, ledger_id: str) -> list[dict[str, Any]]:
+    async def list_unpublished(self, ledger_id: str) -> list[StoredEntry]:
         matches = [
-            copy.deepcopy(d) for d in self._docs.get(ledger_id, []) if d.get("published") is False
+            deserialize_stored_entry(d)
+            for d in self._docs.get(ledger_id, [])
+            if d.get("published") is False
         ]
-        matches.sort(key=lambda d: (str(d.get("stream_key", "")), int(d.get("version", 0))))
+        matches.sort(
+            key=lambda e: (
+                str(e.stream_key if isinstance(e, StoredLedgerEntry) else e.get("stream_key", "")),
+                int(e.version if isinstance(e, StoredLedgerEntry) else e.get("version", 0)),
+            )
+        )
         return matches
 
-    async def get_latest(self, ledger_id: str, stream_key: str) -> dict[str, Any] | None:
+    async def get_latest(self, ledger_id: str, stream_key: str) -> StoredEntry | None:
         stream_docs = [
             d for d in self._docs.get(ledger_id, []) if d.get("stream_key") == stream_key
         ]
         if not stream_docs:
             return None
         latest = max(stream_docs, key=lambda d: int(d["version"]))
-        return copy.deepcopy(latest)
+        return deserialize_stored_entry(latest)
 
-    async def get_history(self, ledger_id: str, stream_key: str) -> list[dict[str, Any]]:
+    async def get_history(self, ledger_id: str, stream_key: str) -> list[StoredEntry]:
         stream_docs = [
-            copy.deepcopy(d)
-            for d in self._docs.get(ledger_id, [])
-            if d.get("stream_key") == stream_key
+            d for d in self._docs.get(ledger_id, []) if d.get("stream_key") == stream_key
         ]
-        stream_docs.sort(key=lambda d: int(d.get("version", 0)))
-        return stream_docs
+        stream_docs.sort(key=lambda d: int(d["version"]))
+        return [deserialize_stored_entry(d) for d in stream_docs]
 
     async def list_stream_keys(self, ledger_id: str) -> list[str]:
         return sorted({str(d["stream_key"]) for d in self._docs.get(ledger_id, [])})

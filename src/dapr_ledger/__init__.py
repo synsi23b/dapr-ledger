@@ -29,6 +29,7 @@ from dapr_ledger.models import (
     LedgerEntryData,
     MetricsSummary,
     SecurityIncident,
+    StoredLedgerEntry,
     StreamCursor,
     StreamSummary,
     VerifiedLedgerEntry,
@@ -47,6 +48,7 @@ from dapr_ledger.storage import (
     InMemoryCheckpointStorage,
     InMemoryLedgerStorage,
     LedgerStorage,
+    StoredEntry,
     UnsafeInMemoryLedgerStorage,
 )
 from dapr_ledger.verification import (
@@ -99,6 +101,8 @@ __all__ = [
     "Signer",
     "SignerKeyResolver",
     "StorageUnavailableError",
+    "StoredEntry",
+    "StoredLedgerEntry",
     "StreamCursor",
     "StreamSummary",
     "UnsafeDaprStateLedgerStorage",

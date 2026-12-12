@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Generic, Literal, TypeVar
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 TPayload = TypeVar("TPayload")
 
@@ -29,6 +29,28 @@ class LedgerEntryAppendedEvent(BaseModel):
     key_id: str = Field(..., min_length=1)
     algorithm: str = Field(..., min_length=1)
     signature: str = Field(..., min_length=1)
+
+
+class StoredLedgerEntry(BaseModel):
+    """Immutable persisted Ledger Entry exchanged across the LedgerStorage seam."""
+
+    model_config = ConfigDict(frozen=True)
+
+    app_id: str
+    ledger_id: str
+    ledger_module_version: str
+    stream_key: str
+    version: int
+    actor: str
+    notes: str
+    timestamp: str
+    prev_hash: str | None
+    payload: dict[str, Any]
+    entry_hash: str
+    key_id: str
+    algorithm: str
+    signature: str
+    published: bool = False
 
 
 class LedgerEntry(BaseModel, Generic[TPayload]):

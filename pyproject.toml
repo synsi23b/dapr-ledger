@@ -31,7 +31,7 @@ dependencies = [
 
 [project.optional-dependencies]
 mongo = [
-  "motor>=3.6.0",
+  "pymongo>=4.13.0",
 ]
 azure = [
   "aiohttp>=3.11.0",

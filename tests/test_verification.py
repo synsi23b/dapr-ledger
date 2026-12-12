@@ -183,9 +183,9 @@ class TestVerificationModule(unittest.IsolatedAsyncioTestCase):
 
             # Inject version gap, prev_hash mismatch, schema violation, missing actor/notes
             broken: list[dict[str, Any]] = [
-                dict(docs[0]),
+                docs[0].model_dump(mode="json"),
                 {
-                    **docs[2],
+                    **docs[2].model_dump(mode="json"),
                     "payload": {"rps": "not-an-int"},
                     "actor": " ",
                     "notes": "",

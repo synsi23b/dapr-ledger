@@ -2,7 +2,7 @@
 
 Dapr-first tamper-evident audit ledger and independent WORM checkpoint receiver for Python microservices.
 
-- **Minimal base dependencies**: `cryptography`, `httpx`, and `pydantic` only (no FastAPI, Motor, or Azure SDKs required in the base install).
+- **Minimal base dependencies**: `cryptography`, `httpx`, and `pydantic` only (no FastAPI, PyMongo, or Azure SDKs required in the base install).
 - **Deterministic cross-language hashing**: Built-in RFC 8785 (JCS) canonicalizer (`dapr_ledger.jcs.canonicalize`) and `ES256` (`IEEE P1363`) signing.
 - **Logging-style producer ergonomics**: Configure once at startup (`dapr_ledger.configure(...)`), retrieve ledgers with `dapr_ledger.get_ledger(...)`, append entries, and read the latest verified state.
 - **Explicit safe vs unsafe seams**: Non-transactional storage adapters require `configure_unsafe()` and `append_unsafe()`; reads are safe by default (`get_latest()` replays the full chain and raises `LedgerTamperedError` on tampering), with explicit `get_latest_unverified()` / `get_history_unverified()` for fast unverified reads.
@@ -15,7 +15,7 @@ Dapr-first tamper-evident audit ledger and independent WORM checkpoint receiver 
 pip install dapr-ledger
 
 # Optional integrations
-pip install "dapr-ledger[mongo]"          # MongoLedgerStorage (Motor)
+pip install "dapr-ledger[mongo]"          # MongoLedgerStorage (PyMongo AsyncMongoClient)
 pip install "dapr-ledger[azure]"          # Azure Key Vault + Azure Blob WORM storage
 pip install "dapr-ledger[fastapi]"        # Reference FastAPI Checkpoint Receiver + JWT auth
 pip install "dapr-ledger[all]"            # Everything
@@ -25,7 +25,7 @@ pip install "dapr-ledger[all]"            # Everything
 
 ```python
 import dapr_ledger
-from motor.motor_asyncio import AsyncIOMotorClient
+from pymongo import AsyncMongoClient
 from dapr_ledger.mongo import MongoLedgerStorage
 from dapr_ledger.azure import AzureKeyVaultSigner
 from pydantic import BaseModel
@@ -36,7 +36,7 @@ class AppConfig(BaseModel):
     rate_limit_rps: float = 100.0
 
 
-client = AsyncIOMotorClient("mongodb://localhost:27017/?replicaSet=rs0")
+client = AsyncMongoClient("mongodb://localhost:27017")
 db = client["app_db"]
 
 dapr_ledger.configure(

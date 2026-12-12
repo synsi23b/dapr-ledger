@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 import dapr_ledger  # noqa: E402
 from dapr_ledger import (  # noqa: E402
+    ConcurrentWriteError,
     InMemoryLedgerStorage,
     KeyResolutionTransientError,
     LedgerEntryAppendedEvent,
@@ -19,9 +20,17 @@ from dapr_ledger import (  # noqa: E402
     LedgerTamperedError,
     LocalPemKeyResolver,
     LocalSigner,
+    StoredLedgerEntry,
     UnsafeInMemoryLedgerStorage,
     UnsafeStorageError,
 )
+
+
+class _TamperableInMemoryLedgerStorage(InMemoryLedgerStorage):
+    """Test-only subclass to simulate out-of-band storage corruption."""
+
+    def tamper(self, ledger_id: str, index: int, **updates: object) -> None:
+        self._docs[ledger_id][index].update(updates)
 
 
 class SampleConfig(BaseModel):
@@ -83,7 +92,7 @@ class TestLoggingStyleLedger(unittest.IsolatedAsyncioTestCase):
     async def test_typed_and_untyped_ledgers_and_safe_vs_unverified_reads(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             signer = LocalSigner(Path(tmp) / "k.pem")
-            storage = InMemoryLedgerStorage()
+            storage = _TamperableInMemoryLedgerStorage()
             pub = RecordingPublisher()
 
             dapr_ledger.configure(
@@ -129,16 +138,27 @@ class TestLoggingStyleLedger(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(await cfg_ledger.get_history("rate-limits")), 2)
 
             # Simulate out-of-band tampering in storage
-            docs = storage.raw_docs("app_config_ledger")
-            docs[0]["notes"] = "TAMPERED"
+            storage.tamper("app_config_ledger", 0, notes="TAMPERED")
 
             # Safe reads raise LedgerTamperedError
             with self.assertRaises(LedgerTamperedError) as ctx:
                 await cfg_ledger.get_latest("rate-limits")
             self.assertIn("v1:entry_hash_mismatch", ctx.exception.reasons)
 
+            # Corrupt field type falls back to dict and still surfaces LedgerTamperedError
+            storage.tamper("app_config_ledger", 0, payload="not-a-dict")
+            with self.assertRaises(LedgerTamperedError) as ctx2:
+                await cfg_ledger.get_latest("rate-limits")
+            self.assertIn("v1:schema_violation", ctx2.exception.reasons)
+
             with self.assertRaises(LedgerTamperedError):
                 await cfg_ledger.get_history("rate-limits")
+
+            # Stale StoredLedgerEntry append raises ConcurrentWriteError
+            latest_stored = await storage.get_latest("app_config_ledger", "rate-limits")
+            assert isinstance(latest_stored, StoredLedgerEntry)
+            with self.assertRaises(ConcurrentWriteError):
+                await storage.append_entry("app_config_ledger", latest_stored)
 
             # Unverified reads still return raw stored records without chain replay
             fast = await cfg_ledger.get_latest_unverified("rate-limits")
@@ -149,7 +169,7 @@ class TestLoggingStyleLedger(unittest.IsolatedAsyncioTestCase):
     async def test_retry_unpublished_after_publish_outage(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             signer = LocalSigner(Path(tmp) / "k.pem")
-            storage = InMemoryLedgerStorage()
+            storage = _TamperableInMemoryLedgerStorage()
             pub = RecordingPublisher()
             dapr_ledger.configure(
                 app_id="orders",

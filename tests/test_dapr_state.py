@@ -69,10 +69,53 @@ class TestDaprStateBackends(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(await ledger.get_history("ord-1")), 2)
                 self.assertEqual([s.stream_key for s in await ledger.list_streams()], ["ord-1"])
 
-                # Transaction ETag conflict -> ConcurrentWriteError
-                store.inject_conflict_on_next_tx = True
+                # Concurrent same-stream head race -> ConcurrentWriteError
+                head_key = storage._head_key("orders", "ord-1")
+                saved_head = store.items[head_key]
+
+                def _advance_same_stream_head(_body: object) -> None:
+                    cur, ver = store.items[head_key]
+                    store.items[head_key] = ({**cur, "version": 3, "entry_hash": "raced"}, ver + 1)
+
+                store.on_before_transaction = _advance_same_stream_head
                 with self.assertRaises(ConcurrentWriteError):
                     await ledger.append("ord-1", {"total": 30}, actor="svc", notes="conflict")
+                store.items[head_key] = saved_head
+
+                # Cross-stream index ETag contention retries cleanly without losing entries
+                streams_key = storage._streams_key("orders")
+                unpub_key = storage._unpublished_key("orders")
+
+                def _race_other_stream_indexes(_body: object) -> None:
+                    s_cur, s_ver = store.items[streams_key]
+                    store.items[streams_key] = (sorted([*s_cur, "ord-other"]), s_ver + 1)
+                    u_cur, u_ver = store.items[unpub_key]
+                    store.items[unpub_key] = (
+                        [*u_cur, {"stream_key": "ord-other", "version": 1}],
+                        u_ver + 1,
+                    )
+
+                store.on_before_transaction = _race_other_stream_indexes
+                v_new = await ledger.append("ord-2", {"total": 50}, actor="svc", notes="parallel")
+                self.assertEqual(v_new.version, 1)
+                self.assertEqual(
+                    await storage.list_stream_keys("orders"),
+                    ["ord-1", "ord-2", "ord-other"],
+                )
+
+                # ETag CAS retry on mark_published unpublished index update
+                def _race_unpub_on_save(items: list[dict[str, object]]) -> None:
+                    if items and items[0]["key"] == unpub_key:
+                        u_cur, u_ver = store.items[unpub_key]
+                        store.items[unpub_key] = (
+                            [*u_cur, {"stream_key": "ord-extra", "version": 1}],
+                            u_ver + 1,
+                        )
+
+                store.on_before_save = _race_unpub_on_save
+                await storage.mark_published("orders", "ord-other", 1)
+                final_unpub, _ = store.items[unpub_key]
+                self.assertIn({"stream_key": "ord-extra", "version": 1}, final_unpub)
 
                 # Out-of-band tampering in state store -> LedgerTamperedError on get_latest()
                 entry_key = storage._entry_key("orders", "ord-1", 1)

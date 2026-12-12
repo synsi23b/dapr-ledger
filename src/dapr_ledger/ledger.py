@@ -11,12 +11,13 @@ from dapr_ledger.models import (
     LedgerEntry,
     LedgerEntryAppendedEvent,
     LedgerEntryData,
+    StoredLedgerEntry,
     StreamSummary,
     VerifiedLedgerEntry,
 )
 from dapr_ledger.publisher import EventPublisher
 from dapr_ledger.signing import KeyResolver, Signer, SignerKeyResolver
-from dapr_ledger.storage import LedgerStorage
+from dapr_ledger.storage import LedgerStorage, StoredEntry
 from dapr_ledger.verification import (
     canonical_entry_digest,
     normalize_timestamp,
@@ -105,56 +106,66 @@ class Ledger(Generic[TPayload]):
             raise ValueError("notes is required")
 
         validated_payload, payload_dict = self._validate_payload(payload)
+        latest = await self._storage.get_latest(self.ledger_id, stream_clean)
+        if latest is None:
+            version = 1
+            prev_hash: str | None = None
+        elif isinstance(latest, StoredLedgerEntry):
+            version = latest.version + 1
+            prev_hash = latest.entry_hash
+        else:
+            version = int(latest["version"]) + 1
+            prev_hash = str(latest["entry_hash"])
 
-        async def _build_doc(version: int, prev_hash: str | None) -> dict[str, Any]:
-            timestamp_iso = utc_now_iso()
-            digest = canonical_entry_digest(
-                {
-                    "app_id": self.app_id,
-                    "ledger_id": self.ledger_id,
-                    "ledger_module_version": self.ledger_module_version,
-                    "stream_key": stream_clean,
-                    "version": version,
-                    "actor": actor_clean,
-                    "notes": notes_clean,
-                    "timestamp": timestamp_iso,
-                    "prev_hash": prev_hash,
-                    "payload": payload_dict,
-                }
-            )
-            entry_hash = digest.hex()
-            sig_bytes = await self._signer.sign(digest)
-            sig_b64 = base64.b64encode(sig_bytes).decode("ascii")
-            return {
+        timestamp_iso = utc_now_iso()
+        digest = canonical_entry_digest(
+            {
                 "app_id": self.app_id,
                 "ledger_id": self.ledger_id,
                 "ledger_module_version": self.ledger_module_version,
                 "stream_key": stream_clean,
                 "version": version,
-                "payload": payload_dict,
-                "notes": notes_clean,
                 "actor": actor_clean,
+                "notes": notes_clean,
                 "timestamp": timestamp_iso,
                 "prev_hash": prev_hash,
-                "entry_hash": entry_hash,
-                "key_id": self._signer.key_id,
-                "algorithm": self._signer.algorithm,
-                "signature": sig_b64,
-                "published": False,
+                "payload": payload_dict,
             }
+        )
+        entry_hash = digest.hex()
+        sig_bytes = await self._signer.sign(digest)
+        sig_b64 = base64.b64encode(sig_bytes).decode("ascii")
 
-        doc = await self._storage.append_entry(self.ledger_id, stream_clean, _build_doc)
-        event = self._build_event(doc)
+        record = StoredLedgerEntry(
+            app_id=self.app_id,
+            ledger_id=self.ledger_id,
+            ledger_module_version=self.ledger_module_version,
+            stream_key=stream_clean,
+            version=version,
+            payload=payload_dict,
+            notes=notes_clean,
+            actor=actor_clean,
+            timestamp=timestamp_iso,
+            prev_hash=prev_hash,
+            entry_hash=entry_hash,
+            key_id=self._signer.key_id,
+            algorithm=self._signer.algorithm,
+            signature=sig_b64,
+            published=False,
+        )
+        stored = await self._storage.append_entry(self.ledger_id, record)
+        event = self._build_event(stored)
         published = False
         try:
             await self._publisher.publish(self.topic_name, event)
-            await self._storage.mark_published(self.ledger_id, stream_clean, int(doc["version"]))
+            await self._storage.mark_published(self.ledger_id, stream_clean, stored.version)
             published = True
         except Exception as exc:
-            logger.warning("Deferred publish for %s v%s: %s", stream_clean, doc["version"], exc)
+            logger.warning("Deferred publish for %s v%s: %s", stream_clean, stored.version, exc)
 
-        doc["published"] = published
-        return self._doc_to_entry(doc, validated_payload=validated_payload)
+        return self._doc_to_entry(
+            stored, validated_payload=validated_payload, published_override=published
+        )
 
     def _validate_payload(self, payload: Any) -> tuple[Any, dict[str, Any]]:
         if self._schema is not None:
@@ -170,11 +181,21 @@ class Ledger(Generic[TPayload]):
         return dict(payload), dict(payload)
 
     def _doc_to_entry(
-        self, doc: dict[str, Any], *, validated_payload: Any = None
+        self,
+        raw: StoredEntry,
+        *,
+        validated_payload: Any = None,
+        published_override: bool | None = None,
     ) -> LedgerEntry[TPayload]:
+        doc = raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else raw
         raw_payload = validated_payload if validated_payload is not None else doc["payload"]
         if self._schema is not None and not isinstance(raw_payload, self._schema):
             raw_payload = self._schema.model_validate(raw_payload)
+        published = (
+            published_override
+            if published_override is not None
+            else bool(doc.get("published", False))
+        )
         return LedgerEntry(
             app_id=doc.get("app_id", self.app_id),
             ledger_id=doc.get("ledger_id", self.ledger_id),
@@ -190,10 +211,11 @@ class Ledger(Generic[TPayload]):
             key_id=doc["key_id"],
             algorithm=doc["algorithm"],
             signature=doc["signature"],
-            published=bool(doc.get("published", False)),
+            published=published,
         )
 
-    def _build_event(self, doc: dict[str, Any]) -> LedgerEntryAppendedEvent:
+    def _build_event(self, raw: StoredEntry) -> LedgerEntryAppendedEvent:
+        doc = raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else raw
         ts_iso = normalize_timestamp(doc["timestamp"])
         entry_data = LedgerEntryData(
             app_id=doc.get("app_id", self.app_id),
@@ -220,8 +242,9 @@ class Ledger(Generic[TPayload]):
     async def retry_unpublished(self) -> int:
         docs = await self._storage.list_unpublished(self.ledger_id)
         retried = 0
-        for doc in docs:
-            event = self._build_event(doc)
+        for raw in docs:
+            doc = raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else raw
+            event = self._build_event(raw)
             try:
                 await self._publisher.publish(self.topic_name, event)
                 await self._storage.mark_published(
@@ -257,13 +280,13 @@ class Ledger(Generic[TPayload]):
         self, stream_key: str
     ) -> LedgerEntry[TPayload] | dict[str, Any] | None:
         """Unsafe fast read: returns latest stored entry without verifying chain integrity."""
-        doc = await self._storage.get_latest(self.ledger_id, stream_key)
-        if doc is None:
+        raw = await self._storage.get_latest(self.ledger_id, stream_key)
+        if raw is None:
             return None
         try:
-            return self._doc_to_entry(doc)
+            return self._doc_to_entry(raw)
         except ValidationError:
-            return doc
+            return raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else raw
 
     async def get_history(self, stream_key: str) -> list[LedgerEntry[TPayload]]:
         """Safe read: verifies the full stream chain and raises LedgerTamperedError if invalid."""
@@ -285,11 +308,13 @@ class Ledger(Generic[TPayload]):
         """Unsafe fast read: returns stored stream history without verifying chain integrity."""
         docs = await self._storage.get_history(self.ledger_id, stream_key)
         out: list[LedgerEntry[TPayload] | dict[str, Any]] = []
-        for doc in docs:
+        for raw in docs:
             try:
-                out.append(self._doc_to_entry(doc))
+                out.append(self._doc_to_entry(raw))
             except ValidationError:
-                out.append(doc)
+                out.append(
+                    raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else raw
+                )
         return out
 
     async def verify_stream(self, stream_key: str) -> list[VerifiedLedgerEntry[TPayload]]:
@@ -324,9 +349,10 @@ class Ledger(Generic[TPayload]):
         keys = await self._storage.list_stream_keys(self.ledger_id)
         summaries: list[StreamSummary[TPayload]] = []
         for stream_key in keys:
-            doc = await self._storage.get_latest(self.ledger_id, stream_key)
-            if doc is None:
+            raw = await self._storage.get_latest(self.ledger_id, stream_key)
+            if raw is None:
                 continue
+            doc = raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else raw
             summaries.append(
                 StreamSummary(
                     stream_key=stream_key,

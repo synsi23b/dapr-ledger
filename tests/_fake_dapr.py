@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import unquote
 
@@ -31,6 +32,8 @@ class FakeDaprSidecar:
         self.requests: list[tuple[str, str, dict[str, str], Any]] = []
         self.fail_next_status: int | None = None
         self.inject_conflict_on_next_tx: bool = False
+        self.on_before_transaction: Callable[[dict[str, Any]], None] | None = None
+        self.on_before_save: Callable[[list[dict[str, Any]]], None] | None = None
         self.aclose_count: int = 0
 
     def transport(self) -> httpx.AsyncBaseTransport:
@@ -88,6 +91,10 @@ class FakeDaprSidecar:
             return httpx.Response(200, json=val, headers={"ETag": str(ver)})
 
         if request.method == "POST" and tail == "":
+            if self.on_before_save is not None:
+                hook = self.on_before_save
+                self.on_before_save = None
+                hook(body)
             staging = copy.deepcopy(self.items)
             for item in body:
                 if not self._apply_upsert(item, staging):
@@ -96,6 +103,10 @@ class FakeDaprSidecar:
             return httpx.Response(204)
 
         if request.method == "POST" and tail == "/transaction":
+            if self.on_before_transaction is not None:
+                hook = self.on_before_transaction
+                self.on_before_transaction = None
+                hook(body)
             if self.inject_conflict_on_next_tx:
                 self.inject_conflict_on_next_tx = False
                 return httpx.Response(409, json={"error": "concurrent_tx"})
