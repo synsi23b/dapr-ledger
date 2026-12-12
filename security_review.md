@@ -126,6 +126,9 @@ For any valid signature `(r, s)`, the pair `(r, n−s)` is also valid. `_entries
 - Add `USER` to [Dockerfile](Dockerfile).
 
 ### M4: Hashing schema-normalized data
+
+> [!NOTE]
+> **Status: fixed.** `verify_chain()` now hashes the raw stored `payload` exactly as written, running `schema.model_validate()` separately as a non-cryptographic check. Extra or type-coerced fields in storage fail hash verification (`entry_hash_mismatch`), while adding optional default fields to schemas preserves verification of historical entries. Tests are in [tests/test_hardening.py](tests/test_hardening.py).
 When `schema=` is set, `verify_chain` hashes `schema.model_validate(raw).model_dump()` instead of the stored payload ([src/dapr_ledger/verification.py](src/dapr_ledger/verification.py)). A stored document can therefore carry extra keys or coerced types (`"false"` instead of `false`) and still verify as `valid`. The typed return value hides this, but:
 - raw consumers, `list_streams()` and `verify_all().payload` show the modified data;
 - schema evolution, such as a new field with a default, makes **every old entry fail verification**.
@@ -133,6 +136,9 @@ When `schema=` is set, `verify_chain` hashes `schema.model_validate(raw).model_d
 **Fix:** hash the raw stored `payload` exactly as written. Run schema validation as a separate, non-cryptographic check.
 
 ### M5: Receiver cursor integrity
+
+> [!NOTE]
+> **Status: fixed.** When a cursor is missing, the receiver now probes WORM checkpoints (`1`, `entry.version - 1`, `entry.version`, `pinned`, or `head.version` in attestation checks), scans forward to the contiguous tip (`_MAX_WORM_RECOVERY_SCAN = 10_000`), and restores the cursor before applying the state machine or reporting a fork/rollback. Replaying an older version after cursor loss restores the cursor to the true WORM tip rather than rewinding it. Note: `DaprStateCheckpointStorage` retains a pre-check before `first-write` because some Dapr state stores (e.g. `state.redis`) ignore `first-write` when no ETag is supplied. Tests are in [tests/test_hardening.py](tests/test_hardening.py).
 Cursors live in the **mutable** `receiver-state` container, and nothing reconciles them with the WORM checkpoints. If a cursor is deleted, the next event goes through `_handle_empty_stream`. That event becomes a new genesis with `prev_checkpoint_hash=None` at any version, as long as that version's checkpoint blob does not exist yet.
 
 There are also races:
@@ -143,24 +149,21 @@ There are also races:
 
 ## Low
 
-- **L1: JCS conformance.**
-  - Integers above 2^53 are written as exact Python ints. RFC 8785 and JavaScript produce `1152921504606847000`, so verifiers in other languages will disagree. Reject `|int| > 2^53−1`, or convert ints to doubles.
-  - Lone surrogates raise `UnicodeEncodeError`.
-  - There is no depth limit. Deeply nested payloads cause a `RecursionError`, which becomes a 500 and a poison message.
-- **L2: Incident flooding.** Each incident stores the full `raw_event`, and there is no request size limit. In Dapr state, the incident and cursor indexes are single-key lists rewritten on every write, which is O(n) per write and eventually exceeds the value size limit and breaks the receiver. `/incidents?limit=` is unbounded.
-- **L3: Identifier hygiene.** `app_id`, `ledger_id` and `stream_key` have no charset limit:
-  - `.` and `..` become blob path segments;
-  - `ledger_id` becomes a Mongo collection name (`system.*`);
-  - Mongo filters do not type-check `stream_key`, so a `dict` taken from user JSON enables operator injection.
-
-  Restrict all three to something like `^[A-Za-z0-9._-]{1,128}$`, excluding `.` and `..`.
-- **L4: Short key IDs.** Local key IDs keep only 48 bits of the SHA-256 fingerprint ([src/dapr_ledger/signing.py](src/dapr_ledger/signing.py)). Use the full hash, or an RFC 7638 thumbprint. `LocalPemKeyResolver` also aliases file stems as key IDs.
-- **L5: Unauthenticated fields.** `actor` is asserted by the caller and never authenticated. Document that it is a claim. Checkpoint records are not signed by the receiver and rely entirely on WORM.
-- **L6: Read-API authorization.** Roles are parsed but never enforced. Any token for the audience can read incidents, which contain full payloads and actor emails. In `entra` mode, `TRUST_EASY_AUTH` accepts a spoofable header if the app is reachable without going through Easy Auth.
-- **L7: Supply chain and CI.**
-  - Actions are pinned by tag, not by SHA.
-  - The base image is not pinned by digest.
-  - (Not security) The TestPyPI smoke test calls `signer.verify()`, but `LocalSigner` has no such method, so that workflow will fail ([.github/workflows/publish-testpypi.yml](.github/workflows/publish-testpypi.yml)).
+- **L1: JCS conformance.** *(Fixed in [src/dapr_ledger/jcs.py](src/dapr_ledger/jcs.py), [src/dapr_ledger/verification.py](src/dapr_ledger/verification.py), [tests/test_jcs.py](tests/test_jcs.py), [tests/test_hardening.py](tests/test_hardening.py).)*
+  - Rejects integers outside `[-(2^53 - 1), 2^53 - 1]`, lone UTF-16 surrogates (in values and dict keys), and nesting deeper than 64 levels.
+  - `verify_entry()` and `verify_head_attestation()` convert canonicalization errors into `non_canonical_payload` so malformed events `DROP` cleanly instead of causing 500s.
+- **L2: Incident flooding.** *(Fixed in [src/dapr_ledger/checkpoint.py](src/dapr_ledger/checkpoint.py), [src/dapr_ledger/dapr_state.py](src/dapr_ledger/dapr_state.py), [src/dapr_ledger/reference/app.py](src/dapr_ledger/reference/app.py), [tests/test_dapr_state.py](tests/test_dapr_state.py).)*
+  - Unauthenticated incidents cap `raw_event` at 4 KB; the reference server limits event payloads to 1 MiB and caps `/incidents?limit=` at 1000; `DaprStateCheckpointStorage` caps its rolling incident index at `max_indexed_incidents` (default 1000).
+- **L3: Identifier hygiene.** *(Fixed in [src/dapr_ledger/models.py](src/dapr_ledger/models.py), [src/dapr_ledger/storage.py](src/dapr_ledger/storage.py), [src/dapr_ledger/ledger.py](src/dapr_ledger/ledger.py), [src/dapr_ledger/registry.py](src/dapr_ledger/registry.py), [src/dapr_ledger/mongo.py](src/dapr_ledger/mongo.py), [src/dapr_ledger/reference/app.py](src/dapr_ledger/reference/app.py), [tests/test_hardening.py](tests/test_hardening.py).)*
+  - Enforces `^[A-Za-z0-9._-]{1,128}$` (excluding `.` and `..`, and `system.*` for `ledger_id`) across models, producer APIs, MongoDB storage, and reference server paths; `_encode_seg()` percent-encodes `.` and `..` as `%2E`.
+- **L4: Short key IDs.** *(Fixed in [src/dapr_ledger/signing.py](src/dapr_ledger/signing.py), [tests/test_hardening.py](tests/test_hardening.py).)*
+  - Uses the full 64-hex SHA-256 fingerprint for `local-es256-<sha256>`, creates private key files atomically with `0o600`, and removes filename-stem aliasing in `LocalPemKeyResolver`.
+- **L5: Unauthenticated fields.** *(Documented in [README.md](README.md).)*
+  - Clarifies that `actor` is asserted by the calling service under its key and `CheckpointRecord` blobs rely on locked WORM storage.
+- **L6: Read-API authorization.** *(Fixed in [src/dapr_ledger/reference/auth.py](src/dapr_ledger/reference/auth.py) and documented in [README.md](README.md).)*
+  - Enforces optional `READ_ROLE` on read endpoints and documents ingress isolation requirements when `AUTH_MODE=easyauth` or `TRUST_EASY_AUTH=true`.
+- **L7: Supply chain and CI.** *(Smoke test fixed in [.github/workflows/publish-testpypi.yml](.github/workflows/publish-testpypi.yml); action SHA and base-image digest pinning left as operational preference.)*
+  - Fixed `signer.verify()` in the TestPyPI smoke check to use `verify_es256_signature()`.
 
 ## What's done well
 - Real RFC 8785 canonicalization with UTF-16 key ordering; SHA-256 over canonical bytes; signatures over the digest.
@@ -176,4 +179,4 @@ There are also races:
 3. **H2:** add a receiver-anchored read or attestation/high-water mark, and document the freshness gap prominently. *(Done)*
 4. **M3:** make the library and the reference server fail closed. *(Done)*
 5. **M2:** require `v1` on unpinned streams, raise incidents on persistent gaps, and document/support broker ordering. *(Done)*
-6. **M4, M5, L1–L7:** remaining items.
+6. **M4, M5, L1–L7:** fixed/documented (except action SHA and base-image digest pinning in L7). *(Done)*

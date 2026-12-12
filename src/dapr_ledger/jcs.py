@@ -3,6 +3,9 @@ from __future__ import annotations
 import math
 from typing import Any
 
+_MAX_SAFE_INT = (1 << 53) - 1
+_MAX_JCS_DEPTH = 64
+
 
 def _canonical_float(value: float) -> str:
     """Format a finite IEEE-754 float per RFC 8785 Section 3.2.2.3 (ES6 Number.toString)."""
@@ -68,6 +71,8 @@ def _canonical_str(value: str) -> str:
             out.append("\\r")
         elif ch == "\t":
             out.append("\\t")
+        elif 0xD800 <= code <= 0xDFFF:
+            raise ValueError(f"RFC 8785 does not allow lone UTF-16 surrogates (U+{code:04X})")
         elif code < 0x20:
             out.append(f"\\u{code:04x}")
         else:
@@ -76,27 +81,37 @@ def _canonical_str(value: str) -> str:
     return "".join(out)
 
 
-def _encode(value: Any) -> str:
+def _encode(value: Any, *, depth: int = 0) -> str:
+    if depth > _MAX_JCS_DEPTH:
+        raise ValueError(f"JCS nesting depth exceeds {_MAX_JCS_DEPTH}")
     if value is None:
         return "null"
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, int):
+        if abs(value) > _MAX_SAFE_INT:
+            raise ValueError(
+                f"Integer {value} exceeds RFC 8785 safe IEEE-754 range (+-{_MAX_SAFE_INT})"
+            )
         return str(value)
     if isinstance(value, float):
         return _canonical_float(value)
     if isinstance(value, str):
         return _canonical_str(value)
     if isinstance(value, (list, tuple)):
-        return "[" + ",".join(_encode(item) for item in value) + "]"
+        return "[" + ",".join(_encode(item, depth=depth + 1) for item in value) + "]"
     if isinstance(value, dict):
-        items: list[tuple[str, Any]] = []
+        items: list[tuple[str, str, Any]] = []
         for k, v in value.items():
             if not isinstance(k, str):
                 raise TypeError(f"JSON object keys must be strings, got {type(k).__name__}")
-            items.append((k, v))
-        items.sort(key=lambda kv: kv[0].encode("utf-16-be"))
-        return "{" + ",".join(f"{_canonical_str(k)}:{_encode(v)}" for k, v in items) + "}"
+            items.append((k, _canonical_str(k), v))
+        items.sort(key=lambda item: item[0].encode("utf-16-be"))
+        return (
+            "{"
+            + ",".join(f"{escaped_k}:{_encode(v, depth=depth + 1)}" for _, escaped_k, v in items)
+            + "}"
+        )
     raise TypeError(f"Unsupported type for JCS canonicalization: {type(value).__name__}")
 
 

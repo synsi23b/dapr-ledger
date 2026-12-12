@@ -10,6 +10,7 @@ from pydantic import BaseModel
 
 from dapr_ledger.errors import LedgerNotConfiguredError, UnsafeStorageError
 from dapr_ledger.ledger import Ledger
+from dapr_ledger.models import validate_identifier
 from dapr_ledger.publisher import DaprEventPublisher, EventPublisher
 from dapr_ledger.signing import KeyResolver, Signer
 from dapr_ledger.storage import LedgerStorage
@@ -32,10 +33,10 @@ class _RuntimeConfig:
 
 def _resolve_app_id(app_id: str | None) -> str:
     if app_id and app_id.strip():
-        return app_id.strip()
+        return validate_identifier(app_id.strip(), field_name="app_id")
     env_val = os.getenv("DAPR_APP_ID", "").strip() or os.getenv("APP_ID", "").strip()
     if env_val:
-        return env_val
+        return validate_identifier(env_val, field_name="app_id")
     raise ValueError("app_id is required (pass app_id=... or set DAPR_APP_ID / APP_ID)")
 
 
@@ -235,6 +236,7 @@ class LedgerRuntime:
         clean_id = ledger_id.strip()
         if not clean_id:
             raise ValueError("ledger_id is required")
+        clean_id = validate_identifier(clean_id, field_name="ledger_id", is_ledger_id=True)
         resolved_topic = topic or self._config.topic
         cache_key = (clean_id, schema, resolved_topic)
         if cache_key not in self._ledgers:

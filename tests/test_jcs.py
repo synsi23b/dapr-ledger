@@ -33,6 +33,32 @@ class TestJcs(unittest.TestCase):
         with self.assertRaises(ValueError):
             canonicalize(float("-inf"))
 
+    def test_safe_int_bounds_surrogates_and_depth_limit(self) -> None:
+        max_safe = (1 << 53) - 1
+        self.assertEqual(canonicalize(max_safe), str(max_safe).encode("ascii"))
+        self.assertEqual(canonicalize(-max_safe), str(-max_safe).encode("ascii"))
+        for unsafe_int in (max_safe + 1, -(max_safe + 1), 1 << 60):
+            with self.subTest(unsafe_int=unsafe_int), self.assertRaises(ValueError):
+                canonicalize(unsafe_int)
+
+        for bad_str in ("\ud800", "\udfff", "ok-\udc00"):
+            with self.subTest(bad_str=repr(bad_str)):
+                with self.assertRaises(ValueError):
+                    canonicalize(bad_str)
+                with self.assertRaises(ValueError):
+                    canonicalize({bad_str: 1})
+
+        # Depth 64 allowed; depth 65 rejected
+        ok_nested: object = 1
+        for _ in range(64):
+            ok_nested = {"k": ok_nested}
+        self.assertIn(b":1", canonicalize(ok_nested))
+        too_deep: object = 1
+        for _ in range(65):
+            too_deep = [too_deep]
+        with self.assertRaises(ValueError):
+            canonicalize(too_deep)
+
 
 if __name__ == "__main__":
     unittest.main()

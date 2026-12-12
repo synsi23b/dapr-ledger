@@ -75,6 +75,8 @@ class CheckpointStorage(Protocol):
 
 
 def _encode_seg(segment: str) -> str:
+    if segment in (".", ".."):
+        return "%2E" * len(segment)
     return quote(segment, safe="-_.~")
 
 

@@ -10,7 +10,13 @@ from contextlib import asynccontextmanager
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 
 from dapr_ledger.checkpoint import AllowlistPolicy, CheckpointReceiver
-from dapr_ledger.models import CheckpointRecord, MetricsSummary, SecurityIncident, StreamCursor
+from dapr_ledger.models import (
+    CheckpointRecord,
+    MetricsSummary,
+    SecurityIncident,
+    StreamCursor,
+    validate_identifier,
+)
 from dapr_ledger.reference.auth import AuthenticatedActor, Authenticator, get_current_actor
 from dapr_ledger.reference.config import INSECURE_DEV_ENV, ReferenceConfig, insecure_settings
 from dapr_ledger.signing import KeyResolver
@@ -159,6 +165,14 @@ def create_app(
         receiver: CheckpointReceiver = request.app.state.receiver
         return await receiver.get_metrics()
 
+    def _validate_path_ids(app_id: str, ledger_id: str, stream_key: str) -> None:
+        try:
+            validate_identifier(app_id, field_name="app_id")
+            validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
+            validate_identifier(stream_key, field_name="stream_key")
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @app.get("/checkpoints/{app_id}/{ledger_id}/{stream_key}", response_model=StreamCursor)
     async def get_stream_cursor(
         app_id: str,
@@ -167,6 +181,7 @@ def create_app(
         request: Request,
         _actor: AuthenticatedActor = Depends(get_current_actor),
     ):
+        _validate_path_ids(app_id, ledger_id, stream_key)
         receiver: CheckpointReceiver = request.app.state.receiver
         cursor = await receiver.get_cursor(app_id, ledger_id, stream_key)
         if cursor is None:
@@ -188,6 +203,7 @@ def create_app(
         request: Request,
         _actor: AuthenticatedActor = Depends(get_current_actor),
     ):
+        _validate_path_ids(app_id, ledger_id, stream_key)
         receiver: CheckpointReceiver = request.app.state.receiver
         record = await receiver.get_checkpoint(app_id, ledger_id, stream_key, version)
         if record is None:

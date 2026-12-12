@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from typing import Any
-from urllib.parse import quote
 
 import httpx
 
@@ -13,11 +12,7 @@ from dapr_ledger.errors import (
     PreconditionFailedError,
 )
 from dapr_ledger.models import CheckpointRecord, SecurityIncident, StoredLedgerEntry, StreamCursor
-from dapr_ledger.storage import StoredEntry, deserialize_stored_entry
-
-
-def _encode_seg(segment: str) -> str:
-    return quote(segment, safe="-_.~")
+from dapr_ledger.storage import StoredEntry, _encode_seg, deserialize_stored_entry
 
 
 def _first_write_item(key: str, value: Any, etag: str | None) -> dict[str, Any]:

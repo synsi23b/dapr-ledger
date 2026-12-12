@@ -154,11 +154,12 @@ jobs:
           done
           cd /tmp
           /tmp/smoke-venv/bin/python - <<'EOF'
-          import asyncio, hashlib, os, tempfile
+          import asyncio, base64, hashlib, os, tempfile
           from pathlib import Path
           import dapr_ledger
           from dapr_ledger import CheckpointReceiver, InMemoryLedgerStorage, LocalSigner
           from dapr_ledger.jcs import canonicalize
+          from dapr_ledger.verification import verify_es256_signature
 
           expected = os.environ["PACKAGE_VERSION"]
           assert dapr_ledger.__version__ == expected, (dapr_ledger.__version__, expected)
@@ -169,7 +170,9 @@ jobs:
               assert signer.key_id.startswith("local-es256-")
               digest = hashlib.sha256(payload).digest()
               sig = asyncio.run(signer.sign(digest))
-              assert asyncio.run(signer.verify(digest, sig))
+              assert verify_es256_signature(
+                  signer.public_key, digest, base64.b64encode(sig).decode("ascii")
+              )
           assert InMemoryLedgerStorage is not None
           assert CheckpointReceiver is not None
           print(f"Smoke test passed for dapr-ledger {dapr_ledger.__version__}")

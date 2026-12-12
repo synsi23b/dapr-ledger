@@ -124,7 +124,14 @@ async def verify_entry(
     key_resolver: KeyResolver,
 ) -> EntryVerificationResult:
     """Verify a single Ledger Entry's canonical SHA-256 hash and ES256 proof."""
-    digest = canonical_entry_digest(entry)
+    try:
+        digest = canonical_entry_digest(entry)
+    except (TypeError, ValueError):
+        return EntryVerificationResult(
+            entry_hash="",
+            digest=b"",
+            tamper_reasons=["non_canonical_payload"],
+        )
     return await _verify_digest(
         digest,
         claimed_hash=entry_hash,
@@ -151,8 +158,16 @@ async def verify_head_attestation(
     key_resolver: KeyResolver,
 ) -> EntryVerificationResult:
     """Verify a Head Attestation's canonical SHA-256 hash and ES256 proof."""
+    try:
+        digest = canonical_attestation_digest(data)
+    except (TypeError, ValueError):
+        return EntryVerificationResult(
+            entry_hash="",
+            digest=b"",
+            tamper_reasons=["non_canonical_payload"],
+        )
     return await _verify_digest(
-        canonical_attestation_digest(data),
+        digest,
         claimed_hash=attestation_hash,
         hash_mismatch_reason="attestation_hash_mismatch",
         key_id=key_id,

@@ -1,18 +1,43 @@
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import Annotated, Any, Generic, Literal, TypeVar
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
 TPayload = TypeVar("TPayload")
 
+_IDENTIFIER_RE = re.compile(r"\A[A-Za-z0-9._-]{1,128}\Z")
+
+
+def validate_identifier(value: str, *, field_name: str, is_ledger_id: bool = False) -> str:
+    """Validate app_id, ledger_id, or stream_key against safe identifier rules."""
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a string")
+    if value in (".", "..") or not _IDENTIFIER_RE.fullmatch(value):
+        raise ValueError(
+            f"{field_name} must be 1-128 chars of [A-Za-z0-9._-] and cannot be '.' or '..'"
+        )
+    if is_ledger_id and value.startswith("system."):
+        raise ValueError("ledger_id cannot start with 'system.'")
+    return value
+
+
+SafeAppId = Annotated[str, AfterValidator(lambda v: validate_identifier(v, field_name="app_id"))]
+SafeLedgerId = Annotated[
+    str, AfterValidator(lambda v: validate_identifier(v, field_name="ledger_id", is_ledger_id=True))
+]
+SafeStreamKey = Annotated[
+    str, AfterValidator(lambda v: validate_identifier(v, field_name="stream_key"))
+]
+
 
 class LedgerEntryData(BaseModel):
-    app_id: str = Field(..., min_length=1)
-    ledger_id: str = Field(..., min_length=1)
+    app_id: SafeAppId
+    ledger_id: SafeLedgerId
     ledger_module_version: str = Field(..., min_length=1)
-    stream_key: str = Field(..., min_length=1)
+    stream_key: SafeStreamKey
     version: int = Field(..., ge=1)
     actor: str = Field(..., min_length=1)
     notes: str = Field(..., min_length=1, max_length=500)
@@ -38,7 +63,7 @@ HEAD_ATTESTATION_TYPE = "dapr-ledger/head-attestation/v1"
 class StreamHead(BaseModel):
     """Latest (version, entry_hash) of one Ledger Stream as seen in producer storage."""
 
-    stream_key: str = Field(..., min_length=1)
+    stream_key: SafeStreamKey
     version: int = Field(..., ge=1)
     entry_hash: str = Field(..., min_length=1)
 
@@ -47,8 +72,8 @@ class HeadAttestationData(BaseModel):
     """Signed body of a Head Attestation (the signed domain is fixed by attestation_type)."""
 
     attestation_type: Literal["dapr-ledger/head-attestation/v1"] = HEAD_ATTESTATION_TYPE
-    app_id: str = Field(..., min_length=1)
-    ledger_id: str = Field(..., min_length=1)
+    app_id: SafeAppId
+    ledger_id: SafeLedgerId
     ledger_module_version: str = Field(..., min_length=1)
     attested_at: str = Field(..., min_length=1)
     heads: list[StreamHead]

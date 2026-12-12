@@ -23,7 +23,7 @@ from dapr_ledger import (  # noqa: E402
 from dapr_ledger.azure import AzureKeyVaultKeyResolver  # noqa: E402
 from dapr_ledger.errors import KeyNotFoundError  # noqa: E402
 from dapr_ledger.models import AllowlistConfig, AppAllowlistEntry  # noqa: E402
-from dapr_ledger.storage import cursor_blob_name  # noqa: E402
+from dapr_ledger.storage import _encode_seg, cursor_blob_name  # noqa: E402
 from dapr_ledger.testing import (  # noqa: E402
     InMemoryCheckpointStorage,
     InMemoryEventPublisher,
@@ -362,6 +362,98 @@ class TestKeyVaultHostAllowlist(unittest.TestCase):
         with self.assertRaises(KeyNotFoundError):
             asyncio.run(resolver.get_public_key("https://10.0.0.5/keys/k/v1"))
         self.assertEqual(contacted, [])
+
+
+class TestJcsAndIdentifierAndKeyHardening(unittest.IsolatedAsyncioTestCase):
+    async def test_non_canonical_event_drops_cleanly_without_500(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            signer = LocalSigner(Path(tmp) / "k.pem")
+            pub = InMemoryEventPublisher()
+            led = Ledger(
+                app_id=APP,
+                ledger_id=LEDGER,
+                storage=InMemoryLedgerStorage(),
+                signer=signer,
+                publisher=pub,
+            )
+            await led.append(STREAM, {"n": 1}, actor="a", notes="v1")
+            ev = copy.deepcopy(pub.events[0].model_dump(mode="json"))
+            ev["entry"]["payload"] = {"big": 1 << 60}
+
+            rcv = CheckpointReceiver(
+                storage=InMemoryCheckpointStorage(),
+                key_resolver=LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem}),
+                policy=AllowlistPolicy(
+                    AllowlistConfig(
+                        apps={APP: AppAllowlistEntry(ledgers=[LEDGER], key_ids=[signer.key_id])}
+                    )
+                ),
+            )
+            res = await rcv.handle_event(ev)
+            self.assertEqual((res.action, res.detail), ("DROP", "non_canonical_payload"))
+            self.assertIsNone(await rcv.get_cursor(APP, LEDGER, STREAM))
+
+            # Deeply nested payload also drops cleanly
+            deep: object = 1
+            for _ in range(70):
+                deep = {"x": deep}
+            ev["entry"]["payload"] = {"deep": deep}
+            res_deep = await rcv.handle_event(ev)
+            self.assertEqual((res_deep.action, res_deep.detail), ("DROP", "non_canonical_payload"))
+
+    async def test_identifier_hygiene_and_mongo_injection_blocked(self) -> None:
+        from dapr_ledger.mongo import MongoLedgerStorage
+
+        self.assertEqual(_encode_seg("."), "%2E")
+        self.assertEqual(_encode_seg(".."), "%2E%2E")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            signer = LocalSigner(Path(tmp) / "k.pem")
+            st = InMemoryLedgerStorage()
+            pub = InMemoryEventPublisher()
+
+            for bad_app in (".", "..", "a/b", "bad$app", "x" * 129, "app\n"):
+                with self.assertRaises(ValueError):
+                    Ledger(
+                        app_id=bad_app, ledger_id=LEDGER, storage=st, signer=signer, publisher=pub
+                    )
+            for bad_ledger in (".", "..", "a/b", "system.users", "bad$ldg"):
+                with self.assertRaises(ValueError):
+                    Ledger(
+                        app_id=APP, ledger_id=bad_ledger, storage=st, signer=signer, publisher=pub
+                    )
+
+            led = Ledger(app_id=APP, ledger_id=LEDGER, storage=st, signer=signer, publisher=pub)
+            for bad_stream in (".", "..", "a/b", "bad$stream", "s" * 129):
+                with self.assertRaises(ValueError):
+                    await led.append(bad_stream, {"n": 1}, actor="a", notes="v1")
+                with self.assertRaises(ValueError):
+                    await led.get_latest(bad_stream)
+
+            class _NeverCalledDB:
+                def __getitem__(self, _name: str) -> object:
+                    raise AssertionError("DB must not be touched for invalid identifiers")
+
+            mongo = MongoLedgerStorage(_NeverCalledDB())
+            with self.assertRaises(ValueError):
+                await mongo.list_stream_keys("system.indexes")
+            with self.assertRaises(ValueError):
+                await mongo.get_latest(LEDGER, {"$ne": ""})  # type: ignore[arg-type]
+
+    async def test_local_key_id_full_sha256_mode_0600_and_no_stem_alias(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            key_path = Path(tmp) / "prod.pem"
+            pub_dir = Path(tmp) / "pub"
+            pub_path = pub_dir / "prod.pub.pem"
+            signer = LocalSigner(key_path, public_key_export_path=pub_path)
+            self.assertEqual(len(signer.key_id), len("local-es256-") + 64)
+            self.assertEqual(key_path.stat().st_mode & 0o777, 0o600)
+
+            resolver = LocalPemKeyResolver(key_path=pub_dir)
+            # Directory scan resolves by cryptographic key_id, never by filename stem
+            self.assertIsNotNone(await resolver.get_public_key(signer.key_id))
+            with self.assertRaises(KeyNotFoundError):
+                await resolver.get_public_key("prod.pub")
 
 
 if __name__ == "__main__":

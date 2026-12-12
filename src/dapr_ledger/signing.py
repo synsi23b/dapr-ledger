@@ -29,7 +29,7 @@ def compute_local_key_id(public_key: ec.EllipticCurvePublicKey) -> tuple[str, by
         encoding=serialization.Encoding.PEM,
         format=serialization.PublicFormat.SubjectPublicKeyInfo,
     )
-    fingerprint = hashlib.sha256(pub_pem).hexdigest()[:12]
+    fingerprint = hashlib.sha256(pub_pem).hexdigest()
     return f"local-es256-{fingerprint}", pub_pem
 
 
@@ -68,7 +68,9 @@ class LocalSigner:
                 format=serialization.PrivateFormat.PKCS8,
                 encryption_algorithm=serialization.NoEncryption(),
             )
-            self.key_path.write_bytes(pem_bytes)
+            fd = os.open(self.key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(pem_bytes)
             os.chmod(self.key_path, 0o600)
 
         self.public_key = self._private_key.public_key()
@@ -126,7 +128,6 @@ class LocalPemKeyResolver:
             for pem_file in sorted(self._key_path.glob("*.pem")):
                 key_id, pub_key = self._load_pem(pem_file)
                 self._cache[key_id] = pub_key
-                self._cache[pem_file.stem] = pub_key
         else:
             key_id, pub_key = self._load_pem(self._key_path)
             self._cache[key_id] = pub_key

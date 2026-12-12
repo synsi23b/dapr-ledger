@@ -17,6 +17,7 @@ from dapr_ledger.models import (
     StreamHead,
     StreamSummary,
     VerifiedLedgerEntry,
+    validate_identifier,
 )
 from dapr_ledger.publisher import EventPublisher
 from dapr_ledger.signing import KeyResolver, Signer, SignerKeyResolver
@@ -55,8 +56,8 @@ class Ledger(Generic[TPayload]):
         ledger_module_version: str = __version__,
         key_resolver: KeyResolver | None = None,
     ) -> None:
-        self.app_id = app_id
-        self.ledger_id = ledger_id
+        self.app_id = validate_identifier(app_id, field_name="app_id")
+        self.ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
         self._storage = storage
         self._signer = signer
         self._key_resolver = key_resolver or SignerKeyResolver(signer)
@@ -149,6 +150,15 @@ class Ledger(Generic[TPayload]):
         """Append a signed entry without requiring transactional storage guarantees."""
         return await self._append_internal(stream_key, payload, actor=actor, notes=notes)
 
+    @staticmethod
+    def _clean_stream_key(stream_key: str) -> str:
+        if not isinstance(stream_key, str):
+            raise ValueError("stream_key must be a string")
+        clean = stream_key.strip()
+        if not clean:
+            raise ValueError("stream_key is required")
+        return validate_identifier(clean, field_name="stream_key")
+
     async def _append_internal(
         self,
         stream_key: str,
@@ -157,9 +167,7 @@ class Ledger(Generic[TPayload]):
         actor: str,
         notes: str,
     ) -> LedgerEntry[TPayload]:
-        stream_clean = stream_key.strip()
-        if not stream_clean:
-            raise ValueError("stream_key is required")
+        stream_clean = self._clean_stream_key(stream_key)
         actor_clean = actor.strip()
         if not actor_clean:
             raise ValueError("actor is required")
@@ -399,9 +407,10 @@ class Ledger(Generic[TPayload]):
         it already saw a newer head (LedgerRollbackError); otherwise the Checkpoint Receiver
         detects it on the next append or Head Attestation.
         """
-        verified = await self.verify_stream(stream_key)
+        stream_clean = self._clean_stream_key(stream_key)
+        verified = await self.verify_stream(stream_clean)
         if not verified:
-            await self._guard_head(stream_key, None)
+            await self._guard_head(stream_clean, None)
             return None
         all_reasons = [
             f"v{getattr(item.entry, 'version', None) or item.entry.get('version')}:{r}"
@@ -409,11 +418,11 @@ class Ledger(Generic[TPayload]):
             for r in item.tamper_reasons
         ]
         if all_reasons:
-            raise LedgerTamperedError(stream_key, all_reasons)
+            raise LedgerTamperedError(stream_clean, all_reasons)
         latest = verified[-1].entry
         assert isinstance(latest, LedgerEntry)
         await self._guard_verified_history(
-            stream_key, [item.entry for item in verified if isinstance(item.entry, LedgerEntry)]
+            stream_clean, [item.entry for item in verified if isinstance(item.entry, LedgerEntry)]
         )
         return latest
 
@@ -421,7 +430,8 @@ class Ledger(Generic[TPayload]):
         self, stream_key: str
     ) -> LedgerEntry[TPayload] | dict[str, Any] | None:
         """Unsafe fast read: returns latest stored entry without verifying chain integrity."""
-        raw = await self._storage.get_latest(self.ledger_id, stream_key)
+        stream_clean = self._clean_stream_key(stream_key)
+        raw = await self._storage.get_latest(self.ledger_id, stream_clean)
         if raw is None:
             return None
         try:
@@ -434,9 +444,10 @@ class Ledger(Generic[TPayload]):
 
         Same freshness caveat as get_latest().
         """
-        verified = await self.verify_stream(stream_key)
+        stream_clean = self._clean_stream_key(stream_key)
+        verified = await self.verify_stream(stream_clean)
         if not verified:
-            await self._guard_head(stream_key, None)
+            await self._guard_head(stream_clean, None)
             return []
         all_reasons = [
             f"v{getattr(item.entry, 'version', None) or item.entry.get('version')}:{r}"
@@ -444,16 +455,17 @@ class Ledger(Generic[TPayload]):
             for r in item.tamper_reasons
         ]
         if all_reasons:
-            raise LedgerTamperedError(stream_key, all_reasons)
+            raise LedgerTamperedError(stream_clean, all_reasons)
         entries = [item.entry for item in verified if isinstance(item.entry, LedgerEntry)]
-        await self._guard_verified_history(stream_key, entries)
+        await self._guard_verified_history(stream_clean, entries)
         return entries
 
     async def get_history_unverified(
         self, stream_key: str
     ) -> list[LedgerEntry[TPayload] | dict[str, Any]]:
         """Unsafe fast read: returns stored stream history without verifying chain integrity."""
-        docs = await self._storage.get_history(self.ledger_id, stream_key)
+        stream_clean = self._clean_stream_key(stream_key)
+        docs = await self._storage.get_history(self.ledger_id, stream_clean)
         out: list[LedgerEntry[TPayload] | dict[str, Any]] = []
         for raw in docs:
             try:
@@ -476,23 +488,12 @@ class Ledger(Generic[TPayload]):
             expected_stream_key=stream_key,
         )
 
-    async def _verify_docs(
-        self, stream_key: str, docs: list[StoredEntry]
-    ) -> list[ChainEntryResult]:
-        return await verify_chain(
-            docs,
-            key_resolver=self._key_resolver,
-            schema=self._schema,
-            expected_app_id=self.app_id,
-            expected_ledger_id=self.ledger_id,
-            expected_stream_key=stream_key,
-        )
-
     async def verify_stream(self, stream_key: str) -> list[VerifiedLedgerEntry[TPayload]]:
-        docs = await self._storage.get_history(self.ledger_id, stream_key)
+        stream_clean = self._clean_stream_key(stream_key)
+        docs = await self._storage.get_history(self.ledger_id, stream_clean)
         if not docs:
             return []
-        verified = await self._verify_docs(stream_key, docs)
+        verified = await self._verify_docs(stream_clean, docs)
         out: list[VerifiedLedgerEntry[TPayload]] = []
         for item in verified:
             doc = dict(item.doc)
