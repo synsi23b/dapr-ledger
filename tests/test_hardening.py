@@ -10,6 +10,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from pydantic import BaseModel
+
 from dapr_ledger import (  # noqa: E402
     AllowlistPolicy,
     CheckpointReceiver,
@@ -156,6 +158,54 @@ class TestChainContextBinding(unittest.IsolatedAsyncioTestCase):
                 expected_stream_key="a",
             )
             self.assertEqual(results[0].tamper_reasons, ["context_mismatch:stream_key"])
+
+
+class TestRawPayloadHashing(unittest.IsolatedAsyncioTestCase):
+    async def test_extra_or_coerced_fields_detected_and_schema_evolution_works(self) -> None:
+        class _V1(BaseModel):
+            admin: bool
+            rps: int = 100
+
+        class _V2(BaseModel):
+            admin: bool
+            rps: int = 100
+            burst: int = 50
+
+        with tempfile.TemporaryDirectory() as tmp:
+            signer = LocalSigner(Path(tmp) / "k.pem")
+            storage = InMemoryLedgerStorage()
+            pub = InMemoryEventPublisher()
+            led_v1 = Ledger(
+                app_id=APP,
+                ledger_id=LEDGER,
+                storage=storage,
+                signer=signer,
+                publisher=pub,
+                schema=_V1,
+            )
+            await led_v1.append("s", _V1(admin=False, rps=200), actor="a", notes="v1")
+
+            # Schema evolution (adding a field with a default) must still verify old entries
+            led_v2 = Ledger(
+                app_id=APP,
+                ledger_id=LEDGER,
+                storage=storage,
+                signer=signer,
+                publisher=pub,
+                schema=_V2,
+            )
+            latest_v2 = await led_v2.get_latest("s")
+            assert latest_v2 is not None
+            self.assertEqual((latest_v2.payload.rps, latest_v2.payload.burst), (200, 50))
+
+            # Extra injected field or coerced type in stored payload must fail hash verification
+            storage._docs[LEDGER][0]["payload"]["injected"] = "evil"
+            storage._docs[LEDGER][0]["payload"]["admin"] = "false"
+            verified = await led_v1.verify_stream("s")
+            self.assertEqual(verified[0].status, "tampered")
+            self.assertIn("entry_hash_mismatch", verified[0].tamper_reasons)
+            with self.assertRaises(LedgerTamperedError):
+                await led_v1.get_latest("s")
 
 
 class TestKeyVaultHostAllowlist(unittest.TestCase):

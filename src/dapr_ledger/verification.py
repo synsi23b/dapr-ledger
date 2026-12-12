@@ -251,15 +251,16 @@ async def verify_chain(
             reasons.append("prev_hash_mismatch")
 
         raw_payload = doc.get("payload")
-        canonical_payload: dict[str, Any] = raw_payload if isinstance(raw_payload, dict) else {}
-        if schema is not None:
-            try:
-                validated = schema.model_validate(raw_payload)
-                canonical_payload = validated.model_dump(mode="json")
-            except ValidationError:
-                reasons.append("schema_violation")
-        elif not isinstance(raw_payload, dict):
+        if not isinstance(raw_payload, dict):
             reasons.append("schema_violation")
+            canonical_payload: dict[str, Any] = {}
+        else:
+            canonical_payload = raw_payload
+            if schema is not None:
+                try:
+                    schema.model_validate(raw_payload)
+                except ValidationError:
+                    reasons.append("schema_violation")
 
         raw_notes = doc.get("notes")
         if not isinstance(raw_notes, str) or not raw_notes.strip():
