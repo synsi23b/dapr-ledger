@@ -4,7 +4,7 @@ import base64
 import binascii
 import json
 import os
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -13,6 +13,18 @@ from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 _bearer = HTTPBearer(auto_error=False)
+_DEFAULT_DEV_SECRET = "dev-local-secret-change-me-32-bytes!"
+_DEFAULT_DEV_AUDIENCE = "dapr-ledger-checkpoint"
+_DEFAULT_DEV_ISSUER = "https://dev-local-issuer"
+
+
+class AuthenticationError(Exception):
+    """Domain authentication failure raised by Authenticator before HTTP translation."""
+
+    def __init__(self, detail: str, *, www_authenticate: str | None = None) -> None:
+        super().__init__(detail)
+        self.detail = detail
+        self.www_authenticate = www_authenticate
 
 
 @dataclass(frozen=True)
@@ -28,25 +40,29 @@ class Authenticator:
         self,
         *,
         mode: str,
-        dev_secret: str = "dev-local-secret-change-me-32-bytes!",
-        audience: str = "hello-dapr-backend",
-        issuer: str = "https://dev-local-issuer",
+        dev_secret: str = _DEFAULT_DEV_SECRET,
+        audience: str = _DEFAULT_DEV_AUDIENCE,
+        issuer: str = _DEFAULT_DEV_ISSUER,
         tenant_id: str | None = None,
         trust_easy_auth: bool = False,
+        jwks_client: Any = None,
     ) -> None:
         self.mode = mode.strip().lower()
         self.dev_secret = dev_secret
         self.audience = audience
         self.issuer = issuer
         self.trust_easy_auth = trust_easy_auth
-        self._jwks_client: jwt.PyJWKClient | None = None
+        self._jwks_client: Any = None
 
         if self.mode == "entra":
-            if not tenant_id:
-                raise ValueError("ENTRA_TENANT_ID is required when AUTH_MODE=entra")
-            jwks_url = f"https://login.microsoftonline.com/{tenant_id}/discovery/v2.0/keys"
-            self._jwks_client = jwt.PyJWKClient(jwks_url, cache_keys=True)
-            if issuer == "https://dev-local-issuer":
+            if jwks_client is not None:
+                self._jwks_client = jwks_client
+            else:
+                if not tenant_id:
+                    raise ValueError("ENTRA_TENANT_ID is required when AUTH_MODE=entra")
+                jwks_url = f"https://login.microsoftonline.com/{tenant_id}/discovery/v2.0/keys"
+                self._jwks_client = jwt.PyJWKClient(jwks_url, cache_keys=True)
+            if tenant_id and issuer == _DEFAULT_DEV_ISSUER:
                 self.issuer = f"https://login.microsoftonline.com/{tenant_id}/v2.0"
         elif self.mode not in ("local", "easyauth"):
             raise ValueError(
@@ -54,20 +70,26 @@ class Authenticator:
             )
 
     @classmethod
-    def from_env(cls) -> Authenticator:
-        mode = os.getenv("AUTH_MODE", "local").strip().lower()
-        trust_easy_auth = os.getenv("TRUST_EASY_AUTH", "false").strip().lower() in (
+    def from_env(cls, environ: Mapping[str, str] | None = None) -> Authenticator:
+        env = os.environ if environ is None else environ
+        mode = env.get("AUTH_MODE", "local").strip().lower()
+        trust_easy_auth = env.get("TRUST_EASY_AUTH", "false").strip().lower() in (
             "1",
             "true",
             "yes",
         )
         if mode == "entra":
-            tenant_id = os.environ["ENTRA_TENANT_ID"]
+            tenant_id = env.get("ENTRA_TENANT_ID", "").strip()
+            if not tenant_id:
+                raise ValueError("ENTRA_TENANT_ID is required when AUTH_MODE=entra")
+            audience = env.get("ENTRA_CLIENT_ID", "").strip()
+            if not audience:
+                raise ValueError("ENTRA_CLIENT_ID is required when AUTH_MODE=entra")
             return cls(
                 mode="entra",
                 tenant_id=tenant_id,
-                audience=os.environ["ENTRA_CLIENT_ID"],
-                issuer=os.getenv(
+                audience=audience,
+                issuer=env.get(
                     "ENTRA_ISSUER",
                     f"https://login.microsoftonline.com/{tenant_id}/v2.0",
                 ),
@@ -76,10 +98,10 @@ class Authenticator:
         if mode == "easyauth":
             return cls(mode="easyauth", trust_easy_auth=True)
         return cls(
-            mode="local",
-            dev_secret=os.getenv("DEV_JWT_SECRET", "dev-local-secret-change-me-32-bytes!"),
-            audience=os.getenv("DEV_JWT_AUDIENCE", "hello-dapr-backend"),
-            issuer=os.getenv("DEV_JWT_ISSUER", "https://dev-local-issuer"),
+            mode=mode,
+            dev_secret=env.get("DEV_JWT_SECRET", _DEFAULT_DEV_SECRET),
+            audience=env.get("DEV_JWT_AUDIENCE", _DEFAULT_DEV_AUDIENCE),
+            issuer=env.get("DEV_JWT_ISSUER", _DEFAULT_DEV_ISSUER),
             trust_easy_auth=trust_easy_auth,
         )
 
@@ -104,10 +126,9 @@ class Authenticator:
                     issuer=self.issuer,
                 )
         except jwt.PyJWTError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail=f"Invalid bearer token: {exc}",
-                headers={"WWW-Authenticate": "Bearer"},
+            raise AuthenticationError(
+                f"Invalid bearer token: {exc}",
+                www_authenticate="Bearer",
             ) from exc
 
         actor: str | None = None
@@ -117,10 +138,7 @@ class Authenticator:
                 actor = val.strip()
                 break
         if actor is None:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Token missing actor identity claim",
-            )
+            raise AuthenticationError("Token missing actor identity claim")
 
         raw_roles = claims.get("roles")
         if isinstance(raw_roles, list):
@@ -138,17 +156,11 @@ class Authenticator:
             padded = encoded.strip() + "=" * (-len(encoded.strip()) % 4)
             payload = json.loads(base64.b64decode(padded).decode("utf-8"))
         except (binascii.Error, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail=f"Invalid X-MS-CLIENT-PRINCIPAL header: {exc}",
-            ) from exc
+            raise AuthenticationError(f"Invalid X-MS-CLIENT-PRINCIPAL header: {exc}") from exc
 
         claims_list = payload.get("claims") if isinstance(payload, dict) else None
         if not isinstance(claims_list, list):
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="X-MS-CLIENT-PRINCIPAL missing claims list",
-            )
+            raise AuthenticationError("X-MS-CLIENT-PRINCIPAL missing claims list")
 
         name_typ = payload.get("name_typ")
         role_typ = payload.get("role_typ")
@@ -194,10 +206,7 @@ class Authenticator:
                 actor = vals[0]
                 break
         if actor is None:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="X-MS-CLIENT-PRINCIPAL missing actor identity claim",
-            )
+            raise AuthenticationError("X-MS-CLIENT-PRINCIPAL missing actor identity claim")
 
         roles: list[str] = []
         for rkey in role_keys:
@@ -212,10 +221,7 @@ class Authenticator:
 
         if self.mode == "easyauth":
             if not principal:
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail="Missing X-MS-CLIENT-PRINCIPAL header",
-                )
+                raise AuthenticationError("Missing X-MS-CLIENT-PRINCIPAL header")
             return self._parse_easy_auth_principal(principal)
 
         if self.mode == "entra":
@@ -223,10 +229,9 @@ class Authenticator:
                 return self.authenticate(bearer_token)
             if self.trust_easy_auth and principal:
                 return self._parse_easy_auth_principal(principal)
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Missing Authorization: Bearer <token>",
-                headers={"WWW-Authenticate": "Bearer"},
+            raise AuthenticationError(
+                "Missing Authorization: Bearer <token>",
+                www_authenticate="Bearer",
             )
 
         if principal:
@@ -238,11 +243,8 @@ class Authenticator:
             return AuthenticatedActor(actor=x_actor, roles=roles)
         if bearer_token:
             return self.authenticate(bearer_token)
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=(
-                "Missing local dev auth header (X-MS-CLIENT-PRINCIPAL, X-Actor, or Bearer token)"
-            ),
+        raise AuthenticationError(
+            "Missing local dev auth header (X-MS-CLIENT-PRINCIPAL, X-Actor, or Bearer token)"
         )
 
 
@@ -251,16 +253,12 @@ def get_current_actor(
     _creds: HTTPAuthorizationCredentials | None = Depends(_bearer),
 ) -> AuthenticatedActor:
     authenticator: Authenticator = request.app.state.authenticator
-    return authenticator.authenticate_headers(request.headers)
-
-
-def require_roles(*allowed_roles: str) -> Callable[[AuthenticatedActor], AuthenticatedActor]:
-    def _check(current: AuthenticatedActor = Depends(get_current_actor)) -> AuthenticatedActor:
-        if not any(role in current.roles for role in allowed_roles):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=f"Missing required role (expected one of: {', '.join(allowed_roles)})",
-            )
-        return current
-
-    return _check
+    try:
+        return authenticator.authenticate_headers(request.headers)
+    except AuthenticationError as exc:
+        headers = {"WWW-Authenticate": exc.www_authenticate} if exc.www_authenticate else None
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=exc.detail,
+            headers=headers,
+        ) from exc

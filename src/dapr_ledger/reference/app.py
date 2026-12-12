@@ -2,67 +2,21 @@ from __future__ import annotations
 
 import asyncio
 import hmac
-import os
+import inspect
+import logging
 from contextlib import asynccontextmanager
-from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Request, status
 
 from dapr_ledger.checkpoint import AllowlistPolicy, CheckpointReceiver
-from dapr_ledger.dapr_state import DaprStateCheckpointStorage
 from dapr_ledger.models import CheckpointRecord, MetricsSummary, SecurityIncident, StreamCursor
 from dapr_ledger.reference.auth import AuthenticatedActor, Authenticator, get_current_actor
-from dapr_ledger.signing import KeyResolver, LocalPemKeyResolver
+from dapr_ledger.reference.config import ReferenceConfig
+from dapr_ledger.signing import KeyResolver
 from dapr_ledger.storage import CheckpointStorage
-from dapr_ledger.testing import InMemoryCheckpointStorage
+from dapr_ledger.version import __version__
 
-
-def _build_key_resolver_from_env() -> KeyResolver:
-    backend = os.getenv("KEY_RESOLVER_BACKEND", "local").strip().lower()
-    if backend == "local":
-        raw_path = os.getenv("LOCAL_PUBLIC_KEY_PATH", "/data/public-keys/local-es256.pub.pem")
-        return LocalPemKeyResolver(key_path=Path(raw_path))
-    if backend == "azure":
-        from dapr_ledger.azure import AzureKeyVaultKeyResolver
-
-        return AzureKeyVaultKeyResolver()
-    raise ValueError(f"Unsupported KEY_RESOLVER_BACKEND: {backend!r}")
-
-
-def _build_storage_from_env() -> CheckpointStorage:
-    backend = os.getenv("CHECKPOINT_STORAGE_BACKEND", "").strip().lower()
-    conn_str = os.getenv("AZURE_STORAGE_CONNECTION_STRING", "").strip() or None
-    account_url = os.getenv("AZURE_STORAGE_ACCOUNT_URL", "").strip() or None
-    statestore = os.getenv("DAPR_STATESTORE_NAME", "").strip()
-
-    if not backend:
-        if conn_str or account_url:
-            backend = "azure"
-        elif statestore:
-            backend = "dapr"
-        else:
-            backend = "memory"
-
-    if backend == "azure":
-        from dapr_ledger.azure import AzureBlobCheckpointStorage
-
-        return AzureBlobCheckpointStorage(
-            connection_string=conn_str,
-            account_url=account_url,
-            checkpoints_container=os.getenv("CHECKPOINTS_CONTAINER", "checkpoints"),
-            state_container=os.getenv("RECEIVER_STATE_CONTAINER", "receiver-state"),
-        )
-    if backend == "dapr":
-        return DaprStateCheckpointStorage(
-            store_name=statestore or "statestore",
-            dapr_http_url=os.getenv("DAPR_HTTP_URL", "").strip() or None,
-        )
-    if backend == "memory":
-        return InMemoryCheckpointStorage()
-    raise ValueError(
-        f"Unsupported CHECKPOINT_STORAGE_BACKEND: {backend!r} "
-        "(expected 'azure', 'dapr', or 'memory')"
-    )
+logger = logging.getLogger(__name__)
 
 
 def _verify_dapr_app_token(request: Request) -> None:
@@ -86,48 +40,58 @@ def create_app(
     pubsub_name: str | None = None,
     ledger_topic: str | None = None,
     app_api_token: str | None = None,
+    config: ReferenceConfig | None = None,
 ) -> FastAPI:
     """Create the reference FastAPI Checkpoint Receiver application."""
+    cfg = config or ReferenceConfig.from_env()
     resolved_app_api_token = (
-        app_api_token.strip() or None
-        if app_api_token is not None
-        else os.getenv("APP_API_TOKEN", "").strip() or None
+        app_api_token.strip() or None if app_api_token is not None else cfg.app_api_token
     )
+    owns_storage = storage is None
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        resolved_storage = storage or _build_storage_from_env()
-        for attempt in range(15):
+        resolved_storage = storage or cfg.build_storage()
+        for attempt in range(cfg.startup_retry_attempts):
             try:
                 await resolved_storage.ensure_containers()
                 break
-            except Exception:
-                if attempt == 14:
+            except Exception as exc:
+                if attempt == cfg.startup_retry_attempts - 1:
                     raise
-                await asyncio.sleep(1.0)
+                logger.warning(
+                    "Checkpoint storage startup check failed (attempt %s/%s): %s",
+                    attempt + 1,
+                    cfg.startup_retry_attempts,
+                    exc,
+                )
+                await asyncio.sleep(cfg.startup_retry_delay_seconds)
 
-        resolved_key = key_resolver or _build_key_resolver_from_env()
-        resolved_policy = policy or AllowlistPolicy.from_env()
+        resolved_key = key_resolver or cfg.build_key_resolver()
+        resolved_policy = policy or cfg.build_policy()
         receiver = CheckpointReceiver(
             storage=resolved_storage,
             key_resolver=resolved_key,
             policy=resolved_policy,
         )
-        app.state.pubsub_name = pubsub_name or os.getenv("DAPR_PUBSUB_NAME", "pubsub")
-        app.state.ledger_topic = ledger_topic or os.getenv("LEDGER_TOPIC", "ledger-entries")
+        app.state.pubsub_name = pubsub_name or cfg.pubsub_name
+        app.state.ledger_topic = ledger_topic or cfg.ledger_topic
         app.state.receiver = receiver
-        app.state.authenticator = authenticator or Authenticator.from_env()
+        app.state.authenticator = authenticator or cfg.build_authenticator()
         try:
             yield
         finally:
-            close_fn = getattr(resolved_storage, "close", None)
-            if callable(close_fn):
-                await close_fn()
+            if owns_storage:
+                close_fn = getattr(resolved_storage, "close", None)
+                if callable(close_fn):
+                    res = close_fn()
+                    if inspect.isawaitable(res):
+                        await res
 
     app = FastAPI(
         title="dapr-ledger-checkpoint",
         description="Reference WORM Checkpoint Receiver powered by dapr-ledger.",
-        version="0.1.0",
+        version=__version__,
         lifespan=lifespan,
     )
     app.state.app_api_token = resolved_app_api_token
@@ -214,6 +178,5 @@ def create_app(
 def main() -> None:
     import uvicorn
 
-    host = os.getenv("HOST", "0.0.0.0")
-    port = int(os.getenv("PORT", "8000"))
-    uvicorn.run(create_app(), host=host, port=port)
+    cfg = ReferenceConfig.from_env()
+    uvicorn.run(create_app(config=cfg), host=cfg.host, port=cfg.port)

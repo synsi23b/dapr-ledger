@@ -6,7 +6,7 @@ import json
 import logging
 import os
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -73,22 +73,34 @@ class AllowlistPolicy:
                 return pins[candidate]
         return None
 
-    @classmethod
-    def from_env(cls) -> AllowlistPolicy:
-        raw_json = os.getenv("ALLOWLIST_JSON", "").strip()
-        raw_path = os.getenv("ALLOWLIST_PATH", "").strip()
-        backend = os.getenv("KEY_RESOLVER_BACKEND", "local").strip().lower()
+    @staticmethod
+    def _load_allowlist_from_env(
+        environ: Mapping[str, str] | None = None,
+    ) -> AllowlistConfig | None:
+        env = os.environ if environ is None else environ
+        raw_json = env.get("ALLOWLIST_JSON", "").strip()
+        raw_path = env.get("ALLOWLIST_PATH", "").strip()
 
         if raw_json:
-            return cls(AllowlistConfig.model_validate_json(raw_json))
+            return AllowlistConfig.model_validate_json(raw_json)
         if raw_path:
             data = json.loads(Path(raw_path).read_text(encoding="utf-8"))
-            return cls(AllowlistConfig.model_validate(data))
-        if backend == "azure":
-            raise ValueError(
-                "ALLOWLIST_JSON or ALLOWLIST_PATH is required when KEY_RESOLVER_BACKEND=azure"
-            )
-        return cls(AllowlistConfig(allow_all_local=True))
+            return AllowlistConfig.model_validate(data)
+        return None
+
+    @classmethod
+    def from_env(cls, environ: Mapping[str, str] | None = None) -> AllowlistPolicy:
+        """Build AllowlistPolicy from env, defaulting to allow_all_local=True if unset."""
+        cfg = cls._load_allowlist_from_env(environ)
+        return cls(cfg if cfg is not None else AllowlistConfig(allow_all_local=True))
+
+    @classmethod
+    def from_env_strict(cls, environ: Mapping[str, str] | None = None) -> AllowlistPolicy:
+        """Build AllowlistPolicy from env, requiring ALLOWLIST_JSON or ALLOWLIST_PATH."""
+        cfg = cls._load_allowlist_from_env(environ)
+        if cfg is None:
+            raise ValueError("ALLOWLIST_JSON or ALLOWLIST_PATH is required")
+        return cls(cfg)
 
 
 def _compute_checkpoint_hash(

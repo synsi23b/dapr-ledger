@@ -1,27 +1,35 @@
 from __future__ import annotations
 
+import asyncio
+import base64
+import json
 import os
 import sys
 import tempfile
 import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import jwt
+from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+import dapr_ledger  # noqa: E402
 from dapr_ledger import (  # noqa: E402
     AllowlistPolicy,
+    DaprStateCheckpointStorage,
     LedgerRuntime,
     LocalPemKeyResolver,
     LocalSigner,
 )
 from dapr_ledger.models import AllowlistConfig  # noqa: E402
 from dapr_ledger.reference.app import create_app  # noqa: E402
-from dapr_ledger.reference.auth import Authenticator  # noqa: E402
+from dapr_ledger.reference.auth import AuthenticationError, Authenticator  # noqa: E402
+from dapr_ledger.reference.config import ReferenceConfig  # noqa: E402
 from dapr_ledger.testing import (  # noqa: E402
     InMemoryCheckpointStorage,
     InMemoryEventPublisher,
@@ -29,8 +37,13 @@ from dapr_ledger.testing import (  # noqa: E402
 )
 
 
+def _encode_principal(payload: dict[str, object]) -> str:
+    raw = json.dumps(payload).encode("utf-8")
+    return base64.b64encode(raw).decode("ascii")
+
+
 class TestReferenceFastApiApp(unittest.TestCase):
-    def test_reference_server_routes_and_auth(self) -> None:
+    def test_reference_server_routes_auth_and_storage_ownership(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             pub_path = Path(tmp) / "local.pub.pem"
             signer = LocalSigner(Path(tmp) / "local.pem", public_key_export_path=pub_path)
@@ -41,9 +54,6 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 signer=signer,
                 publisher=pub,
             )
-
-            import asyncio
-
             asyncio.run(
                 runtime.get_ledger("app_config_ledger").append(
                     "rate-limits", {"rps": 100}, actor="alice@example.com", notes="init"
@@ -51,20 +61,30 @@ class TestReferenceFastApiApp(unittest.TestCase):
             )
             ev1 = pub.events[0].model_dump(mode="json")
 
+            class _TrackedCheckpointStorage(InMemoryCheckpointStorage):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.closed = False
+
+                async def close(self) -> None:
+                    self.closed = True
+
+            storage = _TrackedCheckpointStorage()
             secret = "test-secret-key-at-least-32-bytes!!"
             app = create_app(
-                storage=InMemoryCheckpointStorage(),
+                storage=storage,
                 key_resolver=LocalPemKeyResolver(key_path=pub_path),
                 policy=AllowlistPolicy(AllowlistConfig(allow_all_local=True)),
                 authenticator=Authenticator(mode="local", dev_secret=secret),
             )
+            self.assertEqual(app.version, dapr_ledger.__version__)
 
             now = datetime.now(UTC)
             token = jwt.encode(
                 {
                     "sub": "auditor@example.com",
                     "preferred_username": "auditor@example.com",
-                    "aud": "hello-dapr-backend",
+                    "aud": "dapr-ledger-checkpoint",
                     "iss": "https://dev-local-issuer",
                     "iat": int(now.timestamp()),
                     "exp": int((now + timedelta(minutes=5)).timestamp()),
@@ -79,7 +99,11 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 self.assertEqual(sub.status_code, 200)
                 self.assertEqual(sub.json()[0]["topic"], "ledger-entries")
 
-                self.assertEqual(client.get("/metrics").status_code, 401)
+                unauth = client.get("/metrics")
+                self.assertEqual(unauth.status_code, 401)
+                bad_bearer = client.get("/metrics", headers={"Authorization": "Bearer invalid"})
+                self.assertEqual(bad_bearer.status_code, 401)
+                self.assertEqual(bad_bearer.headers.get("www-authenticate"), "Bearer")
 
                 r = client.post("/events/ledger-entries", json={"data": ev1})
                 self.assertEqual(r.json(), {"status": "SUCCESS"})
@@ -95,6 +119,9 @@ class TestReferenceFastApiApp(unittest.TestCase):
                     client.get("/metrics", headers=headers).json()["checkpoints_written"], 1
                 )
 
+            # Caller-injected storage is NOT closed by lifespan shutdown
+            self.assertFalse(storage.closed)
+
     def test_app_api_token_enforced_on_dapr_routes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             pub_path = Path(tmp) / "local.pub.pem"
@@ -106,9 +133,6 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 signer=signer,
                 publisher=pub,
             )
-
-            import asyncio
-
             asyncio.run(
                 runtime.get_ledger("app_config_ledger").append(
                     "rate-limits", {"rps": 100}, actor="alice@example.com", notes="init"
@@ -142,7 +166,6 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 self.assertEqual(res.status_code, 200)
                 self.assertEqual(res.json(), {"status": "SUCCESS"})
 
-            # Explicit app_api_token overrides env var
             with patch.dict(os.environ, {"APP_API_TOKEN": "env-app-secret"}):
                 app_arg = create_app(
                     storage=InMemoryCheckpointStorage(),
@@ -165,6 +188,166 @@ class TestReferenceFastApiApp(unittest.TestCase):
                     ).status_code,
                     200,
                 )
+
+    def test_pure_authenticator_local_easyauth_and_entra_modes(self) -> None:
+        # Local mode: X-Actor / X-Roles and error cases raise domain AuthenticationError
+        local_auth = Authenticator.from_env({})
+        self.assertEqual(local_auth.audience, "dapr-ledger-checkpoint")
+        actor = local_auth.authenticate_headers({"X-Actor": "alice", "X-Roles": "auditor, reader"})
+        self.assertEqual(actor.actor, "alice")
+        self.assertEqual(actor.roles, ("auditor", "reader"))
+
+        with self.assertRaises(AuthenticationError):
+            local_auth.authenticate_headers({})
+
+        # EasyAuth mode: X-MS-CLIENT-PRINCIPAL base64 claims
+        easy_auth = Authenticator.from_env({"AUTH_MODE": "easyauth"})
+        principal = _encode_principal(
+            {
+                "claims": [
+                    {"typ": "preferred_username", "val": "bob@example.com"},
+                    {"typ": "roles", "val": "Checkpoint.Reader"},
+                ]
+            }
+        )
+        easy_actor = easy_auth.authenticate_headers({"X-MS-CLIENT-PRINCIPAL": principal})
+        self.assertEqual(easy_actor.actor, "bob@example.com")
+        self.assertEqual(easy_actor.roles, ("Checkpoint.Reader",))
+
+        with self.assertRaises(AuthenticationError):
+            easy_auth.authenticate_headers({})
+        with self.assertRaises(AuthenticationError):
+            easy_auth.authenticate_headers({"X-MS-CLIENT-PRINCIPAL": "not-base64!"})
+
+        # Entra mode: RS256 Bearer token with injected JWKS client + optional EasyAuth trust
+        rsa_priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        other_rsa_priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+        class _FakeJwksClient:
+            def __init__(self, key: object) -> None:
+                self._key = key
+
+            def get_signing_key_from_jwt(self, _token: str) -> SimpleNamespace:
+                return SimpleNamespace(key=self._key)
+
+        entra_auth = Authenticator(
+            mode="entra",
+            tenant_id="tenant-123",
+            audience="api://checkpoint",
+            jwks_client=_FakeJwksClient(rsa_priv.public_key()),
+            trust_easy_auth=False,
+        )
+        now = datetime.now(UTC)
+        rs_token = jwt.encode(
+            {
+                "upn": "carol@contoso.com",
+                "roles": ["Auditor"],
+                "aud": "api://checkpoint",
+                "iss": "https://login.microsoftonline.com/tenant-123/v2.0",
+                "iat": int(now.timestamp()),
+                "exp": int((now + timedelta(minutes=5)).timestamp()),
+            },
+            rsa_priv,
+            algorithm="RS256",
+        )
+        entra_actor = entra_auth.authenticate_headers({"Authorization": f"Bearer {rs_token}"})
+        self.assertEqual(entra_actor.actor, "carol@contoso.com")
+        self.assertEqual(entra_actor.roles, ("Auditor",))
+
+        # Wrong signing key -> AuthenticationError with Bearer challenge
+        bad_rs_token = jwt.encode(
+            {
+                "upn": "carol@contoso.com",
+                "aud": "api://checkpoint",
+                "iss": "https://login.microsoftonline.com/tenant-123/v2.0",
+                "iat": int(now.timestamp()),
+                "exp": int((now + timedelta(minutes=5)).timestamp()),
+            },
+            other_rsa_priv,
+            algorithm="RS256",
+        )
+        with self.assertRaises(AuthenticationError) as exc_ctx:
+            entra_auth.authenticate_headers({"Authorization": f"Bearer {bad_rs_token}"})
+        self.assertEqual(exc_ctx.exception.www_authenticate, "Bearer")
+
+        # Principal header ignored unless trust_easy_auth=True
+        with self.assertRaises(AuthenticationError):
+            entra_auth.authenticate_headers({"X-MS-CLIENT-PRINCIPAL": principal})
+
+        entra_trust = Authenticator(
+            mode="entra",
+            tenant_id="tenant-123",
+            audience="api://checkpoint",
+            jwks_client=_FakeJwksClient(rsa_priv.public_key()),
+            trust_easy_auth=True,
+        )
+        self.assertEqual(
+            entra_trust.authenticate_headers({"X-MS-CLIENT-PRINCIPAL": principal}).actor,
+            "bob@example.com",
+        )
+
+        # Env validation errors
+        with self.assertRaises(ValueError):
+            Authenticator.from_env({"AUTH_MODE": "entra"})
+        with self.assertRaises(ValueError):
+            Authenticator.from_env({"AUTH_MODE": "bogus"})
+
+    def test_reference_config_and_allowlist_env_assembly(self) -> None:
+        # Default empty env -> memory storage + local key resolver + allow_all_local policy
+        cfg_default = ReferenceConfig.from_env({})
+        self.assertEqual(cfg_default.storage_backend, "memory")
+        self.assertIsInstance(cfg_default.build_storage(), InMemoryCheckpointStorage)
+        self.assertIsInstance(cfg_default.build_key_resolver(), LocalPemKeyResolver)
+        self.assertTrue(cfg_default.build_policy().config.allow_all_local)
+
+        # Dapr state auto-detection via DAPR_STATESTORE_NAME
+        cfg_dapr = ReferenceConfig.from_env(
+            {"DAPR_STATESTORE_NAME": "custom-store", "DAPR_HTTP_URL": "http://dapr:3500"}
+        )
+        self.assertEqual(cfg_dapr.storage_backend, "dapr")
+        st = cfg_dapr.build_storage()
+        self.assertIsInstance(st, DaprStateCheckpointStorage)
+        self.assertEqual(st.store_name, "custom-store")
+
+        # AllowlistPolicy.from_env vs from_env_strict
+        with self.assertRaises(ValueError):
+            AllowlistPolicy.from_env_strict({})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            allow_path = Path(tmp) / "allowlist.json"
+            allow_path.write_text(
+                json.dumps({"apps": {"orders": {"ledgers": ["orders_ledger"], "key_ids": ["k1"]}}}),
+                encoding="utf-8",
+            )
+            strict_policy = AllowlistPolicy.from_env_strict({"ALLOWLIST_PATH": str(allow_path)})
+            self.assertTrue(strict_policy.is_authorized("orders", "orders_ledger", "k1")[0])
+            self.assertFalse(strict_policy.is_authorized("orders", "orders_ledger", "k2")[0])
+
+        # KEY_RESOLVER_BACKEND=azure enforces strict allowlist via ReferenceConfig.build_policy()
+        cfg_azure_no_allow = ReferenceConfig.from_env(
+            {
+                "KEY_RESOLVER_BACKEND": "azure",
+                "AZURE_STORAGE_ACCOUNT_URL": "https://worm.blob.core.windows.net",
+            }
+        )
+        self.assertEqual(cfg_azure_no_allow.storage_backend, "azure")
+        with self.assertRaises(ValueError):
+            cfg_azure_no_allow.build_policy()
+
+        cfg_azure_with_allow = ReferenceConfig.from_env(
+            {
+                "KEY_RESOLVER_BACKEND": "azure",
+                "ALLOWLIST_JSON": json.dumps(
+                    {"apps": {"cfg": {"ledgers": ["l1"], "key_ids": ["kv-v1"]}}}
+                ),
+            }
+        )
+        self.assertTrue(cfg_azure_with_allow.build_policy().is_authorized("cfg", "l1", "kv-v1")[0])
+
+        with self.assertRaises(ValueError):
+            ReferenceConfig.from_env({"CHECKPOINT_STORAGE_BACKEND": "sqlite"})
+        with self.assertRaises(ValueError):
+            ReferenceConfig.from_env({"KEY_RESOLVER_BACKEND": "kms"})
 
 
 if __name__ == "__main__":
