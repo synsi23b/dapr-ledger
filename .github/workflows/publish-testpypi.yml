@@ -1,0 +1,176 @@
+name: Publish TestPyPI
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*a*"
+      - "v*b*"
+      - "v*rc*"
+      - "v*dev*"
+      - "v*-*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      package-name: ${{ steps.version.outputs.package_name }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Resolve and validate version
+        id: version
+        run: |
+          python - <<'EOF'
+          import os, re, tomllib
+          from pathlib import Path
+
+          pyproject_path = Path("pyproject.toml")
+          version_py_path = Path("src/dapr_ledger/version.py")
+
+          pyproject_text = pyproject_path.read_text()
+          project = tomllib.loads(pyproject_text)["project"]
+          package_name = project["name"]
+          base_version = project["version"]
+
+          version_py_text = version_py_path.read_text()
+          match = re.search(r'^__version__\s*=\s*"([^"]+)"', version_py_text, re.MULTILINE)
+          module_version = match.group(1) if match else None
+
+          if base_version != module_version:
+              raise SystemExit(
+                  f"Version mismatch between pyproject.toml ({base_version!r}) "
+                  f"and version.py ({module_version!r})"
+              )
+
+          event_name = os.environ["GITHUB_EVENT_NAME"]
+          if event_name == "workflow_dispatch":
+              run_number = os.environ["GITHUB_RUN_NUMBER"]
+              clean_base = re.sub(r"\.dev\d+$", "", base_version)
+              target_version = f"{clean_base}.dev{run_number}"
+              pyproject_path.write_text(
+                  re.sub(
+                      r'^version\s*=\s*"[^"]+"',
+                      f'version = "{target_version}"',
+                      pyproject_text,
+                      count=1,
+                      flags=re.MULTILINE,
+                  )
+              )
+              version_py_path.write_text(
+                  re.sub(
+                      r'^__version__\s*=\s*"[^"]+"',
+                      f'__version__ = "{target_version}"',
+                      version_py_text,
+                      count=1,
+                      flags=re.MULTILINE,
+                  )
+              )
+              print(f"Stamped manual TestPyPI dev version: {target_version}")
+          else:
+              tag_version = os.environ["GITHUB_REF_NAME"].removeprefix("v")
+              if tag_version != base_version:
+                  raise SystemExit(
+                      f"Tag version {tag_version!r} does not match "
+                      f"pyproject.toml version {base_version!r}"
+                  )
+              target_version = base_version
+              print(f"Verified pre-release tag version: {target_version}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"package_name={package_name}\n")
+              fh.write(f"version={target_version}\n")
+          EOF
+      - name: Build and validate sdist and wheel
+        run: |
+          rm -rf dist/ build/
+          pip install build twine
+          python -m build
+          twine check --strict dist/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/p/dapr-ledger
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+
+  smoke-test:
+    needs: [build, publish]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Install from TestPyPI in a clean venv and run smoke checks
+        env:
+          PACKAGE_NAME: ${{ needs.build.outputs.package-name }}
+          PACKAGE_VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          python -m venv /tmp/smoke-venv
+          /tmp/smoke-venv/bin/python -m pip install --upgrade pip
+          python - <<'EOF'
+          import subprocess, tomllib
+          from pathlib import Path
+
+          deps = tomllib.loads(Path("pyproject.toml").read_text())["project"]["dependencies"]
+          subprocess.run(["/tmp/smoke-venv/bin/pip", "install", *deps], check=True)
+          EOF
+          for attempt in 1 2 3 4 5 6; do
+            if /tmp/smoke-venv/bin/pip install \
+              --index-url https://test.pypi.org/simple/ \
+              --no-deps \
+              --only-binary=:all: \
+              "${PACKAGE_NAME}==${PACKAGE_VERSION}"; then
+              break
+            fi
+            if [ "$attempt" -eq 6 ]; then
+              echo "Failed to install ${PACKAGE_NAME}==${PACKAGE_VERSION} from TestPyPI after 6 attempts"
+              exit 1
+            fi
+            echo "Waiting for TestPyPI index propagation (attempt ${attempt}/6)..."
+            sleep 10
+          done
+          cd /tmp
+          /tmp/smoke-venv/bin/python - <<'EOF'
+          import asyncio, hashlib, os, tempfile
+          from pathlib import Path
+          import dapr_ledger
+          from dapr_ledger import CheckpointReceiver, InMemoryLedgerStorage, LocalSigner
+          from dapr_ledger.jcs import canonicalize
+
+          expected = os.environ["PACKAGE_VERSION"]
+          assert dapr_ledger.__version__ == expected, (dapr_ledger.__version__, expected)
+          payload = canonicalize({"b": 1, "a": 2})
+          assert payload == b'{"a":2,"b":1}'
+          with tempfile.TemporaryDirectory() as tmp:
+              signer = LocalSigner(Path(tmp) / "key.pem")
+              assert signer.key_id.startswith("local-es256-")
+              digest = hashlib.sha256(payload).digest()
+              sig = asyncio.run(signer.sign(digest))
+              assert asyncio.run(signer.verify(digest, sig))
+          assert InMemoryLedgerStorage is not None
+          assert CheckpointReceiver is not None
+          print(f"Smoke test passed for dapr-ledger {dapr_ledger.__version__}")
+          EOF

@@ -4,6 +4,11 @@ on:
   push:
     tags:
       - "v*"
+      - "!v*a*"
+      - "!v*b*"
+      - "!v*rc*"
+      - "!v*dev*"
+      - "!v*-*"
 
 permissions:
   contents: read
@@ -16,8 +21,32 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.14"
-      - name: Build sdist and wheel
-        run: pip install build && python -m build
+      - name: Verify tag matches package version
+        run: |
+          python - <<'EOF'
+          import os, re, tomllib
+          from pathlib import Path
+
+          tag_version = os.environ["GITHUB_REF_NAME"].removeprefix("v")
+          pyproject_version = tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"]
+          module_text = Path("src/dapr_ledger/version.py").read_text()
+          match = re.search(r'^__version__\s*=\s*"([^"]+)"', module_text, re.MULTILINE)
+          module_version = match.group(1) if match else None
+
+          if not (tag_version == pyproject_version == module_version):
+              raise SystemExit(
+                  f"Version mismatch: tag={tag_version!r}, "
+                  f"pyproject.toml={pyproject_version!r}, "
+                  f"version.py={module_version!r}"
+              )
+          print(f"Verified release version: {tag_version}")
+          EOF
+      - name: Build and validate sdist and wheel
+        run: |
+          rm -rf dist/ build/
+          pip install build twine
+          python -m build
+          twine check --strict dist/*
       - uses: actions/upload-artifact@v4
         with:
           name: dist

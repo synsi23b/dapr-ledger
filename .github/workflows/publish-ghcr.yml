@@ -4,6 +4,11 @@ on:
   push:
     tags:
       - "v*"
+      - "!v*a*"
+      - "!v*b*"
+      - "!v*rc*"
+      - "!v*dev*"
+      - "!v*-*"
 
 permissions:
   contents: read
