@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlparse
 
@@ -29,6 +30,28 @@ def _require_azure_keyvault():
     return DefaultAzureCredential, KeyClient, CryptographyClient, SignatureAlgorithm
 
 
+def _is_azure_error(exc: Exception, *names: str) -> bool:
+    try:
+        from azure.core import exceptions as azure_exceptions
+
+        for name in names:
+            cls = getattr(azure_exceptions, name, None)
+            if isinstance(cls, type) and isinstance(exc, cls):
+                return True
+    except ImportError:
+        pass
+    return any(base.__name__ in names for base in type(exc).__mro__)
+
+
+def _if_not_modified_match_condition() -> Any:
+    try:
+        from azure.core import MatchConditions
+
+        return MatchConditions.IfNotModified
+    except ImportError:
+        return "IfNotModified"
+
+
 def _jwk_to_ec_public_key(kv_key: Any, key_id: str) -> ec.EllipticCurvePublicKey:
     jwk = getattr(kv_key, "key", None)
     if not jwk or not jwk.x or not jwk.y:
@@ -43,28 +66,63 @@ class AzureKeyVaultSigner:
 
     algorithm: str = "ES256"
 
-    def __init__(self, vault_url: str, key_name: str) -> None:
+    def __init__(
+        self,
+        vault_url: str | None = None,
+        key_name: str | None = None,
+        *,
+        key_client: Any = None,
+        crypto_client: Any = None,
+        key_id: str | None = None,
+        public_key: ec.EllipticCurvePublicKey | None = None,
+    ) -> None:
+        if crypto_client is not None:
+            if key_id is not None and public_key is not None:
+                self.key_id = key_id
+                self.public_key = public_key
+            elif key_client is not None and key_name:
+                key = key_client.get_key(key_name)
+                self.key_id = str(key.id)
+                self.public_key = _jwk_to_ec_public_key(key, self.key_id)
+            else:
+                raise ValueError(
+                    "Injected crypto_client requires (key_id, public_key) or (key_client, key_name)"
+                )
+            self._crypto = crypto_client
+            return
+
+        if not vault_url or not key_name:
+            raise ValueError("vault_url and key_name are required")
+
         DefaultAzureCredential, KeyClient, CryptographyClient, _ = _require_azure_keyvault()
         credential = DefaultAzureCredential()
-        key_client = KeyClient(vault_url=vault_url, credential=credential)
-        key = key_client.get_key(key_name)
+        resolved_key_client = key_client or KeyClient(vault_url=vault_url, credential=credential)
+        key = resolved_key_client.get_key(key_name)
         self.key_id = str(key.id)
         self.public_key = _jwk_to_ec_public_key(key, self.key_id)
         self._crypto = CryptographyClient(key, credential=credential)
 
     async def sign(self, digest: bytes) -> bytes:
-        _, _, _, SignatureAlgorithm = _require_azure_keyvault()
-        result = await asyncio.to_thread(self._crypto.sign, SignatureAlgorithm.es256, digest)
+        try:
+            from azure.keyvault.keys.crypto import SignatureAlgorithm
+
+            alg: Any = SignatureAlgorithm.es256
+        except ImportError:
+            alg = "ES256"
+        result = await asyncio.to_thread(self._crypto.sign, alg, digest)
         return result.signature
 
 
 class AzureKeyVaultKeyResolver:
     """Resolves ES256 public keys from Azure Key Vault by exact versioned key_id."""
 
-    def __init__(self) -> None:
-        DefaultAzureCredential, _, _, _ = _require_azure_keyvault()
-        self._credential = DefaultAzureCredential()
-        self._clients: dict[str, object] = {}
+    def __init__(self, *, key_client_factory: Callable[[str], Any] | None = None) -> None:
+        self._key_client_factory = key_client_factory
+        self._credential: Any = None
+        if key_client_factory is None:
+            DefaultAzureCredential, _, _, _ = _require_azure_keyvault()
+            self._credential = DefaultAzureCredential()
+        self._clients: dict[str, Any] = {}
         self._cache: dict[str, ec.EllipticCurvePublicKey] = {}
 
     @staticmethod
@@ -75,10 +133,15 @@ class AzureKeyVaultKeyResolver:
             raise KeyNotFoundError(f"Invalid versioned Key Vault key_id: {key_id}")
         return f"https://{parsed.netloc}", parts[1], parts[2]
 
-    def _get_client(self, vault_url: str):
+    def _get_client(self, vault_url: str) -> Any:
         if vault_url not in self._clients:
-            _, KeyClient, _, _ = _require_azure_keyvault()
-            self._clients[vault_url] = KeyClient(vault_url=vault_url, credential=self._credential)
+            if self._key_client_factory is not None:
+                self._clients[vault_url] = self._key_client_factory(vault_url)
+            else:
+                _, KeyClient, _, _ = _require_azure_keyvault()
+                self._clients[vault_url] = KeyClient(
+                    vault_url=vault_url, credential=self._credential
+                )
         return self._clients[vault_url]
 
     async def get_public_key(self, key_id: str) -> ec.EllipticCurvePublicKey:
@@ -88,17 +151,15 @@ class AzureKeyVaultKeyResolver:
         vault_url, key_name, key_version = self._parse_key_id(key_id)
         client = self._get_client(vault_url)
 
-        from azure.core.exceptions import HttpResponseError, ResourceNotFoundError
-
         try:
             kv_key = await asyncio.to_thread(client.get_key, key_name, version=key_version)
-        except ResourceNotFoundError as exc:
-            raise KeyNotFoundError(f"Key Vault key not found: {key_id}") from exc
-        except HttpResponseError as exc:
-            if exc.status_code in (403, 404):
-                raise KeyNotFoundError(f"Key Vault key inaccessible: {key_id}") from exc
-            raise KeyResolutionTransientError(f"Key Vault error for {key_id}: {exc}") from exc
         except Exception as exc:
+            if _is_azure_error(exc, "ResourceNotFoundError"):
+                raise KeyNotFoundError(f"Key Vault key not found: {key_id}") from exc
+            if _is_azure_error(exc, "HttpResponseError"):
+                if getattr(exc, "status_code", None) in (403, 404):
+                    raise KeyNotFoundError(f"Key Vault key inaccessible: {key_id}") from exc
+                raise KeyResolutionTransientError(f"Key Vault error for {key_id}: {exc}") from exc
             raise KeyResolutionTransientError(f"Key Vault unavailable for {key_id}: {exc}") from exc
 
         pub_key = _jwk_to_ec_public_key(kv_key, key_id)
@@ -116,26 +177,32 @@ class AzureBlobCheckpointStorage:
         account_url: str | None = None,
         checkpoints_container: str = "checkpoints",
         state_container: str = "receiver-state",
+        blob_service_client: Any = None,
     ) -> None:
-        try:
-            from azure.storage.blob.aio import BlobServiceClient
-        except ImportError as exc:
-            raise ImportError(
-                'AzureBlobCheckpointStorage requires the "azure" extra: '
-                'pip install "dapr-ledger[azure]"'
-            ) from exc
-
-        if connection_string:
-            self._service = BlobServiceClient.from_connection_string(connection_string)
-        elif account_url:
-            from azure.identity.aio import DefaultAzureCredential
-
-            self._service = BlobServiceClient(
-                account_url=account_url,
-                credential=DefaultAzureCredential(),
-            )
+        if blob_service_client is not None:
+            self._service = blob_service_client
         else:
-            raise ValueError("Either connection_string or account_url is required")
+            try:
+                from azure.storage.blob.aio import BlobServiceClient
+            except ImportError as exc:
+                raise ImportError(
+                    'AzureBlobCheckpointStorage requires the "azure" extra: '
+                    'pip install "dapr-ledger[azure]"'
+                ) from exc
+
+            if connection_string:
+                self._service = BlobServiceClient.from_connection_string(connection_string)
+            elif account_url:
+                from azure.identity.aio import DefaultAzureCredential
+
+                self._service = BlobServiceClient(
+                    account_url=account_url,
+                    credential=DefaultAzureCredential(),
+                )
+            else:
+                raise ValueError(
+                    "Either connection_string, account_url, or blob_service_client is required"
+                )
 
         self._checkpoints_container = checkpoints_container
         self._state_container = state_container
@@ -144,20 +211,17 @@ class AzureBlobCheckpointStorage:
         await self._service.close()
 
     async def ensure_containers(self) -> None:
-        from azure.core.exceptions import ResourceExistsError
-
         for container_name in (self._checkpoints_container, self._state_container):
             client = self._service.get_container_client(container_name)
             try:
                 await client.create_container()
-            except ResourceExistsError:
-                pass
+            except Exception as exc:
+                if not _is_azure_error(exc, "ResourceExistsError"):
+                    raise
 
     async def get_checkpoint(
         self, app_id: str, ledger_id: str, stream_key: str, version: int
     ) -> CheckpointRecord | None:
-        from azure.core.exceptions import ResourceNotFoundError
-
         blob = self._service.get_blob_client(
             self._checkpoints_container,
             checkpoint_blob_name(app_id, ledger_id, stream_key, version),
@@ -165,15 +229,13 @@ class AzureBlobCheckpointStorage:
         try:
             stream = await blob.download_blob()
             raw = await stream.readall()
-        except ResourceNotFoundError:
-            return None
         except Exception as exc:
+            if _is_azure_error(exc, "ResourceNotFoundError"):
+                return None
             raise StorageUnavailableError(f"Failed reading checkpoint: {exc}") from exc
         return CheckpointRecord.model_validate_json(raw)
 
     async def put_checkpoint_if_absent(self, record: CheckpointRecord) -> None:
-        from azure.core.exceptions import ResourceExistsError
-
         name = checkpoint_blob_name(
             record.entry.app_id,
             record.entry.ledger_id,
@@ -187,18 +249,16 @@ class AzureBlobCheckpointStorage:
                 overwrite=False,
                 if_none_match="*",
             )
-        except ResourceExistsError as exc:
-            raise BlobAlreadyExistsError(f"Checkpoint already exists: {name}") from exc
         except Exception as exc:
-            if "BlobAlreadyExists" in str(exc) or "ConditionNotMet" in str(exc):
+            if _is_azure_error(exc, "ResourceExistsError") or (
+                "BlobAlreadyExists" in str(exc) or "ConditionNotMet" in str(exc)
+            ):
                 raise BlobAlreadyExistsError(f"Checkpoint already exists: {name}") from exc
             raise StorageUnavailableError(f"Failed writing checkpoint: {exc}") from exc
 
     async def get_cursor(
         self, app_id: str, ledger_id: str, stream_key: str
     ) -> tuple[StreamCursor | None, str | None]:
-        from azure.core.exceptions import ResourceNotFoundError
-
         blob = self._service.get_blob_client(
             self._state_container,
             cursor_blob_name(app_id, ledger_id, stream_key),
@@ -207,34 +267,30 @@ class AzureBlobCheckpointStorage:
             stream = await blob.download_blob()
             raw = await stream.readall()
             etag = stream.properties.etag
-        except ResourceNotFoundError:
-            return None, None
         except Exception as exc:
+            if _is_azure_error(exc, "ResourceNotFoundError"):
+                return None, None
             raise StorageUnavailableError(f"Failed reading cursor: {exc}") from exc
         return StreamCursor.model_validate_json(raw), etag
 
-    async def put_cursor(self, cursor: StreamCursor, etag: str | None) -> str:
-        from azure.core import MatchConditions
-        from azure.core.exceptions import ResourceExistsError, ResourceModifiedError
-
+    async def put_cursor(self, cursor: StreamCursor, etag: str | None) -> None:
         name = cursor_blob_name(cursor.app_id, cursor.ledger_id, cursor.stream_key)
         blob = self._service.get_blob_client(self._state_container, name)
         data = cursor.model_dump_json().encode("utf-8")
         try:
             if etag is None:
-                resp = await blob.upload_blob(data, overwrite=False, if_none_match="*")
+                await blob.upload_blob(data, overwrite=False, if_none_match="*")
             else:
-                resp = await blob.upload_blob(
+                await blob.upload_blob(
                     data,
                     overwrite=True,
                     etag=etag,
-                    match_condition=MatchConditions.IfNotModified,
+                    match_condition=_if_not_modified_match_condition(),
                 )
-            return str(resp.get("etag", ""))
-        except (ResourceExistsError, ResourceModifiedError) as exc:
-            raise PreconditionFailedError(f"Cursor ETag conflict for {name}") from exc
         except Exception as exc:
-            if "ConditionNotMet" in str(exc) or "BlobAlreadyExists" in str(exc):
+            if _is_azure_error(exc, "ResourceExistsError", "ResourceModifiedError") or (
+                "ConditionNotMet" in str(exc) or "BlobAlreadyExists" in str(exc)
+            ):
                 raise PreconditionFailedError(f"Cursor ETag conflict for {name}") from exc
             raise StorageUnavailableError(f"Failed writing cursor: {exc}") from exc
 

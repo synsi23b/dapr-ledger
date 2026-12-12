@@ -402,7 +402,7 @@ class DaprStateCheckpointStorage(_DaprClientMixin):
             return None, None
         return StreamCursor.model_validate(data), etag
 
-    async def put_cursor(self, cursor: StreamCursor, etag: str | None) -> str:
+    async def put_cursor(self, cursor: StreamCursor, etag: str | None) -> None:
         key = self._cursor_key(cursor.app_id, cursor.ledger_id, cursor.stream_key)
         if etag is None:
             existing, _ = await self._http.state_get(self.store_name, key)
@@ -424,8 +424,6 @@ class DaprStateCheckpointStorage(_DaprClientMixin):
             self._cursors_index_key(),
             _add_cursor,
         )
-        _, new_etag = await self._http.state_get(self.store_name, key)
-        return new_etag or ""
 
     async def list_cursors(self) -> list[StreamCursor]:
         idx_raw, _ = await self._http.state_get(self.store_name, self._cursors_index_key())

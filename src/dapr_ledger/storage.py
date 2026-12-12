@@ -5,6 +5,7 @@ import uuid
 from collections.abc import Mapping
 from datetime import datetime
 from typing import Any, Protocol
+from urllib.parse import quote
 
 from pydantic import ValidationError
 
@@ -153,7 +154,7 @@ class CheckpointStorage(Protocol):
         self, app_id: str, ledger_id: str, stream_key: str
     ) -> tuple[StreamCursor | None, str | None]: ...
 
-    async def put_cursor(self, cursor: StreamCursor, etag: str | None) -> str: ...
+    async def put_cursor(self, cursor: StreamCursor, etag: str | None) -> None: ...
 
     async def list_cursors(self) -> list[StreamCursor]: ...
 
@@ -162,12 +163,19 @@ class CheckpointStorage(Protocol):
     async def list_incidents(self, limit: int = 100) -> list[SecurityIncident]: ...
 
 
+def _encode_seg(segment: str) -> str:
+    return quote(segment, safe="-_.~")
+
+
 def checkpoint_blob_name(app_id: str, ledger_id: str, stream_key: str, version: int) -> str:
-    return f"{app_id}/{ledger_id}/{stream_key}/{version:010d}.json"
+    return (
+        f"{_encode_seg(app_id)}/{_encode_seg(ledger_id)}/"
+        f"{_encode_seg(stream_key)}/{version:010d}.json"
+    )
 
 
 def cursor_blob_name(app_id: str, ledger_id: str, stream_key: str) -> str:
-    return f"cursors/{app_id}/{ledger_id}/{stream_key}.json"
+    return f"cursors/{_encode_seg(app_id)}/{_encode_seg(ledger_id)}/{_encode_seg(stream_key)}.json"
 
 
 def incident_blob_name(detected_at: str, incident_id: str) -> str:
@@ -182,7 +190,6 @@ class InMemoryCheckpointStorage:
         self.checkpoints: dict[str, str] = {}
         self.cursors: dict[str, tuple[str, str]] = {}
         self.incidents: dict[str, str] = {}
-        self.fail_next_put_cursor: Exception | None = None
 
     async def ensure_containers(self) -> None:
         return None
@@ -213,11 +220,7 @@ class InMemoryCheckpointStorage:
         raw, etag = item
         return StreamCursor.model_validate_json(raw), etag
 
-    async def put_cursor(self, cursor: StreamCursor, etag: str | None) -> str:
-        if self.fail_next_put_cursor is not None:
-            err = self.fail_next_put_cursor
-            self.fail_next_put_cursor = None
-            raise err
+    async def put_cursor(self, cursor: StreamCursor, etag: str | None) -> None:
         name = cursor_blob_name(cursor.app_id, cursor.ledger_id, cursor.stream_key)
         existing = self.cursors.get(name)
         if etag is None:
@@ -228,7 +231,6 @@ class InMemoryCheckpointStorage:
                 raise PreconditionFailedError(f"Cursor ETag mismatch for {name}")
         new_etag = f'"{uuid.uuid4().hex}"'
         self.cursors[name] = (cursor.model_dump_json(), new_etag)
-        return new_etag
 
     async def list_cursors(self) -> list[StreamCursor]:
         out = [StreamCursor.model_validate_json(raw) for raw, _ in self.cursors.values()]

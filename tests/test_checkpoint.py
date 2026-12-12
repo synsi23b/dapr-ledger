@@ -21,7 +21,11 @@ from dapr_ledger import (  # noqa: E402
     LocalPemKeyResolver,
     LocalSigner,
     PreconditionFailedError,
+    SecurityIncident,
+    StorageUnavailableError,
+    StreamCursor,
 )
+from dapr_ledger.storage import checkpoint_blob_name, cursor_blob_name  # noqa: E402
 
 
 class _CapturingPublisher:
@@ -30,6 +34,25 @@ class _CapturingPublisher:
 
     async def publish(self, topic: str, event: LedgerEntryAppendedEvent) -> None:
         self.events.append(event)
+
+
+class _FaultyCheckpointStorage(InMemoryCheckpointStorage):
+    """Test-only CheckpointStorage subclass for simulating outages and ETag conflicts."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.put_cursor_errors: list[Exception] = []
+        self.put_incident_errors: list[Exception] = []
+
+    async def put_cursor(self, cursor: StreamCursor, etag: str | None) -> None:
+        if self.put_cursor_errors:
+            raise self.put_cursor_errors.pop(0)
+        await super().put_cursor(cursor, etag)
+
+    async def put_incident(self, incident: SecurityIncident) -> None:
+        if self.put_incident_errors:
+            raise self.put_incident_errors.pop(0)
+        await super().put_incident(incident)
 
 
 class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
@@ -156,14 +179,14 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
                 "ord-1", {"ok": True}, actor="svc", notes="v1"
             )
 
-            cp_storage = InMemoryCheckpointStorage()
+            cp_storage = _FaultyCheckpointStorage()
             receiver = CheckpointReceiver(
                 storage=cp_storage,
                 key_resolver=LocalPemKeyResolver(key_path=Path(tmp) / "k1.pub.pem"),
                 policy=AllowlistPolicy(AllowlistConfig(allow_all_local=True)),
             )
             ev = pub.events[0].model_dump(mode="json")
-            cp_storage.fail_next_put_cursor = PreconditionFailedError("simulated crash")
+            cp_storage.put_cursor_errors.append(PreconditionFailedError("simulated crash"))
             self.assertEqual((await receiver.handle_event(ev)).action, "RETRY")
 
             recovered = await receiver.handle_event(ev)
@@ -174,6 +197,72 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
             assert cp
             with self.assertRaises(BlobAlreadyExistsError):
                 await cp_storage.put_checkpoint_if_absent(cp)
+
+    async def test_incident_outage_halt_retries_escaping_and_lock_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pub_path = Path(tmp) / "k1.pub.pem"
+            s1 = LocalSigner(Path(tmp) / "k1.pem", public_key_export_path=pub_path)
+            pub = _CapturingPublisher()
+            dapr_ledger.configure(
+                app_id="orders", storage=InMemoryLedgerStorage(), signer=s1, publisher=pub
+            )
+            await dapr_ledger.get_ledger("orders_ledger").append(
+                "ord-1", {"ok": True}, actor="svc", notes="v1"
+            )
+            ev = pub.events[0].model_dump(mode="json")
+
+            cp_storage = _FaultyCheckpointStorage()
+            receiver = CheckpointReceiver(
+                storage=cp_storage,
+                key_resolver=LocalPemKeyResolver(key_path=pub_path),
+                policy=AllowlistPolicy(AllowlistConfig(allow_all_local=True)),
+            )
+            self.assertEqual((await receiver.handle_event(ev)).action, "SUCCESS")
+            # Stream locks pruned once idle
+            self.assertEqual(receiver._stream_locks, {})
+
+            # Storage outage while persisting incident (schema or signature) -> RETRY
+            cp_storage.put_incident_errors.append(StorageUnavailableError("state down"))
+            self.assertEqual((await receiver.handle_event({"bad": "schema"})).action, "RETRY")
+
+            bad = pub.events[0].model_dump(mode="json")
+            bad["entry"]["notes"] = "evil"
+            cp_storage.put_incident_errors.append(StorageUnavailableError("state down"))
+            self.assertEqual((await receiver.handle_event(bad)).action, "RETRY")
+
+            # Exhausted halt ETag conflicts -> RETRY (never leave tampered stream active)
+            cp_storage.put_cursor_errors = [
+                PreconditionFailedError("c1"),
+                PreconditionFailedError("c2"),
+                PreconditionFailedError("c3"),
+            ]
+            self.assertEqual((await receiver.handle_event(bad)).action, "RETRY")
+            cur_before = await receiver.get_cursor("orders", "orders_ledger", "ord-1")
+            assert cur_before is not None
+            self.assertEqual(cur_before.status, "active")
+
+            # Transient halt conflict recovers via bounded CAS retry and halts stream
+            cp_storage.put_cursor_errors = [PreconditionFailedError("c1")]
+            res = await receiver.handle_event(bad)
+            self.assertEqual(res.action, "DROP")
+            cur_after = await receiver.get_cursor("orders", "orders_ledger", "ord-1")
+            assert cur_after is not None
+            self.assertEqual(cur_after.status, "halted")
+            self.assertEqual(receiver._stream_locks, {})
+
+            # Blob naming preserves standard paths and escapes '/' segments safely
+            self.assertEqual(
+                checkpoint_blob_name("app", "ldg", "ord-1", 1),
+                "app/ldg/ord-1/0000000001.json",
+            )
+            self.assertEqual(
+                checkpoint_blob_name("app", "ldg", "a/b", 1),
+                "app/ldg/a%2Fb/0000000001.json",
+            )
+            self.assertEqual(
+                cursor_blob_name("app", "ldg", "a/b"),
+                "cursors/app/ldg/a%2Fb.json",
+            )
 
 
 if __name__ == "__main__":
