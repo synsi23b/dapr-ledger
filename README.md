@@ -348,6 +348,11 @@ Producers publish `LedgerEntryAppendedEvent` to the unified `ledger-entries` Dap
 }
 ```
 
+## Tools & Playground
+
+- [`tools/ledger-cli`](tools/ledger-cli/README.md) (`dapr-ledger-cli`): Dapr-attached CLI client supporting normal append/read/verify/attest operations, timer-based repeated appends, receiver API queries, and bad-actor simulations (bad signatures, payload/hash tampering, untrusted keys, app spoofing, forks, `prev_hash` mismatches, version gaps, direct state tampering, storage rollbacks, and malformed payloads).
+- [`playground`](playground/README.md): Local Docker Compose stack launching Redis, the published `ghcr.io/synsi23b/dapr-ledger-checkpoint:0.1.0` receiver, Dapr sidecars, a simple heartbeat producer using `dapr-ledger==0.1.0` from PyPI, and the `cli` service.
+
 ## License
 
 MIT — Copyright (c) 2026 Johannes Völker.

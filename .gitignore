@@ -125,3 +125,4 @@ dmypy.json
 
 # other files
 handoff.md
+.dapr-ledger-cli/
