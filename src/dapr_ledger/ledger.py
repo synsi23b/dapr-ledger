@@ -185,24 +185,36 @@ class Ledger(Generic[TPayload]):
         if first_head != (known_ver, known_hash):
             raise LedgerRollbackError(stream_key, [f"fork:known_v{known_ver}_hash_changed"])
 
-    async def _guard_verified_history(
-        self, stream_key: str, entries: list[LedgerEntry[TPayload]]
-    ) -> None:
-        """Guard a verified history, including that it still extends the known head."""
+    async def _finish_verified_read(
+        self,
+        stream_key: str,
+        entries: list[LedgerEntry[TPayload]],
+        known_before: StreamHeadRef | None,
+        *,
+        attempt: int,
+        max_attempts: int = 4,
+    ) -> bool:
+        """Check verified entries against _known_heads; return False if caller should retry."""
         known = self._known_heads.get(stream_key)
         head = (entries[-1].version, entries[-1].entry_hash) if entries else None
         if known is not None:
             if head is None:
                 raise LedgerRollbackError(stream_key, [f"rollback:known_v{known[0]}_got_empty"])
-            if head[0] < known[0]:
-                raise LedgerRollbackError(
-                    stream_key, [f"rollback:known_v{known[0]}_got_v{head[0]}"]
-                )
             at_known = next((e for e in entries if e.version == known[0]), None)
             if at_known is not None and at_known.entry_hash != known[1]:
                 raise LedgerRollbackError(stream_key, [f"fork:known_v{known[0]}_hash_changed"])
+            if head[0] < known[0]:
+                await self._guard_head(stream_key, head)
+                if attempt < max_attempts - 1:
+                    return False
+                if known_before is not None and head[0] < known_before[0]:
+                    raise LedgerRollbackError(
+                        stream_key, [f"rollback:known_v{known[0]}_got_v{head[0]}"]
+                    )
         if head is not None:
             self._remember_head(stream_key, head)
+            self._remember_verified_head(stream_key, head)
+        return True
 
     def _remember_head(self, stream_key: str, head: StreamHeadRef) -> None:
         known = self._known_heads.get(stream_key)
@@ -599,7 +611,7 @@ class Ledger(Generic[TPayload]):
         for item in verified:
             if isinstance(item.entry, LedgerEntry):
                 entries.append(item.entry)
-            else:
+            elif "invalid_entry_envelope" not in item.tamper_reasons:
                 all_reasons.append(
                     f"v{self._entry_version_label(item.entry)}:invalid_entry_envelope"
                 )
@@ -610,8 +622,10 @@ class Ledger(Generic[TPayload]):
     async def get_latest(self, stream_key: str) -> LedgerEntry[TPayload] | None:
         """Safe read: verifies the chain from v1 once, then incrementally from verified head."""
         stream_clean = self._clean_stream_key(stream_key)
-        for attempt in range(2):
+        for attempt in range(4):
+            known_before = self._known_heads.get(stream_clean)
             anchor = self._verified_heads.get(stream_clean)
+            entries: list[LedgerEntry[TPayload]] | None = None
             if anchor is not None:
                 anchor_ver, anchor_hash = anchor
                 if self._storage_supports_min_version:
@@ -619,63 +633,59 @@ class Ledger(Generic[TPayload]):
                         self.ledger_id, stream_clean, min_version=anchor_ver
                     )
                     if tail_docs:
-                        return await self._verify_incremental_tail(
+                        entries = await self._verify_incremental_tail(
                             stream_clean,
                             tail_docs,
                             anchor_version=anchor_ver,
                             anchor_hash=anchor_hash,
                         )
-                    if attempt == 0:
+                    elif attempt < 3:
                         await self._guard_head(stream_clean, None)
                         continue
                 else:
                     all_docs = await self._storage.get_history(self.ledger_id, stream_clean)
                     tail_docs = self._slice_from_anchor(all_docs, anchor_ver) if all_docs else None
                     if tail_docs is not None:
-                        return await self._verify_incremental_tail(
+                        entries = await self._verify_incremental_tail(
                             stream_clean,
                             tail_docs,
                             anchor_version=anchor_ver,
                             anchor_hash=anchor_hash,
                         )
-                    if attempt == 0:
-                        try:
-                            stale_head = self._head_of(all_docs[-1]) if all_docs else None
-                        except (KeyError, TypeError, ValueError):
-                            stale_head = None
-                        if (
-                            stale_head is None
-                            or self._regression_reason(stream_clean, stale_head) is not None
-                        ):
-                            await self._guard_head(stream_clean, stale_head)
-                            continue
-                    verified_full = self._wrap_verified_docs(
-                        await self._verify_docs(stream_clean, all_docs)
-                    )
-                    entries = self._collect_verified_entries(stream_clean, verified_full)
-                    await self._guard_verified_history(stream_clean, entries)
-                    self._remember_verified_head(
-                        stream_clean, (entries[-1].version, entries[-1].entry_hash)
-                    )
-                    return entries[-1]
+                    elif all_docs:
+                        if attempt == 0:
+                            try:
+                                stale_head = self._head_of(all_docs[-1])
+                            except (KeyError, TypeError, ValueError):
+                                stale_head = None
+                            if (
+                                stale_head is None
+                                or self._regression_reason(stream_clean, stale_head) is not None
+                            ):
+                                await self._guard_head(stream_clean, stale_head)
+                                continue
+                        verified_full = self._wrap_verified_docs(
+                            await self._verify_docs(stream_clean, all_docs)
+                        )
+                        entries = self._collect_verified_entries(stream_clean, verified_full)
+                    elif attempt < 3:
+                        await self._guard_head(stream_clean, None)
+                        continue
 
-            verified = await self.verify_stream(stream_clean)
-            if not verified:
-                if attempt == 0 and stream_clean in self._known_heads:
+            if entries is None:
+                verified = await self._read_verified_stream(stream_clean)
+                if not verified:
+                    if attempt < 3 and stream_clean in self._known_heads:
+                        await self._guard_head(stream_clean, None)
+                        continue
                     await self._guard_head(stream_clean, None)
-                    continue
-                await self._guard_head(stream_clean, None)
-                return None
-            entries = self._collect_verified_entries(stream_clean, verified)
-            known = self._known_heads.get(stream_clean)
-            if attempt == 0 and known is not None and entries[-1].version < known[0]:
-                await self._guard_head(stream_clean, (entries[-1].version, entries[-1].entry_hash))
-                continue
-            await self._guard_verified_history(stream_clean, entries)
-            self._remember_verified_head(
-                stream_clean, (entries[-1].version, entries[-1].entry_hash)
-            )
-            return entries[-1]
+                    return None
+                entries = self._collect_verified_entries(stream_clean, verified)
+
+            if await self._finish_verified_read(
+                stream_clean, entries, known_before, attempt=attempt
+            ):
+                return entries[-1]
         return None  # pragma: no cover
 
     @staticmethod
@@ -698,16 +708,20 @@ class Ledger(Generic[TPayload]):
         *,
         anchor_version: int,
         anchor_hash: str,
-    ) -> LedgerEntry[TPayload]:
+    ) -> list[LedgerEntry[TPayload]]:
         verified_tail = self._wrap_verified_docs(
             await self._verify_docs(stream_key, tail_docs, expected_start_version=anchor_version)
         )
-        entries = self._collect_verified_entries(stream_key, verified_tail)
-        if entries[0].entry_hash != anchor_hash:
-            raise LedgerRollbackError(stream_key, [f"fork:known_v{anchor_version}_hash_changed"])
-        await self._guard_verified_history(stream_key, entries)
-        self._remember_verified_head(stream_key, (entries[-1].version, entries[-1].entry_hash))
-        return entries[-1]
+        if verified_tail:
+            first = verified_tail[0].entry
+            first_hash = (
+                first.entry_hash if isinstance(first, LedgerEntry) else first.get("entry_hash")
+            )
+            if first_hash != anchor_hash:
+                raise LedgerRollbackError(
+                    stream_key, [f"fork:known_v{anchor_version}_hash_changed"]
+                )
+        return self._collect_verified_entries(stream_key, verified_tail)
 
     async def get_latest_unverified(
         self, stream_key: str
@@ -725,24 +739,20 @@ class Ledger(Generic[TPayload]):
     async def get_history(self, stream_key: str) -> list[LedgerEntry[TPayload]]:
         """Safe read: verifies the full stream chain and raises LedgerTamperedError if invalid."""
         stream_clean = self._clean_stream_key(stream_key)
-        for attempt in range(2):
-            verified = await self.verify_stream(stream_clean)
+        for attempt in range(4):
+            known_before = self._known_heads.get(stream_clean)
+            verified = await self._read_verified_stream(stream_clean)
             if not verified:
-                if attempt == 0 and stream_clean in self._known_heads:
+                if attempt < 3 and stream_clean in self._known_heads:
                     await self._guard_head(stream_clean, None)
                     continue
                 await self._guard_head(stream_clean, None)
                 return []
             entries = self._collect_verified_entries(stream_clean, verified)
-            known = self._known_heads.get(stream_clean)
-            if attempt == 0 and known is not None and entries[-1].version < known[0]:
-                await self._guard_head(stream_clean, (entries[-1].version, entries[-1].entry_hash))
-                continue
-            await self._guard_verified_history(stream_clean, entries)
-            self._remember_verified_head(
-                stream_clean, (entries[-1].version, entries[-1].entry_hash)
-            )
-            return entries
+            if await self._finish_verified_read(
+                stream_clean, entries, known_before, attempt=attempt
+            ):
+                return entries
         return []  # pragma: no cover
 
     async def get_history_unverified(
@@ -785,26 +795,48 @@ class Ledger(Generic[TPayload]):
         out: list[VerifiedLedgerEntry[TPayload]] = []
         for item in verified:
             doc = dict(item.doc)
+            reasons = list(item.tamper_reasons)
+            entry_status = item.status
             try:
                 entry: LedgerEntry[TPayload] | dict[str, Any] = self._doc_to_entry(doc)
             except (ValidationError, KeyError, TypeError, ValueError):
                 entry = doc
+                entry_status = "tampered"
+                if "invalid_entry_envelope" not in reasons:
+                    reasons.append("invalid_entry_envelope")
             out.append(
-                VerifiedLedgerEntry(
-                    entry=entry,
-                    status=item.status,
-                    tamper_reasons=item.tamper_reasons,
-                )
+                VerifiedLedgerEntry(entry=entry, status=entry_status, tamper_reasons=reasons)
             )
         return out
 
-    async def verify_stream(self, stream_key: str) -> list[VerifiedLedgerEntry[TPayload]]:
-        stream_clean = self._clean_stream_key(stream_key)
+    async def _read_verified_stream(self, stream_clean: str) -> list[VerifiedLedgerEntry[TPayload]]:
         docs = await self._storage.get_history(self.ledger_id, stream_clean)
         if not docs:
             return []
-        verified = await self._verify_docs(stream_clean, docs)
-        return self._wrap_verified_docs(verified)
+        return self._wrap_verified_docs(await self._verify_docs(stream_clean, docs))
+
+    async def verify_stream(self, stream_key: str) -> list[VerifiedLedgerEntry[TPayload]]:
+        stream_clean = self._clean_stream_key(stream_key)
+        out = await self._read_verified_stream(stream_clean)
+        known = self._known_heads.get(stream_clean)
+        if not out or known is None:
+            return out
+        known_ver, known_hash = known
+        for item in out:
+            eh = (
+                item.entry.entry_hash
+                if isinstance(item.entry, LedgerEntry)
+                else item.entry.get("entry_hash")
+            )
+            if self._entry_version_label(item.entry) == known_ver and eh != known_hash:
+                item.tamper_reasons.append(f"fork:known_v{known_ver}_hash_changed")
+                item.status = "tampered"
+        last_ver = self._entry_version_label(out[-1].entry)
+        if not isinstance(last_ver, int) or isinstance(last_ver, bool) or last_ver < known_ver:
+            ver_label = last_ver if isinstance(last_ver, int) else "unknown"
+            out[-1].tamper_reasons.append(f"rollback:known_v{known_ver}_got_v{ver_label}")
+            out[-1].status = "tampered"
+        return out
 
     def _build_stream_summary(
         self,

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import base64
+import copy
 import json
 import sys
 import tempfile
@@ -20,6 +22,7 @@ from dapr_ledger import (  # noqa: E402
     DaprStateCheckpointStorage,
     FileCheckpointStorage,
     Ledger,
+    LedgerRollbackError,
     LocalPemKeyResolver,
     LocalSigner,
 )
@@ -262,3 +265,71 @@ class TestSecurityReview3(unittest.IsolatedAsyncioTestCase):
                 if hasattr(cp_mid, "close"):
                     await cp_mid.close()  # type: ignore[attr-defined]
         await backends[2][1].close()  # type: ignore[attr-defined]
+
+    async def test_f2_concurrent_read_race_tail_fork_and_verify_stream(self) -> None:
+        base_res = LocalPemKeyResolver(inline_pems={self.signer.key_id: self.signer.public_pem})
+        gate = asyncio.Event()
+        pause_reads = False
+
+        class _SlowReadResolver:
+            async def get_public_key(self, key_id: str):
+                if pause_reads:
+                    gate.set()
+                    await asyncio.sleep(0.02)
+                return await base_res.get_public_key(key_id)
+
+        led = Ledger(
+            app_id=APP,
+            ledger_id=LEDGER,
+            storage=self.storage,
+            signer=self.signer,
+            publisher=self.pub,
+            key_resolver=_SlowReadResolver(),
+        )
+        await led.append(STREAM, {"n": 1}, actor="alice", notes="v1")
+        warm = await led.get_latest(STREAM)
+        assert warm is not None and warm.version == 1
+
+        # Concurrent append during warm get_latest and get_history must not raise rollback
+        async def _writer() -> None:
+            await gate.wait()
+            await led.append(STREAM, {"n": 2}, actor="alice", notes="v2")
+
+        pause_reads = True
+        gate.clear()
+        w1 = asyncio.create_task(_writer())
+        latest = await led.get_latest(STREAM)
+        await w1
+        self.assertIsNotNone(latest)
+
+        gate.clear()
+        w2 = asyncio.create_task(_writer())
+        hist = await led.get_history(STREAM)
+        await w2
+        self.assertGreaterEqual(len(hist), 2)
+        pause_reads = False
+
+        # Tampered fork at anchor raises LedgerRollbackError before LedgerTamperedError
+        saved = copy.deepcopy(self.storage._docs[LEDGER][-1])
+        self.storage._docs[LEDGER][-1]["entry_hash"] = "f" * 64
+        self.storage._docs[LEDGER][-1]["payload"] = {"n": 999}
+        with self.assertRaises(LedgerRollbackError) as rb_ctx:
+            await led.get_latest(STREAM)
+        self.assertTrue(any(r.startswith("fork:") for r in rb_ctx.exception.reasons))
+
+        # verify_stream checks _known_heads and _wrap_verified_docs marks bad envelope
+        self.storage._docs[LEDGER][-1] = saved
+        popped = self.storage._docs[LEDGER].pop()
+        vs_rb = await led.verify_stream(STREAM)
+        self.assertEqual(vs_rb[-1].status, "tampered")
+        self.assertTrue(any(r.startswith("rollback:") for r in vs_rb[-1].tamper_reasons))
+
+        self.storage._docs[LEDGER].append(popped)
+        bad_env = led._wrap_verified_docs(
+            await led._verify_docs(
+                STREAM,
+                [{**self.storage._docs[LEDGER][0], "notes": "n" * 501}],
+            )
+        )
+        self.assertEqual(bad_env[0].status, "tampered")
+        self.assertIn("invalid_entry_envelope", bad_env[0].tamper_reasons)
