@@ -42,7 +42,7 @@ azure = [
 fastapi = [
   "fastapi>=0.115.6",
   "pyjwt[crypto]>=2.10.1",
-  "uvicorn[standard]>=0.34.0",
+  "uvicorn>=0.34.0",
 ]
 dev = [
   "ruff>=0.9.0",

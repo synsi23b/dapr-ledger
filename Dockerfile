@@ -34,9 +34,10 @@ RUN set -eu; \
 # Install only the package wheel (non-editable, no build tools left in .venv)
 COPY README.md LICENSE ./
 COPY src ./src
-RUN uv pip install --python /app/.venv/bin/python --no-deps .
+RUN uv pip install --python /app/.venv/bin/python --no-deps . \
+    && uv pip check --python /app/.venv/bin/python
 
-# Strip non-runtime artifacts (pip, ensurepip, GUI/headers/docs) and lock permissions read-only
+# Strip unused libraries/extensions/CLIs and lock permissions read-only
 RUN rm -rf \
         /python/.lock \
         /python/.temp \
@@ -48,6 +49,8 @@ RUN rm -rf \
         /python/cpython-*/bin/pydoc* \
         /python/cpython-*/bin/python*-config \
         /python/cpython-*/lib/pkgconfig \
+        /python/cpython-*/lib/libpython3* \
+        /python/cpython-*/lib/libncurses* \
         /python/cpython-*/lib/tcl* \
         /python/cpython-*/lib/tk* \
         /python/cpython-*/lib/itcl* \
@@ -59,8 +62,18 @@ RUN rm -rf \
         /python/cpython-*/lib/python*/tkinter \
         /python/cpython-*/lib/python*/turtledemo \
         /python/cpython-*/lib/python*/pydoc_data \
+        /python/cpython-*/lib/python*/sqlite3 \
+        /python/cpython-*/lib/python*/dbm \
+        /python/cpython-*/lib/python*/curses \
+        /python/cpython-*/lib/python*/lib-dynload/_sqlite3*.so \
+        /python/cpython-*/lib/python*/lib-dynload/_dbm*.so \
+        /python/cpython-*/lib/python*/lib-dynload/_curses*.so \
+        /python/cpython-*/lib/python*/lib-dynload/_tkinter*.so \
+        /python/cpython-*/lib/python*/lib-dynload/_remote_debugging*.so \
         /python/cpython-*/lib/python*/site-packages/pip* \
-        /app/.venv/bin/activate* \
+    && find /app/.venv/bin -maxdepth 1 -mindepth 1 \
+        ! -name 'python' ! -name 'python3' ! -name 'python3.*' ! -name 'dapr-ledger-checkpoint' \
+        -delete \
     && chmod -R a+rX,go-w /python /app/.venv
 
 FROM gcr.io/distroless/cc-debian13:nonroot
