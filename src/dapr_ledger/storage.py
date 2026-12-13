@@ -43,12 +43,20 @@ class LedgerStorage(Protocol):
 
     async def mark_published(self, ledger_id: str, stream_key: str, version: int) -> None: ...
 
-    async def list_unpublished(self, ledger_id: str) -> list[StoredEntry]: ...
+    async def list_unpublished(
+        self, ledger_id: str, *, limit: int | None = None
+    ) -> list[StoredEntry]: ...
 
     async def get_latest(self, ledger_id: str, stream_key: str) -> StoredEntry | None: ...
 
     async def get_history(
-        self, ledger_id: str, stream_key: str, *, min_version: int = 1
+        self,
+        ledger_id: str,
+        stream_key: str,
+        *,
+        min_version: int = 1,
+        max_version: int | None = None,
+        limit: int | None = None,
     ) -> list[StoredEntry]: ...
 
     async def list_stream_keys(self, ledger_id: str) -> list[str]: ...

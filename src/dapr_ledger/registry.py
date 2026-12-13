@@ -30,6 +30,7 @@ class _RuntimeConfig:
     ledger_module_version: str
     key_resolver: KeyResolver | None = None
     allowed_key_ids: frozenset[str] | None = None
+    snapshot_interval: int | None = None
     owns_publisher: bool = False
 
 
@@ -64,6 +65,7 @@ class LedgerRuntime:
         ledger_module_version: str = __version__,
         key_resolver: KeyResolver | None = None,
         allowed_key_ids: Iterable[str] | None = None,
+        snapshot_interval: int | None = None,
     ) -> LedgerRuntime:
         """Create and configure an isolated LedgerRuntime with transactional storage."""
         runtime = cls()
@@ -79,6 +81,7 @@ class LedgerRuntime:
             ledger_module_version=ledger_module_version,
             key_resolver=key_resolver,
             allowed_key_ids=allowed_key_ids,
+            snapshot_interval=snapshot_interval,
         )
         return runtime
 
@@ -97,6 +100,7 @@ class LedgerRuntime:
         ledger_module_version: str = __version__,
         key_resolver: KeyResolver | None = None,
         allowed_key_ids: Iterable[str] | None = None,
+        snapshot_interval: int | None = None,
     ) -> LedgerRuntime:
         """Create and configure an isolated LedgerRuntime allowing non-transactional storage."""
         runtime = cls()
@@ -112,6 +116,7 @@ class LedgerRuntime:
             ledger_module_version=ledger_module_version,
             key_resolver=key_resolver,
             allowed_key_ids=allowed_key_ids,
+            snapshot_interval=snapshot_interval,
         )
         return runtime
 
@@ -129,7 +134,10 @@ class LedgerRuntime:
         ledger_module_version: str,
         key_resolver: KeyResolver | None,
         allowed_key_ids: Iterable[str] | None,
+        snapshot_interval: int | None,
     ) -> None:
+        if snapshot_interval is not None and snapshot_interval < 1:
+            raise ValueError("snapshot_interval must be >= 1 or None")
         resolved_app_id = _resolve_app_id(app_id)
         owns_publisher = publisher is None
         resolved_publisher = publisher or DaprEventPublisher(
@@ -146,6 +154,7 @@ class LedgerRuntime:
             ledger_module_version=ledger_module_version,
             key_resolver=key_resolver,
             allowed_key_ids=frozenset(allowed_key_ids) if allowed_key_ids is not None else None,
+            snapshot_interval=snapshot_interval,
             owns_publisher=owns_publisher,
         )
         self._ledgers.clear()
@@ -164,6 +173,7 @@ class LedgerRuntime:
         ledger_module_version: str = __version__,
         key_resolver: KeyResolver | None = None,
         allowed_key_ids: Iterable[str] | None = None,
+        snapshot_interval: int | None = None,
     ) -> None:
         """Configure this runtime (requires a transactional storage backend)."""
         if not storage.is_transactional:
@@ -183,6 +193,7 @@ class LedgerRuntime:
             ledger_module_version=ledger_module_version,
             key_resolver=key_resolver,
             allowed_key_ids=allowed_key_ids,
+            snapshot_interval=snapshot_interval,
         )
 
     def configure_unsafe(
@@ -199,6 +210,7 @@ class LedgerRuntime:
         ledger_module_version: str = __version__,
         key_resolver: KeyResolver | None = None,
         allowed_key_ids: Iterable[str] | None = None,
+        snapshot_interval: int | None = None,
     ) -> None:
         """Configure this runtime allowing a non-transactional storage backend."""
         self._apply_config(
@@ -213,6 +225,7 @@ class LedgerRuntime:
             ledger_module_version=ledger_module_version,
             key_resolver=key_resolver,
             allowed_key_ids=allowed_key_ids,
+            snapshot_interval=snapshot_interval,
         )
 
     @overload
@@ -281,6 +294,7 @@ class LedgerRuntime:
             ledger_module_version=self._config.ledger_module_version,
             key_resolver=self._config.key_resolver,
             allowed_key_ids=self._config.allowed_key_ids,
+            snapshot_interval=self._config.snapshot_interval,
         )
         self._ledgers[clean_id] = ledger
         return ledger
@@ -331,6 +345,7 @@ def configure(
     ledger_module_version: str = __version__,
     key_resolver: KeyResolver | None = None,
     allowed_key_ids: Iterable[str] | None = None,
+    snapshot_interval: int | None = None,
 ) -> None:
     """Configure dapr-ledger once at startup (requires a transactional storage backend)."""
     _default_runtime.configure(
@@ -345,6 +360,7 @@ def configure(
         ledger_module_version=ledger_module_version,
         key_resolver=key_resolver,
         allowed_key_ids=allowed_key_ids,
+        snapshot_interval=snapshot_interval,
     )
 
 
@@ -361,6 +377,7 @@ def configure_unsafe(
     ledger_module_version: str = __version__,
     key_resolver: KeyResolver | None = None,
     allowed_key_ids: Iterable[str] | None = None,
+    snapshot_interval: int | None = None,
 ) -> None:
     """Configure dapr-ledger allowing a non-transactional storage backend."""
     _default_runtime.configure_unsafe(
@@ -375,6 +392,7 @@ def configure_unsafe(
         ledger_module_version=ledger_module_version,
         key_resolver=key_resolver,
         allowed_key_ids=allowed_key_ids,
+        snapshot_interval=snapshot_interval,
     )
 
 

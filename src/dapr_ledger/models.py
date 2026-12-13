@@ -58,6 +58,32 @@ class LedgerEntryAppendedEvent(BaseModel):
 
 
 HEAD_ATTESTATION_TYPE = "dapr-ledger/head-attestation/v1"
+STREAM_SNAPSHOT_TYPE = "dapr-ledger/stream-snapshot/v1"
+
+
+class StreamSnapshotData(BaseModel):
+    """Signed body of a Stream Snapshot anchoring cold-start incremental verification."""
+
+    snapshot_type: Literal["dapr-ledger/stream-snapshot/v1"] = STREAM_SNAPSHOT_TYPE
+    app_id: SafeAppId
+    ledger_id: SafeLedgerId
+    ledger_module_version: str = Field(..., min_length=1, max_length=128)
+    stream_key: SafeStreamKey
+    version: int = Field(..., strict=True, ge=1)
+    entry_hash: str = Field(..., min_length=1, max_length=128)
+    created_at: str = Field(..., min_length=1, max_length=64)
+
+
+class StreamSnapshot(BaseModel):
+    """Signed tail anchor proving a stream was verified up to `snapshot.version`."""
+
+    model_config = ConfigDict(frozen=True)
+
+    snapshot: StreamSnapshotData
+    snapshot_hash: str = Field(..., min_length=1, max_length=128)
+    key_id: str = Field(..., min_length=1, max_length=512)
+    algorithm: str = Field(..., min_length=1, max_length=32)
+    signature: str = Field(..., min_length=1, max_length=512)
 
 
 class StreamHead(BaseModel):

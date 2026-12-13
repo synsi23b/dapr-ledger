@@ -19,6 +19,7 @@ from dapr_ledger.models import (
     SecurityIncident,
     StoredLedgerEntry,
     StreamCursor,
+    StreamSnapshot,
 )
 from dapr_ledger.storage import (
     StoredEntry,
@@ -70,6 +71,7 @@ class InMemoryLedgerStorage:
     def __init__(self) -> None:
         self._docs: dict[str, list[dict[str, Any]]] = {}
         self._locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._snapshots: dict[tuple[str, str], StreamSnapshot] = {}
 
     def _get_lock(self, ledger_id: str, stream_key: str) -> asyncio.Lock:
         key = (ledger_id, stream_key)
@@ -120,7 +122,11 @@ class InMemoryLedgerStorage:
             return (0, ver)
         return (1, 0)
 
-    async def list_unpublished(self, ledger_id: str) -> list[StoredEntry]:
+    async def list_unpublished(
+        self, ledger_id: str, *, limit: int | None = None
+    ) -> list[StoredEntry]:
+        if limit is not None and limit < 1:
+            raise ValueError("limit must be >= 1")
         matches = [
             deserialize_stored_entry(d)
             for d in self._docs.get(ledger_id, [])
@@ -132,7 +138,7 @@ class InMemoryLedgerStorage:
                 (0, e.version) if isinstance(e, StoredLedgerEntry) else self._version_sort_key(e),
             )
         )
-        return matches
+        return matches[:limit] if limit is not None else matches
 
     async def get_latest(self, ledger_id: str, stream_key: str) -> StoredEntry | None:
         stream_docs = [
@@ -144,22 +150,41 @@ class InMemoryLedgerStorage:
         return deserialize_stored_entry(latest)
 
     async def get_history(
-        self, ledger_id: str, stream_key: str, *, min_version: int = 1
+        self,
+        ledger_id: str,
+        stream_key: str,
+        *,
+        min_version: int = 1,
+        max_version: int | None = None,
+        limit: int | None = None,
     ) -> list[StoredEntry]:
+        if limit is not None and limit < 1:
+            raise ValueError("limit must be >= 1")
         stream_docs = [
             d for d in self._docs.get(ledger_id, []) if d.get("stream_key") == stream_key
         ]
-        if min_version > 1:
+        if min_version > 1 or max_version is not None:
             stream_docs = [
                 d
                 for d in stream_docs
                 if not isinstance(ver := d.get("version"), int)
                 or isinstance(ver, bool)
                 or ver < 1
-                or ver >= min_version
+                or (ver >= min_version and (max_version is None or ver <= max_version))
             ]
         stream_docs.sort(key=self._version_sort_key)
+        if limit is not None:
+            stream_docs = stream_docs[:limit]
         return [deserialize_stored_entry(d) for d in stream_docs]
+
+    async def put_snapshot(self, ledger_id: str, snapshot: StreamSnapshot) -> None:
+        key = (ledger_id, snapshot.snapshot.stream_key)
+        existing = self._snapshots.get(key)
+        if existing is None or snapshot.snapshot.version > existing.snapshot.version:
+            self._snapshots[key] = snapshot
+
+    async def get_latest_snapshot(self, ledger_id: str, stream_key: str) -> StreamSnapshot | None:
+        return self._snapshots.get((ledger_id, stream_key))
 
     async def list_stream_keys(self, ledger_id: str) -> list[str]:
         return sorted({str(d["stream_key"]) for d in self._docs.get(ledger_id, [])})

@@ -17,7 +17,7 @@ from dapr_ledger.errors import (
 from dapr_ledger.file_storage import FileCheckpointStorage
 from dapr_ledger.jcs import canonicalize
 from dapr_ledger.ledger import Ledger
-from dapr_ledger.models import LedgerEntry
+from dapr_ledger.models import LedgerEntry, StreamSnapshot, StreamSnapshotData
 from dapr_ledger.publisher import DaprEventPublisher, NullPublisher
 from dapr_ledger.registry import (
     LedgerRuntime,
@@ -50,6 +50,8 @@ __all__ = [
     "LocalSigner",
     "NullPublisher",
     "ProcessResult",
+    "StreamSnapshot",
+    "StreamSnapshotData",
     "UnsafeDaprStateLedgerStorage",
     "UnsafeStorageError",
     "canonicalize",

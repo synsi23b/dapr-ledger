@@ -2,8 +2,10 @@ from __future__ import annotations
 
 from typing import Any
 
+from pydantic import ValidationError
+
 from dapr_ledger.errors import ConcurrentWriteError, LedgerTamperedError
-from dapr_ledger.models import StoredLedgerEntry, validate_identifier
+from dapr_ledger.models import StoredLedgerEntry, StreamSnapshot, validate_identifier
 from dapr_ledger.storage import StoredEntry, deserialize_stored_entry
 
 
@@ -37,6 +39,10 @@ class MongoLedgerStorage:
         col = self._collection(ledger_id)
         await col.create_index([("stream_key", 1), ("version", 1)], unique=True)
         await col.create_index([("published", 1)])
+        snap_col = self._collection(f"{ledger_id}__snapshots")
+        await snap_col.create_index(
+            [("snapshot.stream_key", 1), ("snapshot.version", 1)], unique=True
+        )
         self._indexed_ledgers.add(ledger_id)
 
     async def append_entry(self, ledger_id: str, record: StoredLedgerEntry) -> StoredLedgerEntry:
@@ -95,12 +101,18 @@ class MongoLedgerStorage:
             {"$set": {"published": True}},
         )
 
-    async def list_unpublished(self, ledger_id: str) -> list[StoredEntry]:
+    async def list_unpublished(
+        self, ledger_id: str, *, limit: int | None = None
+    ) -> list[StoredEntry]:
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
+        if limit is not None and limit < 1:
+            raise ValueError("limit must be >= 1")
         cursor = self._collection(ledger_id).find(
             {"published": False}, sort=[("stream_key", 1), ("version", 1)]
         )
-        docs = await cursor.to_list(length=None)
+        if limit is not None:
+            cursor = cursor.limit(limit)
+        docs = await cursor.to_list(length=limit)
         return [deserialize_stored_entry(d) for d in docs]
 
     async def get_latest(self, ledger_id: str, stream_key: str) -> StoredEntry | None:
@@ -112,16 +124,64 @@ class MongoLedgerStorage:
         return deserialize_stored_entry(doc) if doc is not None else None
 
     async def get_history(
-        self, ledger_id: str, stream_key: str, *, min_version: int = 1
+        self,
+        ledger_id: str,
+        stream_key: str,
+        *,
+        min_version: int = 1,
+        max_version: int | None = None,
+        limit: int | None = None,
     ) -> list[StoredEntry]:
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
         stream_key = validate_identifier(stream_key, field_name="stream_key")
+        if limit is not None and limit < 1:
+            raise ValueError("limit must be >= 1")
         query: dict[str, Any] = {"stream_key": stream_key}
+        ver_filter: dict[str, int] = {}
         if min_version > 1:
-            query["version"] = {"$gte": min_version}
+            ver_filter["$gte"] = min_version
+        if max_version is not None:
+            ver_filter["$lte"] = max_version
+        if ver_filter:
+            query["version"] = ver_filter
         cursor = self._collection(ledger_id).find(query, sort=[("version", 1)])
-        docs = await cursor.to_list(length=None)
+        if limit is not None:
+            cursor = cursor.limit(limit)
+        docs = await cursor.to_list(length=limit)
         return [deserialize_stored_entry(d) for d in docs]
+
+    async def put_snapshot(self, ledger_id: str, snapshot: StreamSnapshot) -> None:
+        ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
+        validate_identifier(snapshot.snapshot.stream_key, field_name="stream_key")
+        if ledger_id not in self._indexed_ledgers:
+            await self.ensure_indexes(ledger_id)
+        try:
+            from pymongo.errors import DuplicateKeyError
+        except ImportError as exc:
+            raise ImportError(
+                'MongoLedgerStorage requires the "mongo" extra: pip install "dapr-ledger[mongo]"'
+            ) from exc
+        try:
+            await self._collection(f"{ledger_id}__snapshots").insert_one(
+                snapshot.model_dump(mode="json")
+            )
+        except DuplicateKeyError:
+            pass
+
+    async def get_latest_snapshot(self, ledger_id: str, stream_key: str) -> StreamSnapshot | None:
+        ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
+        stream_key = validate_identifier(stream_key, field_name="stream_key")
+        doc = await self._collection(f"{ledger_id}__snapshots").find_one(
+            {"snapshot.stream_key": stream_key}, sort=[("snapshot.version", -1)]
+        )
+        if doc is None:
+            return None
+        clean = dict(doc)
+        clean.pop("_id", None)
+        try:
+            return StreamSnapshot.model_validate(clean)
+        except ValidationError as exc:
+            raise LedgerTamperedError(stream_key, ["corrupted_snapshot"]) from exc
 
     async def list_stream_keys(self, ledger_id: str) -> list[str]:
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
