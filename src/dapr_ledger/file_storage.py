@@ -299,6 +299,37 @@ class FileCheckpointStorage:
         except (OSError, ValidationError) as exc:
             raise StorageUnavailableError(f"Failed reading checkpoint: {exc}") from exc
 
+    def _get_latest_checkpoint_sync(
+        self, app_id: str, ledger_id: str, stream_key: str
+    ) -> CheckpointRecord | None:
+        with self._lock:
+            self._sync_checkpoints_locked()
+            best_ver = max(
+                (
+                    v
+                    for a, ldg, s, v in self._cp_offsets
+                    if a == app_id and ldg == ledger_id and s == stream_key
+                ),
+                default=0,
+            )
+            if best_ver < 1:
+                return None
+            loc = self._cp_offsets[(app_id, ledger_id, stream_key, best_ver)]
+            raw = _read_slice(self.checkpoints_path, loc[0], loc[1])
+        return CheckpointRecord.model_validate_json(raw)
+
+    async def get_latest_checkpoint(
+        self, app_id: str, ledger_id: str, stream_key: str
+    ) -> CheckpointRecord | None:
+        try:
+            return await asyncio.to_thread(
+                self._get_latest_checkpoint_sync, app_id, ledger_id, stream_key
+            )
+        except StorageUnavailableError:
+            raise
+        except (OSError, ValidationError) as exc:
+            raise StorageUnavailableError(f"Failed reading latest checkpoint: {exc}") from exc
+
     def _put_checkpoint_if_absent_sync(self, record: CheckpointRecord) -> None:
         key = (
             record.entry.app_id,
@@ -393,7 +424,7 @@ class FileCheckpointStorage:
         with self._lock:
             if not self.cursors_dir.exists():
                 return []
-            files = [p for p in self.cursors_dir.rglob("*.json") if not p.name.startswith(".")]
+            files = [p for p in self.cursors_dir.rglob("*.json") if p.is_file()]
             raws = [p.read_bytes() for p in files]
         cursors = [StreamCursor.model_validate_json(raw) for raw in raws]
         cursors.sort(key=lambda c: (c.app_id, c.ledger_id, c.stream_key))

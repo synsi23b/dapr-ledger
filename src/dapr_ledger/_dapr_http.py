@@ -111,7 +111,10 @@ class DaprHttpClient:
         metadata: Mapping[str, str] | None = None,
     ) -> None:
         """Publish a JSON payload to a Dapr Pub/Sub topic."""
-        url = f"{self.dapr_http_url}/v1.0/publish/{pubsub_name}/{topic}"
+        url = (
+            f"{self.dapr_http_url}/v1.0/publish/"
+            f"{quote(pubsub_name, safe='')}/{quote(topic, safe='')}"
+        )
         params = {f"metadata.{k}": v for k, v in (metadata or {}).items()}
         client = self.get_client()
         resp = await client.post(
@@ -147,14 +150,32 @@ class DaprHttpClient:
                 f"Dapr state transport error during {action}: {exc}"
             ) from exc
 
-    def _state_base(self, store_name: str) -> str:
-        return f"{self.dapr_http_url}/v1.0/state/{store_name}"
+    @staticmethod
+    def _state_params(
+        metadata: Mapping[str, str] | None = None,
+        consistency: str | None = None,
+    ) -> dict[str, str] | None:
+        params = {f"metadata.{k}": v for k, v in (metadata or {}).items()}
+        if consistency:
+            params["consistency"] = consistency
+        return params or None
 
-    async def state_get(self, store_name: str, key: str) -> tuple[Any | None, str | None]:
+    def _state_base(self, store_name: str) -> str:
+        return f"{self.dapr_http_url}/v1.0/state/{quote(store_name, safe='')}"
+
+    async def state_get(
+        self,
+        store_name: str,
+        key: str,
+        *,
+        consistency: str | None = "strong",
+        metadata: Mapping[str, str] | None = None,
+    ) -> tuple[Any | None, str | None]:
         resp = await self._state_request(
             "GET",
             f"{self._state_base(store_name)}/{quote(key, safe='')}",
             action="get",
+            params=self._state_params(metadata, consistency),
         )
         if resp.status_code == 204 or not resp.content:
             return None, None
@@ -197,7 +218,14 @@ class DaprHttpClient:
             json=body,
         )
 
-    async def state_bulk_get(self, store_name: str, keys: list[str]) -> dict[str, Any]:
+    async def state_bulk_get(
+        self,
+        store_name: str,
+        keys: list[str],
+        *,
+        consistency: str | None = "strong",
+        metadata: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
         if not keys:
             return {}
         resp = await self._state_request(
@@ -205,6 +233,7 @@ class DaprHttpClient:
             f"{self._state_base(store_name)}/bulk",
             action="bulk_get",
             json={"keys": keys, "parallelism": 10},
+            params=self._state_params(metadata, consistency),
         )
         try:
             items = resp.json()

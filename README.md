@@ -79,7 +79,10 @@ dapr_ledger.configure(
         vault_url="https://my-vault.vault.azure.net/",
         key_name="config-ledger-signing",
     ),
-    key_resolver=AzureKeyVaultKeyResolver(allowed_vault_hosts=["my-vault.vault.azure.net"]),
+    key_resolver=AzureKeyVaultKeyResolver(
+        allowed_vault_hosts=["my-vault.vault.azure.net"],
+        allowed_key_names=["config-ledger-signing"],
+    ),
     pubsub="pubsub",
     topic="ledger-entries",
 )
@@ -145,7 +148,7 @@ sequenceDiagram
 
 ### Safe vs unsafe storage and reads
 
-- `configure(...)` and `ledger.append(...)` require a transactional storage backend (`storage.is_transactional == True`), such as `MongoLedgerStorage`, `DaprStateLedgerStorage` (requires a transaction-capable Dapr state store like Postgres, Cosmos DB, or Redis with `actorStateStore`/transactions), or `InMemoryLedgerStorage` (from `dapr_ledger.testing`). Passing a non-transactional backend (`UnsafeDaprStateLedgerStorage` or `UnsafeInMemoryLedgerStorage`) raises `UnsafeStorageError`.
+- `configure(...)` and `ledger.append(...)` require a transactional storage backend (`storage.is_transactional == True`), such as `MongoLedgerStorage`, `DaprStateLedgerStorage`, or `InMemoryLedgerStorage` (from `dapr_ledger.testing`). For `DaprStateLedgerStorage`, use a transaction-capable store that enforces `first-write` on new keys (such as Postgres or Cosmos DB). Use `state.redis` only for single-writer local development, because it ignores `first-write` without an ETag inside `/transaction`. Passing a non-transactional backend (`UnsafeDaprStateLedgerStorage` or `UnsafeInMemoryLedgerStorage`) raises `UnsafeStorageError`.
 - To opt in explicitly for a non-transactional backend (for example local tests or a non-transactional Dapr state store), use `configure_unsafe(...)` and `ledger.append_unsafe(...)`.
 - `get_latest()` verifies the full stream chain from `v1` on first read and verifies incrementally (`O(1)` / `O(delta)`) from this process's verified head anchor thereafter; `get_history()`, `verify_stream()`, and `verify_all()` always replay the full chain from `v1`. Use `get_latest_unverified()` and `get_history_unverified()` when you explicitly want unverified speed.
 
@@ -225,8 +228,8 @@ result = await receiver.handle_event(cloudevent_body)
 - **Producers are authenticated by their signing key.** Give every app its own key and list it under that app in the allowlist (`apps.<app_id>.key_ids`). An event is accepted only if it is signed by a key allowlisted for its own `app_id`. A compromised pod can then only write to its own app's streams. A shared key, or `from_env_insecure_dev()`, lets any producer impersonate any app.
 - **Only validly signed conflicts halt a stream.** These are a fork, a `prev_hash` mismatch, a version before the start or below the pin, and a bad genesis. Anything not validly signed by a key allowlisted for its `app_id` is recorded as an incident and dropped, but never halts a stream. Examples: bad schema, unknown or unauthorized key, invalid signature. Untrusted events are stored in incidents capped at 4 KB (with size and SHA-256).
 - **The allowlist fails closed.** `AllowlistPolicy.from_env()` raises if no allowlist is configured, or if `allow_all_local` is set without apps. `AllowlistPolicy.from_env_insecure_dev()` accepts any producer and is meant for local development only.
-- **Key Vault host allowlist.** `AzureKeyVaultKeyResolver(allowed_vault_hosts=...)` never contacts other hosts.
-- **Delivery ordering and gap timeouts.** Unpinned streams require `v1` by default so out-of-order delivery (`v2` before `v1`) returns `RETRY` instead of starting mid-stream. Use `expected_start_versions` with a positive integer or `"any"` to onboard an existing stream mid-history (entries with `version > 1` starting a stream must still carry a non-null `prev_hash`). When a version gap or head-attestation lag stays stuck at the same expected version for `gap_timeout_seconds` (default 60s), the receiver records a non-halting `version_gap_timeout` incident once while continuing to return `RETRY` so late delivery can still recover. For broker-level per-stream ordering, pass `ordering_metadata_key="SessionId"` (session-enabled Azure Service Bus) or `ordering_metadata_key="partitionKey"` (Kafka) to `DaprEventPublisher`.
+- **Key Vault host allowlist.** `AzureKeyVaultKeyResolver(allowed_vault_hosts=...)` requires at least one host and never contacts other hosts. Set `allowed_key_names` to restrict signing keys inside a shared vault, and pass `allowed_key_ids` to `dapr_ledger.configure(...)` or `Ledger(...)` to restrict producer reads.
+- **Delivery ordering and gap timeouts.** Unpinned streams require `v1` by default so out-of-order delivery (`v2` before `v1`) returns `RETRY` instead of starting mid-stream. Use `expected_start_versions` with a positive integer or `"any"` to onboard an existing stream mid-history (entries with `version > 1` starting a stream must still carry a non-null `prev_hash`). When a version gap or head-attestation lag stays stuck at the same expected version for `gap_timeout_seconds` (default 60s), the receiver records a non-halting `version_gap_timeout` incident once while continuing to return `RETRY` so late delivery can still recover. For broker-level ordering, pass `ordering_metadata_key="SessionId"` (session-enabled Azure Service Bus) or `ordering_metadata_key="partitionKey"` (Kafka) to `DaprEventPublisher`. Multi-replica receivers require this ordering so all attestation chunks for one ledger reach the same replica.
 - **Identifier rules.** `app_id`, `ledger_id`, and `stream_key` must match `^[A-Za-z0-9._-]{1,128}$` (cannot be `.` or `..`; `ledger_id` cannot start with `system.`).
 - **Trust boundaries (`actor` and checkpoints).** `actor` is asserted by the calling service and authenticated under that service's signing key, not end-user non-repudiation. `CheckpointRecord` blobs are not re-signed by the receiver and rely on locked WORM storage for post-acceptance immutability.
 - **Ingress isolation with Easy Auth.** Setting `AUTH_MODE=easyauth` or `TRUST_EASY_AUTH=true` in `entra` mode requires network/ingress isolation so external callers cannot reach the app directly and spoof `X-MS-CLIENT-PRINCIPAL`.
@@ -282,7 +285,8 @@ Or run the reference FastAPI server / container image. It refuses to start with 
 | `APP_API_TOKEN` | Required. Dapr must send it as `dapr-api-token` on the event route |
 | `ALLOWLIST_JSON` / `ALLOWLIST_PATH` | Required |
 | `READ_ROLE` | Optional. If set, the read API (`/metrics`, `/checkpoints`, `/incidents`) requires this role |
-| `KEY_VAULT_ALLOWED_HOSTS` | Optional, comma-separated. Limits the Key Vault hosts the resolver contacts |
+| `INCIDENTS_CONTAINER` | Optional, default `incidents`. Dedicated WORM container for `AzureBlobCheckpointStorage` security incidents |
+| `KEY_VAULT_ALLOWED_HOSTS` | Required when `KEY_RESOLVER_BACKEND=azure`, comma-separated. Limits the Key Vault hosts the resolver contacts |
 | `ATTESTATION_CLOCK_SKEW_SECONDS` | Optional, default `60.0` (`>= 0`). Allowed clock skew + commit latency before missing/older attested heads trigger `rollback_detected` |
 | `GAP_TIMEOUT_SECONDS` | Optional, default `60.0` (`none` disables). Seconds before a stuck gap or attestation lag raises a `version_gap_timeout` incident |
 | `LOG_FORMAT` | Optional, default `text`. Set to `json` for structured single-line JSON logs on `stderr` (emitting `event="security_incident"`, `halt_stream`, `severity`, `reason`, and stream metadata for Azure Log Analytics / SIEM alerting) |

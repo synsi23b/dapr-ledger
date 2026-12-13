@@ -26,6 +26,9 @@ def insecure_settings(
     storage_backend: str,
     auth_mode: str,
     app_api_token: str | None,
+    key_resolver: KeyResolver | None = None,
+    key_resolver_backend: str = "local",
+    allowed_vault_hosts: tuple[str, ...] = (),
 ) -> list[str]:
     """List settings that are unsafe outside local development."""
     problems: list[str] = []
@@ -39,6 +42,8 @@ def insecure_settings(
         problems.append(f"AUTH_MODE={auth_mode} (use entra or easyauth)")
     if not app_api_token:
         problems.append("no APP_API_TOKEN (event route would accept events from anyone)")
+    if key_resolver is None and key_resolver_backend == "azure" and not allowed_vault_hosts:
+        problems.append("no KEY_VAULT_ALLOWED_HOSTS (required when KEY_RESOLVER_BACKEND=azure)")
     return problems
 
 
@@ -50,6 +55,7 @@ class ReferenceConfig:
     azure_connection_string: str | None = None
     azure_account_url: str | None = None
     checkpoints_container: str = "checkpoints"
+    incidents_container: str = "incidents"
     state_container: str = "receiver-state"
     checkpoint_dir: Path = Path("/data/checkpoint-store")
     checkpoint_worm_file: Path | None = None
@@ -141,6 +147,7 @@ class ReferenceConfig:
             azure_account_url=account_url,
             checkpoints_container=env.get("CHECKPOINTS_CONTAINER", "checkpoints").strip()
             or "checkpoints",
+            incidents_container=env.get("INCIDENTS_CONTAINER", "incidents").strip() or "incidents",
             state_container=env.get("RECEIVER_STATE_CONTAINER", "receiver-state").strip()
             or "receiver-state",
             checkpoint_dir=Path(checkpoint_dir_raw or "/data/checkpoint-store"),
@@ -180,6 +187,7 @@ class ReferenceConfig:
                 connection_string=self.azure_connection_string,
                 account_url=self.azure_account_url,
                 checkpoints_container=self.checkpoints_container,
+                incidents_container=self.incidents_container,
                 state_container=self.state_container,
             )
         if self.storage_backend == "file":
@@ -200,7 +208,9 @@ class ReferenceConfig:
         if self.key_resolver_backend == "azure":
             from dapr_ledger.azure import AzureKeyVaultKeyResolver
 
-            return AzureKeyVaultKeyResolver(allowed_vault_hosts=self.allowed_vault_hosts or None)
+            if self.insecure_dev and not self.allowed_vault_hosts:
+                return AzureKeyVaultKeyResolver.create_unsafe()
+            return AzureKeyVaultKeyResolver(allowed_vault_hosts=self.allowed_vault_hosts)
         return LocalPemKeyResolver(key_path=self.local_public_key_path)
 
     def build_policy(self) -> AllowlistPolicy:

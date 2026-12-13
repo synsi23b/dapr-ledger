@@ -161,14 +161,18 @@ class TestVerificationModule(unittest.IsolatedAsyncioTestCase):
             storage = InMemoryLedgerStorage()
             pub = NullPublisher()
 
-            rt1 = LedgerRuntime.create(app_id="cfg", storage=storage, signer=s1, publisher=pub)
+            resolver = LocalPemKeyResolver(keys_by_id={s1.key_id: p1, s2.key_id: p2})
+            rt1 = LedgerRuntime.create(
+                app_id="cfg", storage=storage, signer=s1, publisher=pub, key_resolver=resolver
+            )
             await rt1.get_ledger("l1").append("s1", {"rps": 10}, actor="a", notes="v1")
-            rt2 = LedgerRuntime.create(app_id="cfg", storage=storage, signer=s2, publisher=pub)
+            rt2 = LedgerRuntime.create(
+                app_id="cfg", storage=storage, signer=s2, publisher=pub, key_resolver=resolver
+            )
             await rt2.get_ledger("l1").append("s1", {"rps": 20}, actor="a", notes="v2")
             await rt2.get_ledger("l1").append("s1", {"rps": 30}, actor="a", notes="v3")
 
             docs = await storage.get_history("l1", "s1")
-            resolver = LocalPemKeyResolver(keys_by_id={s1.key_id: p1, s2.key_id: p2})
 
             ok_chain = await verify_chain(docs, key_resolver=resolver, schema=_StrictPayload)
             self.assertEqual([c.status for c in ok_chain], ["valid", "valid", "valid"])

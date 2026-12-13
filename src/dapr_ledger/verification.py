@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -100,6 +100,10 @@ def verify_es256_signature(
     public_key: ec.EllipticCurvePublicKey, digest: bytes, sig_b64: str
 ) -> bool:
     """Verify a base64-encoded 64-byte IEEE P1363 (r || s) ES256 proof."""
+    if not isinstance(public_key, ec.EllipticCurvePublicKey) or not isinstance(
+        public_key.curve, ec.SECP256R1
+    ):
+        return False
     try:
         signature = base64.b64decode(sig_b64, validate=True)
     except Exception:
@@ -124,15 +128,14 @@ async def verify_entry(
     algorithm: str,
     signature: str,
     key_resolver: KeyResolver,
+    allowed_key_ids: Collection[str] | None = None,
 ) -> EntryVerificationResult:
     """Verify a single Ledger Entry's canonical SHA-256 hash and ES256 proof."""
     try:
         digest = canonical_entry_digest(entry)
     except (TypeError, ValueError):
         return EntryVerificationResult(
-            entry_hash="",
-            digest=b"",
-            tamper_reasons=["non_canonical_payload"],
+            entry_hash="", digest=b"", tamper_reasons=["non_canonical_payload"]
         )
     return await _verify_digest(
         digest,
@@ -142,6 +145,7 @@ async def verify_entry(
         algorithm=algorithm,
         signature=signature,
         key_resolver=key_resolver,
+        allowed_key_ids=allowed_key_ids,
     )
 
 
@@ -188,44 +192,22 @@ async def _verify_digest(
     algorithm: str,
     signature: str,
     key_resolver: KeyResolver,
+    allowed_key_ids: Collection[str] | None = None,
 ) -> EntryVerificationResult:
     computed_hash = digest.hex()
-
     if algorithm != "ES256":
-        return EntryVerificationResult(
-            entry_hash=computed_hash,
-            digest=digest,
-            tamper_reasons=["unsupported_algorithm"],
-        )
-
+        return EntryVerificationResult(computed_hash, digest, ["unsupported_algorithm"])
     if claimed_hash != computed_hash:
-        return EntryVerificationResult(
-            entry_hash=computed_hash,
-            digest=digest,
-            tamper_reasons=[hash_mismatch_reason],
-        )
-
+        return EntryVerificationResult(computed_hash, digest, [hash_mismatch_reason])
+    if allowed_key_ids is not None and key_id not in allowed_key_ids:
+        return EntryVerificationResult(computed_hash, digest, ["unauthorized_key_id"])
     try:
         pub_key = await key_resolver.get_public_key(key_id)
     except KeyNotFoundError:
-        return EntryVerificationResult(
-            entry_hash=computed_hash,
-            digest=digest,
-            tamper_reasons=["unknown_signing_key"],
-        )
-
+        return EntryVerificationResult(computed_hash, digest, ["unknown_signing_key"])
     if not verify_es256_signature(pub_key, digest, signature):
-        return EntryVerificationResult(
-            entry_hash=computed_hash,
-            digest=digest,
-            tamper_reasons=["signature_invalid"],
-        )
-
-    return EntryVerificationResult(
-        entry_hash=computed_hash,
-        digest=digest,
-        tamper_reasons=[],
-    )
+        return EntryVerificationResult(computed_hash, digest, ["signature_invalid"])
+    return EntryVerificationResult(computed_hash, digest, [])
 
 
 async def verify_chain(
@@ -237,6 +219,7 @@ async def verify_chain(
     expected_app_id: str | None = None,
     expected_ledger_id: str | None = None,
     expected_stream_key: str | None = None,
+    allowed_key_ids: Collection[str] | None = None,
 ) -> list[ChainEntryResult]:
     """Replay and verify version continuity, prev_hash links, schema, and proofs.
 
@@ -249,6 +232,7 @@ async def verify_chain(
         "stream_key": expected_stream_key,
     }
     results: list[ChainEntryResult] = []
+    allowed_set = frozenset(allowed_key_ids) if allowed_key_ids is not None else None
     expected_version = expected_start_version
     expected_prev_hash: str | None = None
     seen_any = False
@@ -314,6 +298,7 @@ async def verify_chain(
                 algorithm=str(doc.get("algorithm", "")),
                 signature=str(doc.get("signature", "")),
                 key_resolver=key_resolver,
+                allowed_key_ids=allowed_set,
             )
             reasons.extend(check.tamper_reasons)
 

@@ -143,8 +143,9 @@ class TestInMemoryRollbackGuard(_Base):
         await led.append(STREAM, {"n": 1}, actor="a", notes="v1")
         await led.append(STREAM, {"n": 2}, actor="a", notes="v2")
         storage.stale_next = True
-        latest = await led.get_latest(STREAM)  # stale v1 read, re-read confirms v2 exists
-        self.assertEqual(latest.version, 1)
+        latest = await led.get_latest(STREAM)  # stale v1 read, re-read verifies and returns v2
+        assert latest is not None
+        self.assertEqual(latest.version, 2)
 
 
 class TestHeadAttestation(_Base):

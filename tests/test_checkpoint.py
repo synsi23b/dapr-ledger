@@ -123,8 +123,16 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
             await rt1.get_ledger("orders_ledger").append(
                 "ord-1", {"total": 10}, actor="svc", notes="created"
             )
-            # Rotate key on producer
-            rt2 = LedgerRuntime.create(app_id="orders", storage=storage, signer=s2, publisher=pub)
+            # Rotate key on producer (pass key_resolver so pre-rotation head verifies)
+            resolver = LocalPemKeyResolver(
+                keys_by_id={
+                    s1.key_id: Path(tmp) / "k1.pub.pem",
+                    s2.key_id: Path(tmp) / "k2.pub.pem",
+                }
+            )
+            rt2 = LedgerRuntime.create(
+                app_id="orders", storage=storage, signer=s2, publisher=pub, key_resolver=resolver
+            )
             await rt2.get_ledger("orders_ledger").append(
                 "ord-1", {"total": 20}, actor="svc", notes="updated"
             )
@@ -132,12 +140,7 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
             cp_storage = InMemoryCheckpointStorage()
             receiver = CheckpointReceiver(
                 storage=cp_storage,
-                key_resolver=LocalPemKeyResolver(
-                    keys_by_id={
-                        s1.key_id: Path(tmp) / "k1.pub.pem",
-                        s2.key_id: Path(tmp) / "k2.pub.pem",
-                    }
-                ),
+                key_resolver=resolver,
                 policy=AllowlistPolicy(
                     AllowlistConfig(
                         apps={

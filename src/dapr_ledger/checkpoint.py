@@ -68,7 +68,7 @@ class AllowlistPolicy:
         if ledger_id not in entry.ledgers:
             return False, f"unauthorized_ledger_id:{app_id}/{ledger_id}"
         if key_id not in entry.key_ids:
-            return False, f"unauthorized_key_id:{key_id}"
+            return False, f"unauthorized_key_id:{_cap_str(key_id) or ''}"
         return True, None
 
     def expected_start_version(self, app_id: str, ledger_id: str, stream_key: str) -> int | None:
@@ -175,8 +175,14 @@ def _parse_utc(ts: str) -> datetime:
 
 
 _MAX_UNTRUSTED_RAW_BYTES = 4096
-_MAX_WORM_RECOVERY_SCAN = 10_000
+_MAX_INCIDENT_STR = 256
 _MAX_INFLIGHT_ATTESTATION_CHUNKS = 64
+
+
+def _cap_str(val: Any, limit: int = _MAX_INCIDENT_STR) -> str | None:
+    if not isinstance(val, str) or not val:
+        return None
+    return val if len(val) <= limit else f"{val[:limit]}...[truncated]"
 
 
 def _cap_raw_event(raw_event: dict[str, Any]) -> dict[str, Any]:
@@ -232,7 +238,7 @@ class CheckpointReceiver:
         self._clock = clock
         self._stream_locks: dict[tuple[str, str, str], _StreamLock] = {}
         self._gap_states: dict[tuple[str, str, str], _GapState] = {}
-        self._attestation_chunks: dict[tuple[str, str, str, int], dict[int, set[str]]] = {}
+        self._attestation_chunks: dict[tuple[str, str, str, str, int], dict[int, set[str]]] = {}
         self._checkpoints_written = 0
         self._duplicates_accepted = 0
         self._gaps_deferred = 0
@@ -319,16 +325,17 @@ class CheckpointReceiver:
         """Record an incident. Only callers holding a validly signed event may halt a stream;
         non-halting incidents store a size-capped summary of the (untrusted) raw event."""
         now = utc_now_iso()
+        safe_reason = _cap_str(reason, 490) or "unknown"
         incident = SecurityIncident(
             incident_id=uuid.uuid4().hex,
             detected_at=now,
-            reason=reason,
+            reason=safe_reason,
             app_id=entry.app_id if entry is not None else app_id,
             ledger_id=entry.ledger_id if entry is not None else ledger_id,
             stream_key=entry.stream_key if entry is not None else stream_key,
             version=entry.version if entry is not None else version,
-            key_id=key_id,
-            event_id=event_id,
+            key_id=_cap_str(key_id),
+            event_id=_cap_str(event_id),
             raw_event=raw_event if halt_stream else _cap_raw_event(raw_event),
         )
         await self._storage.put_incident(incident)
@@ -337,12 +344,12 @@ class CheckpointReceiver:
         logger.error(
             "Security incident recorded (%s): %s",
             incident.incident_id,
-            reason,
+            safe_reason,
             extra={
                 "event": "security_incident",
                 "incident_id": incident.incident_id,
                 "detected_at": incident.detected_at,
-                "reason": reason,
+                "reason": safe_reason,
                 "halt_stream": halted,
                 "severity": "critical" if halted else "warning",
                 "app_id": incident.app_id,
@@ -355,7 +362,7 @@ class CheckpointReceiver:
         )
 
         if halt_stream and entry is not None:
-            await self._halt_stream(entry, reason=reason, now=now)
+            await self._halt_stream(entry, reason=safe_reason, now=now)
             self._gap_states.pop((entry.app_id, entry.ledger_id, entry.stream_key), None)
         return incident
 
@@ -524,15 +531,28 @@ class CheckpointReceiver:
         return None
 
     async def _scan_worm_tip(self, start_cp: CheckpointRecord) -> CheckpointRecord:
-        tip = start_cp
-        base_ver = start_cp.entry.version
-        for ver in range(base_ver + 1, base_ver + _MAX_WORM_RECOVERY_SCAN + 1):
-            nxt = await self._storage.get_checkpoint(
-                start_cp.entry.app_id, start_cp.entry.ledger_id, start_cp.entry.stream_key, ver
+        e = start_cp.entry
+        lo = e.version
+        nxt = await self._storage.get_checkpoint(e.app_id, e.ledger_id, e.stream_key, lo + 1)
+        if nxt is None:
+            return start_cp
+        tip, lo, step = nxt, lo + 1, 2
+        while True:
+            cand = await self._storage.get_checkpoint(
+                e.app_id, e.ledger_id, e.stream_key, lo + step
             )
-            if nxt is None:
+            if cand is None:
+                hi = lo + step
                 break
-            tip = nxt
+            tip, lo = cand, lo + step
+            step *= 2
+        while lo + 1 < hi:
+            mid = (lo + hi) // 2
+            cand = await self._storage.get_checkpoint(e.app_id, e.ledger_id, e.stream_key, mid)
+            if cand is None:
+                hi = mid
+            else:
+                tip, lo = cand, mid
         return tip
 
     async def _advance_cursor_to_checkpoint(
@@ -580,8 +600,14 @@ class CheckpointReceiver:
         *,
         probe_versions: Iterable[int],
     ) -> tuple[StreamCursor | None, str | None]:
-        for ver in sorted({v for v in probe_versions if v >= 1}):
+        for ver in sorted({v for v in probe_versions if v >= 1}, reverse=True):
             cp = await self._storage.get_checkpoint(app_id, ledger_id, stream_key, ver)
+            if cp is not None:
+                tip = await self._scan_worm_tip(cp)
+                return await self._advance_cursor_to_checkpoint(tip, None)
+        latest_fn = getattr(self._storage, "get_latest_checkpoint", None)
+        if callable(latest_fn):
+            cp = await latest_fn(app_id, ledger_id, stream_key)
             if cp is not None:
                 tip = await self._scan_worm_tip(cp)
                 return await self._advance_cursor_to_checkpoint(tip, None)
@@ -894,24 +920,28 @@ class CheckpointReceiver:
             eff_index = data.chunk_index if data.chunk_index is not None else 0
             eff_total = data.total_chunks if data.total_chunks is not None else 1
             chunk_keys = {h.stream_key for h in data.heads}
+            batch_key: tuple[str, str, str, str, int] | None = None
             complete_keys: set[str] | None
             if eff_total == 1:
                 complete_keys = chunk_keys
             else:
-                batch_key = (data.app_id, data.ledger_id, attested_at_iso, eff_total)
+                batch_key = (
+                    data.app_id,
+                    data.ledger_id,
+                    data.batch_id or "",
+                    attested_at_iso,
+                    eff_total,
+                )
                 if (
                     batch_key not in self._attestation_chunks
                     and len(self._attestation_chunks) >= _MAX_INFLIGHT_ATTESTATION_CHUNKS
                 ):
-                    oldest_key = next(iter(self._attestation_chunks))
-                    self._attestation_chunks.pop(oldest_key, None)
+                    self._attestation_chunks.pop(next(iter(self._attestation_chunks)), None)
                 chunk_map = self._attestation_chunks.setdefault(batch_key, {})
                 chunk_map[eff_index] = chunk_keys
-                if len(chunk_map) == eff_total:
-                    self._attestation_chunks.pop(batch_key, None)
-                    complete_keys = set().union(*chunk_map.values())
-                else:
-                    complete_keys = None
+                complete_keys = (
+                    set().union(*chunk_map.values()) if len(chunk_map) == eff_total else None
+                )
 
             if complete_keys is not None:
                 cursors = await self._storage.list_cursors()
@@ -932,6 +962,8 @@ class CheckpointReceiver:
                             incidents.append(outcome)
                             outcome = "incident"
                         counts[outcome] = counts.get(outcome, 0) + 1
+                if batch_key is not None:
+                    self._attestation_chunks.pop(batch_key, None)
 
             summary = ",".join(f"{k}={v}" for k, v in sorted(counts.items())) or "empty"
             if incidents:
@@ -988,7 +1020,23 @@ class CheckpointReceiver:
             self._gap_states.pop(stream_id, None)
             return "skipped"
         if head.version < cursor.start_version:
-            return "skipped"
+            first_cp = await self._storage.get_checkpoint(
+                data.app_id, data.ledger_id, head.stream_key, cursor.start_version
+            )
+            if first_cp is None:
+                return "skipped"
+            try:
+                attested_at = _parse_utc(data.attested_at)
+            except (TypeError, ValueError):
+                return "skipped"
+            return await self._check_rollback_skew(
+                raw_event=raw_event,
+                event=event,
+                cursor=cursor,
+                lost_cp=first_cp,
+                attested_at=attested_at,
+                reason=f"rollback_detected:attested_v{head.version}_checkpointed_v{cursor.last_version}",
+            )
         if head.version > cursor.last_version:
             expected_v = cursor.last_version + 1
             incident = await self._maybe_record_gap_timeout(
@@ -1019,31 +1067,59 @@ class CheckpointReceiver:
             self._gap_states.pop(stream_id, None)
             return "in_sync"
 
-        # The producer attests an older head than we checkpointed. That is a rollback only if
-        # the next entry was signed before the attestation was taken; otherwise this is just a
-        # stale or replayed attestation.
         next_cp = await self._storage.get_checkpoint(
             data.app_id, data.ledger_id, head.stream_key, head.version + 1
         )
         if next_cp is None:
             return "skipped"
         try:
-            lost_at = _parse_utc(next_cp.entry.timestamp)
             attested_at = _parse_utc(data.attested_at)
-        except ValueError:
+        except (TypeError, ValueError):
             return "skipped"
-        if lost_at + self._attestation_skew <= attested_at:
-            return await self._record_incident(
-                reason=(
-                    f"rollback_detected:attested_v{head.version}"
-                    f"_checkpointed_v{cursor.last_version}"
-                ),
-                raw_event=raw_event,
-                entry=checkpoint.entry,
-                key_id=event.key_id,
-                event_id=event.event_id,
+        return await self._check_rollback_skew(
+            raw_event=raw_event,
+            event=event,
+            cursor=cursor,
+            lost_cp=next_cp,
+            attested_at=attested_at,
+            reason=f"rollback_detected:attested_v{head.version}_checkpointed_v{cursor.last_version}",
+            ref_entry=checkpoint.entry,
+        )
+
+    async def _check_rollback_skew(
+        self,
+        *,
+        raw_event: dict[str, Any],
+        event: HeadAttestationEvent,
+        cursor: StreamCursor,
+        lost_cp: CheckpointRecord,
+        attested_at: datetime,
+        reason: str,
+        ref_entry: LedgerEntryData | None = None,
+    ) -> str | SecurityIncident:
+        try:
+            lost_at = _parse_utc(lost_cp.entry.timestamp)
+        except (TypeError, ValueError):
+            return "skipped"
+        if lost_at + self._attestation_skew > attested_at:
+            return "stale"
+        if ref_entry is None:
+            data = event.attestation
+            latest_cp = (
+                await self._storage.get_checkpoint(
+                    data.app_id, data.ledger_id, cursor.stream_key, cursor.last_version
+                )
+                if cursor.last_version != lost_cp.entry.version
+                else lost_cp
             )
-        return "stale"
+            ref_entry = (latest_cp or lost_cp).entry
+        return await self._record_incident(
+            reason=reason,
+            raw_event=raw_event,
+            entry=ref_entry,
+            key_id=event.key_id,
+            event_id=event.event_id,
+        )
 
     async def _check_missing_attested_stream(
         self,
@@ -1067,27 +1143,14 @@ class CheckpointReceiver:
         )
         if first_cp is None:
             return "skipped"
-        try:
-            lost_at = _parse_utc(first_cp.entry.timestamp)
-        except (TypeError, ValueError):
-            return "skipped"
-        if lost_at + self._attestation_skew <= attested_at:
-            latest_cp = (
-                await self._storage.get_checkpoint(
-                    data.app_id, data.ledger_id, stream_key, cursor.last_version
-                )
-                if cursor.last_version != cursor.start_version
-                else first_cp
-            )
-            ref_entry = (latest_cp or first_cp).entry
-            return await self._record_incident(
-                reason=f"rollback_detected:attested_missing_checkpointed_v{cursor.last_version}",
-                raw_event=raw_event,
-                entry=ref_entry,
-                key_id=event.key_id,
-                event_id=event.event_id,
-            )
-        return "stale"
+        return await self._check_rollback_skew(
+            raw_event=raw_event,
+            event=event,
+            cursor=cursor,
+            lost_cp=first_cp,
+            attested_at=attested_at,
+            reason=f"rollback_detected:attested_missing_checkpointed_v{cursor.last_version}",
+        )
 
     async def get_cursor(self, app_id: str, ledger_id: str, stream_key: str) -> StreamCursor | None:
         cursor, _ = await self._storage.get_cursor(app_id, ledger_id, stream_key)

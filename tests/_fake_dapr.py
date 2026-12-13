@@ -28,6 +28,7 @@ class FakeDaprSidecar:
     def __init__(self, store_name: str = "statestore") -> None:
         self.store_name = store_name
         self.items: dict[str, tuple[Any, int]] = {}
+        self.partitions: dict[str, str] = {}
         self.published: list[tuple[str, str, dict[str, Any]]] = []
         self.requests: list[tuple[str, str, dict[str, str], Any]] = []
         self.fail_next_status: int | None = None
@@ -42,13 +43,19 @@ class FakeDaprSidecar:
     def client(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(transport=self.transport())
 
-    def _apply_upsert(self, req: dict[str, Any], staging: dict[str, tuple[Any, int]]) -> bool:
+    def _apply_upsert(
+        self,
+        req: dict[str, Any],
+        staging: dict[str, tuple[Any, int]],
+        staging_parts: dict[str, str],
+        pk: str,
+    ) -> bool:
         key = req["key"]
         val = copy.deepcopy(req["value"])
         opts = req.get("options") or {}
         concurrency = opts.get("concurrency")
         etag = req.get("etag")
-        current = staging.get(key)
+        current = staging.get(key) if staging_parts.get(key, pk) == pk else None
         if etag is not None:
             if current is None or str(current[1]) != str(etag):
                 return False
@@ -57,6 +64,7 @@ class FakeDaprSidecar:
                 return False
         next_ver = (current[1] + 1) if current is not None else 1
         staging[key] = (val, next_ver)
+        staging_parts[key] = pk
         return True
 
     async def _handle(self, request: httpx.Request) -> httpx.Response:
@@ -83,9 +91,11 @@ class FakeDaprSidecar:
             return httpx.Response(404)
         tail = path[len(prefix) :]
 
+        pk = request.url.params.get("metadata.partitionKey", "")
+
         if request.method == "GET" and tail.startswith("/"):
             key = unquote(tail[1:])
-            if key not in self.items:
+            if key not in self.items or self.partitions.get(key, "") != pk:
                 return httpx.Response(204)
             val, ver = self.items[key]
             return httpx.Response(200, json=val, headers={"ETag": str(ver)})
@@ -96,10 +106,12 @@ class FakeDaprSidecar:
                 self.on_before_save = None
                 hook(body)
             staging = copy.deepcopy(self.items)
+            staging_parts = dict(self.partitions)
             for item in body:
-                if not self._apply_upsert(item, staging):
+                if not self._apply_upsert(item, staging, staging_parts, pk):
                     return httpx.Response(409, json={"error": "etag_conflict"})
             self.items = staging
+            self.partitions = staging_parts
             return httpx.Response(204)
 
         if request.method == "POST" and tail == "/transaction":
@@ -110,18 +122,21 @@ class FakeDaprSidecar:
             if self.inject_conflict_on_next_tx:
                 self.inject_conflict_on_next_tx = False
                 return httpx.Response(409, json={"error": "concurrent_tx"})
+            tx_pk = (body.get("metadata") or {}).get("partitionKey") or pk
             staging = copy.deepcopy(self.items)
+            staging_parts = dict(self.partitions)
             for op in body.get("operations", []):
                 if op.get("operation") == "upsert":
-                    if not self._apply_upsert(op["request"], staging):
+                    if not self._apply_upsert(op["request"], staging, staging_parts, tx_pk):
                         return httpx.Response(409, json={"error": "tx_etag_conflict"})
             self.items = staging
+            self.partitions = staging_parts
             return httpx.Response(204)
 
         if request.method == "POST" and tail == "/bulk":
             result = []
             for key in body.get("keys", []):
-                if key in self.items:
+                if key in self.items and self.partitions.get(key, "") == pk:
                     val, ver = self.items[key]
                     result.append({"key": key, "data": val, "etag": str(ver)})
             return httpx.Response(200, json=result)

@@ -5,7 +5,8 @@ import binascii
 import json
 import os
 import threading
-from collections.abc import Mapping
+import time
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -34,6 +35,43 @@ class AuthenticatedActor:
     roles: tuple[str, ...] = ()
 
 
+class _CooldownJWKClient(jwt.PyJWKClient):
+    """PyJWKClient that rate-limits forced JWKS refreshes on unknown kids."""
+
+    def __init__(
+        self,
+        uri: str,
+        *,
+        refresh_cooldown_seconds: float = 60.0,
+        clock: Callable[[], float] = time.monotonic,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(uri, **kwargs)
+        self._refresh_cooldown = refresh_cooldown_seconds
+        self._clock = clock
+        self._last_fetch_at: float | None = None
+
+    def get_signing_key(self, kid: str) -> jwt.PyJWK:
+        if not isinstance(kid, str) or not kid.strip() or len(kid) > 256:
+            raise jwt.PyJWKClientError("Invalid or missing JWT kid")
+        return super().get_signing_key(kid)
+
+    def get_jwk_set(self, refresh: bool = False) -> jwt.PyJWKSet:
+        if not refresh and self.jwk_set_cache is not None:
+            cached = self.jwk_set_cache.get()
+            if cached is not None:
+                return cached
+        now = self._clock()
+        if self._last_fetch_at is not None and (now - self._last_fetch_at) < self._refresh_cooldown:
+            if refresh and self.jwk_set_cache is not None:
+                cached = self.jwk_set_cache.get()
+                if cached is not None:
+                    return cached
+            raise jwt.PyJWKClientError("JWKS refresh cooldown active")
+        self._last_fetch_at = now
+        return super().get_jwk_set(refresh=refresh)
+
+
 class Authenticator:
     """Verifies Bearer JWTs or ACA Easy Auth headers and resolves AuthenticatedActor.
 
@@ -55,6 +93,8 @@ class Authenticator:
         tenant_id: str | None = None,
         trust_easy_auth: bool = False,
         jwks_client: Any = None,
+        jwks_refresh_cooldown_seconds: float = 60.0,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.mode = mode.strip().lower()
         self.dev_secret = dev_secret
@@ -76,8 +116,10 @@ class Authenticator:
                 if not tenant_id:
                     raise ValueError("ENTRA_TENANT_ID is required when AUTH_MODE=entra")
                 jwks_url = f"https://login.microsoftonline.com/{tenant_id}/discovery/v2.0/keys"
-                self._jwks_client = jwt.PyJWKClient(
+                self._jwks_client = _CooldownJWKClient(
                     jwks_url,
+                    refresh_cooldown_seconds=jwks_refresh_cooldown_seconds,
+                    clock=clock,
                     cache_keys=True,
                     cache_jwk_set=True,
                     lifespan=300,
@@ -107,14 +149,12 @@ class Authenticator:
             audience = env.get("ENTRA_CLIENT_ID", "").strip()
             if not audience:
                 raise ValueError("ENTRA_CLIENT_ID is required when AUTH_MODE=entra")
+            default_iss = f"https://login.microsoftonline.com/{tenant_id}/v2.0"
             return cls(
                 mode="entra",
                 tenant_id=tenant_id,
                 audience=audience,
-                issuer=env.get(
-                    "ENTRA_ISSUER",
-                    f"https://login.microsoftonline.com/{tenant_id}/v2.0",
-                ),
+                issuer=env.get("ENTRA_ISSUER", "").strip() or default_iss,
                 trust_easy_auth=trust_easy_auth,
             )
         if mode == "easyauth":
@@ -124,8 +164,8 @@ class Authenticator:
         return cls(
             mode=mode,
             dev_secret=env.get("DEV_JWT_SECRET", "").strip() or None,
-            audience=env.get("DEV_JWT_AUDIENCE", _DEFAULT_DEV_AUDIENCE),
-            issuer=env.get("DEV_JWT_ISSUER", _DEFAULT_DEV_ISSUER),
+            audience=env.get("DEV_JWT_AUDIENCE", "").strip() or _DEFAULT_DEV_AUDIENCE,
+            issuer=env.get("DEV_JWT_ISSUER", "").strip() or _DEFAULT_DEV_ISSUER,
             trust_easy_auth=trust_easy_auth,
         )
 
@@ -140,10 +180,21 @@ class Authenticator:
                     algorithms=["HS256"],
                     audience=self.audience,
                     issuer=self.issuer,
+                    options={"require": ["exp"]},
                 )
             else:
                 if self._jwks_client is None:
                     raise AuthenticationError("Entra JWKS client is not configured")
+                header = jwt.get_unverified_header(token)
+                if header.get("alg") != "RS256":
+                    raise AuthenticationError(
+                        "Unsupported JWT algorithm", www_authenticate="Bearer"
+                    )
+                raw_kid = header.get("kid")
+                if raw_kid is not None and (
+                    not isinstance(raw_kid, str) or not raw_kid.strip() or len(raw_kid) > 256
+                ):
+                    raise AuthenticationError("Invalid JWT kid header", www_authenticate="Bearer")
                 with self._jwks_lock:
                     signing_key = self._jwks_client.get_signing_key_from_jwt(token)
                 claims = jwt.decode(
@@ -152,6 +203,7 @@ class Authenticator:
                     algorithms=["RS256"],
                     audience=self.audience,
                     issuer=self.issuer,
+                    options={"require": ["exp"]},
                 )
         except jwt.PyJWTError as exc:
             raise AuthenticationError(

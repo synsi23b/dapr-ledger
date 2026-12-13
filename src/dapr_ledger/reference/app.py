@@ -11,8 +11,11 @@ from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
+from fastapi import Path as PathParam
+from fastapi.responses import JSONResponse
 
 from dapr_ledger.checkpoint import AllowlistPolicy, CheckpointReceiver
+from dapr_ledger.errors import StorageUnavailableError
 from dapr_ledger.models import (
     CheckpointRecord,
     MetricsSummary,
@@ -155,6 +158,9 @@ def create_app(
         storage_backend=cfg.storage_backend,
         auth_mode=authenticator.mode if authenticator is not None else cfg.auth_mode,
         app_api_token=resolved_app_api_token,
+        key_resolver=key_resolver,
+        key_resolver_backend=cfg.key_resolver_backend,
+        allowed_vault_hosts=cfg.allowed_vault_hosts,
     )
     if problems and not cfg.insecure_dev:
         raise ValueError(
@@ -216,6 +222,13 @@ def create_app(
     app.state.app_api_token = resolved_app_api_token
     app.state.read_role = (read_role.strip() or None) if read_role is not None else cfg.read_role
 
+    @app.exception_handler(StorageUnavailableError)
+    async def _storage_unavailable_handler(_request: Request, _exc: StorageUnavailableError):
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"detail": "Checkpoint storage temporarily unavailable"},
+        )
+
     @app.get("/health")
     async def health():
         return {"status": "ok", "service": "dapr-ledger-checkpoint"}
@@ -235,15 +248,21 @@ def create_app(
         declared = request.headers.get("content-length")
         if declared is not None and declared.isdigit() and int(declared) > MAX_EVENT_BYTES:
             raise HTTPException(status_code=413)
-        raw = await request.body()
-        if len(raw) > MAX_EVENT_BYTES:
-            raise HTTPException(status_code=413)
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in request.stream():
+            total += len(chunk)
+            if total > MAX_EVENT_BYTES:
+                raise HTTPException(status_code=413)
+            chunks.append(chunk)
+        raw = b"".join(chunks)
+        receiver: CheckpointReceiver = request.app.state.receiver
         try:
             body = json.loads(raw)
         except (ValueError, RecursionError):
-            # Not retryable: tell Dapr to drop it.
-            return {"status": "DROP"}
-        receiver: CheckpointReceiver = request.app.state.receiver
+            logger.warning("Malformed JSON body (%d bytes) on /events/ledger-entries", len(raw))
+            result = await receiver.handle_event(raw[:4096].decode("utf-8", errors="replace"))  # type: ignore[arg-type]
+            return {"status": result.action}
         result = await receiver.handle_event(body)
         return {"status": result.action}
 
@@ -289,8 +308,8 @@ def create_app(
         app_id: str,
         ledger_id: str,
         stream_key: str,
-        version: int,
         request: Request,
+        version: int = PathParam(..., ge=1),
         _actor: AuthenticatedActor = Depends(get_current_actor),
     ):
         _validate_path_ids(app_id, ledger_id, stream_key)

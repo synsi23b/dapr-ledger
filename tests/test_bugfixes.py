@@ -610,25 +610,31 @@ class TestIncrementalGetLatest(unittest.IsolatedAsyncioTestCase):
     async def test_cold_or_gapped_append_never_skips_unverified_prefix(self) -> None:
         seed = self._new_ledger()
         await seed.append("s1", {"v": 1}, actor="alice", notes="v1")
+        await seed.append("s1", {"v": 2}, actor="alice", notes="v2")
+        # Tamper v1 (non-head): cold writer verifies head v2 to append v3,
+        # but must NOT establish _verified_heads because v1 was never verified.
         self.storage.tamper_doc("cfg", 0, notes="TAMPERED_V1")
 
-        # Cold writer appending v2 does NOT establish _verified_heads for unverified v1
         cold_writer = self._new_ledger()
-        await cold_writer.append("s1", {"v": 2}, actor="bob", notes="v2")
+        await cold_writer.append("s1", {"v": 3}, actor="bob", notes="v3")
         self.storage.history_calls.clear()
         with self.assertRaises(LedgerTamperedError) as ctx:
             await cold_writer.get_latest("s1")
         self.assertIn("v1:entry_hash_mismatch", ctx.exception.reasons)
         self.assertEqual(self.storage.history_calls[0][1], 1)
 
-        # Interleaved unverified v2 from another pod keeps verified anchor at v1
+        # Tampered head v2 blocks append() itself before signing v3
         node_a = self._new_ledger()
         node_b = self._new_ledger()
         await node_a.append("s2", {"v": 1}, actor="a", notes="v1")
         await node_b.append("s2", {"v": 2}, actor="b", notes="v2")
         v2_idx = len(self.storage._docs["cfg"]) - 1
         self.storage.tamper_doc("cfg", v2_idx, notes="TAMPERED_V2")
-        await node_a.append("s2", {"v": 3}, actor="a", notes="v3")
+        with self.assertRaises(LedgerTamperedError) as app_ctx:
+            await node_a.append("s2", {"v": 3}, actor="a", notes="v3")
+        self.assertTrue(
+            any(r.startswith("v2:entry_hash_mismatch") for r in app_ctx.exception.reasons)
+        )
         with self.assertRaises(LedgerTamperedError) as ctx2:
             await node_a.get_latest("s2")
         self.assertTrue(any(r.startswith("v2:entry_hash_mismatch") for r in ctx2.exception.reasons))
@@ -682,12 +688,16 @@ class TestIncrementalGetLatest(unittest.IsolatedAsyncioTestCase):
             )
             sidecar.requests.clear()
             await cold.get_latest("s")
-            cold_bulk = [b for _, u, _, b in sidecar.requests if u.endswith("/bulk")]
+            cold_bulk = [
+                b for _, u, _, b in sidecar.requests if httpx.URL(u).path.endswith("/bulk")
+            ]
             self.assertEqual(len(cold_bulk[0]["keys"]), 20)
 
             sidecar.requests.clear()
             await cold.get_latest("s")
-            warm_bulk = [b for _, u, _, b in sidecar.requests if u.endswith("/bulk")]
+            warm_bulk = [
+                b for _, u, _, b in sidecar.requests if httpx.URL(u).path.endswith("/bulk")
+            ]
             self.assertEqual(len(warm_bulk[0]["keys"]), 1)
 
 

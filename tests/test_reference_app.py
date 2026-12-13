@@ -674,6 +674,216 @@ class TestReferenceFastApiApp(unittest.TestCase):
         self.assertEqual(halt["key_id"], key_id)
         self.assertTrue(halt["event_id"])
 
+    def test_security_review_2_http_and_auth_hardening(self) -> None:
+        from dapr_ledger.errors import StorageUnavailableError
+        from dapr_ledger.reference.app import MAX_EVENT_BYTES
+        from dapr_ledger.reference.auth import _CooldownJWKClient
+
+        # Finding 15: empty env vars fall back to defaults instead of ""
+        entra_empty_iss = Authenticator.from_env(
+            {
+                "AUTH_MODE": "entra",
+                "ENTRA_TENANT_ID": "t1",
+                "ENTRA_CLIENT_ID": "aud1",
+                "ENTRA_ISSUER": "",
+            }
+        )
+        self.assertEqual(entra_empty_iss.issuer, "https://login.microsoftonline.com/t1/v2.0")
+        local_empty = Authenticator.from_env(
+            {"DEV_JWT_SECRET": "z" * 32, "DEV_JWT_AUDIENCE": "  ", "DEV_JWT_ISSUER": ""}
+        )
+        self.assertEqual(local_empty.audience, "dapr-ledger-checkpoint")
+        self.assertEqual(local_empty.issuer, "https://dev-local-issuer")
+
+        # Finding 15: JWT without exp claim rejected in both local and entra modes
+        no_exp_local = jwt.encode(
+            {"sub": "alice", "aud": "dapr-ledger-checkpoint", "iss": "https://dev-local-issuer"},
+            "z" * 32,
+            algorithm="HS256",
+        )
+        with self.assertRaises(AuthenticationError):
+            local_empty.authenticate(no_exp_local)
+
+        rsa_priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+        class _StaticJwks:
+            def get_signing_key_from_jwt(self, _tok: str) -> SimpleNamespace:
+                return SimpleNamespace(key=rsa_priv.public_key())
+
+        entra_no_exp_auth = Authenticator(
+            mode="entra",
+            tenant_id="t1",
+            audience="aud1",
+            jwks_client=_StaticJwks(),
+        )
+        no_exp_rs = jwt.encode(
+            {"upn": "alice", "aud": "aud1", "iss": "https://login.microsoftonline.com/t1/v2.0"},
+            rsa_priv,
+            algorithm="RS256",
+        )
+        with self.assertRaises(AuthenticationError):
+            entra_no_exp_auth.authenticate(no_exp_rs)
+
+        # Finding 9: _CooldownJWKClient rate-limits forced JWKS refreshes on unknown kid
+        t = [100.0]
+        fetches = [0]
+        jwk_dict = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(rsa_priv.public_key()))
+        jwk_dict["kid"] = "known-kid"
+        jwk_dict["use"] = "sig"
+
+        jwks_client = _CooldownJWKClient(
+            "https://login.microsoftonline.com/t1/discovery/v2.0/keys",
+            refresh_cooldown_seconds=60.0,
+            clock=lambda: t[0],
+            cache_jwk_set=True,
+        )
+
+        def _fake_fetch() -> dict[str, object]:
+            fetches[0] += 1
+            return {"keys": [jwk_dict]}
+
+        jwks_client.fetch_data = _fake_fetch  # type: ignore[method-assign]
+        entra_cd = Authenticator(
+            mode="entra",
+            tenant_id="t1",
+            audience="aud1",
+            jwks_client=jwks_client,
+        )
+        # Missing kid rejects without any JWKS fetch
+        tok_no_kid = jwt.encode(
+            {
+                "upn": "a",
+                "aud": "aud1",
+                "iss": "https://login.microsoftonline.com/t1/v2.0",
+                "exp": int((datetime.now(UTC) + timedelta(minutes=5)).timestamp()),
+            },
+            rsa_priv,
+            algorithm="RS256",
+        )
+        with self.assertRaises(AuthenticationError):
+            entra_cd.authenticate(tok_no_kid)
+        self.assertEqual(fetches[0], 0)
+
+        with patch("jwt.jwks_client.time.monotonic", side_effect=lambda: t[0]):
+            # Flood of unknown kids triggers only 1 JWKS fetch within cooldown window
+            for i in range(5):
+                unk = jwt.encode(
+                    {
+                        "upn": "a",
+                        "aud": "aud1",
+                        "iss": "https://login.microsoftonline.com/t1/v2.0",
+                        "exp": int((datetime.now(UTC) + timedelta(minutes=5)).timestamp()),
+                    },
+                    rsa_priv,
+                    algorithm="RS256",
+                    headers={"kid": f"unknown-{i}"},
+                )
+                with self.assertRaises(AuthenticationError):
+                    entra_cd.authenticate(unk)
+            self.assertEqual(fetches[0], 1)
+
+            # After cooldown expires, one refresh is permitted
+            t[0] += 61.0
+            unk_after = jwt.encode(
+                {
+                    "upn": "a",
+                    "aud": "aud1",
+                    "iss": "https://login.microsoftonline.com/t1/v2.0",
+                    "exp": int((datetime.now(UTC) + timedelta(minutes=5)).timestamp()),
+                },
+                rsa_priv,
+                algorithm="RS256",
+                headers={"kid": "unknown-after"},
+            )
+            with self.assertRaises(AuthenticationError):
+                entra_cd.authenticate(unk_after)
+        self.assertEqual(fetches[0], 2)
+
+        # Finding 3 & 1: ReferenceConfig INCIDENTS_CONTAINER and Azure Key Vault host guard
+        cfg_az = ReferenceConfig.from_env(
+            {
+                "CHECKPOINT_STORAGE_BACKEND": "azure",
+                "AZURE_STORAGE_CONNECTION_STRING": "UseDevelopmentStorage=true",
+                "INCIDENTS_CONTAINER": "worm-incidents",
+                "KEY_RESOLVER_BACKEND": "azure",
+            }
+        )
+        self.assertEqual(cfg_az.incidents_container, "worm-incidents")
+        with self.assertRaises(ValueError):
+            create_app(config=cfg_az)
+
+        # Findings 9 & 15: chunked-body 413 abort, malformed JSON incident, version>=1, 503 mapping
+        class _OutageStorage(InMemoryCheckpointStorage):
+            def __init__(self) -> None:
+                super().__init__()
+                self.fail_reads = False
+
+            async def list_cursors(self):
+                if self.fail_reads:
+                    raise StorageUnavailableError("blob timeout")
+                return await super().list_cursors()
+
+        st = _OutageStorage()
+        app = create_app(
+            storage=st,
+            key_resolver=LocalPemKeyResolver(inline_pems={}),
+            policy=AllowlistPolicy(AllowlistConfig(allow_all_local=True)),
+            authenticator=Authenticator(mode="insecure-headers"),
+            config=ReferenceConfig.from_env({"DAPR_LEDGER_INSECURE_DEV": "1"}),
+        )
+        import httpx
+
+        async def _check_chunked_abort() -> tuple[int, int]:
+            yielded = 0
+
+            async def _agen():
+                nonlocal yielded
+                for _ in range(32):
+                    yielded += 1
+                    yield b"x" * 128 * 1024
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+            ) as aclient:
+                resp = await aclient.post(
+                    "/events/ledger-entries",
+                    content=_agen(),
+                    headers={"content-type": "application/json"},
+                )
+            return resp.status_code, yielded
+
+        with TestClient(app) as client:
+            # Chunked transfer without Content-Length aborts early at MAX_EVENT_BYTES
+            status_code, chunks_yielded = asyncio.run(_check_chunked_abort())
+            self.assertEqual(status_code, 413)
+            self.assertLess(chunks_yielded * 128 * 1024, MAX_EVENT_BYTES + 256 * 1024)
+
+            # Malformed JSON records an invalid_event_payload incident instead of silent drop
+            r_bad_json = client.post(
+                "/events/ledger-entries",
+                content=b"{not-json",
+                headers={"content-type": "application/json"},
+            )
+            self.assertEqual(r_bad_json.status_code, 200)
+            self.assertEqual(r_bad_json.json(), {"status": "DROP"})
+            incs = client.get("/incidents", headers={"X-Actor": "auditor"}).json()
+            self.assertEqual(len(incs), 1)
+            self.assertEqual(incs[0]["reason"], "invalid_event_payload")
+
+            # Version path param enforces >= 1
+            self.assertEqual(
+                client.get(
+                    "/checkpoints/app1/ldg1/s1/0", headers={"X-Actor": "auditor"}
+                ).status_code,
+                422,
+            )
+
+            # StorageUnavailableError maps to 503 on read endpoints
+            st.fail_reads = True
+            self.assertEqual(
+                client.get("/metrics", headers={"X-Actor": "auditor"}).status_code, 503
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
