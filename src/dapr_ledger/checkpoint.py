@@ -4,7 +4,9 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import os
+import threading
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping
@@ -53,16 +55,112 @@ class ProcessResult:
     incident: SecurityIncident | None = None
 
 
+def _stat_fingerprint(path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+
+def _parse_reload_interval(raw: str | None) -> float | None:
+    if raw is None:
+        return None
+    clean = raw.strip().lower()
+    if not clean:
+        return None
+    if clean in ("none", "off", "disabled"):
+        return None
+    val = float(clean)
+    if not math.isfinite(val) or val < 0:
+        raise ValueError(f"Reload interval must be >= 0 or 'none', got {raw!r}")
+    return val
+
+
 class AllowlistPolicy:
     """Enforces app_id -> (ledgers + key_ids) authorization and optional start version pins."""
 
-    def __init__(self, config: AllowlistConfig) -> None:
-        self.config = config
+    def __init__(
+        self,
+        config: AllowlistConfig,
+        *,
+        source_path: Path | str | None = None,
+        reload_interval_seconds: float | None = None,
+        strict: bool = True,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if reload_interval_seconds is not None and (
+            not math.isfinite(reload_interval_seconds) or reload_interval_seconds < 0
+        ):
+            raise ValueError("reload_interval_seconds must be finite and >= 0 or None")
+        self._config = config
+        self._source_path = Path(source_path) if source_path is not None else None
+        self._reload_interval_seconds = reload_interval_seconds
+        self._strict = strict
+        self._clock = clock
+        self._lock = threading.RLock()
+        self._last_checked: float | None = clock() if self._source_path is not None else None
+        self._last_stat: tuple[int, int, int] | None = (
+            _stat_fingerprint(self._source_path) if self._source_path is not None else None
+        )
+
+    @property
+    def config(self) -> AllowlistConfig:
+        return self._config
+
+    @config.setter
+    def config(self, value: AllowlistConfig) -> None:
+        self._config = value
+
+    def reload(self, *, force: bool = False) -> bool:
+        """Reload allowlist JSON from disk if changed, failing closed to last known-good."""
+        if self._source_path is None:
+            return False
+        with self._lock:
+            now = self._clock()
+            if (
+                not force
+                and self._reload_interval_seconds is not None
+                and self._last_checked is not None
+                and (now - self._last_checked) < self._reload_interval_seconds
+            ):
+                return False
+            self._last_checked = now
+            fp = _stat_fingerprint(self._source_path)
+            if fp is None:
+                logger.warning(
+                    "Allowlist file unavailable at %s; keeping last known-good policy",
+                    self._source_path,
+                )
+                return False
+            if not force and fp == self._last_stat:
+                return False
+            try:
+                data = json.loads(self._source_path.read_text(encoding="utf-8"))
+                cfg = AllowlistConfig.model_validate(data)
+                if self._strict and cfg.allow_all_local and not cfg.apps:
+                    raise ValueError("allow_all_local without apps rejected in strict mode")
+            except (OSError, ValueError, ValidationError) as exc:
+                logger.warning(
+                    "Failed reloading allowlist from %s; keeping last known-good policy: %s",
+                    self._source_path,
+                    exc,
+                )
+                return False
+            self._config = cfg
+            self._last_stat = fp
+            return True
+
+    def _maybe_reload(self) -> None:
+        if self._source_path is not None and self._reload_interval_seconds is not None:
+            self.reload(force=False)
 
     def is_authorized(self, app_id: str, ledger_id: str, key_id: str) -> tuple[bool, str | None]:
-        if self.config.allow_all_local and not self.config.apps:
+        self._maybe_reload()
+        cfg = self._config
+        if cfg.allow_all_local and not cfg.apps:
             return True, None
-        entry = self.config.apps.get(app_id)
+        entry = cfg.apps.get(app_id)
         if entry is None:
             return False, f"unauthorized_app_id:{app_id}"
         if ledger_id not in entry.ledgers:
@@ -72,7 +170,8 @@ class AllowlistPolicy:
         return True, None
 
     def expected_start_version(self, app_id: str, ledger_id: str, stream_key: str) -> int | None:
-        pins = self.config.expected_start_versions
+        self._maybe_reload()
+        pins = self._config.expected_start_versions
         for candidate in (
             f"{app_id}/{ledger_id}/{stream_key}",
             f"{app_id}/{ledger_id}/*",
@@ -88,21 +187,51 @@ class AllowlistPolicy:
     def _load_allowlist_from_env(
         environ: Mapping[str, str] | None = None,
     ) -> AllowlistConfig | None:
+        cfg, _ = AllowlistPolicy._load_allowlist_source(environ)
+        return cfg
+
+    @staticmethod
+    def _load_allowlist_source(
+        environ: Mapping[str, str] | None = None,
+    ) -> tuple[AllowlistConfig | None, Path | None]:
         env = os.environ if environ is None else environ
         raw_json = env.get("ALLOWLIST_JSON", "").strip()
         raw_path = env.get("ALLOWLIST_PATH", "").strip()
 
         if raw_json:
-            return AllowlistConfig.model_validate_json(raw_json)
+            return AllowlistConfig.model_validate_json(raw_json), None
         if raw_path:
-            data = json.loads(Path(raw_path).read_text(encoding="utf-8"))
-            return AllowlistConfig.model_validate(data)
-        return None
+            path = Path(raw_path)
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return AllowlistConfig.model_validate(data), path
+        return None, None
 
     @classmethod
-    def from_env(cls, environ: Mapping[str, str] | None = None) -> AllowlistPolicy:
+    def _resolve_reload_args(
+        cls,
+        environ: Mapping[str, str] | None,
+        reload_interval_seconds: float | None,
+        clock: Callable[[], float],
+    ) -> dict[str, Any]:
+        env = os.environ if environ is None else environ
+        raw_interval = env.get("ALLOWLIST_RELOAD_INTERVAL_SECONDS")
+        interval = (
+            _parse_reload_interval(raw_interval)
+            if raw_interval is not None and raw_interval.strip()
+            else reload_interval_seconds
+        )
+        return {"reload_interval_seconds": interval, "clock": clock}
+
+    @classmethod
+    def from_env(
+        cls,
+        environ: Mapping[str, str] | None = None,
+        *,
+        reload_interval_seconds: float | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> AllowlistPolicy:
         """Build AllowlistPolicy from env, requiring ALLOWLIST_JSON or ALLOWLIST_PATH."""
-        cfg = cls._load_allowlist_from_env(environ)
+        cfg, source_path = cls._load_allowlist_source(environ)
         if cfg is None:
             raise ValueError(
                 "ALLOWLIST_JSON or ALLOWLIST_PATH is required "
@@ -113,19 +242,35 @@ class AllowlistPolicy:
                 "allow_all_local without apps accepts any producer; "
                 "use AllowlistPolicy.from_env_insecure_dev() for local development"
             )
-        return cls(cfg)
+        extra = (
+            cls._resolve_reload_args(environ, reload_interval_seconds, clock)
+            if source_path is not None
+            else {}
+        )
+        return cls(cfg, source_path=source_path, strict=True, **extra)
 
     @classmethod
-    def from_env_insecure_dev(cls, environ: Mapping[str, str] | None = None) -> AllowlistPolicy:
+    def from_env_insecure_dev(
+        cls,
+        environ: Mapping[str, str] | None = None,
+        *,
+        reload_interval_seconds: float | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> AllowlistPolicy:
         """Build AllowlistPolicy from env, accepting ANY producer if no allowlist is set.
 
         Local development only: any key the resolver knows may then sign for any app_id.
         """
-        cfg = cls._load_allowlist_from_env(environ)
+        cfg, source_path = cls._load_allowlist_source(environ)
         if cfg is None:
             logger.warning("No allowlist configured: accepting any producer (insecure dev mode)")
             cfg = AllowlistConfig(allow_all_local=True)
-        return cls(cfg)
+        extra = (
+            cls._resolve_reload_args(environ, reload_interval_seconds, clock)
+            if source_path is not None
+            else {}
+        )
+        return cls(cfg, source_path=source_path, strict=False, **extra)
 
 
 def _compute_checkpoint_hash(
