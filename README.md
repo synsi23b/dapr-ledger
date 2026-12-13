@@ -8,6 +8,39 @@ Dapr-first tamper-evident audit ledger and independent WORM checkpoint receiver 
 - **Explicit safe vs unsafe seams**: Non-transactional storage adapters require `configure_unsafe()` and `append_unsafe()`; reads are safe by default (`get_latest()` replays the full chain and raises `LedgerTamperedError` on tampering), with explicit `get_latest_unverified()` / `get_history_unverified()` for fast unverified reads.
 - **Checkpoint receiver in the same package**: Embed `CheckpointReceiver` directly in any async worker or run the reference FastAPI server (`dapr-ledger[fastapi,azure]`) and GHCR container image.
 
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph ProducerZone["Producer Microservice"]
+        App["Service Code"] --> Ledger["dapr-ledger Producer"]
+        Ledger -->|"JCS + SHA-256 + ES256"| Signer["Signer (Azure Key Vault / Local PEM)"]
+        Ledger -->|"Transactional append + outbox"| ProdStore["Producer Storage (MongoDB / Dapr State)"]
+    end
+
+    subgraph Messaging["Dapr Pub/Sub"]
+        Topic["Topic: ledger-entries"]
+    end
+
+    subgraph ReceiverZone["Independent Checkpoint Receiver"]
+        Receiver["CheckpointReceiver / dapr-ledger-checkpoint"]
+        Policy["AllowlistPolicy (app_id -> ledgers & key_ids)"]
+        Resolver["KeyResolver (Public Keys Only)"]
+        WORM["WORM Checkpoints & Incidents (Azure Blob / chattr +a File / Dapr State)"]
+        Cursor["Stream Cursors"]
+        ReadAPI["Read API (/checkpoints, /incidents, /metrics)"]
+
+        Receiver --> Policy
+        Receiver --> Resolver
+        Receiver -->|"First-write immutable"| WORM
+        Receiver -->|"CAS / ETag"| Cursor
+        ReadAPI -->|"Entra ID / Easy Auth"| Receiver
+    end
+
+    Ledger -->|"LedgerEntryAppendedEvent & HeadAttestationEvent"| Topic
+    Topic -->|"dapr-api-token (APP_API_TOKEN)"| Receiver
+```
+
 ## Installation
 
 ```bash
@@ -71,6 +104,37 @@ fast_latest = await ledger.get_latest_unverified("rate-limits")
 # Or run with zero extra DB packages using Dapr State Store (base install)
 ```python
 from dapr_ledger import DaprStateLedgerStorage, UnsafeDaprStateLedgerStorage
+```
+
+### Append, outbox, and checkpoint flow
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Caller as Service Code
+    participant Ledger as Ledger (Producer)
+    participant Store as Producer Storage
+    participant Signer as Key Vault / LocalSigner
+    participant PubSub as Dapr Pub/Sub
+    participant Recv as CheckpointReceiver
+    participant WORM as WORM Storage
+
+    Caller->>Ledger: append(stream_key, payload, actor, notes)
+    Ledger->>Store: get_latest(ledger_id, stream_key)
+    Ledger->>Ledger: Check high-water mark & JCS SHA-256 hash
+    Ledger->>Signer: ES256 sign(entry_hash)
+    Signer-->>Ledger: IEEE P1363 signature
+    Ledger->>Store: append_entry(published=false)
+    Ledger->>PubSub: publish(LedgerEntryAppendedEvent)
+    alt Publish succeeds
+        Ledger->>Store: mark_published(stream_key, version)
+    else Publish fails
+        Note over Ledger,Store: Stays published=false; drained via retry_unpublished()
+    end
+    PubSub->>Recv: POST /events/ledger-entries
+    Recv->>Recv: Verify allowlist, JCS hash & ES256 signature
+    Recv->>WORM: put_checkpoint_if_absent + CAS put_cursor
+    Recv-->>PubSub: SUCCESS / RETRY (gap) / DROP (incident)
 ```
 
 ### Dapr HTTP client behavior (tokens, pooling, tracing)
@@ -167,6 +231,37 @@ result = await receiver.handle_event(cloudevent_body)
 - **Trust boundaries (`actor` and checkpoints).** `actor` is asserted by the calling service and authenticated under that service's signing key, not end-user non-repudiation. `CheckpointRecord` blobs are not re-signed by the receiver and rely on locked WORM storage for post-acceptance immutability.
 - **Ingress isolation with Easy Auth.** Setting `AUTH_MODE=easyauth` or `TRUST_EASY_AUTH=true` in `entra` mode requires network/ingress isolation so external callers cannot reach the app directly and spoof `X-MS-CLIENT-PRINCIPAL`.
 
+### Receiver event state machine
+
+```mermaid
+flowchart TD
+    In["Incoming Event (CloudEvent or JSON)"] --> Route{"event_type?"}
+    Route -->|"head_attestation"| Attest["Verify Attestation Signature & Allowlist"]
+    Route -->|"ledger_entry_appended"| Auth["Phase 1: Schema, Allowlist & ES256 Check"]
+
+    Auth -->|"Invalid / Unauthorized"| NonHalt["Record 4 KB-Capped Incident (Stream NOT Halted)"] --> Drop1["Return DROP"]
+    Auth -->|"Transient Key/Storage Error"| Retry1["Return RETRY"]
+    Auth -->|"Validly Signed"| Lock["Phase 2: Per-Stream Lock & Cursor Check"]
+
+    Lock --> Halted{"Cursor Halted?"}
+    Halted -->|"Yes"| DropHalted["Record stream_halted Incident & Return DROP"]
+    Halted -->|"No"| Ver{"Compare entry.version vs cursor"}
+
+    Ver -->|"== last_version + 1 & prev_hash OK"| Write["Write WORM Checkpoint & Advance Cursor"] --> Ok["Return SUCCESS"]
+    Ver -->|"<= last_version & Same Content"| Dup["Duplicate Accepted"] --> Ok
+    Ver -->|"<= last_version & Different Hash"| Fork["Record fork_detected & HALT Stream"] --> Drop2["Return DROP"]
+    Ver -->|"> last_version + 1 (or missing v1)"| Gap["Defer Version Gap (Non-Halting Timeout After gap_timeout_seconds)"] --> Retry2["Return RETRY"]
+    Ver -->|"Bad prev_hash / Bad Genesis / < start"| Conflict["Record Conflict Incident & HALT Stream"] --> Drop2
+
+    Attest -->|"Invalid / Unauthorized"| NonHalt
+    Attest -->|"Transient Key/Storage Error"| Retry1
+    Attest -->|"Validly Signed"| Cmp{"Compare Attested Head vs Checkpoint"}
+    Cmp -->|"In Sync / Producer Ahead / Unknown"| Ok
+    Cmp -->|"Hash Differs"| Fork
+    Cmp -->|"Older or Missing Stream (Past Clock Skew)"| Rollback["Record rollback_detected & HALT Stream"] --> Drop2
+    Cmp -->|"Older But Within Clock Skew"| Stale["Ignore Stale Attestation"] --> Ok
+```
+
 > Note: `DaprStateCheckpointStorage` uses application-level `first-write` / ETag checks rather than WORM retention. `FileCheckpointStorage` opens existing `.jsonl` logs with `O_WRONLY | O_APPEND` + `fsync`, so on Linux you can lock them kernel-side against tampering even if the non-root receiver process is compromised:
 > ```bash
 > sudo mkdir -p /var/lib/dapr-ledger/worm /var/lib/dapr-ledger/state && sudo touch /var/lib/dapr-ledger/worm/{checkpoints,incidents}.jsonl
@@ -208,6 +303,16 @@ docker run -p 8000:8000 -e DAPR_LEDGER_INSECURE_DEV=1 -e AUTH_MODE=insecure-head
 ```
 
 ## Unified plain-JSON event format
+
+```mermaid
+flowchart LR
+    E1["Entry v1 (prev_hash: null)"] -->|"entry_hash_1"| E2["Entry v2 (prev_hash: entry_hash_1)"]
+    E2 -->|"entry_hash_2"| E3["Entry v3 (prev_hash: entry_hash_2)"]
+    E1 -.->|"ES256 sig -> WORM"| C1["Checkpoint v1 (prev_cp_hash: null)"]
+    E2 -.->|"ES256 sig -> WORM"| C2["Checkpoint v2"]
+    E3 -.->|"ES256 sig -> WORM"| C3["Checkpoint v3"]
+    C1 -->|"cp_hash_1"| C2 -->|"cp_hash_2"| C3
+```
 
 Producers publish `LedgerEntryAppendedEvent` to the unified `ledger-entries` Dapr topic:
 
