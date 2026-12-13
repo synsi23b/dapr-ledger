@@ -430,9 +430,20 @@ class FileCheckpointStorage:
         with self._lock:
             if not self.cursors_dir.exists():
                 return []
-            files = [p for p in self.cursors_dir.rglob("*.json") if p.is_file()]
-            raws = [p.read_bytes() for p in files]
-        cursors = [StreamCursor.model_validate_json(raw) for raw in raws]
+            items: list[tuple[Path, bytes]] = []
+            for p in self.cursors_dir.rglob("*.json"):
+                if not p.is_file():
+                    continue
+                try:
+                    items.append((p, p.read_bytes()))
+                except FileNotFoundError:
+                    continue
+        cursors: list[StreamCursor] = []
+        for p, raw in items:
+            try:
+                cursors.append(StreamCursor.model_validate_json(raw))
+            except ValidationError as exc:
+                logger.warning("Skipping corrupted cursor file %s: %s", p, exc)
         cursors.sort(key=lambda c: (c.app_id, c.ledger_id, c.stream_key))
         return cursors
 
@@ -478,7 +489,13 @@ class FileCheckpointStorage:
                 reverse=True,
             )[:limit]
             raws = [_read_slice(self.incidents_path, off, length) for _, off, length in targets]
-        return [SecurityIncident.model_validate_json(raw) for raw in raws]
+        out: list[SecurityIncident] = []
+        for raw in raws:
+            try:
+                out.append(SecurityIncident.model_validate_json(raw))
+            except ValidationError as exc:
+                logger.warning("Skipping corrupted incident record: %s", exc)
+        return out
 
     async def list_incidents(self, limit: int = 100) -> list[SecurityIncident]:
         try:

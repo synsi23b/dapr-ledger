@@ -4,6 +4,8 @@ import asyncio
 import uuid
 from typing import Any
 
+from pydantic import ValidationError
+
 from dapr_ledger.errors import (
     BlobAlreadyExistsError,
     ConcurrentWriteError,
@@ -235,7 +237,12 @@ class InMemoryCheckpointStorage:
         self.cursors[name] = (cursor.model_dump_json(), new_etag)
 
     async def list_cursors(self) -> list[StreamCursor]:
-        out = [StreamCursor.model_validate_json(raw) for raw, _ in self.cursors.values()]
+        out: list[StreamCursor] = []
+        for raw, _ in self.cursors.values():
+            try:
+                out.append(StreamCursor.model_validate_json(raw))
+            except ValidationError:
+                continue
         out.sort(key=lambda c: (c.app_id, c.ledger_id, c.stream_key))
         return out
 
@@ -254,5 +261,10 @@ class InMemoryCheckpointStorage:
         return SecurityIncident.model_validate_json(raw) if raw is not None else None
 
     async def list_incidents(self, limit: int = 100) -> list[SecurityIncident]:
-        names = sorted(self.incidents.keys(), reverse=True)[:limit]
-        return [SecurityIncident.model_validate_json(self.incidents[n]) for n in names]
+        out: list[SecurityIncident] = []
+        for n in sorted(self.incidents.keys(), reverse=True)[:limit]:
+            try:
+                out.append(SecurityIncident.model_validate_json(self.incidents[n]))
+            except ValidationError:
+                continue
+        return out

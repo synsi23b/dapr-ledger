@@ -36,6 +36,8 @@ from dapr_ledger.models import (  # noqa: E402
     AppAllowlistEntry,
     LedgerEntryAppendedEvent,
     LedgerEntryData,
+    SecurityIncident,
+    StreamCursor,
 )
 from dapr_ledger.testing import (  # noqa: E402
     InMemoryCheckpointStorage,
@@ -362,3 +364,40 @@ class TestSecurityReview3(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(hdrs.get("dapr-api-token"), "real-secret")
         self.assertNotIn("Dapr-Api-Token", hdrs)
         self.assertEqual(hdrs.get("traceparent"), "00")
+
+    async def test_f5_corrupted_record_isolation_in_file_and_memory_listings(self) -> None:
+        cur = StreamCursor(
+            app_id=APP,
+            ledger_id=LEDGER,
+            stream_key=STREAM,
+            start_version=1,
+            last_version=1,
+            last_entry_hash="a" * 64,
+            last_checkpoint_hash="b" * 64,
+            updated_at="2026-12-12T12:00:00Z",
+        )
+        inc = SecurityIncident(
+            incident_id="inc-1",
+            detected_at="2026-12-12T12:00:00Z",
+            reason="fork",
+            raw_event={},
+        )
+
+        fst = FileCheckpointStorage(self.tmp / "iso-file")
+        await fst.ensure_containers()
+        await fst.put_cursor(cur, None)
+        await fst.put_incident(inc)
+        bad_cur = fst.cursors_dir / APP / LEDGER / "corrupt.json"
+        bad_cur.write_text("{bad-json", encoding="utf-8")
+        # Direct partial corruption in _inc_offsets simulated alongside good record
+        fst._inc_offsets["inc-bad"] = ("2026-12-12T11:00:00Z_bad", 0, 1)
+        self.assertEqual([c.stream_key for c in await fst.list_cursors()], [STREAM])
+        self.assertEqual([i.incident_id for i in await fst.list_incidents()], ["inc-1"])
+
+        mst = InMemoryCheckpointStorage()
+        await mst.put_cursor(cur, None)
+        await mst.put_incident(inc)
+        mst.cursors["corrupt.json"] = ("{bad", "1")
+        mst.incidents["bad.json"] = "{bad"
+        self.assertEqual([c.stream_key for c in await mst.list_cursors()], [STREAM])
+        self.assertEqual([i.incident_id for i in await mst.list_incidents()], ["inc-1"])

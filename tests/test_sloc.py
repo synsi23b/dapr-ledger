@@ -33,9 +33,9 @@ MAX_CORE_SLOC = 3507
 ADAPTER_SLOC_BUDGET: dict[str, int] = {
     "azure.py": 502,
     "dapr_state.py": 535,
-    "file_storage.py": 452,
+    "file_storage.py": 469,
     "mongo.py": 104,
-    "testing.py": 214,
+    "testing.py": 225,
 }
 
 _IGNORED_TOKENS = frozenset(
