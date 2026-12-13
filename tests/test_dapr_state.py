@@ -110,14 +110,22 @@ class TestDaprStateBackends(unittest.IsolatedAsyncioTestCase):
                 final_unpub, _ = store.items[unpub_key]
                 self.assertIn({"stream_key": "ord-extra", "version": 1}, final_unpub)
 
-                # Out-of-band tampering in state store -> LedgerTamperedError on get_latest()
-                entry_key = storage._entry_key("orders", "ord-1", 1)
-                raw_val, ver = store.items[entry_key]
-                raw_val["notes"] = "TAMPERED"
-                store.items[entry_key] = (raw_val, ver + 1)
+                # Out-of-band tampering: v1 caught by get_history(), v2 by warm get_latest()
+                v1_key = storage._entry_key("orders", "ord-1", 1)
+                raw_v1, ver1 = store.items[v1_key]
+                raw_v1["notes"] = "TAMPERED"
+                store.items[v1_key] = (raw_v1, ver1 + 1)
 
                 with self.assertRaises(LedgerTamperedError):
+                    await ledger.get_history("ord-1")
+
+                v2_key = storage._entry_key("orders", "ord-1", 2)
+                raw_v2, ver2 = store.items[v2_key]
+                raw_v2["notes"] = "TAMPERED_V2"
+                store.items[v2_key] = (raw_v2, ver2 + 1)
+                with self.assertRaises(LedgerTamperedError):
                     await ledger.get_latest("ord-1")
+
                 unverified = await ledger.get_latest_unverified("ord-1")
                 assert unverified is not None
                 self.assertEqual(unverified.version, 2)

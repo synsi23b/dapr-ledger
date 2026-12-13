@@ -102,10 +102,15 @@ class MongoLedgerStorage:
         )
         return deserialize_stored_entry(doc) if doc is not None else None
 
-    async def get_history(self, ledger_id: str, stream_key: str) -> list[StoredEntry]:
+    async def get_history(
+        self, ledger_id: str, stream_key: str, *, min_version: int = 1
+    ) -> list[StoredEntry]:
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
         stream_key = validate_identifier(stream_key, field_name="stream_key")
-        cursor = self._collection(ledger_id).find({"stream_key": stream_key}, sort=[("version", 1)])
+        query: dict[str, Any] = {"stream_key": stream_key}
+        if min_version > 1:
+            query["version"] = {"$gte": min_version}
+        cursor = self._collection(ledger_id).find(query, sort=[("version", 1)])
         docs = await cursor.to_list(length=None)
         return [deserialize_stored_entry(d) for d in docs]
 

@@ -129,10 +129,20 @@ class InMemoryLedgerStorage:
         latest = max(stream_docs, key=self._version_sort_key)
         return deserialize_stored_entry(latest)
 
-    async def get_history(self, ledger_id: str, stream_key: str) -> list[StoredEntry]:
+    async def get_history(
+        self, ledger_id: str, stream_key: str, *, min_version: int = 1
+    ) -> list[StoredEntry]:
         stream_docs = [
             d for d in self._docs.get(ledger_id, []) if d.get("stream_key") == stream_key
         ]
+        if min_version > 1:
+            stream_docs = [
+                d
+                for d in stream_docs
+                if isinstance(ver := d.get("version"), int)
+                and not isinstance(ver, bool)
+                and ver >= min_version
+            ]
         stream_docs.sort(key=self._version_sort_key)
         return [deserialize_stored_entry(d) for d in stream_docs]
 

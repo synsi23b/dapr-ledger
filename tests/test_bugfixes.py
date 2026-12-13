@@ -547,5 +547,149 @@ class TestAuditedBugFixes(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([i.incident_id for i in incidents], ["id-5", "id-4", "id-3", "id-2"])
 
 
+class _CountingLedgerStorage(_TamperableStorage):
+    def __init__(self) -> None:
+        super().__init__()
+        self.history_calls: list[tuple[str, int, int]] = []
+
+    async def get_history(self, ledger_id: str, stream_key: str, *, min_version: int = 1):
+        docs = await super().get_history(ledger_id, stream_key, min_version=min_version)
+        self.history_calls.append((stream_key, min_version, len(docs)))
+        return docs
+
+
+class TestIncrementalGetLatest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.signer = LocalSigner(Path(self._tmp.name) / "k.pem")
+        self.storage = _CountingLedgerStorage()
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _new_ledger(self) -> Ledger:
+        return Ledger(
+            app_id="svc",
+            ledger_id="cfg",
+            storage=self.storage,
+            signer=self.signer,
+            publisher=NullPublisher(),
+        )
+
+    async def test_cold_vs_warm_and_delta_reads(self) -> None:
+        writer = self._new_ledger()
+        for i in range(50):
+            await writer.append("long", {"i": i}, actor="alice", notes=f"n{i}")
+
+        # Local genesis appends advance _verified_heads -> get_latest reads 1 doc (v50)
+        self.storage.history_calls.clear()
+        self.assertEqual((await writer.get_latest("long")).version, 50)
+        self.assertEqual(self.storage.history_calls, [("long", 50, 1)])
+
+        # Fresh/cold Ledger replays v1..v50 once, then subsequent calls read O(1) / O(delta)
+        cold = self._new_ledger()
+        self.storage.history_calls.clear()
+        self.assertEqual((await cold.get_latest("long")).version, 50)
+        self.assertEqual(self.storage.history_calls, [("long", 1, 50)])
+
+        self.storage.history_calls.clear()
+        self.assertEqual((await cold.get_latest("long")).version, 50)
+        self.assertEqual(self.storage.history_calls, [("long", 50, 1)])
+
+        # Writer appends v51..v53; reader verifies only 50..53 (4 docs), then 53 (1 doc)
+        for i in range(50, 53):
+            await writer.append("long", {"i": i}, actor="alice", notes=f"n{i}")
+        self.storage.history_calls.clear()
+        self.assertEqual((await cold.get_latest("long")).version, 53)
+        self.assertEqual(self.storage.history_calls, [("long", 50, 4)])
+
+        self.storage.history_calls.clear()
+        self.assertEqual((await cold.get_latest("long")).version, 53)
+        self.assertEqual(self.storage.history_calls, [("long", 53, 1)])
+
+    async def test_cold_or_gapped_append_never_skips_unverified_prefix(self) -> None:
+        seed = self._new_ledger()
+        await seed.append("s1", {"v": 1}, actor="alice", notes="v1")
+        self.storage.tamper_doc("cfg", 0, notes="TAMPERED_V1")
+
+        # Cold writer appending v2 does NOT establish _verified_heads for unverified v1
+        cold_writer = self._new_ledger()
+        await cold_writer.append("s1", {"v": 2}, actor="bob", notes="v2")
+        self.storage.history_calls.clear()
+        with self.assertRaises(LedgerTamperedError) as ctx:
+            await cold_writer.get_latest("s1")
+        self.assertIn("v1:entry_hash_mismatch", ctx.exception.reasons)
+        self.assertEqual(self.storage.history_calls[0][1], 1)
+
+        # Interleaved unverified v2 from another pod keeps verified anchor at v1
+        node_a = self._new_ledger()
+        node_b = self._new_ledger()
+        await node_a.append("s2", {"v": 1}, actor="a", notes="v1")
+        await node_b.append("s2", {"v": 2}, actor="b", notes="v2")
+        v2_idx = len(self.storage._docs["cfg"]) - 1
+        self.storage.tamper_doc("cfg", v2_idx, notes="TAMPERED_V2")
+        await node_a.append("s2", {"v": 3}, actor="a", notes="v3")
+        with self.assertRaises(LedgerTamperedError) as ctx2:
+            await node_a.get_latest("s2")
+        self.assertTrue(any(r.startswith("v2:entry_hash_mismatch") for r in ctx2.exception.reasons))
+
+    async def test_warm_anchor_detects_tamper_rollback_and_fork(self) -> None:
+        led = self._new_ledger()
+        await led.append("s", {"v": 1}, actor="a", notes="v1")
+        await led.append("s", {"v": 2}, actor="a", notes="v2")
+        self.assertEqual((await led.get_latest("s")).version, 2)
+
+        # Rollback (delete v2)
+        saved_v2 = dict(self.storage._docs["cfg"][1])
+        del self.storage._docs["cfg"][1]
+        with self.assertRaises(LedgerRollbackError) as rb_ctx:
+            await led.get_latest("s")
+        self.assertIn("rollback:known_v2_got_v1", rb_ctx.exception.reasons)
+
+        # Validly signed fork v2' at anchor v2
+        forker = self._new_ledger()
+        await forker.append("s", {"v": 999}, actor="b", notes="forked-v2")
+        with self.assertRaises(LedgerRollbackError) as fk_ctx:
+            await led.get_latest("s")
+        self.assertIn("fork:known_v2_hash_changed", fk_ctx.exception.reasons)
+
+        # Restore v2 then tamper v2 in-place
+        self.storage._docs["cfg"][1] = saved_v2
+        self.storage.tamper_doc("cfg", 1, notes="TAMPERED_HEAD")
+        with self.assertRaises(LedgerTamperedError) as tp_ctx:
+            await led.get_latest("s")
+        self.assertIn("v2:entry_hash_mismatch", tp_ctx.exception.reasons)
+
+    async def test_dapr_state_incremental_bulk_get_requests_single_key(self) -> None:
+        sidecar = FakeDaprSidecar()
+        async with DaprStateLedgerStorage("statestore", transport=sidecar.transport()) as st:
+            led = Ledger(
+                app_id="svc",
+                ledger_id="cfg",
+                storage=st,
+                signer=self.signer,
+                publisher=NullPublisher(),
+            )
+            for i in range(20):
+                await led.append("s", {"i": i}, actor="alice", notes=f"n{i}")
+
+            cold = Ledger(
+                app_id="svc",
+                ledger_id="cfg",
+                storage=st,
+                signer=self.signer,
+                publisher=NullPublisher(),
+            )
+            sidecar.requests.clear()
+            await cold.get_latest("s")
+            cold_bulk = [b for _, u, _, b in sidecar.requests if u.endswith("/bulk")]
+            self.assertEqual(len(cold_bulk[0]["keys"]), 20)
+
+            sidecar.requests.clear()
+            await cold.get_latest("s")
+            warm_bulk = [b for _, u, _, b in sidecar.requests if u.endswith("/bulk")]
+            self.assertEqual(len(warm_bulk[0]["keys"]), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -44,6 +44,7 @@ class _FakeAsyncCollection:
         self.create_index_calls = 0
         self.inject_duplicate_on_next_insert = False
         self.read_preferences_used: list[Any] = []
+        self.find_filters: list[dict[str, Any]] = []
 
     def with_options(self, *, read_preference: Any = None) -> _FakeAsyncCollection:
         self.read_preferences_used.append(read_preference)
@@ -54,8 +55,18 @@ class _FakeAsyncCollection:
         self.indexes.append((list(keys), unique))
         return "idx"
 
+    @staticmethod
+    def _matches_field(doc_val: Any, cond: Any) -> bool:
+        if isinstance(cond, dict) and "$gte" in cond:
+            return (
+                isinstance(doc_val, int)
+                and not isinstance(doc_val, bool)
+                and doc_val >= cond["$gte"]
+            )
+        return doc_val == cond
+
     def _matches(self, doc: dict[str, Any], filt: dict[str, Any]) -> bool:
-        return all(doc.get(k) == v for k, v in filt.items())
+        return all(self._matches_field(doc.get(k), v) for k, v in filt.items())
 
     async def find_one(
         self,
@@ -81,6 +92,7 @@ class _FakeAsyncCollection:
         *,
         sort: list[tuple[str, int]] | None = None,
     ) -> _FakeAsyncCursor:
+        self.find_filters.append(copy.deepcopy(filt))
         matches = [d for d in self.docs if self._matches(d, filt)]
         if sort:
             for field, direction in reversed(sort):
@@ -152,6 +164,8 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
             latest = await ledger.get_latest("ord-1")
             assert latest is not None
             self.assertEqual(latest.version, 2)
+            # Incremental get_latest() queried only from verified anchor v2, not from v1
+            self.assertIn({"stream_key": "ord-1", "version": {"$gte": 2}}, col.find_filters)
             self.assertEqual(len(await ledger.get_history("ord-1")), 2)
             self.assertEqual([s.stream_key for s in await ledger.list_streams()], ["ord-1"])
 
@@ -176,11 +190,16 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ConcurrentWriteError):
                 await storage.append_entry("orders", raw_latest)
 
-            # Corrupt stored doc (non-dict payload) falls back to dict and triggers tamper error
+            # Corrupt v1 caught in full get_history(); corrupt head v2 caught in warm get_latest()
             col.docs[0]["payload"] = "corrupted-non-dict"
             with self.assertRaises(LedgerTamperedError) as ctx:
-                await ledger.get_latest("ord-1")
+                await ledger.get_history("ord-1")
             self.assertIn("v1:schema_violation", ctx.exception.reasons)
+
+            col.docs[1]["payload"] = "corrupted-non-dict"
+            with self.assertRaises(LedgerTamperedError) as ctx2:
+                await ledger.get_latest("ord-1")
+            self.assertIn("v2:schema_violation", ctx2.exception.reasons)
 
 
 if __name__ == "__main__":

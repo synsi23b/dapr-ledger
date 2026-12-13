@@ -61,7 +61,7 @@ await ledger.append(
     notes="raise limit for peak traffic",
 )
 
-# Safe read (replays and verifies full chain; raises LedgerTamperedError if altered)
+# Safe read (verifies full chain once, then incrementally from this process's verified head)
 latest = await ledger.get_latest("rate-limits")
 
 # Fast unverified read (returns latest stored entry without replaying chain)
@@ -83,7 +83,7 @@ from dapr_ledger import DaprStateLedgerStorage, UnsafeDaprStateLedgerStorage
 
 - `configure(...)` and `ledger.append(...)` require a transactional storage backend (`storage.is_transactional == True`), such as `MongoLedgerStorage`, `DaprStateLedgerStorage` (requires a transaction-capable Dapr state store like Postgres, Cosmos DB, or Redis with `actorStateStore`/transactions), or `InMemoryLedgerStorage` (from `dapr_ledger.testing`). Passing a non-transactional backend (`UnsafeDaprStateLedgerStorage` or `UnsafeInMemoryLedgerStorage`) raises `UnsafeStorageError`.
 - To opt in explicitly for a non-transactional backend (for example local tests or a non-transactional Dapr state store), use `configure_unsafe(...)` and `ledger.append_unsafe(...)`.
-- `get_latest()` and `get_history()` verify the full stream chain from `v1` and raise `LedgerTamperedError`. Use `get_latest_unverified()` and `get_history_unverified()` when you explicitly want unverified speed.
+- `get_latest()` verifies the full stream chain from `v1` on first read and verifies incrementally (`O(1)` / `O(delta)`) from this process's verified head anchor thereafter; `get_history()`, `verify_stream()`, and `verify_all()` always replay the full chain from `v1`. Use `get_latest_unverified()` and `get_history_unverified()` when you explicitly want unverified speed.
 
 ### What safe reads guarantee (and what they don't)
 

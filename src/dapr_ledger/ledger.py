@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -79,6 +80,14 @@ class Ledger(Generic[TPayload]):
         # In-process high-water mark per stream. Storage must never show an older head,
         # or a different hash at a version this process already saw (rollback / fork).
         self._known_heads: dict[str, StreamHeadRef] = {}
+        # Highest head whose full prefix v1..version was verified in this process.
+        self._verified_heads: dict[str, StreamHeadRef] = {}
+        try:
+            self._storage_supports_min_version = (
+                "min_version" in inspect.signature(storage.get_history).parameters
+            )
+        except (TypeError, ValueError):
+            self._storage_supports_min_version = False
         self._stream_locks: dict[str, _StreamLock] = {}
 
     @asynccontextmanager
@@ -146,6 +155,11 @@ class Ledger(Generic[TPayload]):
         known = self._known_heads.get(stream_key)
         if known is None or head[0] > known[0]:
             self._known_heads[stream_key] = head
+
+    def _remember_verified_head(self, stream_key: str, head: StreamHeadRef) -> None:
+        known = self._verified_heads.get(stream_key)
+        if known is None or head[0] > known[0]:
+            self._verified_heads[stream_key] = head
 
     async def ensure_indexes(self) -> None:
         await self._storage.ensure_indexes(self.ledger_id)
@@ -260,6 +274,11 @@ class Ledger(Generic[TPayload]):
             )
             stored = await self._storage.append_entry(self.ledger_id, record)
             self._remember_head(stream_clean, (stored.version, stored.entry_hash))
+            if stored.version == 1 or self._verified_heads.get(stream_clean) == (
+                stored.version - 1,
+                stored.prev_hash,
+            ):
+                self._remember_verified_head(stream_clean, (stored.version, stored.entry_hash))
             event = self._build_event(stored)
             published = False
             try:
@@ -473,20 +492,89 @@ class Ledger(Generic[TPayload]):
         return entries
 
     async def get_latest(self, stream_key: str) -> LedgerEntry[TPayload] | None:
-        """Safe read: replays and verifies the full stream chain before returning latest.
+        """Safe read: verifies the chain from v1 once, then incrementally from verified head.
 
-        Guarantees integrity (every entry is signed and chained), not freshness: an attacker
-        with storage write access can delete the newest entries. This process detects that if
-        it already saw a newer head (LedgerRollbackError); otherwise the Checkpoint Receiver
-        detects it on the next append or Head Attestation.
+        Guarantees integrity (every entry is signed and chained) and O(1)/O(delta) steady-state
+        reads once the stream's prefix is verified in this process.
         """
         stream_clean = self._clean_stream_key(stream_key)
+        anchor = self._verified_heads.get(stream_clean)
+        if anchor is not None:
+            anchor_version, anchor_hash = anchor
+            if self._storage_supports_min_version:
+                tail_docs = await self._storage.get_history(
+                    self.ledger_id, stream_clean, min_version=anchor_version
+                )
+                if not tail_docs:
+                    await self._guard_head(stream_clean, None)
+                else:
+                    return await self._verify_incremental_tail(
+                        stream_clean,
+                        tail_docs,
+                        anchor_version=anchor_version,
+                        anchor_hash=anchor_hash,
+                    )
+            else:
+                all_docs = await self._storage.get_history(self.ledger_id, stream_clean)
+                if not all_docs:
+                    await self._guard_head(stream_clean, None)
+                    return None
+                tail_docs = self._slice_from_anchor(all_docs, anchor_version)
+                if tail_docs is not None:
+                    return await self._verify_incremental_tail(
+                        stream_clean,
+                        tail_docs,
+                        anchor_version=anchor_version,
+                        anchor_hash=anchor_hash,
+                    )
+                verified_full = self._wrap_verified_docs(
+                    await self._verify_docs(stream_clean, all_docs)
+                )
+                entries = self._collect_verified_entries(stream_clean, verified_full)
+                await self._guard_verified_history(stream_clean, entries)
+                self._remember_verified_head(
+                    stream_clean, (entries[-1].version, entries[-1].entry_hash)
+                )
+                return entries[-1]
+
         verified = await self.verify_stream(stream_clean)
         if not verified:
             await self._guard_head(stream_clean, None)
             return None
         entries = self._collect_verified_entries(stream_clean, verified)
         await self._guard_verified_history(stream_clean, entries)
+        self._remember_verified_head(stream_clean, (entries[-1].version, entries[-1].entry_hash))
+        return entries[-1]
+
+    @staticmethod
+    def _slice_from_anchor(
+        docs: list[StoredEntry], anchor_version: int
+    ) -> list[StoredEntry] | None:
+        anchor_idx: int | None = None
+        for idx, raw in enumerate(docs):
+            ver = raw.version if isinstance(raw, StoredLedgerEntry) else raw.get("version")
+            if not isinstance(ver, int) or isinstance(ver, bool):
+                return None
+            if ver == anchor_version and anchor_idx is None:
+                anchor_idx = idx
+        return docs[anchor_idx:] if anchor_idx is not None else None
+
+    async def _verify_incremental_tail(
+        self,
+        stream_key: str,
+        tail_docs: list[StoredEntry],
+        *,
+        anchor_version: int,
+        anchor_hash: str,
+    ) -> LedgerEntry[TPayload]:
+        verified_tail = self._wrap_verified_docs(
+            await self._verify_docs(stream_key, tail_docs, expected_start_version=anchor_version)
+        )
+        entries = self._collect_verified_entries(stream_key, verified_tail)
+        if entries[0].entry_hash != anchor_hash:
+            raise LedgerRollbackError(stream_key, [f"fork:known_v{anchor_version}_hash_changed"])
+        await self._guard_verified_history(stream_key, entries)
+        self._remember_verified_head(stream_key, (entries[-1].version, entries[-1].entry_hash))
         return entries[-1]
 
     async def get_latest_unverified(
@@ -514,6 +602,7 @@ class Ledger(Generic[TPayload]):
             return []
         entries = self._collect_verified_entries(stream_clean, verified)
         await self._guard_verified_history(stream_clean, entries)
+        self._remember_verified_head(stream_clean, (entries[-1].version, entries[-1].entry_hash))
         return entries
 
     async def get_history_unverified(
@@ -533,23 +622,25 @@ class Ledger(Generic[TPayload]):
         return out
 
     async def _verify_docs(
-        self, stream_key: str, docs: list[StoredEntry]
+        self,
+        stream_key: str,
+        docs: list[StoredEntry],
+        *,
+        expected_start_version: int = 1,
     ) -> list[ChainEntryResult]:
         return await verify_chain(
             docs,
             key_resolver=self._key_resolver,
             schema=self._schema,
+            expected_start_version=expected_start_version,
             expected_app_id=self.app_id,
             expected_ledger_id=self.ledger_id,
             expected_stream_key=stream_key,
         )
 
-    async def verify_stream(self, stream_key: str) -> list[VerifiedLedgerEntry[TPayload]]:
-        stream_clean = self._clean_stream_key(stream_key)
-        docs = await self._storage.get_history(self.ledger_id, stream_clean)
-        if not docs:
-            return []
-        verified = await self._verify_docs(stream_clean, docs)
+    def _wrap_verified_docs(
+        self, verified: list[ChainEntryResult]
+    ) -> list[VerifiedLedgerEntry[TPayload]]:
         out: list[VerifiedLedgerEntry[TPayload]] = []
         for item in verified:
             doc = dict(item.doc)
@@ -565,6 +656,14 @@ class Ledger(Generic[TPayload]):
                 )
             )
         return out
+
+    async def verify_stream(self, stream_key: str) -> list[VerifiedLedgerEntry[TPayload]]:
+        stream_clean = self._clean_stream_key(stream_key)
+        docs = await self._storage.get_history(self.ledger_id, stream_clean)
+        if not docs:
+            return []
+        verified = await self._verify_docs(stream_clean, docs)
+        return self._wrap_verified_docs(verified)
 
     def _build_stream_summary(
         self,
@@ -683,5 +782,6 @@ class Ledger(Generic[TPayload]):
             )
             if summary.status == "valid" and latest_head is not None:
                 self._remember_head(stream_key, latest_head)
+                self._remember_verified_head(stream_key, latest_head)
             summaries.append(summary)
         return summaries

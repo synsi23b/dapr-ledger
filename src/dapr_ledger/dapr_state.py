@@ -285,7 +285,9 @@ class DaprStateLedgerStorage(_DaprClientMixin):
             return {"version": ver, "missing_head_entry": True}
         return deserialize_stored_entry(doc)
 
-    async def get_history(self, ledger_id: str, stream_key: str) -> list[StoredEntry]:
+    async def get_history(
+        self, ledger_id: str, stream_key: str, *, min_version: int = 1
+    ) -> list[StoredEntry]:
         head, _ = await self._http.state_get(self.store_name, self._head_key(ledger_id, stream_key))
         if head is None:
             return []
@@ -293,8 +295,11 @@ class DaprStateLedgerStorage(_DaprClientMixin):
         if max_ver is None:
             raw_ver = head.get("version") if isinstance(head, dict) else None
             return [{"version": raw_ver, "corrupted_head": head}]
+        start_ver = max(1, min_version)
+        if max_ver < start_ver:
+            return []
         docs: list[dict[str, Any]] = []
-        for start in range(1, max_ver + 1, _BULK_GET_CHUNK_SIZE):
+        for start in range(start_ver, max_ver + 1, _BULK_GET_CHUNK_SIZE):
             end = min(start + _BULK_GET_CHUNK_SIZE - 1, max_ver)
             chunk_keys = [self._entry_key(ledger_id, stream_key, v) for v in range(start, end + 1)]
             fetched = await self._http.state_bulk_get(self.store_name, chunk_keys)
@@ -309,7 +314,8 @@ class DaprStateLedgerStorage(_DaprClientMixin):
                 else (1, 0)
             )
         )
-        if len(docs) < max_ver and (not docs or docs[-1].get("version") != max_ver):
+        expected_count = max_ver - start_ver + 1
+        if len(docs) < expected_count and (not docs or docs[-1].get("version") != max_ver):
             docs.append({"version": None, "missing_head_version": max_ver})
         return [deserialize_stored_entry(d) for d in docs]
 

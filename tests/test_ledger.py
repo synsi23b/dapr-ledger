@@ -140,22 +140,34 @@ class TestLoggingStyleLedger(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(latest.payload.rate_limit_rps, 250.0)
             self.assertEqual(len(await cfg_ledger.get_history("rate-limits")), 2)
 
-            # Simulate out-of-band tampering in storage
+            # Tampering at v1 is caught by full replay and cold get_latest()
             storage.tamper("app_config_ledger", 0, notes="TAMPERED")
 
-            # Safe reads raise LedgerTamperedError
             with self.assertRaises(LedgerTamperedError) as ctx:
-                await cfg_ledger.get_latest("rate-limits")
+                await cfg_ledger.get_history("rate-limits")
             self.assertIn("v1:entry_hash_mismatch", ctx.exception.reasons)
 
-            # Corrupt field type falls back to dict and still surfaces LedgerTamperedError
+            cold_ledger = LedgerRuntime.create(
+                app_id="config-ledger",
+                storage=storage,
+                signer=signer,
+                publisher=pub,
+            ).get_ledger("app_config_ledger", schema=SampleConfig)
+            with self.assertRaises(LedgerTamperedError) as cold_ctx:
+                await cold_ledger.get_latest("rate-limits")
+            self.assertIn("v1:entry_hash_mismatch", cold_ctx.exception.reasons)
+
+            # Corrupt field type at v1 falls back to dict and still surfaces LedgerTamperedError
             storage.tamper("app_config_ledger", 0, payload="not-a-dict")
             with self.assertRaises(LedgerTamperedError) as ctx2:
-                await cfg_ledger.get_latest("rate-limits")
+                await cfg_ledger.get_history("rate-limits")
             self.assertIn("v1:schema_violation", ctx2.exception.reasons)
 
-            with self.assertRaises(LedgerTamperedError):
-                await cfg_ledger.get_history("rate-limits")
+            # Corrupting head v2 is immediately caught on warm get_latest()
+            storage.tamper("app_config_ledger", 1, notes="TAMPERED_V2")
+            with self.assertRaises(LedgerTamperedError) as ctx3:
+                await cfg_ledger.get_latest("rate-limits")
+            self.assertIn("v2:entry_hash_mismatch", ctx3.exception.reasons)
 
             # Stale StoredLedgerEntry append raises ConcurrentWriteError
             latest_stored = await storage.get_latest("app_config_ledger", "rate-limits")
