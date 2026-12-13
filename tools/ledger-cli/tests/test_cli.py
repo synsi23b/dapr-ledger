@@ -463,6 +463,12 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
                 return httpx2.Response(200, json={"total_streams": 1, "active_streams": 1})
             if request.url.path == "/incidents":
                 return httpx2.Response(200, json=[{"incident_id": "inc-1"}])
+            if request.url.path == "/checkpoints":
+                self.assertEqual(request.url.params.get("status"), "halted")
+                return httpx2.Response(
+                    200,
+                    json={"items": [{"stream_key": "s1", "status": "halted"}], "total": 1},
+                )
             if request.url.path == "/checkpoints/playground-producer/demo_ledger/s1":
                 return httpx2.Response(200, json={"last_version": 3})
             if request.url.path == "/checkpoints/playground-producer/demo_ledger/s1/3":
@@ -474,6 +480,10 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(m["total_streams"], 1)
         inc = await op_receiver(self.cfg, action="incidents", limit=5, transport=tr)
         self.assertEqual(inc["count"], 1)
+        cps = await op_receiver(
+            self.cfg, action="checkpoints", status="halted", limit=10, offset=0, transport=tr
+        )
+        self.assertEqual(cps["total"], 1)
         cur = await op_receiver(self.cfg, action="cursor", stream="s1", transport=tr)
         self.assertEqual(cur["last_version"], 3)
         cp = await op_receiver(self.cfg, action="checkpoint", stream="s1", version=3, transport=tr)

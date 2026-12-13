@@ -12,6 +12,7 @@ import dapr_ledger  # noqa: E402
 from dapr_ledger import (  # noqa: E402
     AllowlistPolicy,
     CheckpointReceiver,
+    Ledger,
     LedgerRuntime,
     LocalPemKeyResolver,
     LocalSigner,
@@ -276,6 +277,84 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
                 cursor_blob_name("app", "ldg", "a/b"),
                 "cursors/app/ldg/a%2Fb.json",
             )
+
+    async def test_list_cursors_filtering_and_pagination(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            priv_pem = Path(tmp) / "priv.pem"
+            pub_dir = Path(tmp) / "pub"
+            pub_dir.mkdir()
+            signer = LocalSigner(priv_pem, public_key_export_path=pub_dir / "k1.pub.pem")
+            resolver = LocalPemKeyResolver(key_path=pub_dir)
+            policy = AllowlistPolicy(
+                AllowlistConfig(
+                    apps={
+                        "app-a": AppAllowlistEntry(ledgers=["l1", "l2"], key_ids=[signer.key_id]),
+                        "app-b": AppAllowlistEntry(ledgers=["l1"], key_ids=[signer.key_id]),
+                    }
+                )
+            )
+            cp_storage = InMemoryCheckpointStorage()
+            receiver = CheckpointReceiver(storage=cp_storage, key_resolver=resolver, policy=policy)
+
+            for app_id, ledger_id, stream_key in (
+                ("app-a", "l1", "s1"),
+                ("app-a", "l1", "s2"),
+                ("app-a", "l2", "s3"),
+                ("app-b", "l1", "s4"),
+            ):
+                pub = InMemoryEventPublisher()
+                ledger = Ledger(
+                    app_id=app_id,
+                    ledger_id=ledger_id,
+                    storage=InMemoryLedgerStorage(),
+                    signer=signer,
+                    publisher=pub,
+                )
+                await ledger.append(stream_key, {"ok": True}, actor="a", notes="v1")
+                res = await receiver.handle_event(pub.events[0].model_dump(mode="json"))
+                self.assertEqual(res.action, "SUCCESS")
+
+            # Halt app-a/l1/s2 with a fork
+            fork_pub = InMemoryEventPublisher()
+            fork_ledger = Ledger(
+                app_id="app-a",
+                ledger_id="l1",
+                storage=InMemoryLedgerStorage(),
+                signer=signer,
+                publisher=fork_pub,
+            )
+            await fork_ledger.append("s2", {"ok": False}, actor="m", notes="fork")
+            self.assertEqual(
+                (await receiver.handle_event(fork_pub.events[0].model_dump(mode="json"))).action,
+                "DROP",
+            )
+
+            all_page = await receiver.list_cursors()
+            self.assertEqual(all_page.total, 4)
+            self.assertFalse(all_page.has_more)
+
+            halted = await receiver.list_cursors(status="halted")
+            self.assertEqual(halted.total, 1)
+            self.assertEqual(halted.items[0].stream_key, "s2")
+
+            active_a = await receiver.list_cursors(app_id="app-a", status="active")
+            self.assertEqual([c.stream_key for c in active_a.items], ["s1", "s3"])
+
+            l1_page1 = await receiver.list_cursors(ledger_id="l1", limit=2, offset=0)
+            self.assertEqual(l1_page1.total, 3)
+            self.assertTrue(l1_page1.has_more)
+            self.assertEqual([c.stream_key for c in l1_page1.items], ["s1", "s2"])
+
+            l1_page2 = await receiver.list_cursors(ledger_id="l1", limit=2, offset=2)
+            self.assertFalse(l1_page2.has_more)
+            self.assertEqual([c.stream_key for c in l1_page2.items], ["s4"])
+
+            with self.assertRaises(ValueError):
+                await receiver.list_cursors(app_id="../bad")
+            with self.assertRaises(ValueError):
+                await receiver.list_cursors(limit=0)
+            with self.assertRaises(ValueError):
+                await receiver.list_cursors(offset=-1)
 
 
 if __name__ == "__main__":
