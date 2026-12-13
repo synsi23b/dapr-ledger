@@ -1,0 +1,26 @@
+# Usage:
+#   docker build -f Dockerfile.test -t dapr-ledger-test .
+#   docker run --rm dapr-ledger-test
+#   docker run --rm -v "$PWD/src:/app/src:ro" -v "$PWD/tests:/app/tests:ro" dapr-ledger-test
+#   docker run --rm dapr-ledger-test ruff check src tests
+
+ARG PYTHON_VERSION=3.14
+FROM python:${PYTHON_VERSION}-slim
+
+WORKDIR /app
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    RUFF_CACHE_DIR=/tmp/.ruff_cache
+
+COPY pyproject.toml README.md LICENSE ./
+RUN mkdir -p src/dapr_ledger && touch src/dapr_ledger/__init__.py \
+    && pip install --no-cache-dir -e ".[all,dev]"
+
+COPY src ./src
+COPY tests ./tests
+
+RUN useradd --system --uid 10001 --no-create-home app
+USER 10001
+
+CMD ["python", "-m", "unittest", "discover", "-s", "tests", "-v"]
