@@ -161,6 +161,7 @@ def create_app(
         key_resolver=key_resolver,
         key_resolver_backend=cfg.key_resolver_backend,
         allowed_vault_hosts=cfg.allowed_vault_hosts,
+        policy=policy,
     )
     if problems and not cfg.insecure_dev:
         raise ValueError(

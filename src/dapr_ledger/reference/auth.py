@@ -70,8 +70,9 @@ class _CooldownJWKClient(jwt.PyJWKClient):
                 if cached is not None:
                     return cached
             raise jwt.PyJWKClientError("JWKS refresh cooldown active")
+        result = super().get_jwk_set(refresh=refresh)
         self._last_fetch_at = now
-        return super().get_jwk_set(refresh=refresh)
+        return result
 
 
 class Authenticator:
@@ -245,10 +246,20 @@ class Authenticator:
 
     @staticmethod
     def _parse_easy_auth_principal(encoded: str) -> AuthenticatedActor:
+        cleaned = encoded.strip()
+        if not cleaned or len(cleaned) > 65536:
+            raise AuthenticationError("Invalid X-MS-CLIENT-PRINCIPAL header")
         try:
-            padded = encoded.strip() + "=" * (-len(encoded.strip()) % 4)
-            payload = json.loads(base64.b64decode(padded).decode("utf-8"))
-        except (binascii.Error, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            b64 = cleaned.replace("-", "+").replace("_", "/")
+            padded = b64 + "=" * (-len(b64) % 4)
+            payload = json.loads(base64.b64decode(padded, validate=True).decode("utf-8"))
+        except (
+            binascii.Error,
+            ValueError,
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+            RecursionError,
+        ) as exc:
             raise AuthenticationError(f"Invalid X-MS-CLIENT-PRINCIPAL header: {exc}") from exc
 
         claims_list = payload.get("claims") if isinstance(payload, dict) else None
