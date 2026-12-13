@@ -29,6 +29,14 @@ from dapr_ledger.registry import (
 )
 from dapr_ledger.signing import LocalPemKeyResolver, LocalSigner
 from dapr_ledger.version import __version__
+from dapr_ledger.worm import (
+    WormRecordIssue,
+    WormStreamReport,
+    WormVerificationReport,
+    verify_checkpoint_chain,
+    verify_worm_azure_blob,
+    verify_worm_jsonl,
+)
 
 __all__ = [
     "__version__",
@@ -52,10 +60,16 @@ __all__ = [
     "ProcessResult",
     "UnsafeDaprStateLedgerStorage",
     "UnsafeStorageError",
+    "WormRecordIssue",
+    "WormStreamReport",
+    "WormVerificationReport",
     "canonicalize",
     "close",
     "configure",
     "configure_unsafe",
     "get_ledger",
     "reset",
+    "verify_checkpoint_chain",
+    "verify_worm_azure_blob",
+    "verify_worm_jsonl",
 ]

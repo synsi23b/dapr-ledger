@@ -488,6 +488,73 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ns.stream, "hb")
         self.assertEqual(ns.count, 2)
 
+    async def test_verify_worm_cli_command(self) -> None:
+        from dapr_ledger import FileCheckpointStorage
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cp_dir = Path(tmp) / "worm"
+            file_cp = FileCheckpointStorage(cp_dir)
+            await file_cp.ensure_containers()
+            allowlist = AllowlistConfig(
+                apps={
+                    "playground-producer": AppAllowlistEntry(
+                        ledgers=["demo_ledger"],
+                        key_ids=[self.signer.key_id],
+                    )
+                }
+            )
+            allowlist_path = Path(tmp) / "allowlist.json"
+            allowlist_path.write_text(allowlist.model_dump_json(), encoding="utf-8")
+
+            receiver = CheckpointReceiver(
+                storage=file_cp,
+                key_resolver=LocalPemKeyResolver(key_path=self.pub_path),
+                policy=AllowlistPolicy(allowlist),
+            )
+            dapr = _EndToEndFakeDapr(receiver=receiver)
+            tr = dapr.transport()
+            await op_append(
+                self.cfg,
+                stream="worm-s1",
+                payload={"ok": 1},
+                actor="alice",
+                notes="v1",
+                transport=tr,
+            )
+            await op_append(
+                self.cfg,
+                stream="worm-s1",
+                payload={"ok": 2},
+                actor="alice",
+                notes="v2",
+                transport=tr,
+            )
+
+            parser = cli.build_parser()
+            args = parser.parse_args(
+                [
+                    "--json",
+                    "verify-worm",
+                    "--jsonl",
+                    str(file_cp.checkpoints_path),
+                    "--public-key",
+                    str(self.pub_path),
+                    "--allowlist-path",
+                    str(allowlist_path),
+                ]
+            )
+            rc, out = await cli._dispatch(args, self.cfg)
+            self.assertEqual(rc, 0)
+            self.assertTrue(out["valid"])
+            self.assertEqual(out["total_records"], 2)
+
+            # Corrupt WORM log -> exit code 2
+            with file_cp.checkpoints_path.open("ab") as fh:
+                fh.write(b"{broken-line\n")
+            rc_bad, out_bad = await cli._dispatch(args, self.cfg)
+            self.assertEqual(rc_bad, 2)
+            self.assertFalse(out_bad["valid"])
+
 
 if __name__ == "__main__":
     unittest.main()
