@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import inspect
 import os
+from collections.abc import Iterable
 from dataclasses import dataclass
 from types import TracebackType
 from typing import Any, Self, TypeVar, overload
@@ -28,6 +29,7 @@ class _RuntimeConfig:
     topic: str
     ledger_module_version: str
     key_resolver: KeyResolver | None = None
+    allowed_key_ids: frozenset[str] | None = None
     owns_publisher: bool = False
 
 
@@ -61,6 +63,7 @@ class LedgerRuntime:
         dapr_api_token: str | None = None,
         ledger_module_version: str = __version__,
         key_resolver: KeyResolver | None = None,
+        allowed_key_ids: Iterable[str] | None = None,
     ) -> LedgerRuntime:
         """Create and configure an isolated LedgerRuntime with transactional storage."""
         runtime = cls()
@@ -75,6 +78,7 @@ class LedgerRuntime:
             dapr_api_token=dapr_api_token,
             ledger_module_version=ledger_module_version,
             key_resolver=key_resolver,
+            allowed_key_ids=allowed_key_ids,
         )
         return runtime
 
@@ -92,6 +96,7 @@ class LedgerRuntime:
         dapr_api_token: str | None = None,
         ledger_module_version: str = __version__,
         key_resolver: KeyResolver | None = None,
+        allowed_key_ids: Iterable[str] | None = None,
     ) -> LedgerRuntime:
         """Create and configure an isolated LedgerRuntime allowing non-transactional storage."""
         runtime = cls()
@@ -106,6 +111,7 @@ class LedgerRuntime:
             dapr_api_token=dapr_api_token,
             ledger_module_version=ledger_module_version,
             key_resolver=key_resolver,
+            allowed_key_ids=allowed_key_ids,
         )
         return runtime
 
@@ -122,6 +128,7 @@ class LedgerRuntime:
         dapr_api_token: str | None,
         ledger_module_version: str,
         key_resolver: KeyResolver | None,
+        allowed_key_ids: Iterable[str] | None,
     ) -> None:
         resolved_app_id = _resolve_app_id(app_id)
         owns_publisher = publisher is None
@@ -138,6 +145,7 @@ class LedgerRuntime:
             topic=topic,
             ledger_module_version=ledger_module_version,
             key_resolver=key_resolver,
+            allowed_key_ids=frozenset(allowed_key_ids) if allowed_key_ids is not None else None,
             owns_publisher=owns_publisher,
         )
         self._ledgers.clear()
@@ -155,6 +163,7 @@ class LedgerRuntime:
         dapr_api_token: str | None = None,
         ledger_module_version: str = __version__,
         key_resolver: KeyResolver | None = None,
+        allowed_key_ids: Iterable[str] | None = None,
     ) -> None:
         """Configure this runtime (requires a transactional storage backend)."""
         if not storage.is_transactional:
@@ -173,6 +182,7 @@ class LedgerRuntime:
             dapr_api_token=dapr_api_token,
             ledger_module_version=ledger_module_version,
             key_resolver=key_resolver,
+            allowed_key_ids=allowed_key_ids,
         )
 
     def configure_unsafe(
@@ -188,6 +198,7 @@ class LedgerRuntime:
         dapr_api_token: str | None = None,
         ledger_module_version: str = __version__,
         key_resolver: KeyResolver | None = None,
+        allowed_key_ids: Iterable[str] | None = None,
     ) -> None:
         """Configure this runtime allowing a non-transactional storage backend."""
         self._apply_config(
@@ -201,6 +212,7 @@ class LedgerRuntime:
             dapr_api_token=dapr_api_token,
             ledger_module_version=ledger_module_version,
             key_resolver=key_resolver,
+            allowed_key_ids=allowed_key_ids,
         )
 
     @overload
@@ -268,6 +280,7 @@ class LedgerRuntime:
             topic_name=resolved_topic,
             ledger_module_version=self._config.ledger_module_version,
             key_resolver=self._config.key_resolver,
+            allowed_key_ids=self._config.allowed_key_ids,
         )
         self._ledgers[clean_id] = ledger
         return ledger
@@ -317,6 +330,7 @@ def configure(
     dapr_api_token: str | None = None,
     ledger_module_version: str = __version__,
     key_resolver: KeyResolver | None = None,
+    allowed_key_ids: Iterable[str] | None = None,
 ) -> None:
     """Configure dapr-ledger once at startup (requires a transactional storage backend)."""
     _default_runtime.configure(
@@ -330,6 +344,7 @@ def configure(
         dapr_api_token=dapr_api_token,
         ledger_module_version=ledger_module_version,
         key_resolver=key_resolver,
+        allowed_key_ids=allowed_key_ids,
     )
 
 
@@ -345,6 +360,7 @@ def configure_unsafe(
     dapr_api_token: str | None = None,
     ledger_module_version: str = __version__,
     key_resolver: KeyResolver | None = None,
+    allowed_key_ids: Iterable[str] | None = None,
 ) -> None:
     """Configure dapr-ledger allowing a non-transactional storage backend."""
     _default_runtime.configure_unsafe(
@@ -358,6 +374,7 @@ def configure_unsafe(
         dapr_api_token=dapr_api_token,
         ledger_module_version=ledger_module_version,
         key_resolver=key_resolver,
+        allowed_key_ids=allowed_key_ids,
     )
 
 

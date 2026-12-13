@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 from pathlib import Path
 from typing import Protocol
@@ -9,6 +10,8 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, utils
 
 from dapr_ledger.errors import KeyNotFoundError
+
+logger = logging.getLogger(__name__)
 
 
 class Signer(Protocol):
@@ -50,28 +53,38 @@ class LocalSigner:
 
     algorithm: str = "ES256"
 
+    @staticmethod
+    def _load_p256_private(path: Path) -> ec.EllipticCurvePrivateKey:
+        private_key = serialization.load_pem_private_key(path.read_bytes(), password=None)
+        if not isinstance(private_key, ec.EllipticCurvePrivateKey) or not isinstance(
+            private_key.curve, ec.SECP256R1
+        ):
+            raise ValueError(f"Expected EC P-256 private key in {path}")
+        return private_key
+
     def __init__(
         self, key_path: Path | str, public_key_export_path: Path | str | None = None
     ) -> None:
         self.key_path = Path(key_path)
-        if self.key_path.exists():
-            pem_bytes = self.key_path.read_bytes()
-            private_key = serialization.load_pem_private_key(pem_bytes, password=None)
-            if not isinstance(private_key, ec.EllipticCurvePrivateKey):
-                raise ValueError(f"Expected EC private key in {self.key_path}")
-            self._private_key = private_key
-        else:
+        try:
+            self._private_key = self._load_p256_private(self.key_path)
+        except FileNotFoundError:
             self.key_path.parent.mkdir(parents=True, exist_ok=True)
-            self._private_key = ec.generate_private_key(ec.SECP256R1())
-            pem_bytes = self._private_key.private_bytes(
+            generated = ec.generate_private_key(ec.SECP256R1())
+            pem_bytes = generated.private_bytes(
                 encoding=serialization.Encoding.PEM,
                 format=serialization.PrivateFormat.PKCS8,
                 encryption_algorithm=serialization.NoEncryption(),
             )
-            fd = os.open(self.key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(pem_bytes)
-            os.chmod(self.key_path, 0o600)
+            try:
+                fd = os.open(self.key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                self._private_key = self._load_p256_private(self.key_path)
+            else:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(pem_bytes)
+                os.chmod(self.key_path, 0o600)
+                self._private_key = generated
 
         self.public_key = self._private_key.public_key()
         self.key_id, pub_pem = compute_local_key_id(self.public_key)
@@ -111,9 +124,14 @@ class LocalPemKeyResolver:
 
     @staticmethod
     def _parse_pem_bytes(pub_bytes: bytes, *, source: str) -> tuple[str, ec.EllipticCurvePublicKey]:
-        key = serialization.load_pem_public_key(pub_bytes)
-        if not isinstance(key, ec.EllipticCurvePublicKey):
-            raise KeyNotFoundError(f"Expected EC public key in {source}")
+        try:
+            key = serialization.load_pem_public_key(pub_bytes)
+        except (ValueError, TypeError) as exc:
+            raise KeyNotFoundError(f"Invalid public key PEM in {source}: {exc}") from exc
+        if not isinstance(key, ec.EllipticCurvePublicKey) or not isinstance(
+            key.curve, ec.SECP256R1
+        ):
+            raise KeyNotFoundError(f"Expected EC P-256 public key in {source}")
         key_id, _ = compute_local_key_id(key)
         return key_id, key
 
@@ -124,13 +142,17 @@ class LocalPemKeyResolver:
     def _scan_path(self) -> None:
         if self._key_path is None or not self._key_path.exists():
             return
-        if self._key_path.is_dir():
-            for pem_file in sorted(self._key_path.glob("*.pem")):
+        files = (
+            sorted(self._key_path.glob("*.pem")) if self._key_path.is_dir() else [self._key_path]
+        )
+        for pem_file in files:
+            try:
                 key_id, pub_key = self._load_pem(pem_file)
                 self._cache[key_id] = pub_key
-        else:
-            key_id, pub_key = self._load_pem(self._key_path)
-            self._cache[key_id] = pub_key
+            except (KeyNotFoundError, OSError) as exc:
+                if not self._key_path.is_dir():
+                    raise
+                logger.warning("Skipping invalid public key PEM %s: %s", pem_file, exc)
 
     async def get_public_key(self, key_id: str) -> ec.EllipticCurvePublicKey:
         if key_id in self._cache:

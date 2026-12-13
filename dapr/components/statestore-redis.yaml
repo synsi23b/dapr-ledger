@@ -1,3 +1,5 @@
+# Local development only: state.redis ignores first-write concurrency on new keys without an ETag.
+# Use a store that enforces first-write inside /transaction (Postgres or Cosmos DB) in production.
 apiVersion: dapr.io/v1alpha1
 kind: Component
 metadata:

@@ -198,7 +198,10 @@ class TestAzureAdapters(unittest.IsolatedAsyncioTestCase):
         sig_b64 = base64.b64encode(sig).decode("ascii")
         self.assertTrue(verify_es256_signature(signer.public_key, digest, sig_b64))
 
-        resolver = AzureKeyVaultKeyResolver(key_client_factory=lambda _url: kc)
+        resolver = AzureKeyVaultKeyResolver(
+            allowed_vault_hosts=["my-vault.vault.azure.net"],
+            key_client_factory=lambda _url: kc,
+        )
         resolved1 = await resolver.get_public_key(kid)
         resolved2 = await resolver.get_public_key(kid)
         self.assertEqual(resolved1.public_numbers(), resolved2.public_numbers())

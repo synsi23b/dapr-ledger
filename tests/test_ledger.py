@@ -218,16 +218,18 @@ class TestLoggingStyleLedger(unittest.IsolatedAsyncioTestCase):
                 "ord-1", {"total": 10}, actor="svc", notes="v1"
             )
 
-            # Rotate active signing key without key_resolver -> v1 fails with unknown_signing_key
+            # Rotate active signing key without key_resolver -> append & read fail closed on v1
             dapr_ledger.configure(app_id="orders", storage=storage, signer=s2, publisher=pub)
-            await dapr_ledger.get_ledger("orders_ledger").append(
-                "ord-1", {"total": 20}, actor="svc", notes="v2"
-            )
+            with self.assertRaises(LedgerTamperedError) as append_ctx:
+                await dapr_ledger.get_ledger("orders_ledger").append(
+                    "ord-1", {"total": 20}, actor="svc", notes="v2"
+                )
+            self.assertIn("v1:unknown_signing_key", append_ctx.exception.reasons)
             with self.assertRaises(LedgerTamperedError) as ctx:
                 await dapr_ledger.get_ledger("orders_ledger").get_latest("ord-1")
             self.assertIn("v1:unknown_signing_key", ctx.exception.reasons)
 
-            # Configure with KeyResolver holding both keys -> full Chain Verification succeeds
+            # Configure with KeyResolver holding both keys -> append and Chain Verification succeed
             resolver = LocalPemKeyResolver(keys_by_id={s1.key_id: p1, s2.key_id: p2})
             dapr_ledger.configure(
                 app_id="orders",
@@ -237,6 +239,7 @@ class TestLoggingStyleLedger(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
             )
             ledger = dapr_ledger.get_ledger("orders_ledger")
+            await ledger.append("ord-1", {"total": 20}, actor="svc", notes="v2")
             latest = await ledger.get_latest("ord-1")
             assert latest is not None
             self.assertEqual(latest.version, 2)

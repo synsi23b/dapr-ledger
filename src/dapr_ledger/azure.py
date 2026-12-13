@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import re
 from collections.abc import Callable, Iterable
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import urlparse
 
 from cryptography.hazmat.primitives.asymmetric import ec
+from pydantic import ValidationError
 
 from dapr_ledger.errors import (
     BlobAlreadyExistsError,
@@ -17,7 +20,10 @@ from dapr_ledger.errors import (
 from dapr_ledger.models import CheckpointRecord, SecurityIncident, StreamCursor
 from dapr_ledger.storage import checkpoint_blob_name, cursor_blob_name, incident_blob_name
 
+logger = logging.getLogger(__name__)
 _LIST_DOWNLOAD_CONCURRENCY = 16
+_TModel = TypeVar("_TModel", StreamCursor, SecurityIncident)
+_KV_SEGMENT_RE = re.compile(r"\A[A-Za-z0-9_-]{1,128}\Z")
 
 
 def _require_azure_keyvault():
@@ -56,11 +62,28 @@ def _if_not_modified_match_condition() -> Any:
 
 def _jwk_to_ec_public_key(kv_key: Any, key_id: str) -> ec.EllipticCurvePublicKey:
     jwk = getattr(kv_key, "key", None)
-    if not jwk or not jwk.x or not jwk.y:
+    if not jwk:
+        raise KeyNotFoundError(f"Key Vault key {key_id} has no JWK")
+    kty = getattr(jwk, "kty", None)
+    if kty is not None and str(getattr(kty, "value", kty)).upper() not in ("EC", "EC-HSM"):
+        raise KeyNotFoundError(f"Key Vault key {key_id} is not an EC key")
+    crv = getattr(jwk, "crv", None)
+    if crv is not None and str(getattr(crv, "value", crv)).upper() != "P-256":
+        raise KeyNotFoundError(f"Key Vault key {key_id} is not P-256")
+    raw_x, raw_y = getattr(jwk, "x", None), getattr(jwk, "y", None)
+    if (
+        not isinstance(raw_x, (bytes, bytearray))
+        or not isinstance(raw_y, (bytes, bytearray))
+        or not raw_x
+        or not raw_y
+    ):
         raise KeyNotFoundError(f"Key Vault key {key_id} has no EC public coordinates")
-    x = int.from_bytes(jwk.x, "big")
-    y = int.from_bytes(jwk.y, "big")
-    return ec.EllipticCurvePublicNumbers(x, y, ec.SECP256R1()).public_key()
+    try:
+        return ec.EllipticCurvePublicNumbers(
+            int.from_bytes(raw_x, "big"), int.from_bytes(raw_y, "big"), ec.SECP256R1()
+        ).public_key()
+    except ValueError as exc:
+        raise KeyNotFoundError(f"Invalid P-256 public key {key_id}: {exc}") from exc
 
 
 class AzureKeyVaultSigner:
@@ -116,39 +139,96 @@ class AzureKeyVaultSigner:
 
 
 class AzureKeyVaultKeyResolver:
-    """Resolves ES256 public keys from Azure Key Vault by exact versioned key_id.
-
-    `allowed_vault_hosts` (for example {"my-vault.vault.azure.net"}) limits which hosts the
-    resolver will ever contact, as defence in depth next to the AllowlistPolicy key_ids.
-    """
+    """Resolves ES256 public keys from Azure Key Vault by exact versioned key_id."""
 
     def __init__(
         self,
         *,
-        key_client_factory: Callable[[str], Any] | None = None,
         allowed_vault_hosts: Iterable[str] | None = None,
+        allowed_key_names: Iterable[str] | None = None,
+        key_client_factory: Callable[[str], Any] | None = None,
+        _allow_any_host: bool = False,
     ) -> None:
         self._key_client_factory = key_client_factory
-        self._allowed_hosts = (
-            frozenset(h.strip().lower() for h in allowed_vault_hosts if h.strip())
-            if allowed_vault_hosts is not None
-            else None
-        )
+        if _allow_any_host:
+            self._allowed_hosts: frozenset[str] | None = None
+        else:
+            hosts = frozenset(
+                h.strip().lower().removesuffix(":443")
+                for h in (allowed_vault_hosts or ())
+                if h.strip()
+            )
+            if not hosts:
+                raise ValueError(
+                    "allowed_vault_hosts is required; use AzureKeyVaultKeyResolver.create_unsafe() "
+                    "to allow any host"
+                )
+            self._allowed_hosts = hosts
+        if allowed_key_names is not None:
+            names = frozenset(n.strip() for n in allowed_key_names if n.strip())
+            if not names:
+                raise ValueError("allowed_key_names cannot be empty when specified")
+            self._allowed_key_names: frozenset[str] | None = names
+        else:
+            self._allowed_key_names = None
         self._credential: Any = None
         if key_client_factory is None:
             DefaultAzureCredential, _, _, _ = _require_azure_keyvault()
             self._credential = DefaultAzureCredential()
         self._clients: dict[str, Any] = {}
-        self._cache: dict[str, ec.EllipticCurvePublicKey] = {}
+        self._cache: dict[tuple[str, str, str], ec.EllipticCurvePublicKey] = {}
+
+    @classmethod
+    def create_unsafe(
+        cls,
+        *,
+        key_client_factory: Callable[[str], Any] | None = None,
+        allowed_key_names: Iterable[str] | None = None,
+    ) -> AzureKeyVaultKeyResolver:
+        """Create a Key Vault resolver allowing any HTTPS host (insecure dev/test only)."""
+        return cls(
+            key_client_factory=key_client_factory,
+            allowed_key_names=allowed_key_names,
+            _allow_any_host=True,
+        )
 
     def _parse_key_id(self, key_id: str) -> tuple[str, str, str]:
-        parsed = urlparse(key_id)
-        parts = [p for p in parsed.path.split("/") if p]
-        if parsed.scheme != "https" or not parsed.netloc or len(parts) != 3 or parts[0] != "keys":
+        if not isinstance(key_id, str) or len(key_id) > 512 or any(c in key_id for c in "?#;@\\"):
             raise KeyNotFoundError(f"Invalid versioned Key Vault key_id: {key_id}")
-        if self._allowed_hosts is not None and parsed.netloc.lower() not in self._allowed_hosts:
-            raise KeyNotFoundError(f"Key Vault host not allowed: {parsed.netloc}")
-        return f"https://{parsed.netloc}", parts[1], parts[2]
+        parsed = urlparse(key_id)
+        try:
+            port = parsed.port
+        except ValueError as exc:
+            raise KeyNotFoundError(f"Invalid versioned Key Vault key_id: {key_id}") from exc
+        if (
+            parsed.scheme != "https"
+            or not parsed.hostname
+            or parsed.username
+            or parsed.password
+            or parsed.params
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise KeyNotFoundError(f"Invalid versioned Key Vault key_id: {key_id}")
+        host = parsed.hostname.lower()
+        netloc = f"{host}:{port}" if port and port != 443 else host
+        if parsed.netloc.lower() not in (netloc, f"{host}:443"):
+            raise KeyNotFoundError(f"Invalid versioned Key Vault key_id: {key_id}")
+        parts = parsed.path.split("/")
+        if (
+            len(parts) != 4
+            or parts[0] != ""
+            or parts[1] != "keys"
+            or not _KV_SEGMENT_RE.fullmatch(parts[2])
+            or not _KV_SEGMENT_RE.fullmatch(parts[3])
+        ):
+            raise KeyNotFoundError(f"Invalid versioned Key Vault key_id: {key_id}")
+        key_name, key_version = parts[2], parts[3]
+        if self._allowed_hosts is not None and netloc not in self._allowed_hosts:
+            raise KeyNotFoundError(f"Key Vault host not allowed: {netloc}")
+        if self._allowed_key_names is not None and key_name not in self._allowed_key_names:
+            raise KeyNotFoundError(f"Key Vault key name not allowed: {key_name}")
+        return f"https://{netloc}", key_name, key_version
 
     def _get_client(self, vault_url: str) -> Any:
         if vault_url not in self._clients:
@@ -162,12 +242,12 @@ class AzureKeyVaultKeyResolver:
         return self._clients[vault_url]
 
     async def get_public_key(self, key_id: str) -> ec.EllipticCurvePublicKey:
-        if key_id in self._cache:
-            return self._cache[key_id]
+        cache_key = self._parse_key_id(key_id)
+        if cache_key in self._cache:
+            return self._cache[cache_key]
 
-        vault_url, key_name, key_version = self._parse_key_id(key_id)
+        vault_url, key_name, key_version = cache_key
         client = self._get_client(vault_url)
-
         try:
             kv_key = await asyncio.to_thread(client.get_key, key_name, version=key_version)
         except Exception as exc:
@@ -180,12 +260,12 @@ class AzureKeyVaultKeyResolver:
             raise KeyResolutionTransientError(f"Key Vault unavailable for {key_id}: {exc}") from exc
 
         pub_key = _jwk_to_ec_public_key(kv_key, key_id)
-        self._cache[key_id] = pub_key
+        self._cache[cache_key] = pub_key
         return pub_key
 
 
 class AzureBlobCheckpointStorage:
-    """Two-container Azure Blob Storage adapter (Azurite locally, Managed Identity in Azure)."""
+    """Three-container Azure Blob Storage adapter (checkpoints, incidents, mutable state)."""
 
     def __init__(
         self,
@@ -193,9 +273,15 @@ class AzureBlobCheckpointStorage:
         connection_string: str | None = None,
         account_url: str | None = None,
         checkpoints_container: str = "checkpoints",
+        incidents_container: str = "incidents",
         state_container: str = "receiver-state",
         blob_service_client: Any = None,
     ) -> None:
+        if len({checkpoints_container, incidents_container, state_container}) != 3:
+            raise ValueError(
+                "checkpoints_container, incidents_container, and state_container must be distinct"
+            )
+        self._credential: Any = None
         if blob_service_client is not None:
             self._service = blob_service_client
         else:
@@ -212,9 +298,10 @@ class AzureBlobCheckpointStorage:
             elif account_url:
                 from azure.identity.aio import DefaultAzureCredential
 
+                self._credential = DefaultAzureCredential()
                 self._service = BlobServiceClient(
                     account_url=account_url,
-                    credential=DefaultAzureCredential(),
+                    credential=self._credential,
                 )
             else:
                 raise ValueError(
@@ -222,13 +309,22 @@ class AzureBlobCheckpointStorage:
                 )
 
         self._checkpoints_container = checkpoints_container
+        self._incidents_container = incidents_container
         self._state_container = state_container
 
     async def close(self) -> None:
-        await self._service.close()
+        try:
+            await self._service.close()
+        finally:
+            if self._credential is not None:
+                await self._credential.close()
 
     async def ensure_containers(self) -> None:
-        for container_name in (self._checkpoints_container, self._state_container):
+        for container_name in (
+            self._checkpoints_container,
+            self._incidents_container,
+            self._state_container,
+        ):
             client = self._service.get_container_client(container_name)
             try:
                 await client.create_container()
@@ -250,7 +346,39 @@ class AzureBlobCheckpointStorage:
             if _is_azure_error(exc, "ResourceNotFoundError"):
                 return None
             raise StorageUnavailableError(f"Failed reading checkpoint: {exc}") from exc
-        return CheckpointRecord.model_validate_json(raw)
+        try:
+            return CheckpointRecord.model_validate_json(raw)
+        except ValidationError as exc:
+            raise StorageUnavailableError(f"Corrupted checkpoint blob: {exc}") from exc
+
+    async def get_latest_checkpoint(
+        self, app_id: str, ledger_id: str, stream_key: str
+    ) -> CheckpointRecord | None:
+        prefix = checkpoint_blob_name(app_id, ledger_id, stream_key, 0).rsplit("/", 1)[0] + "/"
+        container = self._service.get_container_client(self._checkpoints_container)
+        best_ver, best_name = 0, ""
+        try:
+            async for props in container.list_blobs(name_starts_with=prefix):
+                tail = props.name.rsplit("/", 1)[-1]
+                if tail.endswith(".json") and tail[:-5].isdigit():
+                    ver = int(tail[:-5])
+                    if ver > best_ver:
+                        best_ver, best_name = ver, props.name
+        except Exception as exc:
+            raise StorageUnavailableError(f"Failed listing checkpoints: {exc}") from exc
+        if not best_name:
+            return None
+        blob = self._service.get_blob_client(self._checkpoints_container, best_name)
+        try:
+            raw = await (await blob.download_blob()).readall()
+        except Exception as exc:
+            if _is_azure_error(exc, "ResourceNotFoundError"):
+                return None
+            raise StorageUnavailableError(f"Failed reading checkpoint {best_name}: {exc}") from exc
+        try:
+            return CheckpointRecord.model_validate_json(raw)
+        except ValidationError as exc:
+            raise StorageUnavailableError(f"Corrupted checkpoint blob {best_name}: {exc}") from exc
 
     async def put_checkpoint_if_absent(self, record: CheckpointRecord) -> None:
         name = checkpoint_blob_name(
@@ -288,7 +416,10 @@ class AzureBlobCheckpointStorage:
             if _is_azure_error(exc, "ResourceNotFoundError"):
                 return None, None
             raise StorageUnavailableError(f"Failed reading cursor: {exc}") from exc
-        return StreamCursor.model_validate_json(raw), etag
+        try:
+            return StreamCursor.model_validate_json(raw), etag
+        except ValidationError as exc:
+            raise StorageUnavailableError(f"Corrupted cursor blob: {exc}") from exc
 
     async def put_cursor(self, cursor: StreamCursor, etag: str | None) -> None:
         name = cursor_blob_name(cursor.app_id, cursor.ledger_id, cursor.stream_key)
@@ -324,50 +455,65 @@ class AzureBlobCheckpointStorage:
                     return None
                 raise StorageUnavailableError(f"Failed reading blob {blob_name}: {exc}") from exc
 
-    async def list_cursors(self) -> list[StreamCursor]:
-        container = self._service.get_container_client(self._state_container)
+    async def _list_and_parse(
+        self,
+        container_name: str,
+        prefix: str,
+        model_cls: type[_TModel],
+        label: str,
+        *,
+        limit: int | None = None,
+        reverse: bool = False,
+    ) -> list[_TModel]:
+        container = self._service.get_container_client(container_name)
         names: list[str] = []
         try:
-            async for props in container.list_blobs(name_starts_with="cursors/"):
+            async for props in container.list_blobs(name_starts_with=prefix):
                 names.append(props.name)
         except Exception as exc:
-            raise StorageUnavailableError(f"Failed listing cursors: {exc}") from exc
-        if not names:
+            raise StorageUnavailableError(f"Failed listing {label}: {exc}") from exc
+        if reverse:
+            names.sort(reverse=True)
+        target = names[:limit] if limit is not None else names
+        if not target:
             return []
         sem = asyncio.Semaphore(_LIST_DOWNLOAD_CONCURRENCY)
         blobs = await asyncio.gather(
-            *(self._download_blob_bytes(self._state_container, n, sem=sem) for n in names)
+            *(self._download_blob_bytes(container_name, n, sem=sem) for n in target)
         )
-        cursors = [StreamCursor.model_validate_json(raw) for raw in blobs if raw is not None]
+        out: list[_TModel] = []
+        for n, raw in zip(target, blobs, strict=True):
+            if raw is None:
+                continue
+            try:
+                out.append(model_cls.model_validate_json(raw))
+            except ValidationError as exc:
+                logger.warning("Skipping corrupted %s blob %s: %s", label, n, exc)
+        return out
+
+    async def list_cursors(self) -> list[StreamCursor]:
+        cursors = await self._list_and_parse(
+            self._state_container, "cursors/", StreamCursor, "cursors"
+        )
         cursors.sort(key=lambda c: (c.app_id, c.ledger_id, c.stream_key))
         return cursors
 
     async def put_incident(self, incident: SecurityIncident) -> None:
         name = incident_blob_name(incident.detected_at, incident.incident_id)
-        blob = self._service.get_blob_client(self._state_container, name)
+        blob = self._service.get_blob_client(self._incidents_container, name)
         try:
             await blob.upload_blob(
-                incident.model_dump_json().encode("utf-8"),
-                overwrite=False,
-                if_none_match="*",
+                incident.model_dump_json().encode("utf-8"), overwrite=False, if_none_match="*"
             )
         except Exception as exc:
             raise StorageUnavailableError(f"Failed writing incident: {exc}") from exc
 
     async def list_incidents(self, limit: int = 100) -> list[SecurityIncident]:
-        container = self._service.get_container_client(self._state_container)
-        names: list[str] = []
-        try:
-            async for props in container.list_blobs(name_starts_with="incidents/"):
-                names.append(props.name)
-        except Exception as exc:
-            raise StorageUnavailableError(f"Failed listing incidents: {exc}") from exc
-        names.sort(reverse=True)
-        target = names[:limit]
-        if not target:
-            return []
-        sem = asyncio.Semaphore(_LIST_DOWNLOAD_CONCURRENCY)
-        blobs = await asyncio.gather(
-            *(self._download_blob_bytes(self._state_container, n, sem=sem) for n in target)
+        return await self._list_and_parse(
+            self._incidents_container,
+            "incidents/",
+            SecurityIncident,
+            "incidents",
+            limit=limit,
+            reverse=True,
         )
-        return [SecurityIncident.model_validate_json(raw) for raw in blobs if raw is not None]

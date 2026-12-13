@@ -157,7 +157,8 @@ jobs:
           import asyncio, base64, hashlib, os, tempfile
           from pathlib import Path
           import dapr_ledger
-          from dapr_ledger import CheckpointReceiver, InMemoryLedgerStorage, LocalSigner
+          from dapr_ledger import CheckpointReceiver, LocalSigner
+          from dapr_ledger.testing import InMemoryLedgerStorage
           from dapr_ledger.jcs import canonicalize
           from dapr_ledger.verification import verify_es256_signature
 

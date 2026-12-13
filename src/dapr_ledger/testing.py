@@ -7,6 +7,7 @@ from typing import Any
 from dapr_ledger.errors import (
     BlobAlreadyExistsError,
     ConcurrentWriteError,
+    LedgerTamperedError,
     PreconditionFailedError,
 )
 from dapr_ledger.models import (
@@ -19,6 +20,7 @@ from dapr_ledger.models import (
 )
 from dapr_ledger.storage import (
     StoredEntry,
+    _encode_seg,
     checkpoint_blob_name,
     cursor_blob_name,
     deserialize_stored_entry,
@@ -83,9 +85,18 @@ class InMemoryLedgerStorage:
                 expected_version = 1
                 expected_prev_hash: str | None = None
             else:
-                latest = max(stream_docs, key=lambda d: int(d["version"]))
-                expected_version = int(latest["version"]) + 1
-                expected_prev_hash = str(latest["entry_hash"])
+                if any(
+                    not isinstance(d.get("version"), int)
+                    or isinstance(d.get("version"), bool)
+                    or d["version"] < 1
+                    or not isinstance(d.get("entry_hash"), str)
+                    or not d["entry_hash"]
+                    for d in stream_docs
+                ):
+                    raise LedgerTamperedError(record.stream_key, ["corrupted_head"])
+                latest = max(stream_docs, key=lambda d: d["version"])
+                expected_version = latest["version"] + 1
+                expected_prev_hash = latest["entry_hash"]
             if record.version != expected_version or record.prev_hash != expected_prev_hash:
                 raise ConcurrentWriteError(
                     f"Concurrent update detected for stream {record.stream_key!r}; retry."
@@ -172,6 +183,22 @@ class InMemoryCheckpointStorage:
     ) -> CheckpointRecord | None:
         raw = self.checkpoints.get(checkpoint_blob_name(app_id, ledger_id, stream_key, version))
         return CheckpointRecord.model_validate_json(raw) if raw is not None else None
+
+    async def get_latest_checkpoint(
+        self, app_id: str, ledger_id: str, stream_key: str
+    ) -> CheckpointRecord | None:
+        prefix = f"{_encode_seg(app_id)}/{_encode_seg(ledger_id)}/{_encode_seg(stream_key)}/"
+        best_ver, best_raw = 0, ""
+        for name, raw in self.checkpoints.items():
+            if name.startswith(prefix):
+                tail = name[len(prefix) :]
+                if (
+                    tail.endswith(".json")
+                    and tail[:-5].isdigit()
+                    and (v := int(tail[:-5])) > best_ver
+                ):
+                    best_ver, best_raw = v, raw
+        return CheckpointRecord.model_validate_json(best_raw) if best_raw else None
 
     async def put_checkpoint_if_absent(self, record: CheckpointRecord) -> None:
         name = checkpoint_blob_name(

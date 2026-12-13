@@ -5,11 +5,17 @@ import hmac
 import inspect
 import json
 import logging
+import logging.config
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
+from fastapi import Path as PathParam
+from fastapi.responses import JSONResponse
 
 from dapr_ledger.checkpoint import AllowlistPolicy, CheckpointReceiver
+from dapr_ledger.errors import StorageUnavailableError
 from dapr_ledger.models import (
     CheckpointRecord,
     MetricsSummary,
@@ -26,6 +32,92 @@ from dapr_ledger.version import __version__
 logger = logging.getLogger(__name__)
 
 MAX_EVENT_BYTES = 1024 * 1024
+
+_STRUCTURED_LOG_FIELDS = (
+    "event",
+    "incident_id",
+    "detected_at",
+    "reason",
+    "halt_stream",
+    "severity",
+    "app_id",
+    "ledger_id",
+    "stream_key",
+    "version",
+    "key_id",
+    "event_id",
+)
+
+
+class JsonLogFormatter(logging.Formatter):
+    """Format log records as single-line JSON for log aggregation (e.g. Azure Log Analytics)."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        payload: dict[str, Any] = {
+            "timestamp": datetime.fromtimestamp(record.created, tz=UTC)
+            .isoformat(timespec="milliseconds")
+            .replace("+00:00", "Z"),
+            "level": record.levelname,
+            "logger": record.name,
+            "message": record.getMessage(),
+        }
+        for field in _STRUCTURED_LOG_FIELDS:
+            val = getattr(record, field, None)
+            if val is not None:
+                payload[field] = val
+        if record.exc_info:
+            payload["exception"] = self.formatException(record.exc_info)
+        return json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+
+
+def build_log_config(log_format: str) -> dict[str, Any] | None:
+    """Return a dictConfig mapping for LOG_FORMAT='json', or None for default text logging."""
+    normalized = log_format.strip().lower()
+    if normalized == "text":
+        return None
+    if normalized != "json":
+        raise ValueError(f"Unsupported LOG_FORMAT: {log_format!r} (expected 'text' or 'json')")
+    return {
+        "version": 1,
+        "disable_existing_loggers": False,
+        "formatters": {
+            "json": {
+                "()": "dapr_ledger.reference.app.JsonLogFormatter",
+            },
+        },
+        "handlers": {
+            "stderr": {
+                "class": "logging.StreamHandler",
+                "formatter": "json",
+                "stream": "ext://sys.stderr",
+            },
+            "stdout": {
+                "class": "logging.StreamHandler",
+                "formatter": "json",
+                "stream": "ext://sys.stdout",
+            },
+        },
+        "loggers": {
+            "dapr_ledger": {
+                "handlers": ["stderr"],
+                "level": "INFO",
+                "propagate": False,
+            },
+            "uvicorn": {
+                "handlers": ["stderr"],
+                "level": "INFO",
+                "propagate": False,
+            },
+            "uvicorn.error": {
+                "level": "INFO",
+            },
+            "uvicorn.access": {
+                "handlers": ["stdout"],
+                "level": "INFO",
+                "propagate": False,
+            },
+        },
+    }
 
 
 def _verify_dapr_app_token(request: Request) -> None:
@@ -66,6 +158,9 @@ def create_app(
         storage_backend=cfg.storage_backend,
         auth_mode=authenticator.mode if authenticator is not None else cfg.auth_mode,
         app_api_token=resolved_app_api_token,
+        key_resolver=key_resolver,
+        key_resolver_backend=cfg.key_resolver_backend,
+        allowed_vault_hosts=cfg.allowed_vault_hosts,
     )
     if problems and not cfg.insecure_dev:
         raise ValueError(
@@ -127,6 +222,13 @@ def create_app(
     app.state.app_api_token = resolved_app_api_token
     app.state.read_role = (read_role.strip() or None) if read_role is not None else cfg.read_role
 
+    @app.exception_handler(StorageUnavailableError)
+    async def _storage_unavailable_handler(_request: Request, _exc: StorageUnavailableError):
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"detail": "Checkpoint storage temporarily unavailable"},
+        )
+
     @app.get("/health")
     async def health():
         return {"status": "ok", "service": "dapr-ledger-checkpoint"}
@@ -146,15 +248,21 @@ def create_app(
         declared = request.headers.get("content-length")
         if declared is not None and declared.isdigit() and int(declared) > MAX_EVENT_BYTES:
             raise HTTPException(status_code=413)
-        raw = await request.body()
-        if len(raw) > MAX_EVENT_BYTES:
-            raise HTTPException(status_code=413)
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in request.stream():
+            total += len(chunk)
+            if total > MAX_EVENT_BYTES:
+                raise HTTPException(status_code=413)
+            chunks.append(chunk)
+        raw = b"".join(chunks)
+        receiver: CheckpointReceiver = request.app.state.receiver
         try:
             body = json.loads(raw)
         except (ValueError, RecursionError):
-            # Not retryable: tell Dapr to drop it.
-            return {"status": "DROP"}
-        receiver: CheckpointReceiver = request.app.state.receiver
+            logger.warning("Malformed JSON body (%d bytes) on /events/ledger-entries", len(raw))
+            result = await receiver.handle_event(raw[:4096].decode("utf-8", errors="replace"))  # type: ignore[arg-type]
+            return {"status": result.action}
         result = await receiver.handle_event(body)
         return {"status": result.action}
 
@@ -200,8 +308,8 @@ def create_app(
         app_id: str,
         ledger_id: str,
         stream_key: str,
-        version: int,
         request: Request,
+        version: int = PathParam(..., ge=1),
         _actor: AuthenticatedActor = Depends(get_current_actor),
     ):
         _validate_path_ids(app_id, ledger_id, stream_key)
@@ -230,4 +338,9 @@ def main() -> None:
     import uvicorn
 
     cfg = ReferenceConfig.from_env()
-    uvicorn.run(create_app(config=cfg), host=cfg.host, port=cfg.port)
+    log_config = build_log_config(cfg.log_format)
+    if log_config is not None:
+        logging.config.dictConfig(log_config)
+        uvicorn.run(create_app(config=cfg), host=cfg.host, port=cfg.port, log_config=log_config)
+    else:
+        uvicorn.run(create_app(config=cfg), host=cfg.host, port=cfg.port)

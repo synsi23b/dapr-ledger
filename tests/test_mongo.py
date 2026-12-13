@@ -201,6 +201,11 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
                 await ledger.get_latest("ord-1")
             self.assertIn("v2:schema_violation", ctx2.exception.reasons)
 
+            # Corrupted stored head raises LedgerTamperedError, not KeyError/ValueError
+            col.docs[1]["entry_hash"] = ""
+            with self.assertRaises(LedgerTamperedError):
+                await storage.append_entry("orders", raw_latest)
+
 
 if __name__ == "__main__":
     unittest.main()

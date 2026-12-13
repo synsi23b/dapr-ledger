@@ -49,10 +49,10 @@ class LedgerEntryData(BaseModel):
 class LedgerEntryAppendedEvent(BaseModel):
     event_type: Literal["ledger_entry_appended"] = "ledger_entry_appended"
     event_version: int = 1
-    event_id: str = Field(..., min_length=1)
+    event_id: str = Field(..., min_length=1, max_length=512)
     entry: LedgerEntryData
     entry_hash: str = Field(..., min_length=1)
-    key_id: str = Field(..., min_length=1)
+    key_id: str = Field(..., min_length=1, max_length=512)
     algorithm: str = Field(..., min_length=1)
     signature: str = Field(..., min_length=1)
 
@@ -77,6 +77,7 @@ class HeadAttestationData(BaseModel):
     ledger_module_version: str = Field(..., min_length=1)
     attested_at: str = Field(..., min_length=1)
     heads: list[StreamHead]
+    batch_id: str | None = Field(default=None, min_length=1, max_length=128)
     chunk_index: int | None = Field(default=None, ge=0)
     total_chunks: int | None = Field(default=None, ge=1)
 
@@ -86,10 +87,10 @@ class HeadAttestationEvent(BaseModel):
 
     event_type: Literal["head_attestation"] = "head_attestation"
     event_version: int = 1
-    event_id: str = Field(..., min_length=1)
+    event_id: str = Field(..., min_length=1, max_length=512)
     attestation: HeadAttestationData
     attestation_hash: str = Field(..., min_length=1)
-    key_id: str = Field(..., min_length=1)
+    key_id: str = Field(..., min_length=1, max_length=512)
     algorithm: str = Field(..., min_length=1)
     signature: str = Field(..., min_length=1)
 
@@ -182,13 +183,13 @@ class StreamCursor(BaseModel):
 class SecurityIncident(BaseModel):
     incident_id: str
     detected_at: str
-    reason: str
+    reason: str = Field(..., max_length=512)
     app_id: str | None = None
     ledger_id: str | None = None
     stream_key: str | None = None
     version: int | None = None
-    key_id: str | None = None
-    event_id: str | None = None
+    key_id: str | None = Field(default=None, max_length=512)
+    event_id: str | None = Field(default=None, max_length=512)
     raw_event: dict[str, Any]
 
 

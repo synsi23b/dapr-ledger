@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from dapr_ledger.errors import ConcurrentWriteError
+from dapr_ledger.errors import ConcurrentWriteError, LedgerTamperedError
 from dapr_ledger.models import StoredLedgerEntry, validate_identifier
 from dapr_ledger.storage import StoredEntry, deserialize_stored_entry
 
@@ -62,8 +62,17 @@ class MongoLedgerStorage:
             expected_version = 1
             expected_prev_hash: str | None = None
         else:
-            expected_version = int(latest["version"]) + 1
-            expected_prev_hash = str(latest["entry_hash"])
+            ver, eh = latest.get("version"), latest.get("entry_hash")
+            if (
+                not isinstance(ver, int)
+                or isinstance(ver, bool)
+                or ver < 1
+                or not isinstance(eh, str)
+                or not eh
+            ):
+                raise LedgerTamperedError(stream_key, ["corrupted_head"])
+            expected_version = ver + 1
+            expected_prev_hash = eh
 
         if record.version != expected_version or record.prev_hash != expected_prev_hash:
             raise ConcurrentWriteError(
