@@ -125,6 +125,7 @@ class FileCheckpointStorage:
         self._cp_inode: int | None = None
 
         self._inc_offsets: dict[str, tuple[str, int, int]] = {}
+        self._halt_offsets: dict[tuple[str, str, str], tuple[int, int]] = {}
         self._inc_indexed_size: int = 0
         self._inc_inode: int | None = None
 
@@ -195,6 +196,10 @@ class FileCheckpointStorage:
         def _on_inc(rec: SecurityIncident, pos: int, length: int) -> None:
             sort_key = f"{rec.detected_at}_{rec.incident_id}"
             self._inc_offsets.setdefault(rec.incident_id, (sort_key, pos, length))
+            if rec.halted and rec.app_id and rec.ledger_id and rec.stream_key:
+                self._halt_offsets.setdefault(
+                    (rec.app_id, rec.ledger_id, rec.stream_key), (pos, length)
+                )
 
         new_size, new_inode, reset = self._sync_log(
             self.incidents_path,
@@ -206,6 +211,7 @@ class FileCheckpointStorage:
         )
         if reset:
             self._inc_offsets.clear()
+            self._halt_offsets.clear()
         self._inc_indexed_size = new_size
         self._inc_inode = new_inode
 
@@ -446,6 +452,10 @@ class FileCheckpointStorage:
                 sync_fn=self._sync_incidents_locked,
             )
             self._inc_offsets.setdefault(incident.incident_id, (sort_key, offset, length))
+            if incident.halted and incident.app_id and incident.ledger_id and incident.stream_key:
+                self._halt_offsets.setdefault(
+                    (incident.app_id, incident.ledger_id, incident.stream_key), (offset, length)
+                )
             self._inc_indexed_size = new_size
             self._inc_inode = inode
 
@@ -477,6 +487,27 @@ class FileCheckpointStorage:
             raise
         except (OSError, ValidationError) as exc:
             raise StorageUnavailableError(f"Failed listing incidents: {exc}") from exc
+
+    def _get_halt_sync(
+        self, app_id: str, ledger_id: str, stream_key: str
+    ) -> SecurityIncident | None:
+        with self._lock:
+            self._sync_incidents_locked()
+            loc = self._halt_offsets.get((app_id, ledger_id, stream_key))
+            if loc is None:
+                return None
+            raw = _read_slice(self.incidents_path, loc[0], loc[1])
+        return SecurityIncident.model_validate_json(raw)
+
+    async def get_halt(
+        self, app_id: str, ledger_id: str, stream_key: str
+    ) -> SecurityIncident | None:
+        try:
+            return await asyncio.to_thread(self._get_halt_sync, app_id, ledger_id, stream_key)
+        except StorageUnavailableError:
+            raise
+        except (OSError, ValidationError) as exc:
+            raise StorageUnavailableError(f"Failed reading halt marker: {exc}") from exc
 
     async def close(self) -> None:
         return None

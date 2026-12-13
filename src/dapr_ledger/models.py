@@ -188,6 +188,7 @@ class SecurityIncident(BaseModel):
     ledger_id: str | None = None
     stream_key: str | None = None
     version: int | None = None
+    halted: bool = False
     key_id: str | None = Field(default=None, max_length=512)
     event_id: str | None = Field(default=None, max_length=512)
     raw_event: dict[str, Any]

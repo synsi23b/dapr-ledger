@@ -238,6 +238,7 @@ class CheckpointReceiver:
         self._clock = clock
         self._stream_locks: dict[tuple[str, str, str], _StreamLock] = {}
         self._gap_states: dict[tuple[str, str, str], _GapState] = {}
+        self._checked_unhalted: set[tuple[str, str, str]] = set()
         self._attestation_chunks: dict[tuple[str, str, str, str, int], dict[int, set[str]]] = {}
         self._checkpoints_written = 0
         self._duplicates_accepted = 0
@@ -266,47 +267,58 @@ class CheckpointReceiver:
             if entry.users == 0 and self._stream_locks.get(key) is entry:
                 self._stream_locks.pop(key, None)
 
-    async def _halt_stream(
+    async def _persist_halted_cursor(
         self,
-        entry: LedgerEntryData,
+        app_id: str,
+        ledger_id: str,
+        stream_key: str,
         *,
+        start_version: int,
         reason: str,
-        now: str,
+        halted_at: str,
+        cursor: StreamCursor | None = None,
+        etag: str | None = None,
+        fetch_first: bool = True,
         max_retries: int = 3,
-    ) -> None:
+    ) -> tuple[StreamCursor, str | None]:
+        now = utc_now_iso()
+        cur, cur_etag = cursor, etag
         for attempt in range(max_retries):
-            cursor, etag = await self._storage.get_cursor(
-                entry.app_id, entry.ledger_id, entry.stream_key
-            )
-            if cursor is None:
-                halted = StreamCursor(
-                    app_id=entry.app_id,
-                    ledger_id=entry.ledger_id,
-                    stream_key=entry.stream_key,
-                    start_version=entry.version,
+            if fetch_first or attempt > 0:
+                cur, cur_etag = await self._storage.get_cursor(app_id, ledger_id, stream_key)
+            if cur is not None and not fetch_first and cur.status == "halted":
+                return cur, cur_etag
+            halted = (
+                StreamCursor(
+                    app_id=app_id,
+                    ledger_id=ledger_id,
+                    stream_key=stream_key,
+                    start_version=start_version,
                     last_version=0,
                     last_entry_hash="",
                     last_checkpoint_hash="",
                     status="halted",
                     halted_reason=reason,
-                    halted_at=now,
+                    halted_at=halted_at,
                     updated_at=now,
                 )
-            else:
-                halted = cursor.model_copy(
+                if cur is None
+                else cur.model_copy(
                     update={
                         "status": "halted",
-                        "halted_reason": cursor.halted_reason or reason,
-                        "halted_at": cursor.halted_at or now,
+                        "halted_reason": cur.halted_reason or reason,
+                        "halted_at": cur.halted_at or halted_at,
                         "updated_at": now,
                     }
                 )
+            )
             try:
-                await self._storage.put_cursor(halted, etag)
-                return
+                await self._storage.put_cursor(halted, cur_etag)
+                return halted, None
             except PreconditionFailedError:
                 if attempt == max_retries - 1:
                     raise
+        raise AssertionError("unreachable")  # pragma: no cover
 
     async def _record_incident(
         self,
@@ -326,6 +338,7 @@ class CheckpointReceiver:
         non-halting incidents store a size-capped summary of the (untrusted) raw event."""
         now = utc_now_iso()
         safe_reason = _cap_str(reason, 490) or "unknown"
+        halted = bool(halt_stream and entry is not None)
         incident = SecurityIncident(
             incident_id=uuid.uuid4().hex,
             detected_at=now,
@@ -334,13 +347,15 @@ class CheckpointReceiver:
             ledger_id=entry.ledger_id if entry is not None else ledger_id,
             stream_key=entry.stream_key if entry is not None else stream_key,
             version=entry.version if entry is not None else version,
+            halted=halted,
             key_id=_cap_str(key_id),
             event_id=_cap_str(event_id),
             raw_event=raw_event if halt_stream else _cap_raw_event(raw_event),
         )
+        if halted and entry is not None:
+            self._checked_unhalted.discard((entry.app_id, entry.ledger_id, entry.stream_key))
         await self._storage.put_incident(incident)
         self._incidents_recorded += 1
-        halted = bool(halt_stream and entry is not None)
         logger.error(
             "Security incident recorded (%s): %s",
             incident.incident_id,
@@ -362,7 +377,14 @@ class CheckpointReceiver:
         )
 
         if halt_stream and entry is not None:
-            await self._halt_stream(entry, reason=safe_reason, now=now)
+            await self._persist_halted_cursor(
+                entry.app_id,
+                entry.ledger_id,
+                entry.stream_key,
+                start_version=entry.version,
+                reason=safe_reason,
+                halted_at=now,
+            )
             self._gap_states.pop((entry.app_id, entry.ledger_id, entry.stream_key), None)
         return incident
 
@@ -613,6 +635,38 @@ class CheckpointReceiver:
                 return await self._advance_cursor_to_checkpoint(tip, None)
         return None, None
 
+    async def _enforce_worm_halt(
+        self,
+        app_id: str,
+        ledger_id: str,
+        stream_key: str,
+        cursor: StreamCursor | None,
+        etag: str | None,
+    ) -> tuple[StreamCursor | None, str | None, SecurityIncident | None]:
+        sid = (app_id, ledger_id, stream_key)
+        if cursor is not None and (cursor.status == "halted" or sid in self._checked_unhalted):
+            return cursor, etag, None
+        get_halt = getattr(self._storage, "get_halt", None)
+        if not callable(get_halt):
+            return cursor, etag, None
+        halt_inc = await get_halt(app_id, ledger_id, stream_key)
+        if halt_inc is None:
+            if cursor is not None:
+                self._checked_unhalted.add(sid)
+            return cursor, etag, None
+        halted, new_etag = await self._persist_halted_cursor(
+            app_id,
+            ledger_id,
+            stream_key,
+            start_version=halt_inc.version or 1,
+            reason=halt_inc.reason,
+            halted_at=halt_inc.detected_at,
+            cursor=cursor,
+            etag=etag,
+            fetch_first=False,
+        )
+        return halted, new_etag, halt_inc
+
     async def _apply_state_machine(
         self, raw_event: dict[str, Any], event: LedgerEntryAppendedEvent
     ) -> ProcessResult:
@@ -621,16 +675,23 @@ class CheckpointReceiver:
             entry.app_id, entry.ledger_id, entry.stream_key
         )
 
-        if cursor is None and entry.version > 1:
+        if cursor is None:
             pinned = self._policy.expected_start_version(
                 entry.app_id, entry.ledger_id, entry.stream_key
             )
-            probes = [1, entry.version - 1, entry.version]
-            if pinned is not None and pinned > 1:
-                probes.append(pinned)
-            cursor, etag = await self._recover_cursor_if_worm_exists(
-                entry.app_id, entry.ledger_id, entry.stream_key, probe_versions=probes
-            )
+            if entry.version > 1 or pinned != 1:
+                probes = [1, entry.version - 1, entry.version]
+                if pinned is not None and pinned > 1:
+                    probes.append(pinned)
+                cursor, etag = await self._recover_cursor_if_worm_exists(
+                    entry.app_id, entry.ledger_id, entry.stream_key, probe_versions=probes
+                )
+
+        cursor, etag, healed_inc = await self._enforce_worm_halt(
+            entry.app_id, entry.ledger_id, entry.stream_key, cursor, etag
+        )
+        if healed_inc is not None and healed_inc.event_id == _cap_str(event.event_id):
+            return ProcessResult(action="DROP", detail=healed_inc.reason, incident=healed_inc)
 
         if cursor is not None and cursor.status == "halted":
             return await self._drop_with_incident(
@@ -996,6 +1057,9 @@ class CheckpointReceiver:
             cursor, etag = await self._recover_cursor_if_worm_exists(
                 data.app_id, data.ledger_id, head.stream_key, probe_versions=probes
             )
+        cursor, etag, _ = await self._enforce_worm_halt(
+            data.app_id, data.ledger_id, head.stream_key, cursor, etag
+        )
         if cursor is None:
             pinned = self._policy.expected_start_version(
                 data.app_id, data.ledger_id, head.stream_key
@@ -1132,6 +1196,9 @@ class CheckpointReceiver:
         data = event.attestation
         stream_id = (data.app_id, data.ledger_id, stream_key)
         cursor, etag = await self._storage.get_cursor(data.app_id, data.ledger_id, stream_key)
+        cursor, etag, _ = await self._enforce_worm_halt(
+            data.app_id, data.ledger_id, stream_key, cursor, etag
+        )
         if cursor is None or cursor.status == "halted":
             return "skipped"
         cursor, etag = await self._fast_forward_stale_cursor(cursor, etag)

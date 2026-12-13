@@ -18,7 +18,12 @@ from dapr_ledger.errors import (
     StorageUnavailableError,
 )
 from dapr_ledger.models import CheckpointRecord, SecurityIncident, StreamCursor
-from dapr_ledger.storage import checkpoint_blob_name, cursor_blob_name, incident_blob_name
+from dapr_ledger.storage import (
+    checkpoint_blob_name,
+    cursor_blob_name,
+    halt_blob_name,
+    incident_blob_name,
+)
 
 logger = logging.getLogger(__name__)
 _LIST_DOWNLOAD_CONCURRENCY = 16
@@ -395,9 +400,7 @@ class AzureBlobCheckpointStorage:
                 if_none_match="*",
             )
         except Exception as exc:
-            if _is_azure_error(exc, "ResourceExistsError") or (
-                "BlobAlreadyExists" in str(exc) or "ConditionNotMet" in str(exc)
-            ):
+            if self._is_already_exists_error(exc):
                 raise BlobAlreadyExistsError(f"Checkpoint already exists: {name}") from exc
             raise StorageUnavailableError(f"Failed writing checkpoint: {exc}") from exc
 
@@ -498,15 +501,50 @@ class AzureBlobCheckpointStorage:
         cursors.sort(key=lambda c: (c.app_id, c.ledger_id, c.stream_key))
         return cursors
 
+    @staticmethod
+    def _is_already_exists_error(exc: Exception) -> bool:
+        return _is_azure_error(exc, "ResourceExistsError") or (
+            "BlobAlreadyExists" in str(exc) or "ConditionNotMet" in str(exc)
+        )
+
     async def put_incident(self, incident: SecurityIncident) -> None:
-        name = incident_blob_name(incident.detected_at, incident.incident_id)
-        blob = self._service.get_blob_client(self._incidents_container, name)
+        payload = incident.model_dump_json().encode("utf-8")
+        blob = self._service.get_blob_client(
+            self._incidents_container,
+            incident_blob_name(incident.detected_at, incident.incident_id),
+        )
         try:
-            await blob.upload_blob(
-                incident.model_dump_json().encode("utf-8"), overwrite=False, if_none_match="*"
-            )
+            await blob.upload_blob(payload, overwrite=False, if_none_match="*")
         except Exception as exc:
-            raise StorageUnavailableError(f"Failed writing incident: {exc}") from exc
+            if not self._is_already_exists_error(exc):
+                raise StorageUnavailableError(f"Failed writing incident: {exc}") from exc
+        if incident.halted and incident.app_id and incident.ledger_id and incident.stream_key:
+            halt_blob = self._service.get_blob_client(
+                self._incidents_container,
+                halt_blob_name(incident.app_id, incident.ledger_id, incident.stream_key),
+            )
+            try:
+                await halt_blob.upload_blob(payload, overwrite=False, if_none_match="*")
+            except Exception as exc:
+                if not self._is_already_exists_error(exc):
+                    raise StorageUnavailableError(f"Failed writing halt marker: {exc}") from exc
+
+    async def get_halt(
+        self, app_id: str, ledger_id: str, stream_key: str
+    ) -> SecurityIncident | None:
+        blob = self._service.get_blob_client(
+            self._incidents_container, halt_blob_name(app_id, ledger_id, stream_key)
+        )
+        try:
+            raw = await (await blob.download_blob()).readall()
+        except Exception as exc:
+            if _is_azure_error(exc, "ResourceNotFoundError"):
+                return None
+            raise StorageUnavailableError(f"Failed reading halt marker: {exc}") from exc
+        try:
+            return SecurityIncident.model_validate_json(raw)
+        except ValidationError as exc:
+            raise StorageUnavailableError(f"Corrupted halt blob: {exc}") from exc
 
     async def list_incidents(self, limit: int = 100) -> list[SecurityIncident]:
         return await self._list_and_parse(

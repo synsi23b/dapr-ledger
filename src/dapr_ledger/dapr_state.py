@@ -472,6 +472,12 @@ class DaprStateCheckpointStorage(_DaprClientMixin):
     def _incidents_index_key(self) -> str:
         return f"{self.key_prefix}:incidents:index"
 
+    def _halt_key(self, app_id: str, ledger_id: str, stream_key: str) -> str:
+        return (
+            f"{self.key_prefix}:halt:{_encode_seg(app_id)}:"
+            f"{_encode_seg(ledger_id)}:{_encode_seg(stream_key)}"
+        )
+
     async def ensure_containers(self) -> None:
         return None
 
@@ -567,9 +573,18 @@ class DaprStateCheckpointStorage(_DaprClientMixin):
 
     async def put_incident(self, incident: SecurityIncident) -> None:
         key = self._incident_key(incident.detected_at, incident.incident_id)
-        await self._http.state_save(
-            self.store_name, [{"key": key, "value": incident.model_dump(mode="json")}]
-        )
+        payload = incident.model_dump(mode="json")
+        await self._http.state_save(self.store_name, [{"key": key, "value": payload}])
+        if incident.halted and incident.app_id and incident.ledger_id and incident.stream_key:
+            hkey = self._halt_key(incident.app_id, incident.ledger_id, incident.stream_key)
+            existing, _ = await self._http.state_get(self.store_name, hkey)
+            if existing is None:
+                try:
+                    await self._http.state_save(
+                        self.store_name, [_first_write_item(hkey, payload, None)]
+                    )
+                except PreconditionFailedError:
+                    pass
 
         def _add_incident(idx: list[Any]) -> list[Any] | None:
             if key in idx:
@@ -580,6 +595,19 @@ class DaprStateCheckpointStorage(_DaprClientMixin):
         await _update_index_list(
             self._http, self.store_name, self._incidents_index_key(), _add_incident
         )
+
+    async def get_halt(
+        self, app_id: str, ledger_id: str, stream_key: str
+    ) -> SecurityIncident | None:
+        data, _ = await self._http.state_get(
+            self.store_name, self._halt_key(app_id, ledger_id, stream_key)
+        )
+        if data is None:
+            return None
+        try:
+            return SecurityIncident.model_validate(data)
+        except ValidationError as exc:
+            raise StorageUnavailableError(f"Corrupted halt record: {exc}") from exc
 
     async def list_incidents(self, limit: int = 100) -> list[SecurityIncident]:
         idx_raw, _ = await self._http.state_get(self.store_name, self._incidents_index_key())

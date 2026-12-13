@@ -1,0 +1,264 @@
+from __future__ import annotations
+
+import base64
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from _fake_dapr import FakeDaprSidecar  # noqa: E402
+
+import dapr_ledger  # noqa: E402
+from dapr_ledger import (  # noqa: E402
+    AllowlistPolicy,
+    CheckpointReceiver,
+    DaprStateCheckpointStorage,
+    FileCheckpointStorage,
+    Ledger,
+    LocalPemKeyResolver,
+    LocalSigner,
+)
+from dapr_ledger.azure import AzureBlobCheckpointStorage  # noqa: E402
+from dapr_ledger.models import (  # noqa: E402
+    AllowlistConfig,
+    AppAllowlistEntry,
+    LedgerEntryAppendedEvent,
+    LedgerEntryData,
+)
+from dapr_ledger.testing import (  # noqa: E402
+    InMemoryCheckpointStorage,
+    InMemoryEventPublisher,
+    InMemoryLedgerStorage,
+)
+from dapr_ledger.verification import canonical_entry_digest  # noqa: E402
+
+APP, LEDGER, STREAM = "svc", "cfg", "s1"
+
+
+class ResourceNotFoundError(Exception):
+    pass
+
+
+class ResourceExistsError(Exception):
+    pass
+
+
+class _FakeBlobClient:
+    def __init__(self, container: str, name: str, store: dict[tuple[str, str], bytes]) -> None:
+        self._c, self._n, self._store = container, name, store
+
+    async def upload_blob(
+        self, data: bytes, *, if_none_match: str | None = None, **_kw: object
+    ) -> None:
+        if if_none_match == "*" and (self._c, self._n) in self._store:
+            raise ResourceExistsError("BlobAlreadyExists")
+        self._store[(self._c, self._n)] = data
+
+    async def download_blob(self):
+        if (self._c, self._n) not in self._store:
+            raise ResourceNotFoundError("not found")
+        data = self._store[(self._c, self._n)]
+
+        class _Stream:
+            properties = SimpleNamespace(etag="1")
+
+            async def readall(self) -> bytes:
+                return data
+
+        return _Stream()
+
+
+class _FakeBlobSvc:
+    def __init__(self) -> None:
+        self.blobs: dict[tuple[str, str], bytes] = {}
+
+    def get_container_client(self, name: str):
+        blobs = self.blobs
+
+        class _Container:
+            async def create_container(self) -> None:
+                return None
+
+            async def list_blobs(self, *, name_starts_with: str = ""):
+                for c, b in sorted(blobs):
+                    if c == name and b.startswith(name_starts_with):
+                        yield SimpleNamespace(name=b)
+
+        return _Container()
+
+    def get_blob_client(self, container: str, blob: str):
+        return _FakeBlobClient(container, blob, self.blobs)
+
+    async def close(self) -> None:
+        return None
+
+
+class TestSecurityReview3(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.signer = LocalSigner(self.tmp / "k.pem")
+        self.storage = InMemoryLedgerStorage()
+        self.pub = InMemoryEventPublisher()
+
+    def tearDown(self) -> None:
+        dapr_ledger.reset()
+        self._tmp.cleanup()
+
+    def _receiver(
+        self,
+        cp_storage: object | None = None,
+        *,
+        expected_start_versions: dict[str, int | str] | None = None,
+    ) -> CheckpointReceiver:
+        return CheckpointReceiver(
+            storage=cp_storage or InMemoryCheckpointStorage(),  # type: ignore[arg-type]
+            key_resolver=LocalPemKeyResolver(
+                inline_pems={self.signer.key_id: self.signer.public_pem}
+            ),
+            policy=AllowlistPolicy(
+                AllowlistConfig(
+                    apps={APP: AppAllowlistEntry(ledgers=[LEDGER], key_ids=[self.signer.key_id])},
+                    expected_start_versions=expected_start_versions or {},
+                )
+            ),
+        )
+
+    async def _make_events(self, count: int = 3) -> list[dict[str, object]]:
+        led = Ledger(
+            app_id=APP,
+            ledger_id=LEDGER,
+            storage=self.storage,
+            signer=self.signer,
+            publisher=self.pub,
+        )
+        for i in range(1, count + 1):
+            await led.append(STREAM, {"n": i}, actor="alice", notes=f"v{i}")
+        return [e.model_dump(mode="json") for e in self.pub.events]
+
+    async def test_f1_worm_halt_persistence_and_mid_history_v1_recovery(self) -> None:
+        evs = await self._make_events(3)
+        # Forked v2 and forked v1 (prev_hash mismatch / conflicting genesis)
+        fork_storage = InMemoryLedgerStorage()
+        fork_pub = InMemoryEventPublisher()
+        fork_led = Ledger(
+            app_id=APP,
+            ledger_id=LEDGER,
+            storage=fork_storage,
+            signer=self.signer,
+            publisher=fork_pub,
+        )
+        await fork_led.append(STREAM, {"n": 99}, actor="alice", notes="evil-v1")
+        fork_v1 = fork_pub.events[0].model_dump(mode="json")
+
+        fake_svc = _FakeBlobSvc()
+        sidecar = FakeDaprSidecar()
+        backends: list[tuple[str, object]] = [
+            ("memory", InMemoryCheckpointStorage()),
+            ("file", FileCheckpointStorage(self.tmp / "file-halt")),
+            ("dapr", DaprStateCheckpointStorage("statestore", transport=sidecar.transport())),
+            ("azure", AzureBlobCheckpointStorage(blob_service_client=fake_svc)),
+        ]
+        for name, st in backends:
+            with self.subTest(backend=name, case="halt_with_checkpoint"):
+                rcv = self._receiver(st)
+                self.assertEqual((await rcv.handle_event(evs[0])).action, "SUCCESS")
+                self.assertEqual((await rcv.handle_event(fork_v1)).action, "DROP")
+                # Tamper mutable cursor back to active or delete it entirely
+                if isinstance(st, InMemoryCheckpointStorage):
+                    k = next(iter(st.cursors))
+                    cur_d = json.loads(st.cursors[k][0])
+                    cur_d["status"] = "active"
+                    st.cursors[k] = (json.dumps(cur_d), st.cursors[k][1])
+                elif isinstance(st, FileCheckpointStorage):
+                    p = st._cursor_path(APP, LEDGER, STREAM)
+                    cur_d = json.loads(p.read_text(encoding="utf-8"))
+                    cur_d["status"] = "active"
+                    p.write_text(json.dumps(cur_d), encoding="utf-8")
+                elif isinstance(st, DaprStateCheckpointStorage):
+                    ck = st._cursor_key(APP, LEDGER, STREAM)
+                    cur_d = dict(sidecar.items[ck][0])
+                    cur_d["status"] = "active"
+                    sidecar.items[ck] = (cur_d, sidecar.items[ck][1])
+                else:
+                    fake_svc.blobs.pop(("receiver-state", f"cursors/{APP}/{LEDGER}/{STREAM}.json"))
+
+                rcv2 = self._receiver(st)
+                res_v2 = await rcv2.handle_event(evs[1])
+                self.assertEqual(res_v2.action, "DROP")
+                self.assertIn("stream_halted", res_v2.detail)
+                restored = await rcv2.get_cursor(APP, LEDGER, STREAM)
+                assert restored is not None
+                self.assertEqual(restored.status, "halted")
+
+        # Halt at genesis with 0 checkpoints in WORM survives mutable cursor deletion
+        zero_sidecar = FakeDaprSidecar()
+        for name, st in [
+            ("memory", InMemoryCheckpointStorage()),
+            ("file", FileCheckpointStorage(self.tmp / "file-zero")),
+            ("dapr", DaprStateCheckpointStorage("statestore", transport=zero_sidecar.transport())),
+            ("azure", AzureBlobCheckpointStorage(blob_service_client=_FakeBlobSvc())),
+        ]:
+            with self.subTest(backend=name, case="halt_with_zero_checkpoints"):
+                bad_entry = LedgerEntryData(
+                    app_id=APP,
+                    ledger_id=LEDGER,
+                    ledger_module_version="0.1.0",
+                    stream_key=STREAM,
+                    version=1,
+                    actor="alice",
+                    notes="bad-genesis",
+                    timestamp="2026-12-12T12:00:00Z",
+                    prev_hash="a" * 64,
+                    payload={"bad": True},
+                )
+                digest = canonical_entry_digest(bad_entry)
+                sig = base64.b64encode(await self.signer.sign(digest)).decode("ascii")
+                bad_ev = LedgerEntryAppendedEvent(
+                    event_id=digest.hex(),
+                    entry=bad_entry,
+                    entry_hash=digest.hex(),
+                    key_id=self.signer.key_id,
+                    algorithm="ES256",
+                    signature=sig,
+                ).model_dump(mode="json")
+                rcv_z = self._receiver(st)
+                self.assertEqual((await rcv_z.handle_event(bad_ev)).action, "DROP")
+                # Wipe mutable cursors completely
+                if isinstance(st, InMemoryCheckpointStorage):
+                    st.cursors.clear()
+                elif isinstance(st, FileCheckpointStorage):
+                    st._cursor_path(APP, LEDGER, STREAM).unlink()
+                elif isinstance(st, DaprStateCheckpointStorage):
+                    zero_sidecar.items.pop(st._cursor_key(APP, LEDGER, STREAM), None)
+                else:
+                    st._service.blobs.pop(
+                        ("receiver-state", f"cursors/{APP}/{LEDGER}/{STREAM}.json")
+                    )
+                rcv_z2 = self._receiver(st)
+                res = await rcv_z2.handle_event(evs[0])
+                self.assertEqual(res.action, "DROP")
+                self.assertIn("invalid_genesis_prev_hash", res.detail)
+                if hasattr(st, "close"):
+                    await st.close()  # type: ignore[attr-defined]
+
+        # Mid-history stream ("any" and pinned start_version=2) recovers cursor when v1 arrives
+        for pin in ("any", 2):
+            with self.subTest(pin=pin):
+                cp_mid = InMemoryCheckpointStorage()
+                rcv_mid = self._receiver(cp_mid, expected_start_versions={f"{APP}/*/*": pin})
+                self.assertEqual((await rcv_mid.handle_event(evs[1])).action, "SUCCESS")
+                self.assertEqual((await rcv_mid.handle_event(evs[2])).action, "SUCCESS")
+                cp_mid.cursors.clear()
+                res_v1 = await rcv_mid.handle_event(evs[0])
+                self.assertEqual(res_v1.action, "DROP")
+                self.assertEqual(res_v1.detail, "version_before_start:1<2")
+                self.assertIsNone(await cp_mid.get_checkpoint(APP, LEDGER, STREAM, 1))
+                if hasattr(cp_mid, "close"):
+                    await cp_mid.close()  # type: ignore[attr-defined]
+        await backends[2][1].close()  # type: ignore[attr-defined]

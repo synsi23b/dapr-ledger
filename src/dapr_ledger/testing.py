@@ -24,6 +24,7 @@ from dapr_ledger.storage import (
     checkpoint_blob_name,
     cursor_blob_name,
     deserialize_stored_entry,
+    halt_blob_name,
     incident_blob_name,
 )
 
@@ -174,6 +175,7 @@ class InMemoryCheckpointStorage:
         self.checkpoints: dict[str, str] = {}
         self.cursors: dict[str, tuple[str, str]] = {}
         self.incidents: dict[str, str] = {}
+        self.halts: dict[str, str] = {}
 
     async def ensure_containers(self) -> None:
         return None
@@ -238,8 +240,18 @@ class InMemoryCheckpointStorage:
         return out
 
     async def put_incident(self, incident: SecurityIncident) -> None:
-        name = incident_blob_name(incident.detected_at, incident.incident_id)
-        self.incidents[name] = incident.model_dump_json()
+        raw = incident.model_dump_json()
+        self.incidents[incident_blob_name(incident.detected_at, incident.incident_id)] = raw
+        if incident.halted and incident.app_id and incident.ledger_id and incident.stream_key:
+            self.halts.setdefault(
+                halt_blob_name(incident.app_id, incident.ledger_id, incident.stream_key), raw
+            )
+
+    async def get_halt(
+        self, app_id: str, ledger_id: str, stream_key: str
+    ) -> SecurityIncident | None:
+        raw = self.halts.get(halt_blob_name(app_id, ledger_id, stream_key))
+        return SecurityIncident.model_validate_json(raw) if raw is not None else None
 
     async def list_incidents(self, limit: int = 100) -> list[SecurityIncident]:
         names = sorted(self.incidents.keys(), reverse=True)[:limit]
