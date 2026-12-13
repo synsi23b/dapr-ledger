@@ -15,7 +15,13 @@ from dapr_ledger.errors import (
     PreconditionFailedError,
     StorageUnavailableError,
 )
-from dapr_ledger.models import CheckpointRecord, SecurityIncident, StoredLedgerEntry, StreamCursor
+from dapr_ledger.models import (
+    CheckpointRecord,
+    SecurityIncident,
+    StoredLedgerEntry,
+    StreamCursor,
+    StreamSnapshot,
+)
 from dapr_ledger.storage import StoredEntry, _encode_seg, deserialize_stored_entry
 
 logger = logging.getLogger(__name__)
@@ -147,6 +153,9 @@ class DaprStateLedgerStorage(_DaprClientMixin):
     def _unpublished_key(self, ledger_id: str) -> str:
         return f"{self.key_prefix}:unpublished:{_encode_seg(ledger_id)}"
 
+    def _snapshot_key(self, ledger_id: str, stream_key: str) -> str:
+        return f"{self.key_prefix}:snapshot:{_encode_seg(ledger_id)}:{_encode_seg(stream_key)}"
+
     async def ensure_indexes(self, ledger_id: str) -> None:
         return None
 
@@ -269,7 +278,11 @@ class DaprStateLedgerStorage(_DaprClientMixin):
             metadata=meta,
         )
 
-    async def list_unpublished(self, ledger_id: str) -> list[StoredEntry]:
+    async def list_unpublished(
+        self, ledger_id: str, *, limit: int | None = None
+    ) -> list[StoredEntry]:
+        if limit is not None and limit < 1:
+            raise ValueError("limit must be >= 1")
         meta = _ledger_meta(ledger_id)
         unpub_raw, _ = await self._http.state_get(
             self.store_name, self._unpublished_key(ledger_id), metadata=meta
@@ -283,6 +296,8 @@ class DaprStateLedgerStorage(_DaprClientMixin):
             sk, ver = item.get("stream_key"), item.get("version")
             if isinstance(sk, str) and isinstance(ver, int) and not isinstance(ver, bool):
                 keys.append(self._entry_key(ledger_id, sk, ver))
+        if limit is not None:
+            keys = keys[:limit]
         fetched = await _chunked_bulk_get(self._http, self.store_name, keys, metadata=meta)
         entries = [
             deserialize_stored_entry(doc)
@@ -322,8 +337,16 @@ class DaprStateLedgerStorage(_DaprClientMixin):
         return deserialize_stored_entry(doc)
 
     async def get_history(
-        self, ledger_id: str, stream_key: str, *, min_version: int = 1
+        self,
+        ledger_id: str,
+        stream_key: str,
+        *,
+        min_version: int = 1,
+        max_version: int | None = None,
+        limit: int | None = None,
     ) -> list[StoredEntry]:
+        if limit is not None and limit < 1:
+            raise ValueError("limit must be >= 1")
         meta = _ledger_meta(ledger_id)
         head, _ = await self._http.state_get(
             self.store_name, self._head_key(ledger_id, stream_key), metadata=meta
@@ -335,16 +358,19 @@ class DaprStateLedgerStorage(_DaprClientMixin):
             raw_ver = head.get("version") if isinstance(head, dict) else None
             return [{"version": raw_ver, "corrupted_head": head}]
         start_ver = max(1, min_version)
-        if max_ver < start_ver:
+        end_ver = min(max_ver, max_version) if max_version is not None else max_ver
+        if limit is not None:
+            end_ver = min(end_ver, start_ver + limit - 1)
+        if end_ver < start_ver:
             return []
         docs: list[dict[str, Any]] = []
-        for start in range(start_ver, max_ver + 1, _BULK_GET_CHUNK_SIZE):
-            end = min(start + _BULK_GET_CHUNK_SIZE - 1, max_ver)
+        for start in range(start_ver, end_ver + 1, _BULK_GET_CHUNK_SIZE):
+            end = min(start + _BULK_GET_CHUNK_SIZE - 1, end_ver)
             chunk_keys = [self._entry_key(ledger_id, stream_key, v) for v in range(start, end + 1)]
             fetched = await self._http.state_bulk_get(self.store_name, chunk_keys, metadata=meta)
             chunk_docs = [fetched[k] for k in chunk_keys if isinstance(fetched.get(k), dict)]
             docs.extend(chunk_docs)
-            if not chunk_docs and end < max_ver:
+            if not chunk_docs and end < end_ver:
                 break
         docs.sort(
             key=lambda d: (
@@ -353,10 +379,52 @@ class DaprStateLedgerStorage(_DaprClientMixin):
                 else (1, 0)
             )
         )
-        expected_count = max_ver - start_ver + 1
-        if len(docs) < expected_count and (not docs or docs[-1].get("version") != max_ver):
+        expected_count = end_ver - start_ver + 1
+        if (
+            end_ver == max_ver
+            and len(docs) < expected_count
+            and (not docs or docs[-1].get("version") != max_ver)
+        ):
             docs.append({"version": None, "missing_head_version": max_ver})
         return [deserialize_stored_entry(d) for d in docs]
+
+    async def put_snapshot(self, ledger_id: str, snapshot: StreamSnapshot) -> None:
+        meta = _ledger_meta(ledger_id)
+        key = self._snapshot_key(ledger_id, snapshot.snapshot.stream_key)
+        payload = snapshot.model_dump(mode="json")
+        for attempt in range(5):
+            raw, etag = await self._http.state_get(self.store_name, key, metadata=meta)
+            if isinstance(raw, dict):
+                snap_obj = raw.get("snapshot")
+                if isinstance(snap_obj, dict):
+                    existing_ver = snap_obj.get("version")
+                    if (
+                        isinstance(existing_ver, int)
+                        and not isinstance(existing_ver, bool)
+                        and existing_ver >= snapshot.snapshot.version
+                    ):
+                        return
+            try:
+                await self._http.state_save(
+                    self.store_name, [_first_write_item(key, payload, etag)], metadata=meta
+                )
+                return
+            except PreconditionFailedError:
+                if attempt == 4:
+                    raise
+
+    async def get_latest_snapshot(self, ledger_id: str, stream_key: str) -> StreamSnapshot | None:
+        raw, _ = await self._http.state_get(
+            self.store_name,
+            self._snapshot_key(ledger_id, stream_key),
+            metadata=_ledger_meta(ledger_id),
+        )
+        if raw is None:
+            return None
+        try:
+            return StreamSnapshot.model_validate(raw)
+        except ValidationError as exc:
+            raise LedgerTamperedError(stream_key, ["corrupted_snapshot"]) from exc
 
     async def list_stream_keys(self, ledger_id: str) -> list[str]:
         streams_raw, _ = await self._http.state_get(

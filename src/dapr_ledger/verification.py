@@ -14,7 +14,13 @@ from pydantic import BaseModel, ValidationError
 
 from dapr_ledger.errors import KeyNotFoundError
 from dapr_ledger.jcs import canonicalize
-from dapr_ledger.models import HeadAttestationData, LedgerEntryData, StoredLedgerEntry
+from dapr_ledger.models import (
+    HeadAttestationData,
+    LedgerEntryData,
+    StoredLedgerEntry,
+    StreamSnapshot,
+    StreamSnapshotData,
+)
 from dapr_ledger.signing import KeyResolver
 
 
@@ -180,6 +186,62 @@ async def verify_head_attestation(
         algorithm=algorithm,
         signature=signature,
         key_resolver=key_resolver,
+    )
+
+
+def canonical_snapshot_digest(data: StreamSnapshotData) -> bytes:
+    """Compute the SHA-256 digest over the RFC 8785 (JCS) canonical Stream Snapshot body."""
+    return hashlib.sha256(canonicalize(data.model_dump(mode="json", exclude_none=True))).digest()
+
+
+async def verify_stream_snapshot(
+    snapshot: StreamSnapshot,
+    *,
+    key_resolver: KeyResolver,
+    expected_app_id: str | None = None,
+    expected_ledger_id: str | None = None,
+    expected_stream_key: str | None = None,
+    allowed_key_ids: Collection[str] | None = None,
+) -> EntryVerificationResult:
+    """Verify a Stream Snapshot's context, timestamp, canonical SHA-256 hash, and ES256 proof."""
+    data = snapshot.snapshot
+    pre_reasons: list[str] = []
+    for field, actual, expected in (
+        ("app_id", data.app_id, expected_app_id),
+        ("ledger_id", data.ledger_id, expected_ledger_id),
+        ("stream_key", data.stream_key, expected_stream_key),
+    ):
+        if expected is not None and actual != expected:
+            pre_reasons.append(f"context_mismatch:{field}")
+    try:
+        normalize_timestamp(data.created_at)
+    except (TypeError, ValueError):
+        pre_reasons.append("timestamp_missing_or_invalid")
+
+    try:
+        digest = canonical_snapshot_digest(data)
+    except (TypeError, ValueError):
+        return EntryVerificationResult(
+            entry_hash="",
+            digest=b"",
+            tamper_reasons=[*pre_reasons, "non_canonical_payload"],
+        )
+    res = await _verify_digest(
+        digest,
+        claimed_hash=snapshot.snapshot_hash,
+        hash_mismatch_reason="snapshot_hash_mismatch",
+        key_id=snapshot.key_id,
+        algorithm=snapshot.algorithm,
+        signature=snapshot.signature,
+        key_resolver=key_resolver,
+        allowed_key_ids=allowed_key_ids,
+    )
+    if not pre_reasons:
+        return res
+    return EntryVerificationResult(
+        entry_hash=res.entry_hash,
+        digest=res.digest,
+        tamper_reasons=[*pre_reasons, *res.tamper_reasons],
     )
 
 

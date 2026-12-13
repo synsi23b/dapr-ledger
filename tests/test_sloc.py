@@ -16,27 +16,27 @@ CORE_SLOC_BUDGET: dict[str, int] = {
     "checkpoint.py": 1181,
     "errors.py": 16,
     "jcs.py": 102,
-    "ledger.py": 894,
-    "models.py": 194,
+    "ledger.py": 1101,
+    "models.py": 205,
     "publisher.py": 52,
     "registry.py": 539,
     "signing.py": 164,
-    "storage.py": 71,
-    "verification.py": 258,
+    "storage.py": 79,
+    "verification.py": 313,
     "version.py": 2,
 }
-MAX_CORE_SLOC = 3760
+MAX_CORE_SLOC = 3883
 
 # Backend/storage adapters and test doubles.
 # Capped per-file so existing adapters do not bloat; adding a new backend only
 # requires registering its own per-file entry here without raising MAX_CORE_SLOC.
 ADAPTER_SLOC_BUDGET: dict[str, int] = {
     "azure.py": 545,
-    "dapr_state.py": 535,
+    "dapr_state.py": 600,
     "file_storage.py": 469,
-    "mongo.py": 104,
+    "mongo.py": 161,
     "postgres.py": 341,
-    "testing.py": 226,
+    "testing.py": 249,
     "worm.py": 436,
 }
 
