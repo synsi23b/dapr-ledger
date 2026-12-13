@@ -16,9 +16,14 @@ from dapr_ledger import (
     Ledger,
     LedgerEntry,
     LedgerRuntime,
+    LocalPemKeyResolver,
     LocalSigner,
     UnsafeDaprStateLedgerStorage,
+    cutover_stream_epoch,
+    reconcile_stream,
+    restore_stream_from_worm,
 )
+from dapr_ledger.models import CheckpointRecord, SecurityIncident, StreamCursor
 from dapr_ledger.verification import utc_now_iso
 
 StorageMode = Literal["safe", "unsafe"]
@@ -446,3 +451,141 @@ async def op_receiver(
         if isinstance(data, dict):
             return data
         return {"result": data}
+
+
+async def _fetch_worm_from_receiver(
+    cfg: CliConfig,
+    *,
+    stream: str,
+    transport: httpx2.AsyncBaseTransport | None = None,
+) -> tuple[list[CheckpointRecord], StreamCursor | None, SecurityIncident | None]:
+    headers = {"X-Actor": cfg.receiver_actor}
+    async with httpx2.AsyncClient(
+        base_url=cfg.receiver_url.rstrip("/"),
+        timeout=cfg.timeout_seconds,
+        transport=transport,
+    ) as client:
+        cur_resp = await client.get(
+            f"/checkpoints/{cfg.app_id}/{cfg.ledger_id}/{stream}",
+            headers=headers,
+        )
+        if cur_resp.status_code == 404:
+            return [], None, None
+        cur_resp.raise_for_status()
+        cursor = StreamCursor.model_validate(cur_resp.json())
+
+        records: list[CheckpointRecord] = []
+        if cursor.last_version >= cursor.start_version and cursor.start_version >= 1:
+            for ver in range(cursor.start_version, cursor.last_version + 1):
+                cp_resp = await client.get(
+                    f"/checkpoints/{cfg.app_id}/{cfg.ledger_id}/{stream}/{ver}",
+                    headers=headers,
+                )
+                if cp_resp.status_code == 404:
+                    break
+                cp_resp.raise_for_status()
+                records.append(CheckpointRecord.model_validate(cp_resp.json()))
+
+        halt_incident: SecurityIncident | None = None
+        if cursor.status == "halted":
+            inc_resp = await client.get("/incidents", params={"limit": 100}, headers=headers)
+            inc_resp.raise_for_status()
+            for item in inc_resp.json():
+                inc = SecurityIncident.model_validate(item)
+                if (
+                    inc.halted
+                    and inc.app_id == cfg.app_id
+                    and inc.ledger_id == cfg.ledger_id
+                    and inc.stream_key == stream
+                ):
+                    halt_incident = inc
+                    break
+
+        return records, cursor, halt_incident
+
+
+def _load_worm_from_jsonl(
+    path: Path, *, app_id: str, ledger_id: str, stream: str
+) -> list[CheckpointRecord]:
+    records: list[CheckpointRecord] = []
+    for line in path.read_bytes().splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        rec = CheckpointRecord.model_validate_json(stripped)
+        if (
+            rec.entry.app_id == app_id
+            and rec.entry.ledger_id == ledger_id
+            and rec.entry.stream_key == stream
+        ):
+            records.append(rec)
+    return records
+
+
+async def op_reconcile(
+    cfg: CliConfig,
+    *,
+    stream: str,
+    worm_jsonl: Path | None = None,
+    public_key: Path | None = None,
+    restore: bool = False,
+    dry_run: bool = False,
+    cutover_to: str | None = None,
+    actor: str = "cli-operator@example.com",
+    notes: str = "epoch cutover",
+    transport: httpx2.AsyncBaseTransport | None = None,
+    receiver_transport: httpx2.AsyncBaseTransport | None = None,
+) -> dict[str, Any]:
+    """Diff producer storage against WORM checkpoints and optionally restore or cut over."""
+    async with open_ledger_context(cfg, transport=transport) as ctx:
+        resolver = (
+            LocalPemKeyResolver(key_path=public_key)
+            if public_key is not None
+            else LocalPemKeyResolver(inline_pems={ctx.signer.key_id: ctx.signer.public_pem})
+        )
+        cursor: StreamCursor | None = None
+        halt_incident: SecurityIncident | None = None
+        if worm_jsonl is not None:
+            worm_records = _load_worm_from_jsonl(
+                worm_jsonl, app_id=cfg.app_id, ledger_id=cfg.ledger_id, stream=stream
+            )
+        else:
+            worm_records, cursor, halt_incident = await _fetch_worm_from_receiver(
+                cfg, stream=stream, transport=receiver_transport
+            )
+
+        report = await reconcile_stream(
+            app_id=cfg.app_id,
+            ledger_id=cfg.ledger_id,
+            stream_key=stream,
+            producer_storage=ctx.storage,
+            worm_checkpoints=worm_records,
+            key_resolver=resolver,
+            cursor=cursor,
+            halt_incident=halt_incident,
+        )
+        out: dict[str, Any] = {"report": report.model_dump(mode="json")}
+
+        if restore:
+            res = await restore_stream_from_worm(
+                ledger_id=cfg.ledger_id,
+                stream_key=stream,
+                producer_storage=ctx.storage,
+                worm_checkpoints=worm_records,
+                key_resolver=resolver,
+                dry_run=dry_run,
+            )
+            out["restore"] = res.model_dump(mode="json")
+        elif cutover_to is not None:
+            cut = await cutover_stream_epoch(
+                ledger=ctx.ledger,
+                old_stream_key=stream,
+                new_stream_key=cutover_to,
+                worm_checkpoints=worm_records,
+                key_resolver=resolver,
+                actor=actor,
+                notes=notes,
+                halt_incident=halt_incident,
+            )
+            out["cutover"] = cut.model_dump(mode="json")
+        return out

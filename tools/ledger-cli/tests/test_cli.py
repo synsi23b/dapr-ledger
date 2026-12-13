@@ -41,6 +41,7 @@ from ledger_cli.client import (
     op_loop,
     op_read,
     op_receiver,
+    op_reconcile,
     op_retry_unpublished,
     op_verify,
     parse_payload,
@@ -487,6 +488,104 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ns.json)
         self.assertEqual(ns.stream, "hb")
         self.assertEqual(ns.count, 2)
+
+    async def test_reconcile_restore_and_cutover_via_receiver_and_jsonl(self) -> None:
+        from dapr_ledger import FileCheckpointStorage
+
+        with tempfile.TemporaryDirectory() as tmp:
+            file_cp = FileCheckpointStorage(Path(tmp) / "worm")
+            await file_cp.ensure_containers()
+            allowlist = AllowlistConfig(
+                apps={
+                    "playground-producer": AppAllowlistEntry(
+                        ledgers=["demo_ledger"],
+                        key_ids=[self.signer.key_id],
+                    )
+                }
+            )
+            policy = AllowlistPolicy(allowlist)
+            resolver = LocalPemKeyResolver(key_path=self.pub_path)
+            receiver = CheckpointReceiver(storage=file_cp, key_resolver=resolver, policy=policy)
+            dapr = _EndToEndFakeDapr(receiver=receiver)
+            tr = dapr.transport()
+            await op_append(
+                self.cfg, stream="rec-s1", payload={"v": 1}, actor="a", notes="v1", transport=tr
+            )
+            await op_append(
+                self.cfg, stream="rec-s1", payload={"v": 2}, actor="a", notes="v2", transport=tr
+            )
+
+            # Wipe v2 from Dapr state store
+            del dapr.items["dapr-ledger:entry:demo_ledger:rec-s1:0000000002"]
+            dapr.items["dapr-ledger:head:demo_ledger:rec-s1"] = (
+                {
+                    "version": 1,
+                    "entry_hash": dapr.items["dapr-ledger:entry:demo_ledger:rec-s1:0000000001"][0][
+                        "entry_hash"
+                    ],
+                },
+                99,
+            )
+
+            # Diff via JSONL
+            diff_res = await op_reconcile(
+                self.cfg,
+                stream="rec-s1",
+                worm_jsonl=file_cp.checkpoints_path,
+                public_key=self.pub_path,
+                transport=tr,
+            )
+            self.assertEqual(diff_res["report"]["classification"], "rollback_detected")
+            self.assertEqual(diff_res["report"]["missing_in_producer_versions"], [2])
+
+            # Restore via receiver HTTP mock transport
+            async def _recv_http(request: httpx2.Request) -> httpx2.Response:
+                p = request.url.path
+                if p == "/checkpoints/playground-producer/demo_ledger/rec-s1":
+                    cur = await receiver.get_cursor("playground-producer", "demo_ledger", "rec-s1")
+                    return (
+                        httpx2.Response(200, json=cur.model_dump(mode="json"))
+                        if cur
+                        else httpx2.Response(404)
+                    )
+                if p.startswith("/checkpoints/playground-producer/demo_ledger/rec-s1/"):
+                    ver = int(p.rsplit("/", 1)[-1])
+                    cp = await receiver.get_checkpoint(
+                        "playground-producer", "demo_ledger", "rec-s1", ver
+                    )
+                    return (
+                        httpx2.Response(200, json=cp.model_dump(mode="json"))
+                        if cp
+                        else httpx2.Response(404)
+                    )
+                if p == "/incidents":
+                    incs = await receiver.list_incidents(limit=100)
+                    return httpx2.Response(200, json=[i.model_dump(mode="json") for i in incs])
+                return httpx2.Response(404)
+
+            recv_tr = httpx2.MockTransport(_recv_http)
+            restore_res = await op_reconcile(
+                self.cfg,
+                stream="rec-s1",
+                restore=True,
+                transport=tr,
+                receiver_transport=recv_tr,
+            )
+            self.assertEqual(restore_res["restore"]["restored_versions"], [2])
+
+            read_back = await op_read(self.cfg, stream="rec-s1", transport=tr)
+            self.assertEqual(read_back["entry"]["version"], 2)
+
+            # Cutover to new epoch stream
+            cut_res = await op_reconcile(
+                self.cfg,
+                stream="rec-s1",
+                worm_jsonl=file_cp.checkpoints_path,
+                cutover_to="rec-s1-epoch2",
+                transport=tr,
+            )
+            self.assertEqual(cut_res["cutover"]["new_stream_key"], "rec-s1-epoch2")
+            self.assertEqual(cut_res["cutover"]["anchored_from_version"], 2)
 
 
 if __name__ == "__main__":
