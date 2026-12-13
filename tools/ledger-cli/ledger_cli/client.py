@@ -405,10 +405,14 @@ def op_key_info(cfg: CliConfig) -> dict[str, Any]:
 async def op_receiver(
     cfg: CliConfig,
     *,
-    action: Literal["metrics", "incidents", "cursor", "checkpoint"],
+    action: Literal["metrics", "incidents", "checkpoints", "cursor", "checkpoint"],
     stream: str | None = None,
     version: int | None = None,
     limit: int = 100,
+    offset: int = 0,
+    app_id: str | None = None,
+    ledger_id: str | None = None,
+    status: Literal["active", "halted"] | None = None,
     transport: httpx2.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
     """Query the Checkpoint Receiver read API."""
@@ -419,6 +423,15 @@ async def op_receiver(
     elif action == "incidents":
         path = "/incidents"
         params = {"limit": limit}
+    elif action == "checkpoints":
+        path = "/checkpoints"
+        params = {"limit": limit, "offset": offset}
+        if app_id is not None:
+            params["app_id"] = app_id
+        if ledger_id is not None:
+            params["ledger_id"] = ledger_id
+        if status is not None:
+            params["status"] = status
     elif action == "cursor":
         if not stream:
             raise ValueError("stream is required for receiver cursor")

@@ -180,6 +180,14 @@ class StreamCursor(BaseModel):
     updated_at: str
 
 
+class StreamCursorPage(BaseModel):
+    items: list[StreamCursor]
+    total: int
+    limit: int
+    offset: int
+    has_more: bool
+
+
 class SecurityIncident(BaseModel):
     incident_id: str
     detected_at: str

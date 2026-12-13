@@ -145,6 +145,14 @@ def build_parser() -> argparse.ArgumentParser:
     recv_sub.add_parser("metrics", help="Fetch GET /metrics")
     p_inc = recv_sub.add_parser("incidents", help="Fetch GET /incidents")
     p_inc.add_argument("--limit", type=int, default=20, help="Max incidents (default: 20)")
+    p_cps = recv_sub.add_parser("checkpoints", help="Fetch GET /checkpoints")
+    p_cps.add_argument("--filter-app-id", help="Optional app_id filter")
+    p_cps.add_argument("--filter-ledger-id", help="Optional ledger_id filter")
+    p_cps.add_argument(
+        "--status", choices=("active", "halted"), help="Optional stream status filter"
+    )
+    p_cps.add_argument("--limit", type=int, default=100, help="Page size (default: 100)")
+    p_cps.add_argument("--offset", type=int, default=0, help="Page offset (default: 0)")
     p_cur = recv_sub.add_parser("cursor", help="Fetch GET /checkpoints/{app}/{ledger}/{stream}")
     p_cur.add_argument("--stream", required=True, help="Target stream_key")
     p_cp = recv_sub.add_parser(
@@ -376,6 +384,16 @@ async def _dispatch(args: argparse.Namespace, cfg: CliConfig) -> tuple[int, Any]
             return 0, await op_receiver(cfg, action="metrics")
         if args.receiver_cmd == "incidents":
             return 0, await op_receiver(cfg, action="incidents", limit=args.limit)
+        if args.receiver_cmd == "checkpoints":
+            return 0, await op_receiver(
+                cfg,
+                action="checkpoints",
+                app_id=args.filter_app_id,
+                ledger_id=args.filter_ledger_id,
+                status=args.status,
+                limit=args.limit,
+                offset=args.offset,
+            )
         if args.receiver_cmd == "cursor":
             return 0, await op_receiver(cfg, action="cursor", stream=args.stream)
         if args.receiver_cmd == "checkpoint":

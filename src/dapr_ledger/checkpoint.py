@@ -32,7 +32,9 @@ from dapr_ledger.models import (
     MetricsSummary,
     SecurityIncident,
     StreamCursor,
+    StreamCursorPage,
     StreamHead,
+    validate_identifier,
 )
 from dapr_ledger.signing import KeyResolver
 from dapr_ledger.storage import CheckpointStorage
@@ -1230,6 +1232,45 @@ class CheckpointReceiver:
     async def get_cursor(self, app_id: str, ledger_id: str, stream_key: str) -> StreamCursor | None:
         cursor, _ = await self._storage.get_cursor(app_id, ledger_id, stream_key)
         return cursor
+
+    async def list_cursors(
+        self,
+        *,
+        app_id: str | None = None,
+        ledger_id: str | None = None,
+        status: Literal["active", "halted"] | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> StreamCursorPage:
+        """List stream cursors with optional app/ledger/status filters and offset pagination."""
+        if app_id is not None:
+            app_id = validate_identifier(app_id, field_name="app_id")
+        if ledger_id is not None:
+            ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
+        if status is not None and status not in ("active", "halted"):
+            raise ValueError(f"Unsupported cursor status filter: {status!r}")
+        if limit < 1:
+            raise ValueError("limit must be >= 1")
+        if offset < 0:
+            raise ValueError("offset must be >= 0")
+
+        cursors = await self._storage.list_cursors()
+        filtered = [
+            c
+            for c in cursors
+            if (app_id is None or c.app_id == app_id)
+            and (ledger_id is None or c.ledger_id == ledger_id)
+            and (status is None or c.status == status)
+        ]
+        filtered.sort(key=lambda c: (c.app_id, c.ledger_id, c.stream_key))
+        page = filtered[offset : offset + limit]
+        return StreamCursorPage(
+            items=page,
+            total=len(filtered),
+            limit=limit,
+            offset=offset,
+            has_more=(offset + len(page)) < len(filtered),
+        )
 
     async def get_checkpoint(
         self, app_id: str, ledger_id: str, stream_key: str, version: int

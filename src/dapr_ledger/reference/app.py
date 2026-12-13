@@ -8,7 +8,7 @@ import logging
 import logging.config
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi import Path as PathParam
@@ -21,6 +21,7 @@ from dapr_ledger.models import (
     MetricsSummary,
     SecurityIncident,
     StreamCursor,
+    StreamCursorPage,
     validate_identifier,
 )
 from dapr_ledger.reference.auth import AuthenticatedActor, Authenticator, get_current_actor
@@ -287,6 +288,34 @@ def create_app(
             validate_identifier(stream_key, field_name="stream_key")
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.get("/checkpoints", response_model=StreamCursorPage)
+    async def list_stream_cursors(
+        request: Request,
+        app_id: str | None = Query(default=None),
+        ledger_id: str | None = Query(default=None),
+        cursor_status: Literal["active", "halted"] | None = Query(default=None, alias="status"),
+        limit: int = Query(100, ge=1, le=1000),
+        offset: int = Query(0, ge=0),
+        _actor: AuthenticatedActor = Depends(get_current_actor),
+    ):
+        try:
+            if app_id is not None:
+                app_id = validate_identifier(app_id, field_name="app_id")
+            if ledger_id is not None:
+                ledger_id = validate_identifier(
+                    ledger_id, field_name="ledger_id", is_ledger_id=True
+                )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        receiver: CheckpointReceiver = request.app.state.receiver
+        return await receiver.list_cursors(
+            app_id=app_id,
+            ledger_id=ledger_id,
+            status=cursor_status,
+            limit=limit,
+            offset=offset,
+        )
 
     @app.get("/checkpoints/{app_id}/{ledger_id}/{stream_key}", response_model=StreamCursor)
     async def get_stream_cursor(
