@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
-import httpx
+import httpx2
 from dapr_ledger import (
     AllowlistPolicy,
     CheckpointReceiver,
@@ -64,8 +64,8 @@ class _EndToEndFakeDapr:
         self.receiver_results: list[tuple[str, str]] = []
         self.drop_next_publish: bool = False
 
-    def transport(self) -> httpx.AsyncBaseTransport:
-        return httpx.MockTransport(self._handle)
+    def transport(self) -> httpx2.AsyncBaseTransport:
+        return httpx2.MockTransport(self._handle)
 
     def _apply_upsert(
         self,
@@ -91,7 +91,7 @@ class _EndToEndFakeDapr:
         staging_parts[key] = pk
         return True
 
-    async def _handle(self, request: httpx.Request) -> httpx.Response:
+    async def _handle(self, request: httpx2.Request) -> httpx2.Response:
         body: Any = None
         if request.content:
             body = json.loads(request.content.decode("utf-8"))
@@ -100,44 +100,44 @@ class _EndToEndFakeDapr:
         if request.method == "POST" and path.startswith("/v1.0/publish/"):
             if self.drop_next_publish:
                 self.drop_next_publish = False
-                return httpx.Response(503, json={"error": "simulated_pubsub_outage"})
+                return httpx2.Response(503, json={"error": "simulated_pubsub_outage"})
             parts = path[len("/v1.0/publish/") :].split("/", 1)
             if len(parts) == 2:
                 self.published.append((parts[0], parts[1], body))
                 if self.receiver is not None:
                     res = await self.receiver.handle_event(body)
                     self.receiver_results.append((res.action, res.detail))
-                return httpx.Response(204)
+                return httpx2.Response(204)
 
         prefix = f"/v1.0/state/{self.store_name}"
         if not path.startswith(prefix):
-            return httpx.Response(404)
+            return httpx2.Response(404)
         tail = path[len(prefix) :]
         pk = request.url.params.get("metadata.partitionKey", "")
 
         if request.method == "GET" and tail.startswith("/"):
             key = unquote(tail[1:])
             if key not in self.items or self.partitions.get(key, "") != pk:
-                return httpx.Response(204)
+                return httpx2.Response(204)
             val, ver = self.items[key]
-            return httpx.Response(200, json=val, headers={"ETag": str(ver)})
+            return httpx2.Response(200, json=val, headers={"ETag": str(ver)})
 
         if request.method == "DELETE" and tail.startswith("/"):
             key = unquote(tail[1:])
             if key in self.items and self.partitions.get(key, "") == pk:
                 del self.items[key]
                 del self.partitions[key]
-            return httpx.Response(204)
+            return httpx2.Response(204)
 
         if request.method == "POST" and tail == "":
             staging = copy.deepcopy(self.items)
             staging_parts = dict(self.partitions)
             for item in body:
                 if not self._apply_upsert(item, staging, staging_parts, pk):
-                    return httpx.Response(409, json={"error": "etag_conflict"})
+                    return httpx2.Response(409, json={"error": "etag_conflict"})
             self.items = staging
             self.partitions = staging_parts
-            return httpx.Response(204)
+            return httpx2.Response(204)
 
         if request.method == "POST" and tail == "/transaction":
             tx_pk = (body.get("metadata") or {}).get("partitionKey") or pk
@@ -146,10 +146,10 @@ class _EndToEndFakeDapr:
             for op in body.get("operations", []):
                 if op.get("operation") == "upsert":
                     if not self._apply_upsert(op["request"], staging, staging_parts, tx_pk):
-                        return httpx.Response(409, json={"error": "tx_etag_conflict"})
+                        return httpx2.Response(409, json={"error": "tx_etag_conflict"})
             self.items = staging
             self.partitions = staging_parts
-            return httpx.Response(204)
+            return httpx2.Response(204)
 
         if request.method == "POST" and tail == "/bulk":
             result = []
@@ -157,9 +157,9 @@ class _EndToEndFakeDapr:
                 if key in self.items and self.partitions.get(key, "") == pk:
                     val, ver = self.items[key]
                     result.append({"key": key, "data": val, "etag": str(ver)})
-            return httpx.Response(200, json=result)
+            return httpx2.Response(200, json=result)
 
-        return httpx.Response(404)
+        return httpx2.Response(404)
 
 
 class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
@@ -457,19 +457,19 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cursor.halted_reason, "fork_detected:v2")
 
     async def test_receiver_client_and_cli_parser(self) -> None:
-        def _recv_handler(request: httpx.Request) -> httpx.Response:
+        def _recv_handler(request: httpx2.Request) -> httpx2.Response:
             self.assertEqual(request.headers.get("x-actor"), "ledger-cli")
             if request.url.path == "/metrics":
-                return httpx.Response(200, json={"total_streams": 1, "active_streams": 1})
+                return httpx2.Response(200, json={"total_streams": 1, "active_streams": 1})
             if request.url.path == "/incidents":
-                return httpx.Response(200, json=[{"incident_id": "inc-1"}])
+                return httpx2.Response(200, json=[{"incident_id": "inc-1"}])
             if request.url.path == "/checkpoints/playground-producer/demo_ledger/s1":
-                return httpx.Response(200, json={"last_version": 3})
+                return httpx2.Response(200, json={"last_version": 3})
             if request.url.path == "/checkpoints/playground-producer/demo_ledger/s1/3":
-                return httpx.Response(200, json={"entry_hash": "abc"})
-            return httpx.Response(404)
+                return httpx2.Response(200, json={"entry_hash": "abc"})
+            return httpx2.Response(404)
 
-        tr = httpx.MockTransport(_recv_handler)
+        tr = httpx2.MockTransport(_recv_handler)
         m = await op_receiver(self.cfg, action="metrics", transport=tr)
         self.assertEqual(m["total_streams"], 1)
         inc = await op_receiver(self.cfg, action="incidents", limit=5, transport=tr)

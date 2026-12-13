@@ -10,7 +10,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-import httpx
+import httpx2
 from dapr_ledger import LedgerRollbackError, LedgerTamperedError
 
 from ledger_cli import __version__
@@ -462,7 +462,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         err = {"error": type(exc).__name__, "detail": str(exc), "reasons": exc.reasons}
         print(json.dumps(err, indent=2), file=sys.stderr)
         return 2
-    except httpx.HTTPStatusError as exc:
+    except httpx2.HTTPStatusError as exc:
         err = {
             "error": "HTTPStatusError",
             "status_code": exc.response.status_code,

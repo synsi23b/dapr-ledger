@@ -6,7 +6,7 @@ import os
 import signal
 from datetime import UTC, datetime
 
-import httpx
+import httpx2
 
 import dapr_ledger
 from dapr_ledger import DaprStateLedgerStorage, LocalSigner
@@ -21,7 +21,7 @@ logger = logging.getLogger("playground.producer")
 async def wait_for_dapr(dapr_http_url: str, *, attempts: int = 30, delay: float = 1.0) -> None:
     """Wait until the Dapr sidecar outbound health endpoint is ready."""
     url = f"{dapr_http_url.rstrip('/')}/v1.0/healthz/outbound"
-    async with httpx.AsyncClient(timeout=2.0) as client:
+    async with httpx2.AsyncClient(timeout=2.0) as client:
         for attempt in range(1, attempts + 1):
             try:
                 resp = await client.get(url)

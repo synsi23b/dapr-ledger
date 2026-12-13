@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote
 
-import httpx
+import httpx2
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, utils
 from dapr_ledger import LocalSigner, __version__
@@ -55,10 +55,10 @@ class _DaprRawClient:
         self,
         cfg: CliConfig,
         *,
-        transport: httpx.AsyncBaseTransport | None = None,
+        transport: httpx2.AsyncBaseTransport | None = None,
     ) -> None:
         self._cfg = cfg
-        self._client = httpx.AsyncClient(
+        self._client = httpx2.AsyncClient(
             base_url=cfg.dapr_http_url.rstrip("/"),
             timeout=cfg.timeout_seconds,
             transport=transport,
@@ -153,7 +153,7 @@ async def _sign_entry_event(
 
 
 async def _latest_or_none(
-    cfg: CliConfig, stream: str, *, transport: httpx.AsyncBaseTransport | None
+    cfg: CliConfig, stream: str, *, transport: httpx2.AsyncBaseTransport | None
 ) -> dict[str, Any] | None:
     async with open_ledger_context(cfg, transport=transport) as ctx:
         raw = await ctx.ledger.get_latest_unverified(stream)
@@ -191,7 +191,7 @@ async def attack_bad_signature(
     payload: dict[str, Any] | None = None,
     actor: str = "mallory@example.com",
     notes: str = "attack: corrupted ES256 signature",
-    transport: httpx.AsyncBaseTransport | None = None,
+    transport: httpx2.AsyncBaseTransport | None = None,
 ) -> AttackResult:
     """Publish an entry with a valid hash but corrupted ES256 signature bytes."""
     latest = await _latest_or_none(cfg, stream, transport=transport)
@@ -238,7 +238,7 @@ async def attack_tamper_hash(
     payload: dict[str, Any] | None = None,
     actor: str = "mallory@example.com",
     notes: str = "attack: payload mutated after signing",
-    transport: httpx.AsyncBaseTransport | None = None,
+    transport: httpx2.AsyncBaseTransport | None = None,
 ) -> AttackResult:
     """Sign an entry, mutate its payload in transit without updating entry_hash, and publish."""
     latest = await _latest_or_none(cfg, stream, transport=transport)
@@ -283,7 +283,7 @@ async def attack_untrusted_key(
     payload: dict[str, Any] | None = None,
     actor: str = "rogue-pod@example.com",
     notes: str = "attack: signed by rogue ephemeral key",
-    transport: httpx.AsyncBaseTransport | None = None,
+    transport: httpx2.AsyncBaseTransport | None = None,
 ) -> AttackResult:
     """Publish a self-consistent entry signed by a fresh rogue P-256 key not in allowlist."""
     latest = await _latest_or_none(cfg, stream, transport=transport)
@@ -328,7 +328,7 @@ async def attack_spoof_app(
     payload: dict[str, Any] | None = None,
     actor: str = "impersonator@example.com",
     notes: str = "attack: impersonate another app_id/ledger_id",
-    transport: httpx.AsyncBaseTransport | None = None,
+    transport: httpx2.AsyncBaseTransport | None = None,
 ) -> AttackResult:
     """Sign an entry with the local key while claiming a different app_id or ledger_id."""
     signer = LocalSigner(cfg.key_path)
@@ -375,7 +375,7 @@ async def attack_fork(
     payload: dict[str, Any] | None = None,
     actor: str = "compromised-writer@example.com",
     notes: str = "attack: conflicting entry at existing version",
-    transport: httpx.AsyncBaseTransport | None = None,
+    transport: httpx2.AsyncBaseTransport | None = None,
 ) -> AttackResult:
     """Publish a validly signed conflicting entry at an already-committed version (halts stream)."""
     async with open_ledger_context(cfg, transport=transport) as ctx:
@@ -429,7 +429,7 @@ async def attack_prev_hash_mismatch(
     payload: dict[str, Any] | None = None,
     actor: str = "compromised-writer@example.com",
     notes: str = "attack: valid signature with wrong prev_hash",
-    transport: httpx.AsyncBaseTransport | None = None,
+    transport: httpx2.AsyncBaseTransport | None = None,
 ) -> AttackResult:
     """Publish a validly signed next version whose prev_hash does not match the stream head."""
     latest = await _latest_or_none(cfg, stream, transport=transport)
@@ -477,7 +477,7 @@ async def attack_version_gap(
     payload: dict[str, Any] | None = None,
     actor: str = "out-of-order@example.com",
     notes: str = "attack: out-of-order version gap",
-    transport: httpx.AsyncBaseTransport | None = None,
+    transport: httpx2.AsyncBaseTransport | None = None,
 ) -> AttackResult:
     """Publish a validly signed future version skipping intermediate versions."""
     if skip < 2:
@@ -524,7 +524,7 @@ async def attack_tamper_storage(
     stream: str,
     version: int | None = None,
     payload: dict[str, Any] | None = None,
-    transport: httpx.AsyncBaseTransport | None = None,
+    transport: httpx2.AsyncBaseTransport | None = None,
 ) -> AttackResult:
     """Directly mutate an entry in Dapr State Store without updating its hash or signature."""
     async with _DaprRawClient(cfg, transport=transport) as raw:
@@ -573,7 +573,7 @@ async def attack_rollback_storage(
     then_append: bool = False,
     actor: str = "rollback-attacker@example.com",
     notes: str = "post-rollback write",
-    transport: httpx.AsyncBaseTransport | None = None,
+    transport: httpx2.AsyncBaseTransport | None = None,
 ) -> AttackResult:
     """Roll back the stream head in Dapr State Store and delete newer entries."""
     async with _DaprRawClient(cfg, transport=transport) as raw:
@@ -663,7 +663,7 @@ async def attack_malformed(
     *,
     stream: str,
     extra_bytes: int = 0,
-    transport: httpx.AsyncBaseTransport | None = None,
+    transport: httpx2.AsyncBaseTransport | None = None,
 ) -> AttackResult:
     """Publish a schema-invalid event payload (optionally oversized) to Dapr Pub/Sub."""
     if extra_bytes < 0:

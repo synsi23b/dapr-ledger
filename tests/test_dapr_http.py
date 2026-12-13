@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import httpx
+import httpx2
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -183,7 +183,7 @@ class TestDaprHttpFeatures(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(ext_client.is_closed)
 
             methods_seen = {m for m, _, _, _ in sidecar.requests}
-            paths_seen = {httpx.URL(u).path for _, u, _, _ in sidecar.requests}
+            paths_seen = {httpx2.URL(u).path for _, u, _, _ in sidecar.requests}
             self.assertIn("GET", methods_seen)
             self.assertIn("POST", methods_seen)
             self.assertIn("/v1.0/state/statestore/transaction", paths_seen)

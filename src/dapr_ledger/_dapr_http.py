@@ -9,7 +9,7 @@ from types import TracebackType
 from typing import Any, Self
 from urllib.parse import quote, urlparse
 
-import httpx
+import httpx2
 
 from dapr_ledger.errors import PreconditionFailedError, StorageUnavailableError
 
@@ -78,8 +78,8 @@ class DaprHttpClient:
         dapr_http_url: str | None = None,
         api_token: str | None = None,
         timeout_seconds: float = 5.0,
-        client: httpx.AsyncClient | None = None,
-        transport: httpx.AsyncBaseTransport | None = None,
+        client: httpx2.AsyncClient | None = None,
+        transport: httpx2.AsyncBaseTransport | None = None,
         trace_injector: Callable[[dict[str, str]], None] | None = None,
     ) -> None:
         if client is not None and transport is not None:
@@ -90,7 +90,7 @@ class DaprHttpClient:
         self._injected_client = client
         self._transport = transport
         self._trace_injector = trace_injector or inject_trace_headers
-        self._owned_client: httpx.AsyncClient | None = None
+        self._owned_client: httpx2.AsyncClient | None = None
         self._client_loop: asyncio.AbstractEventLoop | None = None
 
     def build_headers(self, extra_headers: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -105,7 +105,7 @@ class DaprHttpClient:
             headers["dapr-api-token"] = self.api_token
         return headers
 
-    def get_client(self) -> httpx.AsyncClient:
+    def get_client(self) -> httpx2.AsyncClient:
         """Return the injected client or a pooled client bound to the current running loop."""
         if self._injected_client is not None:
             return self._injected_client
@@ -115,7 +115,7 @@ class DaprHttpClient:
             or self._owned_client.is_closed
             or self._client_loop is not loop
         ):
-            self._owned_client = httpx.AsyncClient(
+            self._owned_client = httpx2.AsyncClient(
                 timeout=self.timeout_seconds,
                 transport=self._transport,
             )
@@ -159,20 +159,20 @@ class DaprHttpClient:
         *,
         action: str,
         **kwargs: Any,
-    ) -> httpx.Response:
+    ) -> httpx2.Response:
         client = self.get_client()
         headers = self.build_headers() or None
         try:
             resp = await client.request(method, url, headers=headers, **kwargs)
             resp.raise_for_status()
             return resp
-        except httpx.HTTPStatusError as exc:
+        except httpx2.HTTPStatusError as exc:
             if exc.response.status_code in (409, 412):
                 raise PreconditionFailedError(
                     f"Dapr state conflict during {action}: {exc}"
                 ) from exc
             raise StorageUnavailableError(f"Dapr state HTTP error during {action}: {exc}") from exc
-        except httpx.HTTPError as exc:
+        except httpx2.HTTPError as exc:
             raise StorageUnavailableError(
                 f"Dapr state transport error during {action}: {exc}"
             ) from exc

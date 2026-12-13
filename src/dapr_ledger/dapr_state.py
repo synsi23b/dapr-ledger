@@ -4,7 +4,7 @@ import logging
 from collections.abc import Callable
 from typing import Any, TypeVar
 
-import httpx
+import httpx2
 from pydantic import ValidationError
 
 from dapr_ledger._dapr_http import DaprHttpClient, _DaprClientMixin
@@ -119,8 +119,8 @@ class DaprStateLedgerStorage(_DaprClientMixin):
         api_token: str | None = None,
         key_prefix: str = "dapr-ledger",
         timeout_seconds: float = 5.0,
-        client: httpx.AsyncClient | None = None,
-        transport: httpx.AsyncBaseTransport | None = None,
+        client: httpx2.AsyncClient | None = None,
+        transport: httpx2.AsyncBaseTransport | None = None,
     ) -> None:
         self.store_name = store_name
         self.key_prefix = key_prefix
@@ -428,8 +428,8 @@ class DaprStateCheckpointStorage(_DaprClientMixin):
         key_prefix: str = "dapr-ledger-cp",
         timeout_seconds: float = 5.0,
         max_indexed_incidents: int = 1000,
-        client: httpx.AsyncClient | None = None,
-        transport: httpx.AsyncBaseTransport | None = None,
+        client: httpx2.AsyncClient | None = None,
+        transport: httpx2.AsyncBaseTransport | None = None,
     ) -> None:
         if max_indexed_incidents < 1:
             raise ValueError("max_indexed_incidents must be >= 1")

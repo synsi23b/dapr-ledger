@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-import httpx
+import httpx2
 from dapr_ledger import (
     DaprEventPublisher,
     DaprStateLedgerStorage,
@@ -119,7 +119,7 @@ def entry_to_dict(entry: LedgerEntry[Any] | dict[str, Any]) -> dict[str, Any]:
 async def open_ledger_context(
     cfg: CliConfig,
     *,
-    transport: httpx.AsyncBaseTransport | None = None,
+    transport: httpx2.AsyncBaseTransport | None = None,
 ) -> AsyncIterator[LedgerContext]:
     """Build and cleanly tear down a Dapr-backed LedgerRuntime context."""
     signer = LocalSigner(cfg.key_path, public_key_export_path=cfg.public_key_export_path)
@@ -186,7 +186,7 @@ async def op_append(
     payload: dict[str, Any],
     actor: str,
     notes: str,
-    transport: httpx.AsyncBaseTransport | None = None,
+    transport: httpx2.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
     """Append a single signed entry to a ledger stream."""
     async with open_ledger_context(cfg, transport=transport) as ctx:
@@ -214,7 +214,7 @@ async def op_loop(
     stop_on_error: bool = False,
     stop_event: asyncio.Event | None = None,
     on_tick: Callable[[dict[str, Any]], None] | None = None,
-    transport: httpx.AsyncBaseTransport | None = None,
+    transport: httpx2.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
     """Repeatedly append entries on a timer interval, with optional periodic head attestations."""
     if interval < 0:
@@ -299,7 +299,7 @@ async def op_read(
     stream: str,
     history: bool = False,
     unverified: bool = False,
-    transport: httpx.AsyncBaseTransport | None = None,
+    transport: httpx2.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
     """Read latest entry or full stream history, safely or unverified."""
     async with open_ledger_context(cfg, transport=transport) as ctx:
@@ -331,7 +331,7 @@ async def op_verify(
     cfg: CliConfig,
     *,
     stream: str | None = None,
-    transport: httpx.AsyncBaseTransport | None = None,
+    transport: httpx2.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
     """Verify one stream or all streams in the configured ledger."""
     async with open_ledger_context(cfg, transport=transport) as ctx:
@@ -359,7 +359,7 @@ async def op_verify(
 async def op_attest(
     cfg: CliConfig,
     *,
-    transport: httpx.AsyncBaseTransport | None = None,
+    transport: httpx2.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
     """Publish signed Head Attestation event(s) for all streams in the ledger."""
     async with open_ledger_context(cfg, transport=transport) as ctx:
@@ -374,7 +374,7 @@ async def op_attest(
 async def op_retry_unpublished(
     cfg: CliConfig,
     *,
-    transport: httpx.AsyncBaseTransport | None = None,
+    transport: httpx2.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
     """Drain unpublished entries from producer outbox to Dapr Pub/Sub."""
     async with open_ledger_context(cfg, transport=transport) as ctx:
@@ -409,7 +409,7 @@ async def op_receiver(
     stream: str | None = None,
     version: int | None = None,
     limit: int = 100,
-    transport: httpx.AsyncBaseTransport | None = None,
+    transport: httpx2.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
     """Query the Checkpoint Receiver read API."""
     base = cfg.receiver_url.rstrip("/")
@@ -433,7 +433,7 @@ async def op_receiver(
         raise ValueError(f"Unsupported receiver action: {action!r}")
 
     headers = {"X-Actor": cfg.receiver_actor}
-    async with httpx.AsyncClient(
+    async with httpx2.AsyncClient(
         base_url=base,
         timeout=cfg.timeout_seconds,
         transport=transport,

@@ -25,7 +25,7 @@ classifiers = [
 ]
 dependencies = [
   "cryptography>=44.0.0",
-  "httpx>=0.28.1",
+  "httpx2>=2.18.1",
   "pydantic>=2.10.4",
 ]
 
