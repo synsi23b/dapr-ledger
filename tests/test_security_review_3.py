@@ -480,3 +480,26 @@ class TestSecurityReview3(unittest.IsolatedAsyncioTestCase):
             (att_res.action, att_res.detail),
             ("DROP", "attestation_rejected:invalid_attestation_chunks"),
         )
+
+    def test_f7_atomic_local_signer_creation_and_export(self) -> None:
+        import concurrent.futures
+
+        key_path = self.tmp / "race" / "signer.pem"
+        pub_path = self.tmp / "race" / "signer.pub.pem"
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            signers = list(
+                pool.map(lambda _: LocalSigner(key_path, public_key_export_path=pub_path), range(6))
+            )
+
+        self.assertEqual(len({s.key_id for s in signers}), 1)
+        self.assertEqual(list(key_path.parent.glob("*.tmp")), [])
+        self.assertEqual((key_path.stat().st_mode & 0o777), 0o600)
+        self.assertEqual((pub_path.stat().st_mode & 0o777), 0o644)
+
+        # Fallback when os.link raises OSError (non-hardlink FS)
+        fallback_key = self.tmp / "no-link" / "signer.pem"
+        with patch("dapr_ledger.signing.os.link", side_effect=OSError("no hardlink")):
+            s_fb = LocalSigner(fallback_key, public_key_export_path=self.tmp / "no-link" / "p.pem")
+        self.assertTrue(fallback_key.exists())
+        self.assertEqual(LocalSigner(fallback_key).key_id, s_fb.key_id)
