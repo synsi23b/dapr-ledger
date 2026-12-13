@@ -191,7 +191,7 @@ Or run the reference FastAPI server / container image. It refuses to start with 
 | `ATTESTATION_CLOCK_SKEW_SECONDS` | Optional, default `60.0` (`>= 0`). Allowed clock skew + commit latency before missing/older attested heads trigger `rollback_detected` |
 | `GAP_TIMEOUT_SECONDS` | Optional, default `60.0` (`none` disables). Seconds before a stuck gap or attestation lag raises a `version_gap_timeout` incident |
 
-The event route rejects bodies over 1 MiB. The container runs as a non-root user (uid 10001).
+The event route rejects bodies over 1 MiB. The container uses a two-stage distroless image running as a non-root user (`nonroot`, uid 65532) with read-only application files.
 
 ```bash
 pip install "dapr-ledger[azure,fastapi]"
@@ -200,7 +200,9 @@ dapr-ledger-checkpoint
 
 ```bash
 docker build -t dapr-ledger-checkpoint .
-docker run -p 8000:8000 --env-file checkpoint.env dapr-ledger-checkpoint
+# Or omit Azure SDKs when using file/Dapr storage + local PEM keys:
+docker build --build-arg EXTRAS=fastapi -t dapr-ledger-checkpoint .
+docker run -p 8000:8000 --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --env-file checkpoint.env dapr-ledger-checkpoint
 # local try-out only:
 docker run -p 8000:8000 -e DAPR_LEDGER_INSECURE_DEV=1 -e AUTH_MODE=insecure-headers dapr-ledger-checkpoint
 ```
