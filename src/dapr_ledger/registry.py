@@ -1,15 +1,22 @@
 from __future__ import annotations
 
+import asyncio
 import inspect
+import logging
+import math
 import os
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from types import TracebackType
 from typing import Any, Self, TypeVar, overload
 
 from pydantic import BaseModel
 
-from dapr_ledger.errors import LedgerNotConfiguredError, UnsafeStorageError
+from dapr_ledger.errors import (
+    LedgerNotConfiguredError,
+    LedgerRollbackError,
+    UnsafeStorageError,
+)
 from dapr_ledger.ledger import Ledger
 from dapr_ledger.models import validate_identifier
 from dapr_ledger.publisher import DaprEventPublisher, EventPublisher
@@ -17,7 +24,132 @@ from dapr_ledger.signing import KeyResolver, Signer
 from dapr_ledger.storage import LedgerStorage
 from dapr_ledger.version import __version__
 
+logger = logging.getLogger(__name__)
+
 TModel = TypeVar("TModel", bound=BaseModel)
+
+
+@dataclass
+class BackgroundWorkerStats:
+    """Counters tracking work performed by a LedgerRuntime background worker."""
+
+    outbox_ticks: int = 0
+    retried_published: int = 0
+    attest_ticks: int = 0
+    attestations_published: int = 0
+    errors: int = 0
+
+
+class BackgroundWorker:
+    """Opt-in asyncio background loop draining unpublished entries and publishing attestations."""
+
+    def __init__(
+        self,
+        *,
+        runtime: LedgerRuntime,
+        outbox_interval: float | None,
+        attest_interval: float | None,
+        ledger_ids: tuple[str, ...] | None,
+        on_error: Callable[[str, str, Exception], Any] | None,
+    ) -> None:
+        self._runtime = runtime
+        self._outbox_interval = outbox_interval
+        self._attest_interval = attest_interval
+        self._ledger_ids = ledger_ids
+        self._on_error = on_error
+        self._stop_event = asyncio.Event()
+        self._stats = BackgroundWorkerStats()
+        self._tasks: list[asyncio.Task[None]] = []
+
+    def start(self) -> None:
+        if self._outbox_interval is not None:
+            self._tasks.append(
+                asyncio.create_task(
+                    self._loop("retry_unpublished", self._outbox_interval),
+                    name="dapr-ledger-outbox-worker",
+                )
+            )
+        if self._attest_interval is not None:
+            self._tasks.append(
+                asyncio.create_task(
+                    self._loop("publish_head_attestation", self._attest_interval),
+                    name="dapr-ledger-attest-worker",
+                )
+            )
+
+    @property
+    def is_running(self) -> bool:
+        return any(not task.done() for task in self._tasks)
+
+    @property
+    def stats(self) -> BackgroundWorkerStats:
+        return self._stats
+
+    def _target_ledgers(self) -> list[Ledger[Any]]:
+        if self._ledger_ids is None:
+            return list(self._runtime._ledgers.values())
+        return [self._runtime.get_ledger(lid) for lid in self._ledger_ids]
+
+    async def _handle_error(self, op: str, ledger_id: str, exc: Exception) -> None:
+        self._stats.errors += 1
+        if isinstance(exc, LedgerRollbackError):
+            logger.error("Background %s rollback detected for %s: %s", op, ledger_id, exc)
+        else:
+            logger.warning("Background %s failed for %s: %s", op, ledger_id, exc)
+        if self._on_error is not None:
+            try:
+                res = self._on_error(op, ledger_id, exc)
+                if inspect.isawaitable(res):
+                    await res
+            except Exception:
+                logger.exception("Background worker on_error callback raised")
+
+    async def _run_tick(self, op: str) -> None:
+        for ledger in self._target_ledgers():
+            if self._stop_event.is_set():
+                return
+            try:
+                if op == "retry_unpublished":
+                    self._stats.retried_published += await ledger.retry_unpublished()
+                else:
+                    self._stats.attestations_published += await ledger.publish_head_attestation()
+            except Exception as exc:
+                await self._handle_error(op, ledger.ledger_id, exc)
+        if op == "retry_unpublished":
+            self._stats.outbox_ticks += 1
+        else:
+            self._stats.attest_ticks += 1
+
+    async def _loop(self, op: str, interval: float) -> None:
+        while not self._stop_event.is_set():
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=interval)
+                break
+            except TimeoutError:
+                pass
+            if self._stop_event.is_set():
+                break
+            await self._run_tick(op)
+
+    def cancel_nowait(self) -> None:
+        self._stop_event.set()
+        for task in self._tasks:
+            if not task.done():
+                task.cancel()
+
+    async def stop(self) -> None:
+        """Signal loops to stop and await clean task termination (idempotent)."""
+        self._stop_event.set()
+        pending = [task for task in self._tasks if not task.done()]
+        if pending:
+            try:
+                await asyncio.gather(*pending, return_exceptions=True)
+            except BaseException:
+                for task in pending:
+                    if not task.done():
+                        task.cancel()
+                raise
+        self._tasks.clear()
 
 
 @dataclass
@@ -48,6 +180,7 @@ class LedgerRuntime:
     def __init__(self) -> None:
         self._config: _RuntimeConfig | None = None
         self._ledgers: dict[str, Ledger[Any]] = {}
+        self._worker: BackgroundWorker | None = None
 
     @classmethod
     def create(
@@ -285,15 +418,66 @@ class LedgerRuntime:
         self._ledgers[clean_id] = ledger
         return ledger
 
+    def start_background_worker(
+        self,
+        *,
+        outbox_interval: float | None = 5.0,
+        attest_interval: float | None = 300.0,
+        ledger_ids: Iterable[str] | None = None,
+        on_error: Callable[[str, str, Exception], Any] | None = None,
+    ) -> BackgroundWorker:
+        """Start background outbox-retry and head-attestation loops on this runtime."""
+        if self._config is None:
+            raise LedgerNotConfiguredError(
+                "dapr_ledger is not configured; call dapr_ledger.configure() first."
+            )
+        if self._worker is not None and self._worker.is_running:
+            raise RuntimeError("Background worker is already running")
+        if outbox_interval is None and attest_interval is None:
+            raise ValueError("At least one of outbox_interval or attest_interval must be set")
+        for name, interval in (
+            ("outbox_interval", outbox_interval),
+            ("attest_interval", attest_interval),
+        ):
+            if interval is not None and (not math.isfinite(interval) or interval <= 0):
+                raise ValueError(f"{name} must be finite and > 0 (or None)")
+        resolved_ids: tuple[str, ...] | None = None
+        if ledger_ids is not None:
+            resolved_ids = tuple(
+                validate_identifier(lid.strip(), field_name="ledger_id", is_ledger_id=True)
+                for lid in ledger_ids
+            )
+        worker = BackgroundWorker(
+            runtime=self,
+            outbox_interval=outbox_interval,
+            attest_interval=attest_interval,
+            ledger_ids=resolved_ids,
+            on_error=on_error,
+        )
+        worker.start()
+        self._worker = worker
+        return worker
+
+    async def stop_background_worker(self) -> None:
+        """Stop the runtime's background worker if one is running."""
+        worker = self._worker
+        self._worker = None
+        if worker is not None:
+            await worker.stop()
+
     def reset(self) -> None:
         """Clear runtime configuration and cached Ledger instances."""
+        if self._worker is not None:
+            self._worker.cancel_nowait()
+            self._worker = None
         self._config = None
         self._ledgers.clear()
 
     async def close(self) -> None:
-        """Close runtime-owned resources (leaving caller-injected adapters open) and reset."""
+        """Stop background worker, close runtime-owned resources, and reset."""
         cfg = self._config
         try:
+            await self.stop_background_worker()
             if cfg is not None and cfg.owns_publisher:
                 close_fn = getattr(cfg.publisher, "close", None)
                 if callable(close_fn):
@@ -414,3 +598,24 @@ def reset() -> None:
 async def close() -> None:
     """Close runtime-owned resources on the default runtime and reset global state."""
     await _default_runtime.close()
+
+
+def start_background_worker(
+    *,
+    outbox_interval: float | None = 5.0,
+    attest_interval: float | None = 300.0,
+    ledger_ids: Iterable[str] | None = None,
+    on_error: Callable[[str, str, Exception], Any] | None = None,
+) -> BackgroundWorker:
+    """Start background outbox-retry and head-attestation loops on the default runtime."""
+    return _default_runtime.start_background_worker(
+        outbox_interval=outbox_interval,
+        attest_interval=attest_interval,
+        ledger_ids=ledger_ids,
+        on_error=on_error,
+    )
+
+
+async def stop_background_worker() -> None:
+    """Stop the default runtime's background worker if running."""
+    await _default_runtime.stop_background_worker()
