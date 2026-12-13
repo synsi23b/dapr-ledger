@@ -22,6 +22,7 @@ from dapr_ledger import (
 )
 from dapr_ledger.models import AllowlistConfig, AppAllowlistEntry
 from dapr_ledger.mongo import MongoLedgerStorage
+from dapr_ledger.postgres import PostgresLedgerStorage
 from dapr_ledger.testing import InMemoryEventPublisher
 
 
@@ -337,10 +338,91 @@ async def _verify_mongo_ledger(
         await client.close()
 
 
+async def _verify_postgres_ledger(
+    *,
+    postgres_url: str,
+    signer: LocalSigner,
+    pub_path: Path,
+) -> None:
+    print("--> Testing PostgresLedgerStorage + SELECT/INSERT-only DB role hardening")
+    import psycopg
+
+    # 1. Provision schema and restricted append-only role as admin
+    ddl = PostgresLedgerStorage.schema_ddl(schema="public", table_prefix="it_ledger")
+    grant_sql = PostgresLedgerStorage.grant_append_only_role_sql(
+        "ledger_writer", schema="public", table_prefix="it_ledger"
+    )
+    async with await psycopg.AsyncConnection.connect(postgres_url, autocommit=True) as admin_conn:
+        await admin_conn.execute(
+            "DO $$ BEGIN "
+            "IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ledger_writer') THEN "
+            "CREATE ROLE ledger_writer LOGIN PASSWORD 'writer-pass'; "
+            "END IF; END $$;"
+        )
+        await admin_conn.execute(ddl)
+        await admin_conn.execute(grant_sql)
+
+    writer_url = postgres_url.replace(
+        "://postgres:it-postgres-pass@", "://ledger_writer:writer-pass@"
+    )
+    _expect(writer_url != postgres_url, "expected admin credentials in POSTGRES_URL")
+
+    # 2. Prove restricted role CANNOT execute UPDATE or DELETE
+    async with await psycopg.AsyncConnection.connect(writer_url, autocommit=True) as check_conn:
+        for forbidden_sql in (
+            'UPDATE "public"."it_ledger_entries" SET notes = \'evil\'',
+            'DELETE FROM "public"."it_ledger_entries"',
+        ):
+            denied = False
+            try:
+                await check_conn.execute(forbidden_sql)
+            except psycopg.errors.InsufficientPrivilege:
+                denied = True
+            _expect(denied, f"expected InsufficientPrivilege for {forbidden_sql}")
+
+    # 3. Full ledger lifecycle running strictly as the SELECT/INSERT-only role!
+    storage = PostgresLedgerStorage(
+        writer_url, schema="public", table_prefix="it_ledger", auto_create_tables=False
+    )
+    resolver = LocalPemKeyResolver(key_path=pub_path)
+    pub = InMemoryEventPublisher()
+    try:
+        ledger = Ledger(
+            app_id="it-pg-app",
+            ledger_id="pg_orders",
+            storage=storage,
+            signer=signer,
+            publisher=pub,
+            key_resolver=resolver,
+        )
+        await ledger.append("p-1", {"v": 1}, actor="it", notes="one")
+        await ledger.append("p-1", {"v": 2}, actor="it", notes="two")
+        latest = await ledger.get_latest("p-1")
+        _expect(latest is not None and latest.version == 2, "expected postgres latest v2")
+        tail = await storage.get_history("pg_orders", "p-1", min_version=2)
+        _expect(len(tail) == 1 and tail[0].version == 2, "expected min_version=2 tail")
+
+        offline = Ledger(
+            app_id="it-pg-app",
+            ledger_id="pg_outbox",
+            storage=storage,
+            signer=signer,
+            publisher=_FailingPublisher(),
+            key_resolver=resolver,
+        )
+        await offline.append("po-1", {"v": 1}, actor="it", notes="queued")
+        _expect(len(await storage.list_unpublished("pg_outbox")) == 1, "expected 1 pg unpub")
+        await storage.mark_published("pg_outbox", "po-1", 1)
+        _expect(len(await storage.list_unpublished("pg_outbox")) == 0, "expected 0 pg unpub")
+    finally:
+        await storage.close()
+
+
 async def main() -> None:
     dapr_http_url = os.environ["DAPR_HTTP_URL"]
     api_token = os.environ["DAPR_API_TOKEN"]
     mongo_url = os.environ["MONGO_URL"]
+    postgres_url = os.getenv("POSTGRES_URL", "").strip()
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
@@ -365,6 +447,12 @@ async def main() -> None:
             signer=signer,
             pub_path=pub_path,
         )
+        if postgres_url:
+            await _verify_postgres_ledger(
+                postgres_url=postgres_url,
+                signer=signer,
+                pub_path=pub_path,
+            )
 
     print("Live backend integration checks OK")
 

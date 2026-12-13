@@ -287,12 +287,13 @@ for _ in range(40):
 raise SystemExit('daprd did not become ready')
 "
 
-echo "==> Running live Dapr State (PostgreSQL v2) + MongoDB verification"
+echo "==> Running live Dapr State (PostgreSQL v2) + MongoDB + PostgresLedgerStorage verification"
 "${CONTAINER_RUNTIME}" run --rm \
   --network "${NET_NAME}" \
   -e "DAPR_HTTP_URL=http://${DAPRD_CONTAINER}:3500" \
   -e DAPR_API_TOKEN=it-dapr-secret \
   -e "MONGO_URL=mongodb://${MONGO_CONTAINER}:27017" \
+  -e "POSTGRES_URL=postgresql://postgres:it-postgres-pass@${PG_CONTAINER}:5432/dapr_ledger" \
   "${TEST_IMAGE}" \
   python /app/scripts/verify_live_backends.py
 
