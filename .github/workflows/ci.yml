@@ -69,7 +69,7 @@ jobs:
           python-version: "3.14"
       - name: Audit Python dependencies (pip-audit)
         run: |
-          pip install -e ".[all]" pip-audit
+          pip install -e ".[all,dev]"
           pip-audit --skip-editable --progress-spinner off
       - name: Build reference consumer container image
         run: docker build -t dapr-ledger-checkpoint:ci .
