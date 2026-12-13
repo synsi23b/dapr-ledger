@@ -36,25 +36,25 @@ SafeStreamKey = Annotated[
 class LedgerEntryData(BaseModel):
     app_id: SafeAppId
     ledger_id: SafeLedgerId
-    ledger_module_version: str = Field(..., min_length=1)
+    ledger_module_version: str = Field(..., min_length=1, max_length=128)
     stream_key: SafeStreamKey
-    version: int = Field(..., ge=1)
-    actor: str = Field(..., min_length=1)
+    version: int = Field(..., strict=True, ge=1)
+    actor: str = Field(..., min_length=1, max_length=512)
     notes: str = Field(..., min_length=1, max_length=500)
-    timestamp: str = Field(..., min_length=1)
-    prev_hash: str | None
+    timestamp: str = Field(..., min_length=1, max_length=64)
+    prev_hash: Annotated[str, Field(min_length=1, max_length=128)] | None
     payload: dict[str, Any]
 
 
 class LedgerEntryAppendedEvent(BaseModel):
     event_type: Literal["ledger_entry_appended"] = "ledger_entry_appended"
-    event_version: int = 1
+    event_version: int = Field(default=1, strict=True)
     event_id: str = Field(..., min_length=1, max_length=512)
     entry: LedgerEntryData
-    entry_hash: str = Field(..., min_length=1)
+    entry_hash: str = Field(..., min_length=1, max_length=128)
     key_id: str = Field(..., min_length=1, max_length=512)
-    algorithm: str = Field(..., min_length=1)
-    signature: str = Field(..., min_length=1)
+    algorithm: str = Field(..., min_length=1, max_length=32)
+    signature: str = Field(..., min_length=1, max_length=512)
 
 
 HEAD_ATTESTATION_TYPE = "dapr-ledger/head-attestation/v1"
@@ -64,8 +64,8 @@ class StreamHead(BaseModel):
     """Latest (version, entry_hash) of one Ledger Stream as seen in producer storage."""
 
     stream_key: SafeStreamKey
-    version: int = Field(..., ge=1)
-    entry_hash: str = Field(..., min_length=1)
+    version: int = Field(..., strict=True, ge=1)
+    entry_hash: str = Field(..., min_length=1, max_length=128)
 
 
 class HeadAttestationData(BaseModel):
@@ -74,25 +74,25 @@ class HeadAttestationData(BaseModel):
     attestation_type: Literal["dapr-ledger/head-attestation/v1"] = HEAD_ATTESTATION_TYPE
     app_id: SafeAppId
     ledger_id: SafeLedgerId
-    ledger_module_version: str = Field(..., min_length=1)
-    attested_at: str = Field(..., min_length=1)
+    ledger_module_version: str = Field(..., min_length=1, max_length=128)
+    attested_at: str = Field(..., min_length=1, max_length=64)
     heads: list[StreamHead]
     batch_id: str | None = Field(default=None, min_length=1, max_length=128)
-    chunk_index: int | None = Field(default=None, ge=0)
-    total_chunks: int | None = Field(default=None, ge=1)
+    chunk_index: int | None = Field(default=None, strict=True, ge=0)
+    total_chunks: int | None = Field(default=None, strict=True, ge=1)
 
 
 class HeadAttestationEvent(BaseModel):
     """Periodic producer statement: 'my storage currently shows these stream heads'."""
 
     event_type: Literal["head_attestation"] = "head_attestation"
-    event_version: int = 1
+    event_version: int = Field(default=1, strict=True)
     event_id: str = Field(..., min_length=1, max_length=512)
     attestation: HeadAttestationData
-    attestation_hash: str = Field(..., min_length=1)
+    attestation_hash: str = Field(..., min_length=1, max_length=128)
     key_id: str = Field(..., min_length=1, max_length=512)
-    algorithm: str = Field(..., min_length=1)
-    signature: str = Field(..., min_length=1)
+    algorithm: str = Field(..., min_length=1, max_length=32)
+    signature: str = Field(..., min_length=1, max_length=512)
 
 
 class StoredLedgerEntry(BaseModel):

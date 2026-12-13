@@ -182,12 +182,16 @@ _MAX_INFLIGHT_ATTESTATION_CHUNKS = 64
 def _cap_str(val: Any, limit: int = _MAX_INCIDENT_STR) -> str | None:
     if not isinstance(val, str) or not val:
         return None
-    return val if len(val) <= limit else f"{val[:limit]}...[truncated]"
+    clean = "".join("?" if (ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F) else c for c in val)
+    return clean if len(clean) <= limit else f"{clean[:limit]}...[truncated]"
 
 
 def _cap_raw_event(raw_event: dict[str, Any]) -> dict[str, Any]:
     """Bound what an unauthenticated sender can make us persist per incident."""
-    encoded = json.dumps(raw_event, default=str, separators=(",", ":")).encode("utf-8")
+    try:
+        encoded = json.dumps(raw_event, default=str, separators=(",", ":")).encode("utf-8")
+    except (RecursionError, ValueError, TypeError):
+        return {"truncated": True, "unserializable": True}
     if len(encoded) <= _MAX_UNTRUSTED_RAW_BYTES:
         return raw_event
     return {
@@ -927,10 +931,14 @@ class CheckpointReceiver:
             attested_at_iso = ""
             if event.event_version != 1 or event.algorithm != "ES256":
                 reject = "unsupported_attestation_version_or_algorithm"
-            elif (data.chunk_index is None) != (data.total_chunks is None) or (
-                data.chunk_index is not None
-                and data.total_chunks is not None
-                and data.chunk_index >= data.total_chunks
+            elif (
+                (data.chunk_index is None) != (data.total_chunks is None)
+                or (
+                    data.chunk_index is not None
+                    and data.total_chunks is not None
+                    and data.chunk_index >= data.total_chunks
+                )
+                or (data.total_chunks is not None and data.total_chunks > 1 and not data.batch_id)
             ):
                 reject = "invalid_attestation_chunks"
             else:

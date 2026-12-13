@@ -34,6 +34,8 @@ from dapr_ledger.azure import AzureBlobCheckpointStorage  # noqa: E402
 from dapr_ledger.models import (  # noqa: E402
     AllowlistConfig,
     AppAllowlistEntry,
+    HeadAttestationData,
+    HeadAttestationEvent,
     LedgerEntryAppendedEvent,
     LedgerEntryData,
     SecurityIncident,
@@ -44,7 +46,7 @@ from dapr_ledger.testing import (  # noqa: E402
     InMemoryEventPublisher,
     InMemoryLedgerStorage,
 )
-from dapr_ledger.verification import canonical_entry_digest  # noqa: E402
+from dapr_ledger.verification import canonical_attestation_digest, canonical_entry_digest  # noqa: E402
 
 APP, LEDGER, STREAM = "svc", "cfg", "s1"
 
@@ -401,3 +403,80 @@ class TestSecurityReview3(unittest.IsolatedAsyncioTestCase):
         mst.incidents["bad.json"] = "{bad"
         self.assertEqual([c.stream_key for c in await mst.list_cursors()], [STREAM])
         self.assertEqual([i.incident_id for i in await mst.list_incidents()], ["inc-1"])
+
+    async def test_f6_strict_wire_ints_bounds_batch_id_and_sanitization(self) -> None:
+        from dapr_ledger.verification import verify_chain
+
+        evs = await self._make_events(1)
+        ev = evs[0]
+        rcv = self._receiver()
+
+        # Coerced string/float/bool version and oversized actor rejected by wire schema
+        for field_patch in (
+            {"entry": {**ev["entry"], "version": "1"}},  # type: ignore[dict-item]
+            {"entry": {**ev["entry"], "version": True}},  # type: ignore[dict-item]
+            {"event_version": "1"},
+            {"entry": {**ev["entry"], "actor": "a" * 513}},  # type: ignore[dict-item]
+            {"signature": "s" * 513},
+        ):
+            bad_res = await rcv.handle_event({**ev, **field_patch})
+            self.assertEqual(bad_res.action, "DROP")
+            self.assertTrue(bad_res.detail.startswith("invalid_event_schema:"))
+
+        # Producer and verify_chain reject >512 actor too
+        led = Ledger(
+            app_id=APP,
+            ledger_id=LEDGER,
+            storage=self.storage,
+            signer=self.signer,
+            publisher=self.pub,
+        )
+        with self.assertRaises(ValueError):
+            await led.append(STREAM, {"x": 1}, actor="a" * 513, notes="ok")
+        vc = await verify_chain(
+            [{**self.storage._docs[LEDGER][0], "actor": "a" * 513}],
+            key_resolver=LocalPemKeyResolver(
+                inline_pems={self.signer.key_id: self.signer.public_pem}
+            ),
+        )
+        self.assertIn("actor_missing_or_invalid", vc[0].tamper_reasons)
+
+        # Control chars sanitized in _cap_str; recursive dict safe in _cap_raw_event
+        crlf_res = await rcv.handle_event({"bad": 1, "event_id": "evt\r\ninjected\x1b[31m"})
+        assert crlf_res.incident is not None and crlf_res.incident.event_id is not None
+        self.assertNotIn("\n", crlf_res.incident.event_id)
+        self.assertNotIn("\r", crlf_res.incident.event_id)
+        self.assertNotIn("\x1b", crlf_res.incident.event_id)
+
+        cyc: dict[str, object] = {}
+        cyc["self"] = cyc
+        cyc_res = await rcv.handle_event(cyc)
+        assert cyc_res.incident is not None
+        self.assertTrue(cyc_res.incident.raw_event.get("unserializable"))
+
+        # Multi-chunk attestation without batch_id rejected
+        att_data = HeadAttestationData(
+            app_id=APP,
+            ledger_id=LEDGER,
+            ledger_module_version="0.1.0",
+            attested_at="2026-12-12T12:00:00Z",
+            heads=[],
+            batch_id=None,
+            chunk_index=0,
+            total_chunks=2,
+        )
+        adigest = canonical_attestation_digest(att_data)
+        asig = base64.b64encode(await self.signer.sign(adigest)).decode("ascii")
+        att_ev = HeadAttestationEvent(
+            event_id=adigest.hex(),
+            attestation=att_data,
+            attestation_hash=adigest.hex(),
+            key_id=self.signer.key_id,
+            algorithm="ES256",
+            signature=asig,
+        ).model_dump(mode="json")
+        att_res = await rcv.handle_event(att_ev)
+        self.assertEqual(
+            (att_res.action, att_res.detail),
+            ("DROP", "attestation_rejected:invalid_attestation_chunks"),
+        )

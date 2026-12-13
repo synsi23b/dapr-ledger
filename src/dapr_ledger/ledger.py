@@ -279,6 +279,8 @@ class Ledger(Generic[TPayload]):
         actor_clean = actor.strip()
         if not actor_clean:
             raise ValueError("actor is required")
+        if len(actor_clean) > 512:
+            raise ValueError("actor must be <= 512 characters")
         if not isinstance(notes, str):
             raise ValueError("notes must be a string")
         notes_clean = notes.strip()
