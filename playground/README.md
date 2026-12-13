@@ -1,12 +1,17 @@
 # dapr-ledger Playground
 
-A self-contained local Docker Compose stack wired with:
+A self-contained local Compose stack (Docker or Podman) wired with:
 
 - **Redis** (`redis:7.4-alpine`): Dapr state store + Pub/Sub broker
 - **init-keys** ([`init_keys.py`](init_keys.py)): generates the ES256 keypair once and writes `allowlist.json`
-- **Checkpoint Receiver** (`ghcr.io/synsi23b/dapr-ledger-checkpoint:0.1.0`) + **checkpoint-dapr** (`daprio/daprd:1.15.4`)
-- **Simple Producer** ([`producer.py`](producer.py)) + **producer-dapr** (`daprio/daprd:1.15.4`), using `dapr-ledger==0.1.0` from PyPI
+- **Checkpoint Receiver** (built locally from [`../Dockerfile`](../Dockerfile) by default) + **checkpoint-dapr** (`daprio/daprd:1.15.4`)
+- **Simple Producer** ([`producer.py`](producer.py)) + **producer-dapr** (`daprio/daprd:1.15.4`), built from the local `dapr-ledger` checkout by default
 - **CLI** (`dapr-ledger-cli`), pre-configured in the `cli` Compose profile (or attachable from your host to `http://127.0.0.1:3500`)
+
+> **Testing a published release instead of local source:** Override `CHECKPOINT_IMAGE` and `DAPR_LEDGER_SPEC` when starting Compose:
+> ```bash
+> CHECKPOINT_IMAGE=ghcr.io/synsi23b/dapr-ledger-checkpoint:0.1.1 DAPR_LEDGER_SPEC=dapr-ledger==0.1.1 docker compose up --build -d
+> ```
 
 > **Note:** This playground uses `state.redis` and `AUTH_MODE=insecure-headers` (`DAPR_LEDGER_INSECURE_DEV=1`) strictly for local experimentation. Do not use those settings in production.
 
@@ -14,7 +19,7 @@ A self-contained local Docker Compose stack wired with:
 
 ```bash
 cd playground
-docker compose up --build -d
+docker compose up --build -d   # or: podman compose up --build -d
 docker compose logs -f producer checkpoint-receiver
 ```
 

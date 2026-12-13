@@ -1,6 +1,6 @@
 FROM python:3.14-slim
 
-ARG DAPR_LEDGER_SPEC=dapr-ledger==0.1.0
+ARG DAPR_LEDGER_SPEC=/tmp/dapr-ledger-src
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -8,11 +8,14 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
-# Install the published dapr-ledger package from PyPI, then the local ledger-cli tool.
-RUN pip install --no-cache-dir "${DAPR_LEDGER_SPEC}"
-
+# Install dapr-ledger (local checkout by default, or PyPI spec via DAPR_LEDGER_SPEC),
+# then the local ledger-cli tool.
+COPY pyproject.toml README.md LICENSE /tmp/dapr-ledger-src/
+COPY src /tmp/dapr-ledger-src/src
 COPY tools/ledger-cli ./tools/ledger-cli
-RUN pip install --no-cache-dir --no-deps ./tools/ledger-cli
+RUN pip install --no-cache-dir "${DAPR_LEDGER_SPEC}" \
+    && pip install --no-cache-dir --no-deps ./tools/ledger-cli \
+    && rm -rf /tmp/dapr-ledger-src
 
 COPY playground/init_keys.py playground/producer.py ./
 

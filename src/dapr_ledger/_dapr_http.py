@@ -13,6 +13,8 @@ import httpx2
 
 from dapr_ledger.errors import PreconditionFailedError, StorageUnavailableError
 
+_CONFLICT_MARKERS = ("etag mismatch", "no item was updated", "could not serialize access")
+
 
 def _validate_dapr_url(url: str) -> str:
     clean = url.strip().rstrip("/")
@@ -116,8 +118,7 @@ class DaprHttpClient:
             or self._client_loop is not loop
         ):
             self._owned_client = httpx2.AsyncClient(
-                timeout=self.timeout_seconds,
-                transport=self._transport,
+                timeout=self.timeout_seconds, transport=self._transport
             )
             self._client_loop = loop
         return self._owned_client
@@ -145,10 +146,7 @@ class DaprHttpClient:
         params = {f"metadata.{k}": v for k, v in (metadata or {}).items()}
         client = self.get_client()
         resp = await client.post(
-            url,
-            json=payload,
-            params=params or None,
-            headers=self.build_headers() or None,
+            url, json=payload, params=params or None, headers=self.build_headers() or None
         )
         resp.raise_for_status()
 
@@ -167,7 +165,12 @@ class DaprHttpClient:
             resp.raise_for_status()
             return resp
         except httpx2.HTTPStatusError as exc:
-            if exc.response.status_code in (409, 412):
+            code = exc.response.status_code
+            if code in (409, 412) or (
+                code == 500
+                and action in ("save", "transaction")
+                and any(m in exc.response.text.lower() for m in _CONFLICT_MARKERS)
+            ):
                 raise PreconditionFailedError(
                     f"Dapr state conflict during {action}: {exc}"
                 ) from exc
@@ -221,11 +224,7 @@ class DaprHttpClient:
     ) -> None:
         params = {f"metadata.{k}": v for k, v in (metadata or {}).items()}
         await self._state_request(
-            "POST",
-            self._state_base(store_name),
-            action="save",
-            json=items,
-            params=params or None,
+            "POST", self._state_base(store_name), action="save", json=items, params=params or None
         )
 
     async def state_transaction(
@@ -239,10 +238,7 @@ class DaprHttpClient:
         if metadata:
             body["metadata"] = metadata
         await self._state_request(
-            "POST",
-            f"{self._state_base(store_name)}/transaction",
-            action="transaction",
-            json=body,
+            "POST", f"{self._state_base(store_name)}/transaction", action="transaction", json=body
         )
 
     async def state_bulk_get(

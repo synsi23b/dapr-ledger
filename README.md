@@ -329,7 +329,7 @@ Producers publish `LedgerEntryAppendedEvent` to the unified `ledger-entries` Dap
   "entry": {
     "app_id": "config-ledger",
     "ledger_id": "app_config_ledger",
-    "ledger_module_version": "0.1.0",
+    "ledger_module_version": "0.1.1",
     "stream_key": "rate-limits",
     "version": 1,
     "actor": "alice@example.com",
@@ -351,7 +351,7 @@ Producers publish `LedgerEntryAppendedEvent` to the unified `ledger-entries` Dap
 ## Tools & Playground
 
 - [`tools/ledger-cli`](tools/ledger-cli/README.md) (`dapr-ledger-cli`): Dapr-attached CLI client supporting normal append/read/verify/attest operations, timer-based repeated appends, receiver API queries, and bad-actor simulations (bad signatures, payload/hash tampering, untrusted keys, app spoofing, forks, `prev_hash` mismatches, version gaps, direct state tampering, storage rollbacks, and malformed payloads).
-- [`playground`](playground/README.md): Local Docker Compose stack launching Redis, the published `ghcr.io/synsi23b/dapr-ledger-checkpoint:0.1.0` receiver, Dapr sidecars, a simple heartbeat producer using `dapr-ledger==0.1.0` from PyPI, and the `cli` service.
+- [`playground`](playground/README.md): Local Compose stack (Docker or Podman) launching Redis, the checkpoint receiver, Dapr sidecars, a simple heartbeat producer, and the `cli` service (built from the local checkout by default, or overridden with `CHECKPOINT_IMAGE` and `DAPR_LEDGER_SPEC`).
 
 ## License
 

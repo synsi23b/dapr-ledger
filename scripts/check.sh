@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Run unit tests, SLOC checks, Ruff (lint/format/Bandit SAST), pip-audit,
-# hardened container smoke tests, and Trivy scans locally using Docker.
+# hardened container smoke tests, Trivy scans, and live integration tests
+# locally using Docker or Podman.
 #
 # Usage:
-#   ./scripts/check.sh                # Run all checks
+#   ./scripts/check.sh                # Run tests, lint, audit, and container checks
 #   ./scripts/check.sh tests lint     # Run selected checks
+#   ./scripts/check.sh integration    # Run live Playground + daprd/Postgres/MongoDB tests
 #   ./scripts/check.sh --help         # Show available targets
 
 set -euo pipefail
@@ -12,6 +14,28 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${REPO_ROOT}"
 
+detect_container_runtime() {
+  if [ -n "${CONTAINER_RUNTIME:-}" ]; then
+    printf '%s\n' "${CONTAINER_RUNTIME}"
+    return 0
+  fi
+  if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+    printf 'docker\n'
+    return 0
+  fi
+  if command -v podman >/dev/null 2>&1; then
+    printf 'podman\n'
+    return 0
+  fi
+  if command -v docker >/dev/null 2>&1; then
+    printf 'docker\n'
+    return 0
+  fi
+  echo "ERROR: neither docker nor podman was found in PATH" >&2
+  return 1
+}
+
+CONTAINER_RUNTIME="$(detect_container_runtime)"
 TEST_IMAGE="${TEST_IMAGE:-dapr-ledger-test}"
 APP_IMAGE="${APP_IMAGE:-dapr-ledger-checkpoint}"
 TRIVY_IMAGE="${TRIVY_IMAGE:-ghcr.io/aquasecurity/trivy:0.77.0}"
@@ -22,18 +46,19 @@ usage() {
 Usage: ./scripts/check.sh [target ...]
 
 Targets (default: all):
-  tests      Run unit tests and SLOC budget checks in Docker
-  lint       Run Ruff lint (incl. Bandit S rules) and format checks
-  audit      Run pip-audit against installed dependencies
-  container  Build hardened distroless image, verify invariants/smoke test, and run Trivy
-  all        Run all of the above
+  tests        Run unit tests (core + ledger-cli) and SLOC budget checks in container
+  lint         Run Ruff lint (incl. Bandit SAST) and format checks
+  audit        Run pip-audit against installed dependencies
+  container    Build hardened distroless image, verify invariants/smoke test, and run Trivy
+  integration  Run live Playground Compose and daprd + PostgreSQL + MongoDB integration suite
+  all          Run tests, lint, audit, and container
 EOF
 }
 
 ensure_test_image() {
   if [ "${TEST_IMAGE_BUILT}" -eq 0 ]; then
-    echo "==> Building ${TEST_IMAGE} (Dockerfile.test)"
-    docker build -f Dockerfile.test -t "${TEST_IMAGE}" .
+    echo "==> Building ${TEST_IMAGE} (Dockerfile.test) via ${CONTAINER_RUNTIME}"
+    "${CONTAINER_RUNTIME}" build -f Dockerfile.test -t "${TEST_IMAGE}" .
     TEST_IMAGE_BUILT=1
   fi
 }
@@ -41,38 +66,43 @@ ensure_test_image() {
 run_tests() {
   ensure_test_image
   echo "==> Running unit tests & SLOC budgets"
-  docker run --rm "${TEST_IMAGE}"
+  "${CONTAINER_RUNTIME}" run --rm "${TEST_IMAGE}"
+  echo "==> Running ledger-cli unit tests"
+  "${CONTAINER_RUNTIME}" run --rm "${TEST_IMAGE}" python -m unittest discover -s tools/ledger-cli/tests -v
 }
 
 run_lint() {
   ensure_test_image
   echo "==> Running Ruff lint (including Bandit SAST) & format checks"
-  docker run --rm "${TEST_IMAGE}" ruff check src tests
-  docker run --rm "${TEST_IMAGE}" ruff format --check src tests
+  "${CONTAINER_RUNTIME}" run --rm "${TEST_IMAGE}" ruff check src tests tools/ledger-cli playground scripts
+  "${CONTAINER_RUNTIME}" run --rm "${TEST_IMAGE}" ruff format --check src tests tools/ledger-cli playground scripts
 }
 
 run_audit() {
   ensure_test_image
   echo "==> Running pip-audit dependency CVE scan"
-  docker run --rm "${TEST_IMAGE}" pip-audit --skip-editable --progress-spinner off
+  "${CONTAINER_RUNTIME}" run --rm "${TEST_IMAGE}" pip-audit --skip-editable --progress-spinner off
 }
 
 run_container() {
-  echo "==> Building hardened reference consumer image (${APP_IMAGE})"
-  docker build -t "${APP_IMAGE}" .
+  echo "==> Building hardened reference consumer image (${APP_IMAGE}) via ${CONTAINER_RUNTIME}"
+  "${CONTAINER_RUNTIME}" build -t "${APP_IMAGE}" .
 
   echo "==> Verifying distroless container hardening invariants"
-  if docker run --rm --entrypoint /bin/sh "${APP_IMAGE}" -c 'exit 0' 2>/dev/null; then
+  if "${CONTAINER_RUNTIME}" run --rm --entrypoint /bin/sh "${APP_IMAGE}" -c 'exit 0' 2>/dev/null; then
     echo "ERROR: shell must not exist in distroless runtime image" >&2
     exit 1
   fi
-  docker run --rm --entrypoint /app/.venv/bin/python "${APP_IMAGE}" -c "
-import importlib.metadata, os, pathlib, shutil, ssl
+  "${CONTAINER_RUNTIME}" run --rm --entrypoint /app/.venv/bin/python "${APP_IMAGE}" -c "
+import importlib.metadata, importlib.util, os, pathlib, shutil, ssl, httpx2
 assert os.getuid() == 65532 and os.getgid() == 65532, (os.getuid(), os.getgid())
 assert shutil.which('pip') is None and shutil.which('uv') is None and shutil.which('sh') is None
 dists = {d.metadata['Name'].lower() for d in importlib.metadata.distributions()}
-for forbidden in ('pip', 'setuptools', 'wheel', 'hatchling', 'pymongo', 'ruff', 'uvloop', 'pyyaml', 'websockets', 'watchfiles', 'python-dotenv', 'httptools'):
+for forbidden in ('pip', 'setuptools', 'wheel', 'hatchling', 'pymongo', 'ruff', 'uvloop', 'pyyaml', 'websockets', 'watchfiles', 'python-dotenv', 'httptools', 'httpx'):
     assert forbidden not in dists, f'unexpected dist: {forbidden}'
+assert 'httpx2' in dists and importlib.util.find_spec('httpx') is None
+with httpx2.Client() as c:
+    assert c is not None
 assert ssl.create_default_context().cert_store_stats()['x509_ca'] > 50
 for p in ('/app/.venv/.write_probe', '/python/.write_probe'):
     try:
@@ -84,26 +114,27 @@ print('Container hardening invariants OK')
 "
 
   echo "==> Verifying fail-closed startup & read-only runtime smoke test"
-  if docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true "${APP_IMAGE}" 2>/dev/null; then
+  if "${CONTAINER_RUNTIME}" run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true "${APP_IMAGE}" 2>/dev/null; then
     echo "ERROR: container must fail closed without production config" >&2
     exit 1
   fi
 
-  local tmpdir cid
-  tmpdir="$(mktemp -d)"
+  local cid cache_dir archive_path
   cid=""
-  cleanup_smoke() {
-    [ -n "${cid}" ] && docker rm -f "${cid}" >/dev/null 2>&1 || true
-    rm -rf "${tmpdir}"
+  cache_dir="${HOME}/.cache/dapr-ledger-check"
+  mkdir -p "${cache_dir}"
+  archive_path="${cache_dir}/app-image-$$.tar"
+  cleanup_container() {
+    [ -n "${cid}" ] && "${CONTAINER_RUNTIME}" rm -f "${cid}" >/dev/null 2>&1 || true
+    rm -f "${archive_path}"
   }
-  trap cleanup_smoke RETURN
-  chmod 0777 "${tmpdir}"
+  trap cleanup_container RETURN
 
-  cid="$(docker run -d \
+  cid="$("${CONTAINER_RUNTIME}" run -d \
     --read-only \
     --cap-drop=ALL \
     --security-opt=no-new-privileges:true \
-    -v "${tmpdir}:/data/checkpoint-store" \
+    --tmpfs /data/checkpoint-store:rw,mode=0777 \
     -e CHECKPOINT_STORAGE_BACKEND=file \
     -e AUTH_MODE=easyauth \
     -e APP_API_TOKEN=local-check-token \
@@ -111,7 +142,7 @@ print('Container hardening invariants OK')
     -e 'ALLOWLIST_JSON={"apps":{"app1":{"key_ids":["kid-1"]}}}' \
     "${APP_IMAGE}")"
 
-  docker exec "${cid}" /app/.venv/bin/python -c "
+  "${CONTAINER_RUNTIME}" exec "${cid}" /app/.venv/bin/python -c "
 import json, time, urllib.error, urllib.request
 for _ in range(20):
     try:
@@ -137,7 +168,7 @@ print('Live hardened smoke test OK')
 "
 
   echo "==> Running Trivy config scan"
-  docker run --rm \
+  "${CONTAINER_RUNTIME}" run --rm \
     -v "${REPO_ROOT}:/repo:ro" \
     "${TRIVY_IMAGE}" config \
     --severity HIGH,CRITICAL \
@@ -145,13 +176,18 @@ print('Live hardened smoke test OK')
     /repo
 
   echo "==> Running Trivy image vulnerability scan"
-  docker run --rm \
-    -v /var/run/docker.sock:/var/run/docker.sock \
+  "${CONTAINER_RUNTIME}" save -o "${archive_path}" "${APP_IMAGE}"
+  "${CONTAINER_RUNTIME}" run --rm \
+    -v "${archive_path}:/image.tar:ro" \
     "${TRIVY_IMAGE}" image \
+    --input /image.tar \
     --severity HIGH,CRITICAL \
     --ignore-unfixed \
-    --exit-code 1 \
-    "${APP_IMAGE}"
+    --exit-code 1
+}
+
+run_integration() {
+  CONTAINER_RUNTIME="${CONTAINER_RUNTIME}" "${REPO_ROOT}/scripts/integration_test.sh"
 }
 
 if [ "$#" -eq 0 ]; then
@@ -175,6 +211,9 @@ for target in "$@"; do
       ;;
     container)
       run_container
+      ;;
+    integration)
+      run_integration
       ;;
     all)
       run_tests

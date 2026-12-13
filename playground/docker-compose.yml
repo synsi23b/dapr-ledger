@@ -9,9 +9,12 @@ services:
       retries: 10
 
   init-keys:
+    image: ${PLAYGROUND_PRODUCER_IMAGE:-dapr-ledger-playground-producer:local}
     build:
       context: ..
       dockerfile: playground/Dockerfile
+      args:
+        DAPR_LEDGER_SPEC: ${DAPR_LEDGER_SPEC:-/tmp/dapr-ledger-src}
     command: ["python", "/app/init_keys.py"]
     restart: "no"
     read_only: true
@@ -33,7 +36,12 @@ services:
       - playground-checkpoints:/data/checkpoint-store
 
   checkpoint-receiver:
-    image: ${CHECKPOINT_IMAGE:-ghcr.io/synsi23b/dapr-ledger-checkpoint:0.1.0}
+    image: ${CHECKPOINT_IMAGE:-dapr-ledger-checkpoint:local}
+    build:
+      context: ..
+      dockerfile: Dockerfile
+      args:
+        EXTRAS: ${CHECKPOINT_EXTRAS:-fastapi}
     restart: unless-stopped
     read_only: true
     cap_drop:
@@ -41,7 +49,7 @@ services:
     security_opt:
       - no-new-privileges:true
     ports:
-      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:${PLAYGROUND_RECEIVER_PORT:-8000}:8000"
     environment:
       CHECKPOINT_STORAGE_BACKEND: file
       CHECKPOINT_DIR: /data/checkpoint-store
@@ -112,7 +120,7 @@ services:
     security_opt:
       - no-new-privileges:true
     ports:
-      - "127.0.0.1:3500:3500"
+      - "127.0.0.1:${PLAYGROUND_DAPR_PORT:-3500}:3500"
     command:
       - "./daprd"
       - "--app-id"
@@ -132,9 +140,12 @@ services:
         condition: service_healthy
 
   producer:
+    image: ${PLAYGROUND_PRODUCER_IMAGE:-dapr-ledger-playground-producer:local}
     build:
       context: ..
       dockerfile: playground/Dockerfile
+      args:
+        DAPR_LEDGER_SPEC: ${DAPR_LEDGER_SPEC:-/tmp/dapr-ledger-src}
     restart: unless-stopped
     read_only: true
     cap_drop:
@@ -162,9 +173,12 @@ services:
   cli:
     profiles:
       - cli
+    image: ${PLAYGROUND_PRODUCER_IMAGE:-dapr-ledger-playground-producer:local}
     build:
       context: ..
       dockerfile: playground/Dockerfile
+      args:
+        DAPR_LEDGER_SPEC: ${DAPR_LEDGER_SPEC:-/tmp/dapr-ledger-src}
     entrypoint: ["dapr-ledger-cli"]
     read_only: true
     cap_drop:

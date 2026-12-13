@@ -28,7 +28,7 @@ from dapr_ledger import (  # noqa: E402
     NullPublisher,
 )
 from dapr_ledger._dapr_http import DaprHttpClient  # noqa: E402
-from dapr_ledger.errors import StorageUnavailableError  # noqa: E402
+from dapr_ledger.errors import PreconditionFailedError, StorageUnavailableError  # noqa: E402
 from dapr_ledger.models import AllowlistConfig  # noqa: E402
 from dapr_ledger.testing import InMemoryEventPublisher, InMemoryLedgerStorage  # noqa: E402
 
@@ -249,6 +249,57 @@ class TestDaprHttpFeatures(unittest.IsolatedAsyncioTestCase):
 
             with self.assertRaises(dapr_ledger.LedgerNotConfiguredError):
                 dapr_ledger.get_ledger("cfg")
+
+    async def test_state_http_500_conflict_mapping(self) -> None:
+        responses: list[httpx2.Response] = [
+            httpx2.Response(
+                500,
+                json={
+                    "errorCode": "ERR_STATE_TRANSACTION",
+                    "message": (
+                        "error while executing state transaction: "
+                        "possible etag mismatch. error from state store"
+                    ),
+                },
+            ),
+            httpx2.Response(
+                500,
+                json={
+                    "errorCode": "ERR_STATE_SAVE",
+                    "message": "failed saving state in state store statestore: no item was updated",
+                },
+            ),
+            httpx2.Response(
+                500,
+                json={
+                    "errorCode": "ERR_STATE_TRANSACTION",
+                    "message": "connection refused",
+                },
+            ),
+            httpx2.Response(500, json={"message": "etag mismatch"}),
+            httpx2.Response(500, json={"message": "no item was updated"}),
+        ]
+
+        def _handler(_request: httpx2.Request) -> httpx2.Response:
+            return responses.pop(0)
+
+        http = DaprHttpClient(
+            dapr_http_url="http://dapr:3500",
+            transport=httpx2.MockTransport(_handler),
+        )
+        try:
+            with self.assertRaises(PreconditionFailedError):
+                await http.state_transaction("statestore", [{"operation": "upsert"}])
+            with self.assertRaises(PreconditionFailedError):
+                await http.state_save("statestore", [{"key": "k", "value": 1}])
+            with self.assertRaises(StorageUnavailableError):
+                await http.state_transaction("statestore", [{"operation": "upsert"}])
+            with self.assertRaises(StorageUnavailableError):
+                await http.state_get("statestore", "k")
+            with self.assertRaises(StorageUnavailableError):
+                await http.state_bulk_get("statestore", ["k"])
+        finally:
+            await http.close()
 
 
 if __name__ == "__main__":
