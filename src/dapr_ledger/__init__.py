@@ -20,12 +20,16 @@ from dapr_ledger.ledger import Ledger
 from dapr_ledger.models import LedgerEntry
 from dapr_ledger.publisher import DaprEventPublisher, NullPublisher
 from dapr_ledger.registry import (
+    BackgroundWorker,
+    BackgroundWorkerStats,
     LedgerRuntime,
     close,
     configure,
     configure_unsafe,
     get_ledger,
     reset,
+    start_background_worker,
+    stop_background_worker,
 )
 from dapr_ledger.signing import LocalPemKeyResolver, LocalSigner
 from dapr_ledger.version import __version__
@@ -33,6 +37,8 @@ from dapr_ledger.version import __version__
 __all__ = [
     "__version__",
     "AllowlistPolicy",
+    "BackgroundWorker",
+    "BackgroundWorkerStats",
     "CheckpointReceiver",
     "ConcurrentWriteError",
     "DaprEventPublisher",
@@ -58,4 +64,6 @@ __all__ = [
     "configure_unsafe",
     "get_ledger",
     "reset",
+    "start_background_worker",
+    "stop_background_worker",
 ]
