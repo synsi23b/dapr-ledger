@@ -985,6 +985,24 @@ class TestReferenceFastApiApp(unittest.TestCase):
         with self.assertRaises(AuthenticationError):
             easy._parse_easy_auth_principal("A" * 65537)
 
+        # Security scan #3 (Finding 8): lifespan closes owned key_resolver
+        closed_res: list[bool] = []
+
+        class _OwnedResolver(LocalPemKeyResolver):
+            async def close(self) -> None:
+                closed_res.append(True)
+
+        with patch.object(ReferenceConfig, "build_key_resolver", return_value=_OwnedResolver()):
+            owned_app = create_app(
+                storage=InMemoryCheckpointStorage(),
+                policy=AllowlistPolicy(AllowlistConfig(allow_all_local=True)),
+                authenticator=Authenticator(mode="insecure-headers"),
+                config=ReferenceConfig.from_env({"DAPR_LEDGER_INSECURE_DEV": "1"}),
+            )
+            with TestClient(owned_app):
+                pass
+        self.assertEqual(closed_res, [True])
+
 
 if __name__ == "__main__":
     unittest.main()

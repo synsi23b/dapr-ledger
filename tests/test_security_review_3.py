@@ -503,3 +503,87 @@ class TestSecurityReview3(unittest.IsolatedAsyncioTestCase):
             s_fb = LocalSigner(fallback_key, public_key_export_path=self.tmp / "no-link" / "p.pem")
         self.assertTrue(fallback_key.exists())
         self.assertEqual(LocalSigner(fallback_key).key_id, s_fb.key_id)
+
+    async def test_f8_keyvault_hosts_close_signer_p256_and_ledger_key_allowlist(self) -> None:
+        from cryptography.hazmat.primitives.asymmetric import ec
+
+        from dapr_ledger.azure import AzureKeyVaultKeyResolver, AzureKeyVaultSigner
+
+        # Ledger rejects empty allowed_key_ids and skips caching rogue head
+        with self.assertRaises(ValueError):
+            Ledger(
+                app_id=APP,
+                ledger_id=LEDGER,
+                storage=self.storage,
+                signer=self.signer,
+                publisher=self.pub,
+                allowed_key_ids=[],
+            )
+        rogue = LocalSigner(self.tmp / "rogue8.pem")
+        led_r = Ledger(
+            app_id=APP,
+            ledger_id=LEDGER,
+            storage=self.storage,
+            signer=rogue,
+            publisher=self.pub,
+            allowed_key_ids=[self.signer.key_id],
+        )
+        await led_r.append(STREAM, {"n": 1}, actor="mallory", notes="v1")
+        self.assertEqual(led_r._verified_heads, {})
+
+        # Reject URL/path/whitespace in allowed_vault_hosts
+        for bad_host in (
+            "https://my-vault.vault.azure.net",
+            "my-vault.vault.azure.net/keys",
+            "my-vault.vault.azure.net?x=1",
+            "bad host.vault.azure.net",
+        ):
+            with self.assertRaises(ValueError):
+                AzureKeyVaultKeyResolver(
+                    allowed_vault_hosts=[bad_host], key_client_factory=lambda _u: None
+                )
+
+        # Resolver close() closes cached clients and credential
+        closed: list[str] = []
+
+        class _ClosableClient:
+            def get_key(self, *_a: object, **_kw: object) -> object:
+                return SimpleNamespace(key=None)
+
+            def close(self) -> None:
+                closed.append("kv_client")
+
+        class _ClosableCred:
+            def close(self) -> None:
+                closed.append("kv_cred")
+
+        res = AzureKeyVaultKeyResolver(
+            allowed_vault_hosts=["my-vault.vault.azure.net"],
+            key_client_factory=lambda _u: _ClosableClient(),
+        )
+        res._credential = _ClosableCred()
+        res._clients["https://my-vault.vault.azure.net"] = _ClosableClient()
+        await res.close()
+        self.assertEqual(closed, ["kv_client", "kv_cred"])
+
+        # AzureKeyVaultSigner validates P-256 curve on injected key, 64-byte signature, and closes
+        wrong_curve_pub = ec.generate_private_key(ec.SECP384R1()).public_key()
+        with self.assertRaises(ValueError):
+            AzureKeyVaultSigner(
+                crypto_client=SimpleNamespace(),
+                key_id="https://v.vault.azure.net/keys/k/1",
+                public_key=wrong_curve_pub,
+            )
+
+        sig_bytes = b"a" * 64
+        fake_crypto = SimpleNamespace(sign=lambda _alg, _d: SimpleNamespace(signature=sig_bytes))
+        kv_signer = AzureKeyVaultSigner(
+            crypto_client=fake_crypto,
+            key_id="https://v.vault.azure.net/keys/k/1",
+            public_key=self.signer.public_key,
+        )
+        self.assertEqual(await kv_signer.sign(b"x" * 32), b"a" * 64)
+        sig_bytes = b"short"
+        with self.assertRaises(ValueError):
+            await kv_signer.sign(b"x" * 32)
+        await kv_signer.close()

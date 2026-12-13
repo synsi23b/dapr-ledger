@@ -75,7 +75,13 @@ class Ledger(Generic[TPayload]):
         self._storage = storage
         self._signer = signer
         self._key_resolver = key_resolver or SignerKeyResolver(signer)
-        self._allowed_key_ids = frozenset(allowed_key_ids) if allowed_key_ids is not None else None
+        if allowed_key_ids is not None:
+            allowed_set = frozenset(allowed_key_ids)
+            if not allowed_set:
+                raise ValueError("allowed_key_ids cannot be empty when specified")
+            self._allowed_key_ids: frozenset[str] | None = allowed_set
+        else:
+            self._allowed_key_ids = None
         self._publisher = publisher
         self._schema = schema
         self.topic_name = topic_name
@@ -332,9 +338,17 @@ class Ledger(Generic[TPayload]):
             )
             stored = await self._storage.append_entry(self.ledger_id, record)
             self._remember_head(stream_clean, (stored.version, stored.entry_hash))
-            if tail_verified and (
-                stored.version == 1
-                or self._verified_heads.get(stream_clean) == (stored.version - 1, stored.prev_hash)
+            signer_ok = (
+                self._allowed_key_ids is None or self._signer.key_id in self._allowed_key_ids
+            ) and self._signer.algorithm == "ES256"
+            if (
+                signer_ok
+                and tail_verified
+                and (
+                    stored.version == 1
+                    or self._verified_heads.get(stream_clean)
+                    == (stored.version - 1, stored.prev_hash)
+                )
             ):
                 self._remember_verified_head(stream_clean, (stored.version, stored.entry_hash))
             event = self._build_event(stored)
