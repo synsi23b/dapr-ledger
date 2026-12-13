@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from dapr_ledger._dapr_http import resolve_dapr_http_url
 from dapr_ledger.checkpoint import AllowlistPolicy
 from dapr_ledger.dapr_state import DaprStateCheckpointStorage
 from dapr_ledger.file_storage import FileCheckpointStorage
@@ -131,11 +132,19 @@ class ReferenceConfig:
             if not math.isfinite(gap_timeout_seconds) or gap_timeout_seconds <= 0:
                 raise ValueError("GAP_TIMEOUT_SECONDS must be > 0 or 'none'")
 
-        dapr_http_url = env.get("DAPR_HTTP_URL", "").strip().rstrip("/") or None
-        if dapr_http_url is None:
+        raw_dapr_url = env.get("DAPR_HTTP_URL", "").strip()
+        if raw_dapr_url:
+            dapr_http_url: str | None = resolve_dapr_http_url(raw_dapr_url)
+        else:
             dapr_port = env.get("DAPR_HTTP_PORT", "").strip()
             if dapr_port:
-                dapr_http_url = f"http://localhost:{dapr_port}"
+                if not (
+                    dapr_port.isascii() and dapr_port.isdigit() and 1 <= int(dapr_port) <= 65535
+                ):
+                    raise ValueError(f"Invalid DAPR_HTTP_PORT: {dapr_port!r}")
+                dapr_http_url = f"http://localhost:{int(dapr_port)}"
+            else:
+                dapr_http_url = None
 
         log_format = env.get("LOG_FORMAT", "text").strip().lower() or "text"
         if log_format not in ("text", "json"):

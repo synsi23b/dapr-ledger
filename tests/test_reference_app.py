@@ -884,6 +884,17 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 client.get("/metrics", headers={"X-Actor": "auditor"}).status_code, 503
             )
 
+        # Security scan #3 (Finding 3): DAPR_HTTP_PORT, DAPR_HTTP_URL, Entra tenant/audience
+        with self.assertRaises(ValueError):
+            ReferenceConfig.from_env({"DAPR_HTTP_PORT": "80@attacker:8080#"})
+        with self.assertRaises(ValueError):
+            ReferenceConfig.from_env({"DAPR_HTTP_URL": "ftp://dapr:3500"})
+        with self.assertRaises(ValueError):
+            Authenticator(mode="entra", tenant_id="t1")
+        for bad_tid in ("../other", "t1/sub", "t1?x=1", "t1#y", "."):
+            with self.assertRaises(ValueError):
+                Authenticator(mode="entra", tenant_id=bad_tid, audience="aud1")
+
 
 if __name__ == "__main__":
     unittest.main()

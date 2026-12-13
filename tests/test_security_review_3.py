@@ -13,6 +13,9 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import os  # noqa: E402
+from unittest.mock import patch  # noqa: E402
+
 from _fake_dapr import FakeDaprSidecar  # noqa: E402
 
 import dapr_ledger  # noqa: E402
@@ -26,6 +29,7 @@ from dapr_ledger import (  # noqa: E402
     LocalPemKeyResolver,
     LocalSigner,
 )
+from dapr_ledger._dapr_http import DaprHttpClient, resolve_dapr_http_url  # noqa: E402
 from dapr_ledger.azure import AzureBlobCheckpointStorage  # noqa: E402
 from dapr_ledger.models import (  # noqa: E402
     AllowlistConfig,
@@ -333,3 +337,28 @@ class TestSecurityReview3(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(bad_env[0].status, "tampered")
         self.assertIn("invalid_entry_envelope", bad_env[0].tamper_reasons)
+
+    def test_f3_dapr_url_port_and_header_protection(self) -> None:
+        for bad_port in ("0", "65536", "-1", "80@evil:8080#", "abc"):
+            with patch.dict(os.environ, {"DAPR_HTTP_PORT": bad_port}, clear=True):
+                with self.assertRaises(ValueError):
+                    resolve_dapr_http_url()
+        for bad_url in (
+            "ftp://localhost:3500",
+            "http://user:pass@localhost:3500",
+            "http://localhost:3500?x=1",
+            "http://localhost:3500#frag",
+            "http://localhost:99999",
+        ):
+            with self.assertRaises(ValueError):
+                resolve_dapr_http_url(bad_url)
+
+        self.assertEqual(resolve_dapr_http_url("http://127.0.0.1:3500/"), "http://127.0.0.1:3500")
+        client = DaprHttpClient(
+            api_token="real-secret",
+            trace_injector=lambda h: h.update({"Dapr-Api-Token": "spoofed", "traceparent": "00"}),
+        )
+        hdrs = client.build_headers({"dapr-api-token": "also-spoofed"})
+        self.assertEqual(hdrs.get("dapr-api-token"), "real-secret")
+        self.assertNotIn("Dapr-Api-Token", hdrs)
+        self.assertEqual(hdrs.get("traceparent"), "00")

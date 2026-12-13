@@ -4,6 +4,7 @@ import base64
 import binascii
 import json
 import os
+import re
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -18,6 +19,7 @@ _bearer = HTTPBearer(auto_error=False)
 _DEFAULT_DEV_AUDIENCE = "dapr-ledger-checkpoint"
 _DEFAULT_DEV_ISSUER = "https://dev-local-issuer"
 _MIN_DEV_SECRET_BYTES = 32
+_TENANT_ID_RE = re.compile(r"\A[A-Za-z0-9._-]{1,128}\Z")
 
 
 class AuthenticationError(Exception):
@@ -88,7 +90,7 @@ class Authenticator:
         *,
         mode: str,
         dev_secret: str | None = None,
-        audience: str = _DEFAULT_DEV_AUDIENCE,
+        audience: str | None = None,
         issuer: str = _DEFAULT_DEV_ISSUER,
         tenant_id: str | None = None,
         trust_easy_auth: bool = False,
@@ -98,7 +100,7 @@ class Authenticator:
     ) -> None:
         self.mode = mode.strip().lower()
         self.dev_secret = dev_secret
-        self.audience = audience
+        self.audience = (audience.strip() if audience else "") or _DEFAULT_DEV_AUDIENCE
         self.issuer = issuer
         self.trust_easy_auth = trust_easy_auth
         self._jwks_client: Any = None
@@ -110,6 +112,17 @@ class Authenticator:
                     f"AUTH_MODE=local requires DEV_JWT_SECRET of >= {_MIN_DEV_SECRET_BYTES} bytes"
                 )
         elif self.mode == "entra":
+            if not audience or not audience.strip():
+                raise ValueError("ENTRA_CLIENT_ID / audience is required when AUTH_MODE=entra")
+            self.audience = audience.strip()
+            if tenant_id is not None:
+                tenant_id = tenant_id.strip()
+                if (
+                    tenant_id in (".", "..")
+                    or ".." in tenant_id
+                    or not _TENANT_ID_RE.fullmatch(tenant_id)
+                ):
+                    raise ValueError(f"Invalid ENTRA_TENANT_ID: {tenant_id!r}")
             if jwks_client is not None:
                 self._jwks_client = jwks_client
             else:
