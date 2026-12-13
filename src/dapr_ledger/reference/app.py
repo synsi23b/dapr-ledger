@@ -161,6 +161,7 @@ def create_app(
         key_resolver=key_resolver,
         key_resolver_backend=cfg.key_resolver_backend,
         allowed_vault_hosts=cfg.allowed_vault_hosts,
+        policy=policy,
     )
     if problems and not cfg.insecure_dev:
         raise ValueError(
@@ -171,6 +172,7 @@ def create_app(
     for problem in problems:
         logger.warning("INSECURE (dev mode): %s", problem)
     owns_storage = storage is None
+    owns_key_resolver = key_resolver is None
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -206,12 +208,16 @@ def create_app(
         try:
             yield
         finally:
-            if owns_storage:
-                close_fn = getattr(resolved_storage, "close", None)
-                if callable(close_fn):
-                    res = close_fn()
-                    if inspect.isawaitable(res):
-                        await res
+            for owned, obj in (
+                (owns_storage, resolved_storage),
+                (owns_key_resolver, resolved_key),
+            ):
+                if owned:
+                    close_fn = getattr(obj, "close", None)
+                    if callable(close_fn):
+                        res = close_fn()
+                        if inspect.isawaitable(res):
+                            await res
 
     app = FastAPI(
         title="dapr-ledger-checkpoint",

@@ -87,6 +87,12 @@ jobs:
               fh.write(f"package_name={package_name}\n")
               fh.write(f"version={target_version}\n")
           EOF
+      - name: Run lint, format, and full test suite
+        run: |
+          pip install -e ".[all,dev]"
+          ruff check src tests
+          ruff format --check src tests
+          python -m unittest discover -s tests -v
       - name: Build and validate sdist and wheel
         run: |
           rm -rf dist/ build/

@@ -75,6 +75,9 @@ class CheckpointStorage(Protocol):
     async def list_cursors(self) -> list[StreamCursor]: ...
     async def put_incident(self, incident: SecurityIncident) -> None: ...
     async def list_incidents(self, limit: int = 100) -> list[SecurityIncident]: ...
+    async def get_halt(
+        self, app_id: str, ledger_id: str, stream_key: str
+    ) -> SecurityIncident | None: ...
 
 
 def _encode_seg(segment: str) -> str:
@@ -97,3 +100,7 @@ def cursor_blob_name(app_id: str, ledger_id: str, stream_key: str) -> str:
 def incident_blob_name(detected_at: str, incident_id: str) -> str:
     safe_ts = detected_at.replace(":", "-")
     return f"incidents/{safe_ts}_{incident_id}.json"
+
+
+def halt_blob_name(app_id: str, ledger_id: str, stream_key: str) -> str:
+    return f"halts/{_encode_seg(app_id)}/{_encode_seg(ledger_id)}/{_encode_seg(stream_key)}.json"

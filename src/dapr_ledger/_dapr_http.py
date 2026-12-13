@@ -7,22 +7,47 @@ import sys
 from collections.abc import Callable, Mapping
 from types import TracebackType
 from typing import Any, Self
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import httpx
 
 from dapr_ledger.errors import PreconditionFailedError, StorageUnavailableError
 
 
+def _validate_dapr_url(url: str) -> str:
+    clean = url.strip().rstrip("/")
+    if not clean or any(c in clean for c in "?#@\\"):
+        raise ValueError(f"Invalid Dapr HTTP URL: {url!r}")
+    parsed = urlparse(clean)
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid Dapr HTTP URL port: {url!r}") from exc
+    if (
+        parsed.scheme not in ("http", "https")
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.params
+        or parsed.query
+        or parsed.fragment
+        or (port is not None and not 1 <= port <= 65535)
+    ):
+        raise ValueError(f"Invalid Dapr HTTP URL: {url!r}")
+    return clean
+
+
 def resolve_dapr_http_url(dapr_http_url: str | None = None) -> str:
-    """Resolve the base Dapr sidecar HTTP URL from argument or environment."""
+    """Resolve and validate the base Dapr sidecar HTTP URL from argument or environment."""
     if dapr_http_url is not None and dapr_http_url.strip():
-        return dapr_http_url.strip().rstrip("/")
+        return _validate_dapr_url(dapr_http_url)
     env_url = os.getenv("DAPR_HTTP_URL", "").strip()
     if env_url:
-        return env_url.rstrip("/")
-    port = os.getenv("DAPR_HTTP_PORT", "3500").strip() or "3500"
-    return f"http://localhost:{port}"
+        return _validate_dapr_url(env_url)
+    port_raw = os.getenv("DAPR_HTTP_PORT", "3500").strip() or "3500"
+    if not (port_raw.isascii() and port_raw.isdigit() and 1 <= int(port_raw) <= 65535):
+        raise ValueError(f"Invalid DAPR_HTTP_PORT: {port_raw!r}")
+    return f"http://localhost:{int(port_raw)}"
 
 
 def resolve_dapr_api_token(api_token: str | None = None) -> str | None:
@@ -75,7 +100,9 @@ class DaprHttpClient:
         if extra_headers:
             headers.update(extra_headers)
         if self.api_token is not None:
-            headers.setdefault("dapr-api-token", self.api_token)
+            for existing in [k for k in headers if k.lower() == "dapr-api-token"]:
+                del headers[existing]
+            headers["dapr-api-token"] = self.api_token
         return headers
 
     def get_client(self) -> httpx.AsyncClient:

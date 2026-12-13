@@ -125,6 +125,7 @@ class FileCheckpointStorage:
         self._cp_inode: int | None = None
 
         self._inc_offsets: dict[str, tuple[str, int, int]] = {}
+        self._halt_offsets: dict[tuple[str, str, str], tuple[int, int]] = {}
         self._inc_indexed_size: int = 0
         self._inc_inode: int | None = None
 
@@ -195,6 +196,10 @@ class FileCheckpointStorage:
         def _on_inc(rec: SecurityIncident, pos: int, length: int) -> None:
             sort_key = f"{rec.detected_at}_{rec.incident_id}"
             self._inc_offsets.setdefault(rec.incident_id, (sort_key, pos, length))
+            if rec.halted and rec.app_id and rec.ledger_id and rec.stream_key:
+                self._halt_offsets.setdefault(
+                    (rec.app_id, rec.ledger_id, rec.stream_key), (pos, length)
+                )
 
         new_size, new_inode, reset = self._sync_log(
             self.incidents_path,
@@ -206,6 +211,7 @@ class FileCheckpointStorage:
         )
         if reset:
             self._inc_offsets.clear()
+            self._halt_offsets.clear()
         self._inc_indexed_size = new_size
         self._inc_inode = new_inode
 
@@ -424,9 +430,20 @@ class FileCheckpointStorage:
         with self._lock:
             if not self.cursors_dir.exists():
                 return []
-            files = [p for p in self.cursors_dir.rglob("*.json") if p.is_file()]
-            raws = [p.read_bytes() for p in files]
-        cursors = [StreamCursor.model_validate_json(raw) for raw in raws]
+            items: list[tuple[Path, bytes]] = []
+            for p in self.cursors_dir.rglob("*.json"):
+                if not p.is_file():
+                    continue
+                try:
+                    items.append((p, p.read_bytes()))
+                except FileNotFoundError:
+                    continue
+        cursors: list[StreamCursor] = []
+        for p, raw in items:
+            try:
+                cursors.append(StreamCursor.model_validate_json(raw))
+            except ValidationError as exc:
+                logger.warning("Skipping corrupted cursor file %s: %s", p, exc)
         cursors.sort(key=lambda c: (c.app_id, c.ledger_id, c.stream_key))
         return cursors
 
@@ -446,6 +463,10 @@ class FileCheckpointStorage:
                 sync_fn=self._sync_incidents_locked,
             )
             self._inc_offsets.setdefault(incident.incident_id, (sort_key, offset, length))
+            if incident.halted and incident.app_id and incident.ledger_id and incident.stream_key:
+                self._halt_offsets.setdefault(
+                    (incident.app_id, incident.ledger_id, incident.stream_key), (offset, length)
+                )
             self._inc_indexed_size = new_size
             self._inc_inode = inode
 
@@ -468,7 +489,13 @@ class FileCheckpointStorage:
                 reverse=True,
             )[:limit]
             raws = [_read_slice(self.incidents_path, off, length) for _, off, length in targets]
-        return [SecurityIncident.model_validate_json(raw) for raw in raws]
+        out: list[SecurityIncident] = []
+        for raw in raws:
+            try:
+                out.append(SecurityIncident.model_validate_json(raw))
+            except ValidationError as exc:
+                logger.warning("Skipping corrupted incident record: %s", exc)
+        return out
 
     async def list_incidents(self, limit: int = 100) -> list[SecurityIncident]:
         try:
@@ -477,6 +504,27 @@ class FileCheckpointStorage:
             raise
         except (OSError, ValidationError) as exc:
             raise StorageUnavailableError(f"Failed listing incidents: {exc}") from exc
+
+    def _get_halt_sync(
+        self, app_id: str, ledger_id: str, stream_key: str
+    ) -> SecurityIncident | None:
+        with self._lock:
+            self._sync_incidents_locked()
+            loc = self._halt_offsets.get((app_id, ledger_id, stream_key))
+            if loc is None:
+                return None
+            raw = _read_slice(self.incidents_path, loc[0], loc[1])
+        return SecurityIncident.model_validate_json(raw)
+
+    async def get_halt(
+        self, app_id: str, ledger_id: str, stream_key: str
+    ) -> SecurityIncident | None:
+        try:
+            return await asyncio.to_thread(self._get_halt_sync, app_id, ledger_id, stream_key)
+        except StorageUnavailableError:
+            raise
+        except (OSError, ValidationError) as exc:
+            raise StorageUnavailableError(f"Failed reading halt marker: {exc}") from exc
 
     async def close(self) -> None:
         return None

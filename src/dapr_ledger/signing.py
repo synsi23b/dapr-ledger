@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import uuid
 from pathlib import Path
 from typing import Protocol
 
@@ -48,6 +49,29 @@ class SignerKeyResolver:
         return self._signer.public_key
 
 
+def _write_temp_pem(target: Path, data: bytes, mode: int) -> Path:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.parent / f".{target.name}.{uuid.uuid4().hex}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    try:
+        try:
+            view = memoryview(data)
+            written = 0
+            while written < len(data):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    raise OSError("Short write writing PEM")
+                written += n
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.chmod(tmp, mode)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+    return tmp
+
+
 class LocalSigner:
     """ECDSA P-256 (ES256) signer backed by a local PEM file."""
 
@@ -69,31 +93,38 @@ class LocalSigner:
         try:
             self._private_key = self._load_p256_private(self.key_path)
         except FileNotFoundError:
-            self.key_path.parent.mkdir(parents=True, exist_ok=True)
             generated = ec.generate_private_key(ec.SECP256R1())
             pem_bytes = generated.private_bytes(
                 encoding=serialization.Encoding.PEM,
                 format=serialization.PrivateFormat.PKCS8,
                 encryption_algorithm=serialization.NoEncryption(),
             )
+            tmp = _write_temp_pem(self.key_path, pem_bytes, 0o600)
             try:
-                fd = os.open(self.key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            except FileExistsError:
-                self._private_key = self._load_p256_private(self.key_path)
-            else:
-                with os.fdopen(fd, "wb") as fh:
-                    fh.write(pem_bytes)
-                os.chmod(self.key_path, 0o600)
-                self._private_key = generated
+                try:
+                    os.link(tmp, self.key_path)
+                    self._private_key = generated
+                except FileExistsError:
+                    self._private_key = self._load_p256_private(self.key_path)
+                except OSError:
+                    if self.key_path.exists():
+                        self._private_key = self._load_p256_private(self.key_path)
+                    else:
+                        os.replace(tmp, self.key_path)
+                        self._private_key = generated
+            finally:
+                tmp.unlink(missing_ok=True)
 
         self.public_key = self._private_key.public_key()
         self.key_id, pub_pem = compute_local_key_id(self.public_key)
         self._pub_pem = pub_pem
         if public_key_export_path is not None:
             export_path = Path(public_key_export_path)
-            export_path.parent.mkdir(parents=True, exist_ok=True)
-            export_path.write_bytes(pub_pem)
-            os.chmod(export_path, 0o644)
+            tmp_pub = _write_temp_pem(export_path, pub_pem, 0o644)
+            try:
+                os.replace(tmp_pub, export_path)
+            finally:
+                tmp_pub.unlink(missing_ok=True)
 
     @property
     def public_pem(self) -> bytes:

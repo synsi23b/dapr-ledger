@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import re
 from collections.abc import Callable, Iterable
@@ -18,7 +19,12 @@ from dapr_ledger.errors import (
     StorageUnavailableError,
 )
 from dapr_ledger.models import CheckpointRecord, SecurityIncident, StreamCursor
-from dapr_ledger.storage import checkpoint_blob_name, cursor_blob_name, incident_blob_name
+from dapr_ledger.storage import (
+    checkpoint_blob_name,
+    cursor_blob_name,
+    halt_blob_name,
+    incident_blob_name,
+)
 
 logger = logging.getLogger(__name__)
 _LIST_DOWNLOAD_CONCURRENCY = 16
@@ -49,6 +55,16 @@ def _is_azure_error(exc: Exception, *names: str) -> bool:
     except ImportError:
         pass
     return any(base.__name__ in names for base in type(exc).__mro__)
+
+
+async def _close_resource(obj: Any) -> None:
+    if obj is None:
+        return
+    close_fn = getattr(obj, "close", None)
+    if callable(close_fn):
+        res = close_fn()
+        if inspect.isawaitable(res):
+            await res
 
 
 def _if_not_modified_match_condition() -> Any:
@@ -101,8 +117,15 @@ class AzureKeyVaultSigner:
         key_id: str | None = None,
         public_key: ec.EllipticCurvePublicKey | None = None,
     ) -> None:
+        self._credential: Any = None
+        self._owned_key_client: Any = None
+        self._owns_crypto = crypto_client is None
         if crypto_client is not None:
             if key_id is not None and public_key is not None:
+                if not isinstance(public_key, ec.EllipticCurvePublicKey) or not isinstance(
+                    public_key.curve, ec.SECP256R1
+                ):
+                    raise ValueError("Expected EC P-256 public_key")
                 self.key_id = key_id
                 self.public_key = public_key
             elif key_client is not None and key_name:
@@ -120,12 +143,16 @@ class AzureKeyVaultSigner:
             raise ValueError("vault_url and key_name are required")
 
         DefaultAzureCredential, KeyClient, CryptographyClient, _ = _require_azure_keyvault()
-        credential = DefaultAzureCredential()
-        resolved_key_client = key_client or KeyClient(vault_url=vault_url, credential=credential)
+        self._credential = DefaultAzureCredential()
+        if key_client is None:
+            resolved_key_client = KeyClient(vault_url=vault_url, credential=self._credential)
+            self._owned_key_client = resolved_key_client
+        else:
+            resolved_key_client = key_client
         key = resolved_key_client.get_key(key_name)
         self.key_id = str(key.id)
         self.public_key = _jwk_to_ec_public_key(key, self.key_id)
-        self._crypto = CryptographyClient(key, credential=credential)
+        self._crypto = CryptographyClient(key, credential=self._credential)
 
     async def sign(self, digest: bytes) -> bytes:
         try:
@@ -135,7 +162,16 @@ class AzureKeyVaultSigner:
         except ImportError:
             alg = "ES256"
         result = await asyncio.to_thread(self._crypto.sign, alg, digest)
-        return result.signature
+        sig = bytes(result.signature)
+        if len(sig) != 64:
+            raise ValueError(f"Expected 64-byte ES256 signature, got {len(sig)} bytes")
+        return sig
+
+    async def close(self) -> None:
+        if self._owns_crypto:
+            await _close_resource(self._crypto)
+        await _close_resource(self._owned_key_client)
+        await _close_resource(self._credential)
 
 
 class AzureKeyVaultKeyResolver:
@@ -153,11 +189,21 @@ class AzureKeyVaultKeyResolver:
         if _allow_any_host:
             self._allowed_hosts: frozenset[str] | None = None
         else:
-            hosts = frozenset(
-                h.strip().lower().removesuffix(":443")
-                for h in (allowed_vault_hosts or ())
-                if h.strip()
-            )
+            parsed_hosts: list[str] = []
+            for h in allowed_vault_hosts or ():
+                raw_h = h.strip().lower().removesuffix(":443")
+                if not raw_h:
+                    continue
+                if (
+                    "://" in raw_h
+                    or any(c in raw_h for c in "\\/?#@")
+                    or any(c.isspace() for c in raw_h)
+                ):
+                    raise ValueError(
+                        f"Invalid Key Vault host {h!r}; pass host[:port] without URL scheme or path"
+                    )
+                parsed_hosts.append(raw_h)
+            hosts = frozenset(parsed_hosts)
             if not hosts:
                 raise ValueError(
                     "allowed_vault_hosts is required; use AzureKeyVaultKeyResolver.create_unsafe() "
@@ -262,6 +308,12 @@ class AzureKeyVaultKeyResolver:
         pub_key = _jwk_to_ec_public_key(kv_key, key_id)
         self._cache[cache_key] = pub_key
         return pub_key
+
+    async def close(self) -> None:
+        for client in self._clients.values():
+            await _close_resource(client)
+        self._clients.clear()
+        await _close_resource(self._credential)
 
 
 class AzureBlobCheckpointStorage:
@@ -395,9 +447,7 @@ class AzureBlobCheckpointStorage:
                 if_none_match="*",
             )
         except Exception as exc:
-            if _is_azure_error(exc, "ResourceExistsError") or (
-                "BlobAlreadyExists" in str(exc) or "ConditionNotMet" in str(exc)
-            ):
+            if self._is_already_exists_error(exc):
                 raise BlobAlreadyExistsError(f"Checkpoint already exists: {name}") from exc
             raise StorageUnavailableError(f"Failed writing checkpoint: {exc}") from exc
 
@@ -498,15 +548,50 @@ class AzureBlobCheckpointStorage:
         cursors.sort(key=lambda c: (c.app_id, c.ledger_id, c.stream_key))
         return cursors
 
+    @staticmethod
+    def _is_already_exists_error(exc: Exception) -> bool:
+        return _is_azure_error(exc, "ResourceExistsError") or (
+            "BlobAlreadyExists" in str(exc) or "ConditionNotMet" in str(exc)
+        )
+
     async def put_incident(self, incident: SecurityIncident) -> None:
-        name = incident_blob_name(incident.detected_at, incident.incident_id)
-        blob = self._service.get_blob_client(self._incidents_container, name)
+        payload = incident.model_dump_json().encode("utf-8")
+        blob = self._service.get_blob_client(
+            self._incidents_container,
+            incident_blob_name(incident.detected_at, incident.incident_id),
+        )
         try:
-            await blob.upload_blob(
-                incident.model_dump_json().encode("utf-8"), overwrite=False, if_none_match="*"
-            )
+            await blob.upload_blob(payload, overwrite=False, if_none_match="*")
         except Exception as exc:
-            raise StorageUnavailableError(f"Failed writing incident: {exc}") from exc
+            if not self._is_already_exists_error(exc):
+                raise StorageUnavailableError(f"Failed writing incident: {exc}") from exc
+        if incident.halted and incident.app_id and incident.ledger_id and incident.stream_key:
+            halt_blob = self._service.get_blob_client(
+                self._incidents_container,
+                halt_blob_name(incident.app_id, incident.ledger_id, incident.stream_key),
+            )
+            try:
+                await halt_blob.upload_blob(payload, overwrite=False, if_none_match="*")
+            except Exception as exc:
+                if not self._is_already_exists_error(exc):
+                    raise StorageUnavailableError(f"Failed writing halt marker: {exc}") from exc
+
+    async def get_halt(
+        self, app_id: str, ledger_id: str, stream_key: str
+    ) -> SecurityIncident | None:
+        blob = self._service.get_blob_client(
+            self._incidents_container, halt_blob_name(app_id, ledger_id, stream_key)
+        )
+        try:
+            raw = await (await blob.download_blob()).readall()
+        except Exception as exc:
+            if _is_azure_error(exc, "ResourceNotFoundError"):
+                return None
+            raise StorageUnavailableError(f"Failed reading halt marker: {exc}") from exc
+        try:
+            return SecurityIncident.model_validate_json(raw)
+        except ValidationError as exc:
+            raise StorageUnavailableError(f"Corrupted halt blob: {exc}") from exc
 
     async def list_incidents(self, limit: int = 100) -> list[SecurityIncident]:
         return await self._list_and_parse(

@@ -268,7 +268,7 @@ async def verify_chain(
             reasons.append("notes_missing_or_invalid")
 
         raw_actor = doc.get("actor")
-        if not isinstance(raw_actor, str) or not raw_actor.strip():
+        if not isinstance(raw_actor, str) or not raw_actor.strip() or len(raw_actor) > 512:
             reasons.append("actor_missing_or_invalid")
 
         ts_raw = doc.get("timestamp")

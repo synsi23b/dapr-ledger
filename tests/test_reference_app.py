@@ -884,6 +884,125 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 client.get("/metrics", headers={"X-Actor": "auditor"}).status_code, 503
             )
 
+        # Security scan #3 (Finding 3): DAPR_HTTP_PORT, DAPR_HTTP_URL, Entra tenant/audience
+        with self.assertRaises(ValueError):
+            ReferenceConfig.from_env({"DAPR_HTTP_PORT": "80@attacker:8080#"})
+        with self.assertRaises(ValueError):
+            ReferenceConfig.from_env({"DAPR_HTTP_URL": "ftp://dapr:3500"})
+        with self.assertRaises(ValueError):
+            Authenticator(mode="entra", tenant_id="t1")
+        for bad_tid in ("../other", "t1/sub", "t1?x=1", "t1#y", "."):
+            with self.assertRaises(ValueError):
+                Authenticator(mode="entra", tenant_id=bad_tid, audience="aud1")
+
+        # Security scan #3 (Finding 4): injected guards, port/retry range, JWKS transient, EasyAuth
+        from dapr_ledger.azure import AzureKeyVaultKeyResolver
+
+        with tempfile.TemporaryDirectory() as tmp_cp:
+            file_st = FileCheckpointStorage(tmp_cp)
+            with self.assertRaises(ValueError):
+                create_app(
+                    storage=file_st,
+                    key_resolver=LocalPemKeyResolver(inline_pems={}),
+                    policy=AllowlistPolicy(AllowlistConfig(allow_all_local=True)),
+                    authenticator=Authenticator(mode="easyauth", trust_easy_auth=True),
+                    app_api_token="app-secret",
+                    config=ReferenceConfig.from_env({}),
+                )
+            with self.assertRaises(ValueError):
+                create_app(
+                    storage=file_st,
+                    key_resolver=AzureKeyVaultKeyResolver.create_unsafe(
+                        key_client_factory=lambda _u: None
+                    ),
+                    policy=AllowlistPolicy(
+                        AllowlistConfig(
+                            apps={"cfg": AppAllowlistEntry(ledgers=["l1"], key_ids=["k1"])}
+                        )
+                    ),
+                    authenticator=Authenticator(mode="easyauth", trust_easy_auth=True),
+                    app_api_token="app-secret",
+                    config=ReferenceConfig.from_env({}),
+                )
+        for bad_env in (
+            {"STARTUP_RETRY_DELAY_SECONDS": "nan"},
+            {"STARTUP_RETRY_DELAY_SECONDS": "-1"},
+            {"PORT": "0"},
+            {"PORT": "70000"},
+        ):
+            with self.assertRaises(ValueError):
+                ReferenceConfig.from_env(bad_env)
+
+        cfg_kn = ReferenceConfig.from_env(
+            {
+                "KEY_RESOLVER_BACKEND": "azure",
+                "KEY_VAULT_ALLOWED_HOSTS": "vault.vault.azure.net",
+                "KEY_VAULT_ALLOWED_KEY_NAMES": "k-prod, k-next",
+            }
+        )
+        self.assertEqual(cfg_kn.allowed_key_names, ("k-prod", "k-next"))
+        with patch(
+            "dapr_ledger.azure._require_azure_keyvault",
+            return_value=(object, object, object, object),
+        ):
+            self.assertEqual(
+                cfg_kn.build_key_resolver()._allowed_key_names,  # type: ignore[attr-defined]
+                frozenset({"k-prod", "k-next"}),
+            )
+
+        # Transient JWKS fetch failure must not engage cooldown blackout
+        fail_once = [True]
+        cd_err = _CooldownJWKClient(
+            "https://login.microsoftonline.com/t1/discovery/v2.0/keys",
+            refresh_cooldown_seconds=60.0,
+            clock=lambda: 100.0,
+            cache_jwk_set=True,
+        )
+
+        def _flaky_fetch() -> dict[str, object]:
+            if fail_once[0]:
+                fail_once[0] = False
+                raise jwt.PyJWKClientConnectionError("transient network error")
+            return {"keys": [jwk_dict]}
+
+        cd_err.fetch_data = _flaky_fetch  # type: ignore[method-assign]
+        with self.assertRaises(jwt.PyJWKClientConnectionError):
+            cd_err.get_jwk_set()
+        self.assertEqual(len(cd_err.get_jwk_set().keys), 1)
+
+        # EasyAuth strict base64, size cap, and URL-safe base64
+        easy = Authenticator(mode="easyauth", trust_easy_auth=True)
+        urlsafe = (
+            base64.urlsafe_b64encode(
+                json.dumps({"claims": [{"typ": "preferred_username", "val": "alice"}]}).encode()
+            )
+            .decode("ascii")
+            .rstrip("=")
+        )
+        self.assertEqual(easy._parse_easy_auth_principal(urlsafe).actor, "alice")
+        with self.assertRaises(AuthenticationError):
+            easy._parse_easy_auth_principal("not@valid*b64")
+        with self.assertRaises(AuthenticationError):
+            easy._parse_easy_auth_principal("A" * 65537)
+
+        # Security scan #3 (Finding 8): lifespan closes owned key_resolver
+        closed_res: list[bool] = []
+
+        class _OwnedResolver(LocalPemKeyResolver):
+            async def close(self) -> None:
+                closed_res.append(True)
+
+        with patch.object(ReferenceConfig, "build_key_resolver", return_value=_OwnedResolver()):
+            owned_app = create_app(
+                storage=InMemoryCheckpointStorage(),
+                policy=AllowlistPolicy(AllowlistConfig(allow_all_local=True)),
+                authenticator=Authenticator(mode="insecure-headers"),
+                config=ReferenceConfig.from_env({"DAPR_LEDGER_INSECURE_DEV": "1"}),
+            )
+            with TestClient(owned_app):
+                pass
+        self.assertEqual(closed_res, [True])
+
 
 if __name__ == "__main__":
     unittest.main()

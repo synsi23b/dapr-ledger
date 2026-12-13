@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from dapr_ledger._dapr_http import resolve_dapr_http_url
 from dapr_ledger.checkpoint import AllowlistPolicy
 from dapr_ledger.dapr_state import DaprStateCheckpointStorage
 from dapr_ledger.file_storage import FileCheckpointStorage
@@ -29,6 +30,7 @@ def insecure_settings(
     key_resolver: KeyResolver | None = None,
     key_resolver_backend: str = "local",
     allowed_vault_hosts: tuple[str, ...] = (),
+    policy: AllowlistPolicy | None = None,
 ) -> list[str]:
     """List settings that are unsafe outside local development."""
     problems: list[str] = []
@@ -44,6 +46,10 @@ def insecure_settings(
         problems.append("no APP_API_TOKEN (event route would accept events from anyone)")
     if key_resolver is None and key_resolver_backend == "azure" and not allowed_vault_hosts:
         problems.append("no KEY_VAULT_ALLOWED_HOSTS (required when KEY_RESOLVER_BACKEND=azure)")
+    if key_resolver is not None and getattr(key_resolver, "_allowed_hosts", "ok") is None:
+        problems.append("unsafe Key Vault resolver (allowed_vault_hosts unset)")
+    if policy is not None and policy.config.allow_all_local and not policy.config.apps:
+        problems.append("allow_all_local policy accepts any producer")
     return problems
 
 
@@ -75,6 +81,7 @@ class ReferenceConfig:
     auth_mode: str = "local"
     read_role: str | None = None
     allowed_vault_hosts: tuple[str, ...] = ()
+    allowed_key_names: tuple[str, ...] = ()
     attestation_clock_skew_seconds: float = 60.0
     gap_timeout_seconds: float | None = 60.0
     log_format: str = "text"
@@ -115,8 +122,12 @@ class ReferenceConfig:
         if retry_attempts < 1:
             raise ValueError("STARTUP_RETRY_ATTEMPTS must be >= 1")
         retry_delay = float(env.get("STARTUP_RETRY_DELAY_SECONDS", "1.0").strip() or "1.0")
-        if retry_delay < 0:
-            raise ValueError("STARTUP_RETRY_DELAY_SECONDS must be >= 0")
+        if not math.isfinite(retry_delay) or retry_delay < 0:
+            raise ValueError("STARTUP_RETRY_DELAY_SECONDS must be finite and >= 0")
+
+        port = int(env.get("PORT", "8000").strip() or "8000")
+        if not 1 <= port <= 65535:
+            raise ValueError("PORT must be between 1 and 65535")
 
         raw_skew = env.get("ATTESTATION_CLOCK_SKEW_SECONDS", "60.0").strip()
         attestation_clock_skew_seconds = float(raw_skew or "60.0")
@@ -131,11 +142,19 @@ class ReferenceConfig:
             if not math.isfinite(gap_timeout_seconds) or gap_timeout_seconds <= 0:
                 raise ValueError("GAP_TIMEOUT_SECONDS must be > 0 or 'none'")
 
-        dapr_http_url = env.get("DAPR_HTTP_URL", "").strip().rstrip("/") or None
-        if dapr_http_url is None:
+        raw_dapr_url = env.get("DAPR_HTTP_URL", "").strip()
+        if raw_dapr_url:
+            dapr_http_url: str | None = resolve_dapr_http_url(raw_dapr_url)
+        else:
             dapr_port = env.get("DAPR_HTTP_PORT", "").strip()
             if dapr_port:
-                dapr_http_url = f"http://localhost:{dapr_port}"
+                if not (
+                    dapr_port.isascii() and dapr_port.isdigit() and 1 <= int(dapr_port) <= 65535
+                ):
+                    raise ValueError(f"Invalid DAPR_HTTP_PORT: {dapr_port!r}")
+                dapr_http_url = f"http://localhost:{int(dapr_port)}"
+            else:
+                dapr_http_url = None
 
         log_format = env.get("LOG_FORMAT", "text").strip().lower() or "text"
         if log_format not in ("text", "json"):
@@ -166,11 +185,16 @@ class ReferenceConfig:
             startup_retry_attempts=retry_attempts,
             startup_retry_delay_seconds=retry_delay,
             host=env.get("HOST", _DEFAULT_HOST).strip() or _DEFAULT_HOST,
-            port=int(env.get("PORT", "8000").strip() or "8000"),
+            port=port,
             auth_mode=env.get("AUTH_MODE", "local").strip().lower() or "local",
             read_role=env.get("READ_ROLE", "").strip() or None,
             allowed_vault_hosts=tuple(
                 h.strip() for h in env.get("KEY_VAULT_ALLOWED_HOSTS", "").split(",") if h.strip()
+            ),
+            allowed_key_names=tuple(
+                n.strip()
+                for n in env.get("KEY_VAULT_ALLOWED_KEY_NAMES", "").split(",")
+                if n.strip()
             ),
             attestation_clock_skew_seconds=attestation_clock_skew_seconds,
             gap_timeout_seconds=gap_timeout_seconds,
@@ -208,9 +232,13 @@ class ReferenceConfig:
         if self.key_resolver_backend == "azure":
             from dapr_ledger.azure import AzureKeyVaultKeyResolver
 
+            key_names = self.allowed_key_names or None
             if self.insecure_dev and not self.allowed_vault_hosts:
-                return AzureKeyVaultKeyResolver.create_unsafe()
-            return AzureKeyVaultKeyResolver(allowed_vault_hosts=self.allowed_vault_hosts)
+                return AzureKeyVaultKeyResolver.create_unsafe(allowed_key_names=key_names)
+            return AzureKeyVaultKeyResolver(
+                allowed_vault_hosts=self.allowed_vault_hosts,
+                allowed_key_names=key_names,
+            )
         return LocalPemKeyResolver(key_path=self.local_public_key_path)
 
     def build_policy(self) -> AllowlistPolicy:
