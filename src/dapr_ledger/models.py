@@ -4,7 +4,7 @@ import re
 from datetime import datetime
 from typing import Annotated, Any, Generic, Literal, TypeVar
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
 TPayload = TypeVar("TPayload")
 
@@ -206,6 +206,25 @@ class AllowlistConfig(BaseModel):
     apps: dict[str, AppAllowlistEntry] = Field(default_factory=dict)
     expected_start_versions: dict[str, StartVersionPin] = Field(default_factory=dict)
     allow_all_local: bool = False
+
+    @model_validator(mode="after")
+    def _validate_identifiers(self) -> AllowlistConfig:
+        for app_id, entry in self.apps.items():
+            validate_identifier(app_id, field_name="app_id")
+            for ledger_id in entry.ledgers:
+                validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
+        for pattern in self.expected_start_versions:
+            parts = pattern.split("/")
+            if len(parts) != 3:
+                raise ValueError(
+                    f"expected_start_versions pattern must have 3 '/' segments: {pattern!r}"
+                )
+            for part, fname, is_ldg in zip(
+                parts, ("app_id", "ledger_id", "stream_key"), (False, True, False), strict=True
+            ):
+                if part != "*":
+                    validate_identifier(part, field_name=fname, is_ledger_id=is_ldg)
+        return self
 
 
 class MetricsSummary(BaseModel):

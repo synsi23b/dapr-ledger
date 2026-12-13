@@ -645,3 +645,25 @@ class TestSecurityReview3(unittest.IsolatedAsyncioTestCase):
         halt = await az.get_halt(APP, LEDGER, STREAM)
         assert halt is not None
         self.assertEqual(halt.incident_id, "i-dup")
+
+    def test_f10_allowlist_config_validates_identifiers_and_patterns(self) -> None:
+        from pydantic import ValidationError
+
+        ok = AllowlistConfig(
+            apps={"svc": AppAllowlistEntry(ledgers=["cfg"], key_ids=["k1"])},
+            expected_start_versions={"*/*/*": 1, "svc/cfg/*": "any", "svc/*/s1": 10},
+        )
+        self.assertEqual(len(ok.expected_start_versions), 3)
+
+        bad_configs: list[dict[str, object]] = [
+            {"apps": {"../bad": AppAllowlistEntry(ledgers=["cfg"], key_ids=["k1"])}},
+            {"apps": {"svc": AppAllowlistEntry(ledgers=["system.admin"], key_ids=["k1"])}},
+            {"expected_start_versions": {"svc/cfg": 1}},
+            {"expected_start_versions": {"svc/cfg/s1/extra": 1}},
+            {"expected_start_versions": {"svc/system.cfg/*": 1}},
+            {"expected_start_versions": {"../svc/cfg/*": 1}},
+            {"expected_start_versions": {"svc/cfg/bad*": 1}},
+        ]
+        for raw_cfg in bad_configs:
+            with self.assertRaises(ValidationError):
+                AllowlistConfig.model_validate(raw_cfg)
