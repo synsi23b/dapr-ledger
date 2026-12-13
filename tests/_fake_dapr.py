@@ -6,15 +6,15 @@ from collections.abc import Callable
 from typing import Any
 from urllib.parse import unquote
 
-import httpx
+import httpx2
 
 
-class _RecordingTransport(httpx.AsyncBaseTransport):
+class _RecordingTransport(httpx2.AsyncBaseTransport):
     def __init__(self, sidecar: FakeDaprSidecar) -> None:
         self._sidecar = sidecar
-        self._inner = httpx.MockTransport(sidecar._handle)
+        self._inner = httpx2.MockTransport(sidecar._handle)
 
-    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
         return await self._inner.handle_async_request(request)
 
     async def aclose(self) -> None:
@@ -37,11 +37,11 @@ class FakeDaprSidecar:
         self.on_before_save: Callable[[list[dict[str, Any]]], None] | None = None
         self.aclose_count: int = 0
 
-    def transport(self) -> httpx.AsyncBaseTransport:
+    def transport(self) -> httpx2.AsyncBaseTransport:
         return _RecordingTransport(self)
 
-    def client(self) -> httpx.AsyncClient:
-        return httpx.AsyncClient(transport=self.transport())
+    def client(self) -> httpx2.AsyncClient:
+        return httpx2.AsyncClient(transport=self.transport())
 
     def _apply_upsert(
         self,
@@ -67,7 +67,7 @@ class FakeDaprSidecar:
         staging_parts[key] = pk
         return True
 
-    async def _handle(self, request: httpx.Request) -> httpx.Response:
+    async def _handle(self, request: httpx2.Request) -> httpx2.Response:
         body: Any = None
         if request.content:
             body = json.loads(request.content.decode("utf-8"))
@@ -77,18 +77,18 @@ class FakeDaprSidecar:
         if self.fail_next_status is not None:
             code = self.fail_next_status
             self.fail_next_status = None
-            return httpx.Response(code, json={"error": "injected"})
+            return httpx2.Response(code, json={"error": "injected"})
 
         path = request.url.path
         if request.method == "POST" and path.startswith("/v1.0/publish/"):
             parts = path[len("/v1.0/publish/") :].split("/", 1)
             if len(parts) == 2:
                 self.published.append((parts[0], parts[1], body))
-                return httpx.Response(204)
+                return httpx2.Response(204)
 
         prefix = f"/v1.0/state/{self.store_name}"
         if not path.startswith(prefix):
-            return httpx.Response(404)
+            return httpx2.Response(404)
         tail = path[len(prefix) :]
 
         pk = request.url.params.get("metadata.partitionKey", "")
@@ -96,9 +96,9 @@ class FakeDaprSidecar:
         if request.method == "GET" and tail.startswith("/"):
             key = unquote(tail[1:])
             if key not in self.items or self.partitions.get(key, "") != pk:
-                return httpx.Response(204)
+                return httpx2.Response(204)
             val, ver = self.items[key]
-            return httpx.Response(200, json=val, headers={"ETag": str(ver)})
+            return httpx2.Response(200, json=val, headers={"ETag": str(ver)})
 
         if request.method == "POST" and tail == "":
             if self.on_before_save is not None:
@@ -109,10 +109,10 @@ class FakeDaprSidecar:
             staging_parts = dict(self.partitions)
             for item in body:
                 if not self._apply_upsert(item, staging, staging_parts, pk):
-                    return httpx.Response(409, json={"error": "etag_conflict"})
+                    return httpx2.Response(409, json={"error": "etag_conflict"})
             self.items = staging
             self.partitions = staging_parts
-            return httpx.Response(204)
+            return httpx2.Response(204)
 
         if request.method == "POST" and tail == "/transaction":
             if self.on_before_transaction is not None:
@@ -121,17 +121,17 @@ class FakeDaprSidecar:
                 hook(body)
             if self.inject_conflict_on_next_tx:
                 self.inject_conflict_on_next_tx = False
-                return httpx.Response(409, json={"error": "concurrent_tx"})
+                return httpx2.Response(409, json={"error": "concurrent_tx"})
             tx_pk = (body.get("metadata") or {}).get("partitionKey") or pk
             staging = copy.deepcopy(self.items)
             staging_parts = dict(self.partitions)
             for op in body.get("operations", []):
                 if op.get("operation") == "upsert":
                     if not self._apply_upsert(op["request"], staging, staging_parts, tx_pk):
-                        return httpx.Response(409, json={"error": "tx_etag_conflict"})
+                        return httpx2.Response(409, json={"error": "tx_etag_conflict"})
             self.items = staging
             self.partitions = staging_parts
-            return httpx.Response(204)
+            return httpx2.Response(204)
 
         if request.method == "POST" and tail == "/bulk":
             result = []
@@ -139,6 +139,6 @@ class FakeDaprSidecar:
                 if key in self.items and self.partitions.get(key, "") == pk:
                     val, ver = self.items[key]
                     result.append({"key": key, "data": val, "etag": str(ver)})
-            return httpx.Response(200, json=result)
+            return httpx2.Response(200, json=result)
 
-        return httpx.Response(404)
+        return httpx2.Response(404)

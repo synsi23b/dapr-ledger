@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-import httpx
+import httpx2
 from pydantic import BaseModel
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -396,12 +396,12 @@ class TestAuditedBugFixes(unittest.IsolatedAsyncioTestCase):
 
     async def test_bug5_bulk_get_errors_and_dapr_state_head_corruption(self) -> None:
         # DaprHttpClient.state_bulk_get raises StorageUnavailableError on per-key error
-        def _bulk_err_handler(_request: httpx.Request) -> httpx.Response:
-            return httpx.Response(200, json=[{"key": "k1", "error": "backend timeout"}])
+        def _bulk_err_handler(_request: httpx2.Request) -> httpx2.Response:
+            return httpx2.Response(200, json=[{"key": "k1", "error": "backend timeout"}])
 
         http = DaprHttpClient(
             dapr_http_url="http://dapr:3500",
-            transport=httpx.MockTransport(_bulk_err_handler),
+            transport=httpx2.MockTransport(_bulk_err_handler),
         )
         with self.assertRaises(StorageUnavailableError):
             await http.state_bulk_get("statestore", ["k1"])
@@ -689,14 +689,14 @@ class TestIncrementalGetLatest(unittest.IsolatedAsyncioTestCase):
             sidecar.requests.clear()
             await cold.get_latest("s")
             cold_bulk = [
-                b for _, u, _, b in sidecar.requests if httpx.URL(u).path.endswith("/bulk")
+                b for _, u, _, b in sidecar.requests if httpx2.URL(u).path.endswith("/bulk")
             ]
             self.assertEqual(len(cold_bulk[0]["keys"]), 20)
 
             sidecar.requests.clear()
             await cold.get_latest("s")
             warm_bulk = [
-                b for _, u, _, b in sidecar.requests if httpx.URL(u).path.endswith("/bulk")
+                b for _, u, _, b in sidecar.requests if httpx2.URL(u).path.endswith("/bulk")
             ]
             self.assertEqual(len(warm_bulk[0]["keys"]), 1)
 

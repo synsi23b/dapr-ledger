@@ -16,4 +16,5 @@ __pycache__
 .env
 .env.*
 handoff.md
+NICE_TO_HAVE.md
 security_review*.md

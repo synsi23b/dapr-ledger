@@ -22,8 +22,8 @@ jobs:
       - name: Run Ruff lint and format checks
         run: |
           pip install ruff
-          ruff check src tests
-          ruff format --check src tests
+          ruff check src tests tools/ledger-cli playground scripts
+          ruff format --check src tests tools/ledger-cli playground scripts
       - name: Check core and adapter SLOC budgets
         run: python -m unittest tests/test_sloc.py -v
 
@@ -41,10 +41,11 @@ jobs:
         run: |
           pip install -e .
           python -m unittest tests/test_jcs.py tests/test_ledger.py tests/test_checkpoint.py tests/test_dapr_state.py tests/test_dapr_http.py tests/test_verification.py tests/test_azure.py tests/test_file_storage.py tests/test_rollback.py tests/test_hardening.py tests/test_delivery_semantics.py tests/test_bugfixes.py tests/test_sloc.py tests/test_security_review_2.py tests/test_security_review_3.py -v
-      - name: Test all extras including reference FastAPI server
+      - name: Test all extras including reference FastAPI server and ledger-cli
         run: |
-          pip install -e ".[all]"
+          pip install -e ".[all]" -e ./tools/ledger-cli
           python -m unittest discover -s tests -v
+          python -m unittest discover -s tools/ledger-cli/tests -v
 
   build:
     runs-on: ubuntu-latest
@@ -55,10 +56,11 @@ jobs:
           python-version: "3.14"
       - name: Build and validate sdist and wheel
         run: |
-          rm -rf dist/ build/
+          rm -rf dist/ dist-cli/ build/
           pip install build twine
           python -m build
-          twine check --strict dist/*
+          python -m build tools/ledger-cli --outdir dist-cli
+          twine check --strict dist/* dist-cli/*
 
   security:
     runs-on: ubuntu-latest
@@ -69,7 +71,7 @@ jobs:
           python-version: "3.14"
       - name: Audit Python dependencies (pip-audit)
         run: |
-          pip install -e ".[all,dev]"
+          pip install -e ".[all,dev]" -e ./tools/ledger-cli
           pip-audit --skip-editable --progress-spinner off
       - name: Build reference consumer container image
         run: docker build -t dapr-ledger-checkpoint:ci .
@@ -84,8 +86,9 @@ jobs:
           assert os.getuid() == 65532 and os.getgid() == 65532, (os.getuid(), os.getgid())
           assert shutil.which('pip') is None and shutil.which('uv') is None and shutil.which('sh') is None
           dists = {d.metadata['Name'].lower() for d in importlib.metadata.distributions()}
-          for forbidden in ('pip', 'setuptools', 'wheel', 'hatchling', 'pymongo', 'ruff', 'uvloop', 'pyyaml', 'websockets', 'watchfiles', 'python-dotenv', 'httptools'):
+          for forbidden in ('pip', 'setuptools', 'wheel', 'hatchling', 'pymongo', 'ruff', 'uvloop', 'pyyaml', 'websockets', 'watchfiles', 'python-dotenv', 'httptools', 'httpx'):
               assert forbidden not in dists, f'unexpected dist: {forbidden}'
+          assert 'httpx2' in dists
           assert ssl.create_default_context().cert_store_stats()['x509_ca'] > 50
           for p in ('/app/.venv/.write_probe', '/python/.write_probe'):
               try:
@@ -99,19 +102,13 @@ jobs:
             echo "ERROR: container must fail closed without production config" >&2
             exit 1
           fi
-          tmpdir=$(mktemp -d)
           cid=""
-          cleanup() {
-            [ -n "$cid" ] && docker rm -f "$cid" >/dev/null 2>&1 || true
-            rm -rf "$tmpdir"
-          }
-          trap cleanup EXIT
-          chmod 0777 "$tmpdir"
+          trap '[ -n "$cid" ] && docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
           cid=$(docker run -d \
             --read-only \
             --cap-drop=ALL \
             --security-opt=no-new-privileges:true \
-            -v "$tmpdir:/data/checkpoint-store" \
+            --tmpfs /data/checkpoint-store:rw,mode=0777 \
             -e CHECKPOINT_STORAGE_BACKEND=file \
             -e AUTH_MODE=easyauth \
             -e APP_API_TOKEN=ci-test-token \
@@ -149,10 +146,20 @@ jobs:
             /repo
       - name: Trivy vulnerability scan (reference container image)
         run: |
+          mkdir -p "$HOME/.cache/dapr-ledger-check"
+          docker save -o "$HOME/.cache/dapr-ledger-check/ci-image.tar" dapr-ledger-checkpoint:ci
           docker run --rm \
-            -v /var/run/docker.sock:/var/run/docker.sock \
+            -v "$HOME/.cache/dapr-ledger-check/ci-image.tar:/image.tar:ro" \
             ghcr.io/aquasecurity/trivy:0.77.0 image \
+            --input /image.tar \
             --severity HIGH,CRITICAL \
             --ignore-unfixed \
-            --exit-code 1 \
-            dapr-ledger-checkpoint:ci
+            --exit-code 1
+          rm -f "$HOME/.cache/dapr-ledger-check/ci-image.tar"
+
+  integration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Run live Dapr, Playground, PostgreSQL, and MongoDB integration suite
+        run: ./scripts/check.sh integration

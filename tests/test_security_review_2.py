@@ -9,7 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import httpx
+import httpx2
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
@@ -489,12 +489,12 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
         # Finding 15: URL-quoting pubsub_name, topic, store_name
         seen_urls: list[str] = []
 
-        def _handler(req: httpx.Request) -> httpx.Response:
+        def _handler(req: httpx2.Request) -> httpx2.Response:
             seen_urls.append(req.url.raw_path.decode())
-            return httpx.Response(204)
+            return httpx2.Response(204)
 
         http = DaprHttpClient(
-            dapr_http_url="http://dapr:3500", transport=httpx.MockTransport(_handler)
+            dapr_http_url="http://dapr:3500", transport=httpx2.MockTransport(_handler)
         )
         await http.publish("ps/1", "top/ic", {"ok": True})
         await http.state_get("st/1", "k1")
@@ -860,7 +860,7 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
             listed = await cp_st.list_cursors()
             self.assertEqual(len(listed), 520)
             bulk_reqs = [
-                b for _, u, _, b in sidecar.requests if httpx.URL(u).path.endswith("/bulk")
+                b for _, u, _, b in sidecar.requests if httpx2.URL(u).path.endswith("/bulk")
             ]
             self.assertEqual([len(b["keys"]) for b in bulk_reqs], [500, 20])
 

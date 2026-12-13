@@ -1,0 +1,373 @@
+from __future__ import annotations
+
+import asyncio
+import os
+import tempfile
+from pathlib import Path
+from typing import Any
+
+from pymongo import AsyncMongoClient
+
+from dapr_ledger import (
+    AllowlistPolicy,
+    CheckpointReceiver,
+    ConcurrentWriteError,
+    DaprStateCheckpointStorage,
+    DaprStateLedgerStorage,
+    Ledger,
+    LedgerTamperedError,
+    LocalPemKeyResolver,
+    LocalSigner,
+    NullPublisher,
+)
+from dapr_ledger.models import AllowlistConfig, AppAllowlistEntry
+from dapr_ledger.mongo import MongoLedgerStorage
+from dapr_ledger.testing import InMemoryEventPublisher
+
+
+def _expect(condition: bool, message: str) -> None:
+    if not condition:
+        raise RuntimeError(message)
+
+
+async def _verify_dapr_state_ledger(
+    *,
+    dapr_http_url: str,
+    api_token: str,
+    signer: LocalSigner,
+    pub_path: Path,
+) -> None:
+    print("--> Testing DaprStateLedgerStorage against live daprd + PostgreSQL")
+    storage_a = DaprStateLedgerStorage(
+        store_name="statestore",
+        dapr_http_url=dapr_http_url,
+        api_token=api_token,
+        key_prefix="it-pg-ledger",
+    )
+    storage_b = DaprStateLedgerStorage(
+        store_name="statestore",
+        dapr_http_url=dapr_http_url,
+        api_token=api_token,
+        key_prefix="it-pg-ledger",
+    )
+    pub = InMemoryEventPublisher()
+    resolver = LocalPemKeyResolver(key_path=pub_path)
+
+    try:
+        ledger_a = Ledger(
+            app_id="it-app",
+            ledger_id="orders",
+            storage=storage_a,
+            signer=signer,
+            publisher=pub,
+            key_resolver=resolver,
+        )
+        ledger_b = Ledger(
+            app_id="it-app",
+            ledger_id="orders",
+            storage=storage_b,
+            signer=signer,
+            publisher=NullPublisher(),
+            key_resolver=resolver,
+        )
+
+        v1 = await ledger_a.append("stream-1", {"step": 1}, actor="it", notes="v1")
+        v2 = await ledger_a.append("stream-1", {"step": 2}, actor="it", notes="v2")
+        _expect(v1.version == 1 and v2.version == 2, "expected v1 and v2")
+        _expect(
+            v1.published and v2.published, "expected published=True with InMemoryEventPublisher"
+        )
+
+        # Concurrent appends across distinct streams and same-stream contention
+        res_other_a, res_other_b = await asyncio.gather(
+            ledger_a.append("stream-a", {"k": "a"}, actor="it", notes="a1"),
+            ledger_b.append("stream-b", {"k": "b"}, actor="it", notes="b1"),
+        )
+        _expect(
+            res_other_a.version == 1 and res_other_b.version == 1,
+            "expected concurrent cross-stream appends to succeed",
+        )
+
+        # Same-stream concurrency from two separate storages: either both succeed sequentially or
+        # one hits ConcurrentWriteError; either way, stored history must remain valid and intact.
+        race_results = await asyncio.gather(
+            ledger_a.append("stream-race", {"w": 1}, actor="it", notes="r1"),
+            ledger_b.append("stream-race", {"w": 2}, actor="it", notes="r2"),
+            return_exceptions=True,
+        )
+        ok_count = 0
+        for item in race_results:
+            if isinstance(item, BaseException):
+                _expect(
+                    isinstance(item, ConcurrentWriteError),
+                    f"unexpected same-stream concurrency error: {item!r}",
+                )
+            else:
+                ok_count += 1
+        _expect(ok_count >= 1, "at least one same-stream writer must succeed")
+
+        # Outbox list_unpublished / mark_published roundtrip via NullPublisher/direct storage
+        offline_ledger = Ledger(
+            app_id="it-app",
+            ledger_id="outbox_ledger",
+            storage=storage_a,
+            signer=signer,
+            publisher=_FailingPublisher(),
+            key_resolver=resolver,
+        )
+        await offline_ledger.append("ob-1", {"n": 1}, actor="it", notes="queued")
+        unpub = await storage_a.list_unpublished("outbox_ledger")
+        _expect(len(unpub) == 1, f"expected 1 unpublished entry, got {len(unpub)}")
+        await storage_a.mark_published("outbox_ledger", "ob-1", 1)
+        unpub_after = await storage_a.list_unpublished("outbox_ledger")
+        _expect(len(unpub_after) == 0, f"expected 0 unpublished entries, got {len(unpub_after)}")
+
+        # Cold get_latest on fresh Ledger, warm incremental get_latest, get_history(min_version),
+        # and verify_all()
+        cold_ledger = Ledger(
+            app_id="it-app",
+            ledger_id="orders",
+            storage=storage_b,
+            signer=signer,
+            publisher=NullPublisher(),
+            key_resolver=resolver,
+        )
+        latest = await cold_ledger.get_latest("stream-1")
+        _expect(latest is not None and latest.version == 2, "cold get_latest should return v2")
+
+        v3 = await ledger_a.append("stream-1", {"step": 3}, actor="it", notes="v3")
+        _expect(v3.version == 3, "expected v3")
+        warm_latest = await cold_ledger.get_latest("stream-1")
+        _expect(
+            warm_latest is not None and warm_latest.version == 3,
+            "warm get_latest should return v3",
+        )
+
+        tail = await storage_b.get_history("orders", "stream-1", min_version=2)
+        _expect(len(tail) == 2, f"expected 2 entries from min_version=2, got {len(tail)}")
+
+        summaries = await cold_ledger.verify_all()
+        _expect(
+            all(s.status == "valid" for s in summaries),
+            f"expected all streams valid, got {summaries}",
+        )
+    finally:
+        await storage_a.close()
+        await storage_b.close()
+
+
+class _FailingPublisher:
+    async def publish(self, topic: str, event: Any) -> None:
+        raise RuntimeError(f"simulated pubsub outage for {topic}")
+
+
+async def _verify_dapr_state_checkpoint(
+    *,
+    dapr_http_url: str,
+    api_token: str,
+    signer: LocalSigner,
+    pub_path: Path,
+) -> None:
+    print("--> Testing DaprStateCheckpointStorage against live daprd + PostgreSQL")
+    cp_storage = DaprStateCheckpointStorage(
+        store_name="statestore",
+        dapr_http_url=dapr_http_url,
+        api_token=api_token,
+        key_prefix="it-pg-cp",
+    )
+    ledger_storage = DaprStateLedgerStorage(
+        store_name="statestore",
+        dapr_http_url=dapr_http_url,
+        api_token=api_token,
+        key_prefix="it-pg-cp-prod",
+    )
+    pub = InMemoryEventPublisher()
+    resolver = LocalPemKeyResolver(key_path=pub_path)
+    policy = AllowlistPolicy(
+        AllowlistConfig(
+            allow_all_local=False,
+            apps={
+                "it-cp-app": AppAllowlistEntry(
+                    ledgers=["cp_ledger"],
+                    key_ids=[signer.key_id],
+                )
+            },
+        )
+    )
+
+    try:
+        ledger = Ledger(
+            app_id="it-cp-app",
+            ledger_id="cp_ledger",
+            storage=ledger_storage,
+            signer=signer,
+            publisher=pub,
+            key_resolver=resolver,
+        )
+        await ledger.append("cp-stream", {"seq": 1}, actor="it", notes="v1")
+        await ledger.append("cp-stream", {"seq": 2}, actor="it", notes="v2")
+        await ledger.publish_head_attestation()
+
+        receiver = CheckpointReceiver(
+            storage=cp_storage,
+            key_resolver=resolver,
+            policy=policy,
+        )
+        res1 = await receiver.handle_event(pub.events[0].model_dump(mode="json"))
+        res2 = await receiver.handle_event(pub.events[1].model_dump(mode="json"))
+        dup2 = await receiver.handle_event(pub.events[1].model_dump(mode="json"))
+        att = await receiver.handle_event(pub.attestations[0].model_dump(mode="json"))
+
+        _expect(res1.action == "SUCCESS", f"expected v1 SUCCESS, got {res1}")
+        _expect(res2.action == "SUCCESS", f"expected v2 SUCCESS, got {res2}")
+        _expect(
+            dup2.action == "SUCCESS" and dup2.detail == "duplicate_accepted",
+            f"expected duplicate_accepted, got {dup2}",
+        )
+        _expect(att.action == "SUCCESS", f"expected attestation SUCCESS, got {att}")
+
+        cursors = await cp_storage.list_cursors()
+        _expect(
+            len(cursors) == 1 and cursors[0].last_version == 2,
+            f"unexpected cursors: {cursors}",
+        )
+        cp2 = await receiver.get_checkpoint("it-cp-app", "cp_ledger", "cp-stream", 2)
+        _expect(cp2 is not None and cp2.entry.version == 2, "expected persisted v2 checkpoint")
+
+        # Signed conflicting fork at v2 must halt the stream
+        fork_ledger = Ledger(
+            app_id="it-cp-app",
+            ledger_id="cp_ledger",
+            storage=DaprStateLedgerStorage(
+                store_name="statestore",
+                dapr_http_url=dapr_http_url,
+                api_token=api_token,
+                key_prefix="it-pg-cp-fork",
+            ),
+            signer=signer,
+            publisher=InMemoryEventPublisher(),
+            key_resolver=resolver,
+        )
+        try:
+            await fork_ledger.append("cp-stream", {"seq": 1}, actor="it", notes="v1")
+            await fork_ledger.append("cp-stream", {"seq": 999}, actor="it", notes="forked-v2")
+            fork_ev = fork_ledger._publisher.events[1].model_dump(mode="json")  # type: ignore[attr-defined]
+        finally:
+            await fork_ledger._storage.close()  # type: ignore[attr-defined]
+
+        fork_res = await receiver.handle_event(fork_ev)
+        _expect(fork_res.action == "DROP", f"expected fork DROP, got {fork_res}")
+        halt = await cp_storage.get_halt("it-cp-app", "cp_ledger", "cp-stream")
+        _expect(halt is not None and halt.halted, "expected halt record in Dapr state")
+        incidents = await receiver.list_incidents(limit=10)
+        _expect(
+            any(inc.reason == "fork_detected:v2" for inc in incidents),
+            f"expected fork_detected:v2 in incidents: {incidents}",
+        )
+    finally:
+        await cp_storage.close()
+        await ledger_storage.close()
+
+
+async def _verify_mongo_ledger(
+    *,
+    mongo_url: str,
+    signer: LocalSigner,
+    pub_path: Path,
+) -> None:
+    print("--> Testing MongoLedgerStorage against live MongoDB")
+    client: AsyncMongoClient[dict[str, Any]] = AsyncMongoClient(mongo_url)
+    try:
+        db = client["dapr_ledger_it"]
+        await client.drop_database("dapr_ledger_it")
+        storage = MongoLedgerStorage(db)
+        resolver = LocalPemKeyResolver(key_path=pub_path)
+        pub = InMemoryEventPublisher()
+        ledger = Ledger(
+            app_id="it-mongo-app",
+            ledger_id="mongo_orders",
+            storage=storage,
+            signer=signer,
+            publisher=pub,
+            key_resolver=resolver,
+        )
+        await ledger.append("m-1", {"v": 1}, actor="it", notes="one")
+        await ledger.append("m-1", {"v": 2}, actor="it", notes="two")
+        await ledger.append("m-1", {"v": 3}, actor="it", notes="three")
+
+        latest = await ledger.get_latest("m-1")
+        _expect(latest is not None and latest.version == 3, "expected mongo latest v3")
+        tail = await storage.get_history("mongo_orders", "m-1", min_version=2)
+        _expect(len(tail) == 2, f"expected 2 mongo entries from min_version=2, got {len(tail)}")
+
+        # Outbox tracking
+        offline_ledger = Ledger(
+            app_id="it-mongo-app",
+            ledger_id="mongo_outbox",
+            storage=storage,
+            signer=signer,
+            publisher=_FailingPublisher(),
+            key_resolver=resolver,
+        )
+        await offline_ledger.append("mo-1", {"v": 1}, actor="it", notes="queued")
+        _expect(len(await storage.list_unpublished("mongo_outbox")) == 1, "expected 1 unpub")
+        await storage.mark_published("mongo_outbox", "mo-1", 1)
+        _expect(len(await storage.list_unpublished("mongo_outbox")) == 0, "expected 0 unpub")
+
+        # Direct DB tampering detected on cold read
+        await db["mongo_orders"].update_one(
+            {"stream_key": "m-1", "version": 2},
+            {"$set": {"payload.v": 999}},
+        )
+        cold_ledger = Ledger(
+            app_id="it-mongo-app",
+            ledger_id="mongo_orders",
+            storage=storage,
+            signer=signer,
+            publisher=NullPublisher(),
+            key_resolver=resolver,
+        )
+        tamper_raised = False
+        try:
+            await cold_ledger.get_latest("m-1")
+        except LedgerTamperedError:
+            tamper_raised = True
+        _expect(tamper_raised, "expected LedgerTamperedError after direct MongoDB tamper")
+    finally:
+        await client.close()
+
+
+async def main() -> None:
+    dapr_http_url = os.environ["DAPR_HTTP_URL"]
+    api_token = os.environ["DAPR_API_TOKEN"]
+    mongo_url = os.environ["MONGO_URL"]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        key_path = tmp_dir / "it.pem"
+        pub_path = tmp_dir / "it.pub.pem"
+        signer = LocalSigner(key_path, public_key_export_path=pub_path)
+
+        await _verify_dapr_state_ledger(
+            dapr_http_url=dapr_http_url,
+            api_token=api_token,
+            signer=signer,
+            pub_path=pub_path,
+        )
+        await _verify_dapr_state_checkpoint(
+            dapr_http_url=dapr_http_url,
+            api_token=api_token,
+            signer=signer,
+            pub_path=pub_path,
+        )
+        await _verify_mongo_ledger(
+            mongo_url=mongo_url,
+            signer=signer,
+            pub_path=pub_path,
+        )
+
+    print("Live backend integration checks OK")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

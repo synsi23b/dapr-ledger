@@ -2,7 +2,7 @@
 
 Dapr-first tamper-evident audit ledger and independent WORM checkpoint receiver for Python microservices.
 
-- **Minimal base dependencies**: `cryptography`, `httpx`, and `pydantic` only (no FastAPI, PyMongo, or Azure SDKs required in the base install).
+- **Minimal base dependencies**: `cryptography`, `httpx2`, and `pydantic` only (no FastAPI, PyMongo, or Azure SDKs required in the base install).
 - **Deterministic cross-language hashing**: Built-in RFC 8785 (JCS) canonicalizer (`dapr_ledger.jcs.canonicalize`) and `ES256` (`IEEE P1363`) signing.
 - **Logging-style producer ergonomics**: Configure once at startup (`dapr_ledger.configure(...)`), retrieve ledgers with `dapr_ledger.get_ledger(...)`, append entries, and read the latest verified state.
 - **Explicit safe vs unsafe seams**: Non-transactional storage adapters require `configure_unsafe()` and `append_unsafe()`; reads are safe by default (`get_latest()` replays the full chain and raises `LedgerTamperedError` on tampering), with explicit `get_latest_unverified()` / `get_history_unverified()` for fast unverified reads.
@@ -143,7 +143,7 @@ sequenceDiagram
 ### Dapr HTTP client behavior (tokens, pooling, tracing)
 
 - **Sidecar authentication**: Set `DAPR_API_TOKEN` (or pass `dapr_api_token=...` / `api_token=...`) to attach `dapr-api-token` to all outbound Dapr Pub/Sub and State Store requests. Set `APP_API_TOKEN` (or `app_api_token=...` on `create_app()`) on the reference FastAPI server to require `dapr-api-token` on `/dapr/subscribe` and `/events/ledger-entries` (`/health` stays open for probes).
-- **Connection pooling**: `DaprEventPublisher`, `DaprStateLedgerStorage`, and `DaprStateCheckpointStorage` reuse a pooled `httpx.AsyncClient` per event loop. `await dapr_ledger.close()` (or `await runtime.close()`) closes runtime-owned publishers, while callers close injected storage/publisher adapters directly (`await storage.close()` or `async with storage:`). For isolated non-global instances, use `LedgerRuntime.create(...)` / `LedgerRuntime.create_unsafe(...)`.
+- **Connection pooling**: `DaprEventPublisher`, `DaprStateLedgerStorage`, and `DaprStateCheckpointStorage` reuse a pooled `httpx2.AsyncClient` per event loop. `await dapr_ledger.close()` (or `await runtime.close()`) closes runtime-owned publishers, while callers close injected storage/publisher adapters directly (`await storage.close()` or `async with storage:`). For isolated non-global instances, use `LedgerRuntime.create(...)` / `LedgerRuntime.create_unsafe(...)`.
 - **W3C trace propagation**: When `opentelemetry` is loaded in the process, `traceparent` / `tracestate` headers are automatically injected into outbound Dapr HTTP requests with no extra package dependencies.
 
 ### Safe vs unsafe storage and reads
@@ -329,7 +329,7 @@ Producers publish `LedgerEntryAppendedEvent` to the unified `ledger-entries` Dap
   "entry": {
     "app_id": "config-ledger",
     "ledger_id": "app_config_ledger",
-    "ledger_module_version": "0.1.0",
+    "ledger_module_version": "0.1.1",
     "stream_key": "rate-limits",
     "version": 1,
     "actor": "alice@example.com",
@@ -347,6 +347,11 @@ Producers publish `LedgerEntryAppendedEvent` to the unified `ledger-entries` Dap
   "signature": "<base64-ieee-p1363-64-bytes>"
 }
 ```
+
+## Tools & Playground
+
+- [`tools/ledger-cli`](tools/ledger-cli/README.md) (`dapr-ledger-cli`): Dapr-attached CLI client supporting normal append/read/verify/attest operations, timer-based repeated appends, receiver API queries, and bad-actor simulations (bad signatures, payload/hash tampering, untrusted keys, app spoofing, forks, `prev_hash` mismatches, version gaps, direct state tampering, storage rollbacks, and malformed payloads).
+- [`playground`](playground/README.md): Local Compose stack (Docker or Podman) launching Redis, the checkpoint receiver, Dapr sidecars, a simple heartbeat producer, and the `cli` service (built from the local checkout by default, or overridden with `CHECKPOINT_IMAGE` and `DAPR_LEDGER_SPEC`).
 
 ## License
 

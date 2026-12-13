@@ -24,10 +24,11 @@ jobs:
           python-version: "3.14"
       - name: Run lint, format, and unit tests
         run: |
-          pip install -e ".[all,dev]"
-          ruff check src tests
-          ruff format --check src tests
+          pip install -e ".[all,dev]" -e ./tools/ledger-cli
+          ruff check src tests tools/ledger-cli playground scripts
+          ruff format --check src tests tools/ledger-cli playground scripts
           python -m unittest discover -s tests -v
+          python -m unittest discover -s tools/ledger-cli/tests -v
       - name: Build and verify hardened container image
         run: |
           docker build -t dapr-ledger-checkpoint:verify .

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "dapr-ledger"
-version = "0.1.0"
+version = "0.1.1"
 description = "Dapr-first tamper-evident audit ledger and WORM checkpoint receiver with RFC 8785 (JCS) canonicalization and ES256 signing."
 readme = "README.md"
 license = { text = "MIT" }
@@ -25,7 +25,7 @@ classifiers = [
 ]
 dependencies = [
   "cryptography>=44.0.0",
-  "httpx>=0.28.1",
+  "httpx2>=2.18.1",
   "pydantic>=2.10.4",
 ]
 

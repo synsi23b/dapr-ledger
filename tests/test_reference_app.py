@@ -831,7 +831,7 @@ class TestReferenceFastApiApp(unittest.TestCase):
             authenticator=Authenticator(mode="insecure-headers"),
             config=ReferenceConfig.from_env({"DAPR_LEDGER_INSECURE_DEV": "1"}),
         )
-        import httpx
+        import httpx2
 
         async def _check_chunked_abort() -> tuple[int, int]:
             yielded = 0
@@ -842,8 +842,8 @@ class TestReferenceFastApiApp(unittest.TestCase):
                     yielded += 1
                     yield b"x" * 128 * 1024
 
-            async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+            async with httpx2.AsyncClient(
+                transport=httpx2.ASGITransport(app=app), base_url="http://testserver"
             ) as aclient:
                 resp = await aclient.post(
                     "/events/ledger-entries",

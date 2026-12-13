@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Protocol
 
-import httpx
+import httpx2
 
 from dapr_ledger._dapr_http import DaprHttpClient, _DaprClientMixin
 from dapr_ledger.models import HeadAttestationEvent, LedgerEntryAppendedEvent
@@ -25,8 +25,8 @@ class DaprEventPublisher(_DaprClientMixin):
         *,
         api_token: str | None = None,
         ordering_metadata_key: str | None = None,
-        client: httpx.AsyncClient | None = None,
-        transport: httpx.AsyncBaseTransport | None = None,
+        client: httpx2.AsyncClient | None = None,
+        transport: httpx2.AsyncBaseTransport | None = None,
     ) -> None:
         self._http = DaprHttpClient(
             dapr_http_url=dapr_http_url,
