@@ -16,6 +16,8 @@ from dapr_ledger.testing import InMemoryCheckpointStorage
 
 INSECURE_DEV_ENV = "DAPR_LEDGER_INSECURE_DEV"
 PRODUCTION_AUTH_MODES = ("entra", "easyauth")
+# Container listens on all interfaces by default; override via HOST.
+_DEFAULT_HOST = "0.0.0.0"  # noqa: S104
 
 
 def insecure_settings(
@@ -62,7 +64,7 @@ class ReferenceConfig:
     app_api_token: str | None = None
     startup_retry_attempts: int = 15
     startup_retry_delay_seconds: float = 1.0
-    host: str = "0.0.0.0"
+    host: str = _DEFAULT_HOST
     port: int = 8000
     auth_mode: str = "local"
     read_role: str | None = None
@@ -156,7 +158,7 @@ class ReferenceConfig:
             app_api_token=env.get("APP_API_TOKEN", "").strip() or None,
             startup_retry_attempts=retry_attempts,
             startup_retry_delay_seconds=retry_delay,
-            host=env.get("HOST", "0.0.0.0").strip() or "0.0.0.0",
+            host=env.get("HOST", _DEFAULT_HOST).strip() or _DEFAULT_HOST,
             port=int(env.get("PORT", "8000").strip() or "8000"),
             auth_mode=env.get("AUTH_MODE", "local").strip().lower() or "local",
             read_role=env.get("READ_ROLE", "").strip() or None,

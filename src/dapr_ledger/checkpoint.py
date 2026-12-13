@@ -354,8 +354,7 @@ class CheckpointReceiver:
             },
         )
 
-        if halted:
-            assert entry is not None
+        if halt_stream and entry is not None:
             await self._halt_stream(entry, reason=reason, now=now)
             self._gap_states.pop((entry.app_id, entry.ledger_id, entry.stream_key), None)
         return incident
@@ -871,16 +870,15 @@ class CheckpointReceiver:
                     )
                     if not check.is_valid:
                         reject = check.tamper_reasons[0]
-            if reject is not None:
+            if reject is not None or attested_at_dt is None:
                 return await self._drop_with_incident(
-                    reason=f"attestation_rejected:{reject}",
+                    reason=f"attestation_rejected:{reject or 'invalid_attested_at'}",
                     raw_event=raw_event,
                     key_id=event.key_id,
                     event_id=event.event_id,
                     halt_stream=False,
                 )
 
-            assert attested_at_dt is not None
             self._attestations_verified += 1
             self._last_attestation_at = utc_now_iso()
             counts: dict[str, int] = {}

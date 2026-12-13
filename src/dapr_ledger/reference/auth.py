@@ -132,7 +132,8 @@ class Authenticator:
     def authenticate(self, token: str) -> AuthenticatedActor:
         try:
             if self.mode == "local":
-                assert self.dev_secret is not None
+                if self.dev_secret is None:
+                    raise AuthenticationError("DEV_JWT_SECRET is not configured")
                 claims: dict[str, Any] = jwt.decode(
                     token,
                     self.dev_secret,
@@ -141,7 +142,8 @@ class Authenticator:
                     issuer=self.issuer,
                 )
             else:
-                assert self._jwks_client is not None
+                if self._jwks_client is None:
+                    raise AuthenticationError("Entra JWKS client is not configured")
                 with self._jwks_lock:
                     signing_key = self._jwks_client.get_signing_key_from_jwt(token)
                 claims = jwt.decode(
