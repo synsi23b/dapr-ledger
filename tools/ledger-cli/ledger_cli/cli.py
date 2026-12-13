@@ -11,7 +11,16 @@ from pathlib import Path
 from typing import Any
 
 import httpx2
-from dapr_ledger import LedgerRollbackError, LedgerTamperedError
+from dapr_ledger import (
+    AllowlistPolicy,
+    LedgerRollbackError,
+    LedgerTamperedError,
+    LocalPemKeyResolver,
+    verify_worm_azure_blob,
+    verify_worm_jsonl,
+)
+from dapr_ledger.azure import AzureKeyVaultKeyResolver
+from dapr_ledger.signing import KeyResolver
 
 from ledger_cli import __version__
 from ledger_cli.attacks import (
@@ -138,6 +147,46 @@ def build_parser() -> argparse.ArgumentParser:
 
     # key-info
     sub.add_parser("key-info", help="Show (or initialize) local ES256 key_id and public PEM.")
+
+    # verify-worm
+    p_vw = sub.add_parser(
+        "verify-worm",
+        help="Verify stored WORM checkpoints offline (JSONL or Azure Blob) using public keys.",
+    )
+    vw_src = p_vw.add_mutually_exclusive_group(required=True)
+    vw_src.add_argument("--jsonl", type=Path, help="Path to checkpoints.jsonl WORM log")
+    vw_src.add_argument(
+        "--azure-connection-string",
+        help="Azure Storage connection string for WORM checkpoints container",
+    )
+    vw_src.add_argument(
+        "--azure-account-url",
+        help="Azure Storage account URL for WORM checkpoints container",
+    )
+    p_vw.add_argument(
+        "--checkpoints-container",
+        default="checkpoints",
+        help="Azure Blob container name (default: checkpoints)",
+    )
+    p_vw.add_argument(
+        "--public-key",
+        type=Path,
+        help="Path to local ES256 public PEM file or directory of *.pem files",
+    )
+    p_vw.add_argument(
+        "--key-vault-allowed-hosts",
+        help="Comma-separated Azure Key Vault hosts when verifying Key Vault key IDs",
+    )
+    p_vw.add_argument(
+        "--allowed-key-id",
+        action="append",
+        dest="allowed_key_ids",
+        help="Optional allowlisted key_id (may be repeated)",
+    )
+    p_vw.add_argument("--allowlist-path", type=Path, help="Optional allowlist JSON policy path")
+    p_vw.add_argument("--filter-app-id", help="Filter verification to a single app_id")
+    p_vw.add_argument("--filter-ledger-id", help="Filter verification to a single ledger_id")
+    p_vw.add_argument("--stream", help="Filter verification to a single stream_key")
 
     # receiver
     p_recv = sub.add_parser("receiver", help="Query Checkpoint Receiver read endpoints.")
@@ -343,6 +392,54 @@ async def _run_loop(args: argparse.Namespace, cfg: CliConfig) -> dict[str, Any]:
             loop.remove_signal_handler(sig)
 
 
+async def _run_verify_worm(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    resolver: KeyResolver
+    owns_close = False
+    if args.key_vault_allowed_hosts:
+        hosts = [h.strip() for h in args.key_vault_allowed_hosts.split(",") if h.strip()]
+        resolver = AzureKeyVaultKeyResolver(allowed_vault_hosts=hosts)
+        owns_close = True
+    elif args.public_key is not None:
+        resolver = LocalPemKeyResolver(key_path=args.public_key)
+    else:
+        raise ValueError("--public-key or --key-vault-allowed-hosts is required for verify-worm")
+
+    policy = (
+        AllowlistPolicy.from_env({"ALLOWLIST_PATH": str(args.allowlist_path)})
+        if args.allowlist_path is not None
+        else None
+    )
+    try:
+        if args.jsonl is not None:
+            report = await verify_worm_jsonl(
+                args.jsonl,
+                key_resolver=resolver,
+                policy=policy,
+                app_id=args.filter_app_id,
+                ledger_id=args.filter_ledger_id,
+                stream_key=args.stream,
+                allowed_key_ids=args.allowed_key_ids,
+            )
+        else:
+            report = await verify_worm_azure_blob(
+                connection_string=args.azure_connection_string,
+                account_url=args.azure_account_url,
+                checkpoints_container=args.checkpoints_container,
+                key_resolver=resolver,
+                policy=policy,
+                app_id=args.filter_app_id,
+                ledger_id=args.filter_ledger_id,
+                stream_key=args.stream,
+                allowed_key_ids=args.allowed_key_ids,
+            )
+    finally:
+        if owns_close:
+            close_fn = getattr(resolver, "close", None)
+            if callable(close_fn):
+                await close_fn()
+    return (0 if report.valid else 2), report.model_dump(mode="json")
+
+
 async def _dispatch(args: argparse.Namespace, cfg: CliConfig) -> tuple[int, Any]:
     cmd = args.command
     if cmd == "append":
@@ -371,6 +468,8 @@ async def _dispatch(args: argparse.Namespace, cfg: CliConfig) -> tuple[int, Any]
         return 0, await op_retry_unpublished(cfg)
     if cmd == "key-info":
         return 0, op_key_info(cfg)
+    if cmd == "verify-worm":
+        return await _run_verify_worm(args)
     if cmd == "receiver":
         if args.receiver_cmd == "metrics":
             return 0, await op_receiver(cfg, action="metrics")

@@ -1,0 +1,431 @@
+from __future__ import annotations
+
+import json
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from dapr_ledger import (  # noqa: E402
+    AllowlistPolicy,
+    CheckpointReceiver,
+    FileCheckpointStorage,
+    Ledger,
+    LocalPemKeyResolver,
+    LocalSigner,
+    verify_checkpoint_chain,
+    verify_worm_azure_blob,
+    verify_worm_jsonl,
+)
+from dapr_ledger.azure import AzureBlobCheckpointStorage  # noqa: E402
+from dapr_ledger.checkpoint import _compute_checkpoint_hash  # noqa: E402
+from dapr_ledger.models import (  # noqa: E402
+    AllowlistConfig,
+    AppAllowlistEntry,
+    CheckpointRecord,
+    LedgerEntryData,
+)
+from dapr_ledger.testing import (  # noqa: E402
+    InMemoryCheckpointStorage,
+    InMemoryEventPublisher,
+    InMemoryLedgerStorage,
+)
+
+
+class _ResourceNotFoundError(Exception):
+    pass
+
+
+class _ResourceExistsError(Exception):
+    pass
+
+
+class _FakeStream:
+    def __init__(self, data: bytes, etag: str) -> None:
+        self._data = data
+        self.properties = SimpleNamespace(etag=etag)
+
+    async def readall(self) -> bytes:
+        return self._data
+
+
+class _FakeBlobClient:
+    def __init__(self, service: _FakeBlobService, container: str, name: str) -> None:
+        self._service = service
+        self._container = container
+        self._name = name
+
+    async def download_blob(self) -> _FakeStream:
+        bucket = self._service.containers.get(self._container, {})
+        if self._name not in bucket:
+            raise _ResourceNotFoundError(self._name)
+        data, etag = bucket[self._name]
+        return _FakeStream(data, etag)
+
+    async def upload_blob(
+        self, data: bytes, *, overwrite: bool = False, if_none_match: str | None = None, **_: Any
+    ) -> None:
+        bucket = self._service.containers.setdefault(self._container, {})
+        if if_none_match == "*" and self._name in bucket:
+            raise _ResourceExistsError(self._name)
+        bucket[self._name] = (data, f'"{len(bucket) + 1}"')
+
+
+class _FakeContainerClient:
+    def __init__(self, service: _FakeBlobService, name: str) -> None:
+        self._service = service
+        self._name = name
+
+    async def create_container(self) -> None:
+        self._service.containers.setdefault(self._name, {})
+
+    async def list_blobs(self, *, name_starts_with: str = "") -> Any:
+        for blob_name in sorted(self._service.containers.get(self._name, {})):
+            if blob_name.startswith(name_starts_with):
+                yield SimpleNamespace(name=blob_name)
+
+
+class _FakeBlobService:
+    def __init__(self) -> None:
+        self.containers: dict[str, dict[str, tuple[bytes, str]]] = {}
+
+    def get_container_client(self, name: str) -> _FakeContainerClient:
+        return _FakeContainerClient(self, name)
+
+    def get_blob_client(self, container: str, name: str) -> _FakeBlobClient:
+        return _FakeBlobClient(self, container, name)
+
+    async def close(self) -> None:
+        return None
+
+
+async def _make_checkpoints(
+    signer: LocalSigner,
+    *,
+    app_id: str = "app1",
+    ledger_id: str = "orders",
+    stream_counts: dict[str, int] | None = None,
+) -> tuple[list[CheckpointRecord], LocalPemKeyResolver, AllowlistPolicy]:
+    counts = stream_counts or {"s1": 3}
+    pub = InMemoryEventPublisher()
+    ledger_store = InMemoryLedgerStorage()
+    ledger = Ledger(
+        app_id=app_id,
+        ledger_id=ledger_id,
+        storage=ledger_store,
+        signer=signer,
+        publisher=pub,
+    )
+    for stream_key, count in counts.items():
+        for i in range(1, count + 1):
+            await ledger.append(stream_key, {"seq": i}, actor="tester", notes=f"step {i}")
+
+    resolver = LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
+    policy = AllowlistPolicy(
+        AllowlistConfig(
+            apps={app_id: AppAllowlistEntry(ledgers=[ledger_id], key_ids=[signer.key_id])}
+        )
+    )
+    cp_store = InMemoryCheckpointStorage()
+    receiver = CheckpointReceiver(storage=cp_store, key_resolver=resolver, policy=policy)
+    for ev in pub.events:
+        res = await receiver.handle_event(ev.model_dump(mode="json"))
+        assert res.action == "SUCCESS"
+
+    records = [CheckpointRecord.model_validate_json(raw) for raw in cp_store.checkpoints.values()]
+    return records, resolver, policy
+
+
+def _rehash_checkpoint(
+    rec: CheckpointRecord, *, prev_cp_hash: str | None = None
+) -> CheckpointRecord:
+    cp_hash = _compute_checkpoint_hash(
+        entry_hash=rec.entry_hash,
+        prev_checkpoint_hash=prev_cp_hash,
+        start_version=rec.start_version,
+        key_id=rec.key_id,
+        algorithm=rec.algorithm,
+        signature=rec.signature,
+    )
+    return rec.model_copy(update={"prev_checkpoint_hash": prev_cp_hash, "checkpoint_hash": cp_hash})
+
+
+class TestOfflineWormVerifier(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.signer = LocalSigner(
+            self.root / "key.pem", public_key_export_path=self.root / "key.pub.pem"
+        )
+        self.other_signer = LocalSigner(
+            self.root / "other.pem", public_key_export_path=self.root / "other.pub.pem"
+        )
+
+    async def asyncTearDown(self) -> None:
+        self._tmp.cleanup()
+
+    async def test_valid_multi_stream_chain_and_non_v1_start_version(self) -> None:
+        records, resolver, policy = await _make_checkpoints(
+            self.signer, stream_counts={"s1": 3, "s2": 2}
+        )
+        report = await verify_checkpoint_chain(
+            list(reversed(records)),  # out-of-order input must still sort and verify cleanly
+            key_resolver=resolver,
+            policy=policy,
+        )
+        self.assertTrue(report.valid)
+        self.assertEqual(report.total_records, 5)
+        self.assertEqual(report.total_streams, 2)
+        self.assertEqual(report.corrupted_records, 0)
+        self.assertEqual([s.last_version for s in report.streams], [3, 2])
+
+        # Non-v1 start_version (e.g. pinned start_version=5)
+        pub = InMemoryEventPublisher()
+        ledger = Ledger(
+            app_id="app1",
+            ledger_id="orders",
+            storage=InMemoryLedgerStorage(),
+            signer=self.signer,
+            publisher=pub,
+        )
+        for i in range(1, 7):
+            await ledger.append("pinned", {"seq": i}, actor="tester", notes=f"n{i}")
+        pinned_policy = AllowlistPolicy(
+            AllowlistConfig(
+                apps={"app1": AppAllowlistEntry(ledgers=["orders"], key_ids=[self.signer.key_id])},
+                expected_start_versions={"app1/orders/pinned": 5},
+            )
+        )
+        cp_store = InMemoryCheckpointStorage()
+        receiver = CheckpointReceiver(storage=cp_store, key_resolver=resolver, policy=pinned_policy)
+        for ev in pub.events[4:]:
+            res = await receiver.handle_event(ev.model_dump(mode="json"))
+            self.assertEqual(res.action, "SUCCESS")
+        pinned_records = [
+            CheckpointRecord.model_validate_json(raw) for raw in cp_store.checkpoints.values()
+        ]
+        pinned_report = await verify_checkpoint_chain(
+            pinned_records, key_resolver=resolver, policy=pinned_policy
+        )
+        self.assertTrue(pinned_report.valid)
+        self.assertEqual(pinned_report.streams[0].start_version, 5)
+        self.assertEqual(pinned_report.streams[0].last_version, 6)
+
+    async def test_detects_tampering_gaps_forks_and_policy_violations(self) -> None:
+        records, resolver, policy = await _make_checkpoints(self.signer, stream_counts={"s1": 3})
+        by_ver = {r.entry.version: r for r in records}
+
+        # 1. Tampered payload (entry_hash_mismatch)
+        bad_payload = by_ver[2].model_copy(
+            update={"entry": by_ver[2].entry.model_copy(update={"payload": {"seq": 999}})}
+        )
+        r1 = await verify_checkpoint_chain(
+            [by_ver[1], bad_payload, by_ver[3]], key_resolver=resolver
+        )
+        self.assertFalse(r1.valid)
+        self.assertIn("entry_hash_mismatch", r1.streams[0].issues[0].reasons)
+
+        # 2. Tampered checkpoint_hash
+        bad_cp = by_ver[2].model_copy(update={"checkpoint_hash": "0" * 64})
+        r2 = await verify_checkpoint_chain([by_ver[1], bad_cp, by_ver[3]], key_resolver=resolver)
+        self.assertFalse(r2.valid)
+        self.assertIn("checkpoint_hash_mismatch", r2.streams[0].issues[0].reasons)
+        self.assertIn("prev_checkpoint_hash_mismatch", r2.streams[0].issues[1].reasons)
+
+        # 3. Broken prev_checkpoint_hash link
+        bad_link = _rehash_checkpoint(by_ver[2], prev_cp_hash="f" * 64)
+        r3 = await verify_checkpoint_chain([by_ver[1], bad_link], key_resolver=resolver)
+        self.assertFalse(r3.valid)
+        self.assertIn("prev_checkpoint_hash_mismatch", r3.streams[0].issues[0].reasons)
+
+        # 4. Version gap (missing v2)
+        r4 = await verify_checkpoint_chain([by_ver[1], by_ver[3]], key_resolver=resolver)
+        self.assertFalse(r4.valid)
+        self.assertTrue(
+            any(rs.startswith("version_gap:") for rs in r4.streams[0].issues[0].reasons)
+        )
+
+        # 5. Fork at v2 (two different records for v2)
+        fork_v2 = by_ver[2].model_copy(update={"entry_hash": "a" * 64})
+        r5 = await verify_checkpoint_chain(
+            [by_ver[1], by_ver[2], fork_v2, by_ver[3]], key_resolver=resolver
+        )
+        self.assertFalse(r5.valid)
+        self.assertIn("fork_detected:v2", r5.streams[0].issues[0].reasons)
+
+        # 6. Duplicate identical v2
+        r6 = await verify_checkpoint_chain(
+            [by_ver[1], by_ver[2], by_ver[2], by_ver[3]], key_resolver=resolver
+        )
+        self.assertFalse(r6.valid)
+        self.assertIn("duplicate_version:v2", r6.streams[0].issues[0].reasons)
+
+        # 7. Disallowed key_id via allowed_key_ids / policy
+        r7 = await verify_checkpoint_chain(
+            records, key_resolver=resolver, allowed_key_ids=["other-key"]
+        )
+        self.assertFalse(r7.valid)
+        self.assertIn("unauthorized_key_id", r7.streams[0].issues[0].reasons)
+
+        wrong_policy = AllowlistPolicy(
+            AllowlistConfig(
+                apps={"app1": AppAllowlistEntry(ledgers=["orders"], key_ids=["other-key"])}
+            )
+        )
+        r8 = await verify_checkpoint_chain(records, key_resolver=resolver, policy=wrong_policy)
+        self.assertFalse(r8.valid)
+        self.assertTrue(
+            any(rs.startswith("unauthorized_key_id:") for rs in r8.streams[0].issues[0].reasons)
+        )
+
+        # 8. Corrupted raw record dict
+        r9 = await verify_checkpoint_chain([{"broken": True}, by_ver[1]], key_resolver=resolver)
+        self.assertFalse(r9.valid)
+        self.assertEqual(r9.corrupted_records, 1)
+        self.assertEqual(r9.global_issues[0].reasons, ["invalid_checkpoint_record"])
+
+        # 9. Invalid signature
+        bad_sig = by_ver[1].model_copy(update={"signature": "A" * 86 + "=="})
+        r10 = await verify_checkpoint_chain(
+            [_rehash_checkpoint(bad_sig, prev_cp_hash=None)], key_resolver=resolver
+        )
+        self.assertFalse(r10.valid)
+        self.assertIn("signature_invalid", r10.streams[0].issues[0].reasons)
+
+    async def test_verify_worm_jsonl_end_to_end_without_cursors(self) -> None:
+        cp_dir = self.root / "worm"
+        storage = FileCheckpointStorage(cp_dir)
+        await storage.ensure_containers()
+        resolver = LocalPemKeyResolver(key_path=self.root / "key.pub.pem")
+        policy = AllowlistPolicy(
+            AllowlistConfig(
+                apps={"app1": AppAllowlistEntry(ledgers=["orders"], key_ids=[self.signer.key_id])}
+            )
+        )
+        receiver = CheckpointReceiver(storage=storage, key_resolver=resolver, policy=policy)
+        pub = InMemoryEventPublisher()
+        ledger = Ledger(
+            app_id="app1",
+            ledger_id="orders",
+            storage=InMemoryLedgerStorage(),
+            signer=self.signer,
+            publisher=pub,
+        )
+        for i in range(1, 4):
+            await ledger.append("s1", {"n": i}, actor="alice", notes=f"v{i}")
+        for ev in pub.events:
+            self.assertEqual(
+                (await receiver.handle_event(ev.model_dump(mode="json"))).action, "SUCCESS"
+            )
+
+        # Delete mutable cursors entirely — offline verifier must still pass!
+        shutil.rmtree(cp_dir / "cursors")
+
+        report = await verify_worm_jsonl(
+            storage.checkpoints_path, key_resolver=resolver, policy=policy
+        )
+        self.assertTrue(report.valid)
+        self.assertEqual(report.total_records, 3)
+        self.assertEqual(report.streams[0].last_version, 3)
+
+        # Append a torn / corrupted JSONL line -> must fail loudly
+        with storage.checkpoints_path.open("ab") as fh:
+            fh.write(b'{"corrupt": true')
+        bad_report = await verify_worm_jsonl(
+            storage.checkpoints_path, key_resolver=resolver, policy=policy
+        )
+        self.assertFalse(bad_report.valid)
+        self.assertEqual(bad_report.corrupted_records, 1)
+        self.assertEqual(bad_report.global_issues[0].reasons, ["corrupted_jsonl_line"])
+
+    async def test_verify_worm_azure_blob(self) -> None:
+        service = _FakeBlobService()
+        storage = AzureBlobCheckpointStorage(blob_service_client=service)
+        await storage.ensure_containers()
+        records, resolver, policy = await _make_checkpoints(
+            self.signer, stream_counts={"s1": 2, "s2": 1}
+        )
+        for rec in records:
+            await storage.put_checkpoint_if_absent(rec)
+
+        report = await verify_worm_azure_blob(
+            blob_service_client=service, key_resolver=resolver, policy=policy
+        )
+        self.assertTrue(report.valid)
+        self.assertEqual(report.total_records, 3)
+        self.assertEqual(report.total_streams, 2)
+
+        # Stream filter
+        s2_report = await verify_worm_azure_blob(
+            blob_service_client=service,
+            key_resolver=resolver,
+            app_id="app1",
+            ledger_id="orders",
+            stream_key="s2",
+        )
+        self.assertTrue(s2_report.valid)
+        self.assertEqual(s2_report.total_records, 1)
+
+        # Misplaced blob path (valid record stored under wrong blob name)
+        s2_rec = next(r for r in records if r.entry.stream_key == "s2")
+        service.containers["checkpoints"]["app1/orders/s2/0000000099.json"] = (
+            s2_rec.model_dump_json().encode("utf-8"),
+            '"99"',
+        )
+        misplaced = await verify_worm_azure_blob(
+            blob_service_client=service,
+            key_resolver=resolver,
+            app_id="app1",
+            ledger_id="orders",
+            stream_key="s2",
+        )
+        self.assertFalse(misplaced.valid)
+        self.assertTrue(
+            any(
+                rs.startswith("blob_path_mismatch:")
+                for issue in misplaced.streams[0].issues
+                for rs in issue.reasons
+            )
+        )
+
+        # Corrupted blob
+        service.containers["checkpoints"]["app1/orders/s1/0000000099.json"] = (b"{bad", '"100"')
+        corrupt = await verify_worm_azure_blob(
+            blob_service_client=service, key_resolver=resolver, app_id="app1"
+        )
+        self.assertFalse(corrupt.valid)
+        self.assertEqual(corrupt.corrupted_records, 1)
+        self.assertEqual(corrupt.global_issues[0].reasons, ["corrupted_checkpoint_blob"])
+
+        # Check context mismatch if entry carries unexpected app_id
+        sample = LedgerEntryData(
+            app_id="app1",
+            ledger_id="orders",
+            ledger_module_version="0.1.1",
+            stream_key="s1",
+            version=1,
+            actor="a",
+            notes="n",
+            timestamp="2026-01-01T00:00:00Z",
+            prev_hash=None,
+            payload={},
+        )
+        self.assertEqual(sample.app_id, "app1")
+        mismatch = await verify_checkpoint_chain(
+            records, key_resolver=resolver, expected_app_id="other-app"
+        )
+        self.assertFalse(mismatch.valid)
+        self.assertIn("context_mismatch:app_id", mismatch.streams[0].issues[0].reasons)
+
+        # Clean JSON check for report serialization
+        dumped = json.loads(report.model_dump_json())
+        self.assertTrue(dumped["valid"])
+
+
+if __name__ == "__main__":
+    unittest.main()
