@@ -285,6 +285,7 @@ Or run the reference FastAPI server / container image. It refuses to start with 
 | `KEY_VAULT_ALLOWED_HOSTS` | Optional, comma-separated. Limits the Key Vault hosts the resolver contacts |
 | `ATTESTATION_CLOCK_SKEW_SECONDS` | Optional, default `60.0` (`>= 0`). Allowed clock skew + commit latency before missing/older attested heads trigger `rollback_detected` |
 | `GAP_TIMEOUT_SECONDS` | Optional, default `60.0` (`none` disables). Seconds before a stuck gap or attestation lag raises a `version_gap_timeout` incident |
+| `LOG_FORMAT` | Optional, default `text`. Set to `json` for structured single-line JSON logs on `stderr` (emitting `event="security_incident"`, `halt_stream`, `severity`, `reason`, and stream metadata for Azure Log Analytics / SIEM alerting) |
 
 The event route rejects bodies over 1 MiB. The container uses a two-stage distroless image running as a non-root user (`nonroot`, uid 65532) with read-only application files.
 

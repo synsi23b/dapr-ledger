@@ -5,7 +5,10 @@ import hmac
 import inspect
 import json
 import logging
+import logging.config
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 
@@ -26,6 +29,92 @@ from dapr_ledger.version import __version__
 logger = logging.getLogger(__name__)
 
 MAX_EVENT_BYTES = 1024 * 1024
+
+_STRUCTURED_LOG_FIELDS = (
+    "event",
+    "incident_id",
+    "detected_at",
+    "reason",
+    "halt_stream",
+    "severity",
+    "app_id",
+    "ledger_id",
+    "stream_key",
+    "version",
+    "key_id",
+    "event_id",
+)
+
+
+class JsonLogFormatter(logging.Formatter):
+    """Format log records as single-line JSON for log aggregation (e.g. Azure Log Analytics)."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        payload: dict[str, Any] = {
+            "timestamp": datetime.fromtimestamp(record.created, tz=UTC)
+            .isoformat(timespec="milliseconds")
+            .replace("+00:00", "Z"),
+            "level": record.levelname,
+            "logger": record.name,
+            "message": record.getMessage(),
+        }
+        for field in _STRUCTURED_LOG_FIELDS:
+            val = getattr(record, field, None)
+            if val is not None:
+                payload[field] = val
+        if record.exc_info:
+            payload["exception"] = self.formatException(record.exc_info)
+        return json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+
+
+def build_log_config(log_format: str) -> dict[str, Any] | None:
+    """Return a dictConfig mapping for LOG_FORMAT='json', or None for default text logging."""
+    normalized = log_format.strip().lower()
+    if normalized == "text":
+        return None
+    if normalized != "json":
+        raise ValueError(f"Unsupported LOG_FORMAT: {log_format!r} (expected 'text' or 'json')")
+    return {
+        "version": 1,
+        "disable_existing_loggers": False,
+        "formatters": {
+            "json": {
+                "()": "dapr_ledger.reference.app.JsonLogFormatter",
+            },
+        },
+        "handlers": {
+            "stderr": {
+                "class": "logging.StreamHandler",
+                "formatter": "json",
+                "stream": "ext://sys.stderr",
+            },
+            "stdout": {
+                "class": "logging.StreamHandler",
+                "formatter": "json",
+                "stream": "ext://sys.stdout",
+            },
+        },
+        "loggers": {
+            "dapr_ledger": {
+                "handlers": ["stderr"],
+                "level": "INFO",
+                "propagate": False,
+            },
+            "uvicorn": {
+                "handlers": ["stderr"],
+                "level": "INFO",
+                "propagate": False,
+            },
+            "uvicorn.error": {
+                "level": "INFO",
+            },
+            "uvicorn.access": {
+                "handlers": ["stdout"],
+                "level": "INFO",
+                "propagate": False,
+            },
+        },
+    }
 
 
 def _verify_dapr_app_token(request: Request) -> None:
@@ -230,4 +319,9 @@ def main() -> None:
     import uvicorn
 
     cfg = ReferenceConfig.from_env()
-    uvicorn.run(create_app(config=cfg), host=cfg.host, port=cfg.port)
+    log_config = build_log_config(cfg.log_format)
+    if log_config is not None:
+        logging.config.dictConfig(log_config)
+        uvicorn.run(create_app(config=cfg), host=cfg.host, port=cfg.port, log_config=log_config)
+    else:
+        uvicorn.run(create_app(config=cfg), host=cfg.host, port=cfg.port)

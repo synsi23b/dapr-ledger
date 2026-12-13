@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import json
+import logging
 import os
 import sys
 import tempfile
@@ -21,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import dapr_ledger  # noqa: E402
 from dapr_ledger import (  # noqa: E402
     AllowlistPolicy,
+    CheckpointReceiver,
     DaprStateCheckpointStorage,
     FileCheckpointStorage,
     LedgerRuntime,
@@ -28,7 +31,11 @@ from dapr_ledger import (  # noqa: E402
     LocalSigner,
 )
 from dapr_ledger.models import AllowlistConfig, AppAllowlistEntry  # noqa: E402
-from dapr_ledger.reference.app import create_app  # noqa: E402
+from dapr_ledger.reference.app import (  # noqa: E402
+    JsonLogFormatter,
+    build_log_config,
+    create_app,
+)
 from dapr_ledger.reference.auth import AuthenticationError, Authenticator  # noqa: E402
 from dapr_ledger.reference.config import ReferenceConfig  # noqa: E402
 from dapr_ledger.testing import (  # noqa: E402
@@ -557,6 +564,115 @@ class TestReferenceFastApiApp(unittest.TestCase):
         for bad_gap in ("0", "-5", "nan", "inf"):
             with self.assertRaises(ValueError):
                 ReferenceConfig.from_env({"GAP_TIMEOUT_SECONDS": bad_gap})
+
+        self.assertEqual(ReferenceConfig.from_env({}).log_format, "text")
+        self.assertEqual(ReferenceConfig.from_env({"LOG_FORMAT": "JSON"}).log_format, "json")
+        with self.assertRaises(ValueError):
+            ReferenceConfig.from_env({"LOG_FORMAT": "xml"})
+
+    def test_structured_json_incident_logging(self) -> None:
+        self.assertIsNone(build_log_config("text"))
+        with self.assertRaises(ValueError):
+            build_log_config("xml")
+
+        json_cfg = build_log_config("json")
+        assert json_cfg is not None
+        self.assertEqual(
+            json_cfg["formatters"]["json"]["()"],
+            "dapr_ledger.reference.app.JsonLogFormatter",
+        )
+        self.assertEqual(json_cfg["handlers"]["stderr"]["stream"], "ext://sys.stderr")
+        self.assertEqual(json_cfg["loggers"]["dapr_ledger"]["handlers"], ["stderr"])
+
+        async def _exercise() -> tuple[str, list[dict[str, object]]]:
+            with tempfile.TemporaryDirectory() as tmp:
+                signer = LocalSigner(Path(tmp) / "local.pem")
+                resolver = LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
+                policy = AllowlistPolicy(
+                    AllowlistConfig(
+                        apps={
+                            "orders": AppAllowlistEntry(
+                                ledgers=["orders_ledger"], key_ids=[signer.key_id]
+                            )
+                        }
+                    )
+                )
+                receiver = CheckpointReceiver(
+                    storage=InMemoryCheckpointStorage(),
+                    key_resolver=resolver,
+                    policy=policy,
+                )
+
+                buf = io.StringIO()
+                handler = logging.StreamHandler(buf)
+                handler.setFormatter(JsonLogFormatter())
+                ckpt_logger = logging.getLogger("dapr_ledger.checkpoint")
+                ckpt_logger.addHandler(handler)
+                prev_level = ckpt_logger.level
+                prev_propagate = ckpt_logger.propagate
+                ckpt_logger.setLevel(logging.INFO)
+                ckpt_logger.propagate = False
+                try:
+                    # 1) Non-halting incident (invalid schema)
+                    bad_res = await receiver.handle_event({"bad": "payload"})
+                    self.assertEqual(bad_res.action, "DROP")
+
+                    # 2) Halting incident (validly signed fork at v1)
+                    async def _build_v1(amount: int) -> dict[str, object]:
+                        pub = InMemoryEventPublisher()
+                        rt = LedgerRuntime.create(
+                            app_id="orders",
+                            storage=InMemoryLedgerStorage(),
+                            signer=signer,
+                            key_resolver=resolver,
+                            publisher=pub,
+                        )
+                        try:
+                            ledger = rt.get_ledger("orders_ledger")
+                            await ledger.append(
+                                "ord-1", {"amount": amount}, actor="alice", notes="init"
+                            )
+                            return pub.events[0].model_dump(mode="json")
+                        finally:
+                            await rt.close()
+
+                    ev1 = await _build_v1(10)
+                    ev2 = await _build_v1(20)
+                    self.assertEqual((await receiver.handle_event(ev1)).action, "SUCCESS")
+                    self.assertEqual((await receiver.handle_event(ev2)).action, "DROP")
+                finally:
+                    ckpt_logger.removeHandler(handler)
+                    ckpt_logger.setLevel(prev_level)
+                    ckpt_logger.propagate = prev_propagate
+
+                lines = [line for line in buf.getvalue().splitlines() if line.strip()]
+                return signer.key_id, [json.loads(line) for line in lines]
+
+        key_id, records = asyncio.run(_exercise())
+        self.assertEqual(len(records), 2)
+
+        non_halt, halt = records
+        self.assertEqual(non_halt["level"], "ERROR")
+        self.assertEqual(non_halt["logger"], "dapr_ledger.checkpoint")
+        self.assertEqual(non_halt["event"], "security_incident")
+        self.assertFalse(non_halt["halt_stream"])
+        self.assertEqual(non_halt["severity"], "warning")
+        self.assertTrue(str(non_halt["reason"]).startswith("invalid_event_schema:"))
+        self.assertTrue(non_halt["incident_id"])
+        self.assertTrue(non_halt["detected_at"])
+        self.assertTrue(str(non_halt["timestamp"]).endswith("Z"))
+
+        self.assertEqual(halt["level"], "ERROR")
+        self.assertEqual(halt["event"], "security_incident")
+        self.assertTrue(halt["halt_stream"])
+        self.assertEqual(halt["severity"], "critical")
+        self.assertEqual(halt["reason"], "fork_detected:v1")
+        self.assertEqual(halt["app_id"], "orders")
+        self.assertEqual(halt["ledger_id"], "orders_ledger")
+        self.assertEqual(halt["stream_key"], "ord-1")
+        self.assertEqual(halt["version"], 1)
+        self.assertEqual(halt["key_id"], key_id)
+        self.assertTrue(halt["event_id"])
 
 
 if __name__ == "__main__":

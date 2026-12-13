@@ -333,9 +333,29 @@ class CheckpointReceiver:
         )
         await self._storage.put_incident(incident)
         self._incidents_recorded += 1
-        logger.error("Security incident recorded (%s): %s", incident.incident_id, reason)
+        halted = bool(halt_stream and entry is not None)
+        logger.error(
+            "Security incident recorded (%s): %s",
+            incident.incident_id,
+            reason,
+            extra={
+                "event": "security_incident",
+                "incident_id": incident.incident_id,
+                "detected_at": incident.detected_at,
+                "reason": reason,
+                "halt_stream": halted,
+                "severity": "critical" if halted else "warning",
+                "app_id": incident.app_id,
+                "ledger_id": incident.ledger_id,
+                "stream_key": incident.stream_key,
+                "version": incident.version,
+                "key_id": incident.key_id,
+                "event_id": incident.event_id,
+            },
+        )
 
-        if halt_stream and entry is not None:
+        if halted:
+            assert entry is not None
             await self._halt_stream(entry, reason=reason, now=now)
             self._gap_states.pop((entry.app_id, entry.ledger_id, entry.stream_key), None)
         return incident

@@ -69,6 +69,7 @@ class ReferenceConfig:
     allowed_vault_hosts: tuple[str, ...] = ()
     attestation_clock_skew_seconds: float = 60.0
     gap_timeout_seconds: float | None = 60.0
+    log_format: str = "text"
     insecure_dev: bool = False
     _environ: dict[str, str] = field(default_factory=dict, repr=False)
 
@@ -128,6 +129,10 @@ class ReferenceConfig:
             if dapr_port:
                 dapr_http_url = f"http://localhost:{dapr_port}"
 
+        log_format = env.get("LOG_FORMAT", "text").strip().lower() or "text"
+        if log_format not in ("text", "json"):
+            raise ValueError(f"Unsupported LOG_FORMAT: {log_format!r} (expected 'text' or 'json')")
+
         return cls(
             storage_backend=storage_backend,
             azure_connection_string=conn_str,
@@ -160,6 +165,7 @@ class ReferenceConfig:
             ),
             attestation_clock_skew_seconds=attestation_clock_skew_seconds,
             gap_timeout_seconds=gap_timeout_seconds,
+            log_format=log_format,
             insecure_dev=env.get(INSECURE_DEV_ENV, "").strip().lower() in ("1", "true", "yes"),
             _environ=env,
         )
