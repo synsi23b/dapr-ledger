@@ -16,4 +16,4 @@ __pycache__
 .env
 .env.*
 handoff.md
-security_review.md
+security_review*.md

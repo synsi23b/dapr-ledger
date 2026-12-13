@@ -15,7 +15,34 @@ permissions:
   packages: write
 
 jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - name: Run lint, format, and unit tests
+        run: |
+          pip install -e ".[all,dev]"
+          ruff check src tests
+          ruff format --check src tests
+          python -m unittest discover -s tests -v
+      - name: Build and verify hardened container image
+        run: |
+          docker build -t dapr-ledger-checkpoint:verify .
+          if docker run --rm --entrypoint /bin/sh dapr-ledger-checkpoint:verify -c 'exit 0' 2>/dev/null; then
+            echo "ERROR: shell must not exist in distroless runtime image" >&2
+            exit 1
+          fi
+          docker run --rm --entrypoint /app/.venv/bin/python dapr-ledger-checkpoint:verify -c "import os; assert os.getuid() == 65532"
+          if docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true dapr-ledger-checkpoint:verify 2>/dev/null; then
+            echo "ERROR: container must fail closed without production config" >&2
+            exit 1
+          fi
+
   docker:
+    needs: verify
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
