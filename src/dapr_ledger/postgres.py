@@ -6,8 +6,10 @@ import re
 from types import TracebackType
 from typing import Any, Self
 
+from pydantic import ValidationError
+
 from dapr_ledger.errors import ConcurrentWriteError, LedgerTamperedError
-from dapr_ledger.models import StoredLedgerEntry, validate_identifier
+from dapr_ledger.models import StoredLedgerEntry, StreamSnapshot, validate_identifier
 from dapr_ledger.storage import StoredEntry, deserialize_stored_entry
 
 _PG_IDENT_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]{0,62}\Z")
@@ -66,9 +68,10 @@ def _row_to_stored_entry(row: tuple[Any, ...]) -> StoredEntry:
 class PostgresLedgerStorage:
     """Transactional append-only PostgreSQL LedgerStorage adapter (`SELECT, INSERT`-only capable).
 
-    Persists entries in `{schema}.{table_prefix}_entries` and publication state in
-    `{schema}.{table_prefix}_published` using pure `INSERT` statements (no `UPDATE` or `DELETE`),
-    allowing the runtime database role to hold only `SELECT` and `INSERT` privileges.
+    Persists entries in `{schema}.{table_prefix}_entries`, publication state in
+    `{schema}.{table_prefix}_published`, and stream snapshots in `{schema}.{table_prefix}_snapshots`
+    using pure `INSERT` statements (no `UPDATE` or `DELETE`), allowing the runtime database role
+    to hold only `SELECT` and `INSERT` privileges.
     """
 
     is_transactional: bool = True
@@ -94,6 +97,9 @@ class PostgresLedgerStorage:
         self.published_table = _validate_pg_ident(
             f"{self.table_prefix}_published", label="table_name"
         )
+        self.snapshots_table = _validate_pg_ident(
+            f"{self.table_prefix}_snapshots", label="table_name"
+        )
         self.index_name = _validate_pg_ident(
             f"{self.table_prefix}_entries_stream_idx", label="index_name"
         )
@@ -115,6 +121,7 @@ class PostgresLedgerStorage:
         pfx = _validate_pg_ident(table_prefix, label="table_prefix")
         entries = _validate_pg_ident(f"{pfx}_entries", label="table_name")
         published = _validate_pg_ident(f"{pfx}_published", label="table_name")
+        snapshots = _validate_pg_ident(f"{pfx}_snapshots", label="table_name")
         idx = _validate_pg_ident(f"{pfx}_entries_stream_idx", label="index_name")
         return (
             f'CREATE TABLE IF NOT EXISTS "{sch}"."{entries}" (\n'
@@ -145,6 +152,14 @@ class PostgresLedgerStorage:
             "  PRIMARY KEY (ledger_id, stream_key, version),\n"
             "  FOREIGN KEY (ledger_id, stream_key, version)\n"
             f'    REFERENCES "{sch}"."{entries}" (ledger_id, stream_key, version)\n'
+            ");\n"
+            f'CREATE TABLE IF NOT EXISTS "{sch}"."{snapshots}" (\n'
+            "  ledger_id TEXT NOT NULL,\n"
+            "  stream_key TEXT NOT NULL,\n"
+            "  version INTEGER NOT NULL CHECK (version >= 1),\n"
+            "  snapshot JSONB NOT NULL,\n"
+            "  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),\n"
+            "  PRIMARY KEY (ledger_id, stream_key, version)\n"
             ");"
         )
 
@@ -158,10 +173,12 @@ class PostgresLedgerStorage:
         pfx = _validate_pg_ident(table_prefix, label="table_prefix")
         entries = _validate_pg_ident(f"{pfx}_entries", label="table_name")
         published = _validate_pg_ident(f"{pfx}_published", label="table_name")
+        snapshots = _validate_pg_ident(f"{pfx}_snapshots", label="table_name")
+        tables = f'"{sch}"."{entries}", "{sch}"."{published}", "{sch}"."{snapshots}"'
         return (
             f'GRANT USAGE ON SCHEMA "{sch}" TO "{role}";\n'
-            f'REVOKE ALL ON TABLE "{sch}"."{entries}", "{sch}"."{published}" FROM "{role}";\n'
-            f'GRANT SELECT, INSERT ON TABLE "{sch}"."{entries}", "{sch}"."{published}" TO "{role}";'
+            f'REVOKE ALL ON TABLE {tables} FROM "{role}";\n'
+            f'GRANT SELECT, INSERT ON TABLE {tables} TO "{role}";'
         )
 
     async def _get_pool(self) -> Any:
@@ -320,15 +337,25 @@ class PostgresLedgerStorage:
             pub=self._tbl(sql, self.published_table),
         )
 
-    async def list_unpublished(self, ledger_id: str) -> list[StoredEntry]:
+    async def list_unpublished(
+        self, ledger_id: str, *, limit: int | None = None
+    ) -> list[StoredEntry]:
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
+        if limit is not None and limit < 1:
+            raise ValueError("limit must be >= 1")
         sql, _, _ = _require_psycopg()
-        query = self._select_joined(sql) + sql.SQL(
+        base = (
             "WHERE e.ledger_id = %s AND p.version IS NULL ORDER BY e.stream_key ASC, e.version ASC"
         )
+        if limit is not None:
+            query = self._select_joined(sql) + sql.SQL(f"{base} LIMIT %s")
+            params: tuple[Any, ...] = (ledger_id, limit)
+        else:
+            query = self._select_joined(sql) + sql.SQL(base)
+            params = (ledger_id,)
         pool = await self._get_pool()
         async with pool.connection() as conn:
-            cur = await conn.execute(query, (ledger_id,))
+            cur = await conn.execute(query, params)
             rows = await cur.fetchall()
         return [_row_to_stored_entry(r) for r in rows]
 
@@ -346,27 +373,84 @@ class PostgresLedgerStorage:
         return _row_to_stored_entry(row) if row is not None else None
 
     async def get_history(
-        self, ledger_id: str, stream_key: str, *, min_version: int = 1
+        self,
+        ledger_id: str,
+        stream_key: str,
+        *,
+        min_version: int = 1,
+        max_version: int | None = None,
+        limit: int | None = None,
     ) -> list[StoredEntry]:
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
         stream_key = validate_identifier(stream_key, field_name="stream_key")
+        if limit is not None and limit < 1:
+            raise ValueError("limit must be >= 1")
+        if max_version is not None and max_version < min_version:
+            return []
         sql, _, _ = _require_psycopg()
+        clauses = ["WHERE e.ledger_id = %s AND e.stream_key = %s"]
+        params: list[Any] = [ledger_id, stream_key]
         if min_version > 1:
-            query = self._select_joined(sql) + sql.SQL(
-                "WHERE e.ledger_id = %s AND e.stream_key = %s AND e.version >= %s "
-                "ORDER BY e.version ASC"
-            )
-            params: tuple[Any, ...] = (ledger_id, stream_key, min_version)
-        else:
-            query = self._select_joined(sql) + sql.SQL(
-                "WHERE e.ledger_id = %s AND e.stream_key = %s ORDER BY e.version ASC"
-            )
-            params = (ledger_id, stream_key)
+            clauses.append("AND e.version >= %s")
+            params.append(min_version)
+        if max_version is not None:
+            clauses.append("AND e.version <= %s")
+            params.append(max_version)
+        clauses.append("ORDER BY e.version ASC")
+        if limit is not None:
+            clauses.append("LIMIT %s")
+            params.append(limit)
+        query = self._select_joined(sql) + sql.SQL(" ".join(clauses))
         pool = await self._get_pool()
         async with pool.connection() as conn:
-            cur = await conn.execute(query, params)
+            cur = await conn.execute(query, tuple(params))
             rows = await cur.fetchall()
         return [_row_to_stored_entry(r) for r in rows]
+
+    async def put_snapshot(self, ledger_id: str, snapshot: StreamSnapshot) -> None:
+        ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
+        stream_key = validate_identifier(snapshot.snapshot.stream_key, field_name="stream_key")
+        sql, _, _ = _require_psycopg()
+        if self._auto_create_tables and ledger_id not in self._initialized_ledgers:
+            await self.ensure_indexes(ledger_id)
+        stmt = sql.SQL(
+            "INSERT INTO {snaps} (ledger_id, stream_key, version, snapshot) "
+            "VALUES (%s, %s, %s, %s::jsonb) "
+            "ON CONFLICT (ledger_id, stream_key, version) DO NOTHING"
+        ).format(snaps=self._tbl(sql, self.snapshots_table))
+        pool = await self._get_pool()
+        async with pool.connection() as conn:
+            async with conn.transaction():
+                await conn.execute(
+                    stmt,
+                    (ledger_id, stream_key, snapshot.snapshot.version, snapshot.model_dump_json()),
+                )
+
+    async def get_latest_snapshot(self, ledger_id: str, stream_key: str) -> StreamSnapshot | None:
+        ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
+        stream_key = validate_identifier(stream_key, field_name="stream_key")
+        sql, _, _ = _require_psycopg()
+        query = sql.SQL(
+            "SELECT snapshot FROM {snaps} "
+            "WHERE ledger_id = %s AND stream_key = %s "
+            "ORDER BY version DESC LIMIT 1"
+        ).format(snaps=self._tbl(sql, self.snapshots_table))
+        pool = await self._get_pool()
+        async with pool.connection() as conn:
+            cur = await conn.execute(query, (ledger_id, stream_key))
+            row = await cur.fetchone()
+        if row is None:
+            return None
+        raw = row[0]
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except ValueError as exc:
+                raise LedgerTamperedError(stream_key, ["corrupted_snapshot"]) from exc
+        try:
+            return StreamSnapshot.model_validate(raw)
+        except ValidationError as exc:
+            raise LedgerTamperedError(stream_key, ["corrupted_snapshot"]) from exc
 
     async def list_stream_keys(self, ledger_id: str) -> list[str]:
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)

@@ -16,6 +16,7 @@ from dapr_ledger import (  # noqa: E402
     Ledger,
     LedgerRuntime,
     LedgerTamperedError,
+    LocalPemKeyResolver,
     LocalSigner,
     NullPublisher,
 )
@@ -124,6 +125,21 @@ class _FakeConn:
             self._pool.published.add((params[0], params[1], params[2]))
             return _FakeCursor([])
 
+        if "INSERT INTO" in sql_text and "_snapshots" in sql_text:
+            key = (params[0], params[1], params[2])
+            self._pool.snapshots.setdefault(key, json.loads(params[3]))
+            return _FakeCursor([])
+
+        if "SELECT snapshot FROM" in sql_text and "_snapshots" in sql_text:
+            ledger_id, stream_key = params
+            matches = [
+                (ver, snap)
+                for (lid, sk, ver), snap in self._pool.snapshots.items()
+                if lid == ledger_id and sk == stream_key
+            ]
+            matches.sort(key=lambda pair: pair[0], reverse=True)
+            return _FakeCursor([(matches[0][1],)] if matches else [])
+
         if "SELECT DISTINCT stream_key FROM" in sql_text:
             ledger_id = params[0]
             keys = sorted(
@@ -141,6 +157,8 @@ class _FakeConn:
                     and (r["ledger_id"], r["stream_key"], r["version"]) not in self._pool.published
                 ]
                 rows.sort(key=lambda r: (r["stream_key"], r["version"]))
+                if "LIMIT %s" in sql_text:
+                    rows = rows[: params[1]]
             elif "ORDER BY e.version DESC LIMIT 1" in sql_text:
                 ledger_id, stream_key = params
                 rows = [
@@ -152,15 +170,29 @@ class _FakeConn:
                 rows = rows[:1]
             else:
                 ledger_id, stream_key = params[0], params[1]
-                min_ver = params[2] if len(params) > 2 else 1
+                idx = 2
+                min_ver = 1
+                max_ver: int | None = None
+                limit_val: int | None = None
+                if "e.version >= %s" in sql_text:
+                    min_ver = params[idx]
+                    idx += 1
+                if "e.version <= %s" in sql_text:
+                    max_ver = params[idx]
+                    idx += 1
+                if "LIMIT %s" in sql_text:
+                    limit_val = params[idx]
                 rows = [
                     r
                     for r in self._pool.entries
                     if r["ledger_id"] == ledger_id
                     and r["stream_key"] == stream_key
                     and r["version"] >= min_ver
+                    and (max_ver is None or r["version"] <= max_ver)
                 ]
                 rows.sort(key=lambda r: r["version"])
+                if limit_val is not None:
+                    rows = rows[:limit_val]
 
             return _FakeCursor(
                 [
@@ -203,6 +235,7 @@ class _FakePool:
     def __init__(self) -> None:
         self.entries: list[dict[str, Any]] = []
         self.published: set[tuple[str, str, int]] = set()
+        self.snapshots: dict[tuple[str, str, int], Any] = {}
         self.statements: list[tuple[str, tuple[Any, ...]]] = []
         self.advisory_locks: list[str] = []
         self.ddl_calls = 0
@@ -237,11 +270,16 @@ class TestPostgresLedgerStorage(unittest.IsolatedAsyncioTestCase):
         ddl = PostgresLedgerStorage.schema_ddl(schema="audit", table_prefix="ldg")
         self.assertIn('CREATE TABLE IF NOT EXISTS "audit"."ldg_entries"', ddl)
         self.assertIn('CREATE TABLE IF NOT EXISTS "audit"."ldg_published"', ddl)
+        self.assertIn('CREATE TABLE IF NOT EXISTS "audit"."ldg_snapshots"', ddl)
 
         grant_sql = PostgresLedgerStorage.grant_append_only_role_sql(
             "ledger_writer", schema="audit", table_prefix="ldg"
         )
-        self.assertIn('GRANT SELECT, INSERT ON TABLE "audit"."ldg_entries"', grant_sql)
+        self.assertIn(
+            'GRANT SELECT, INSERT ON TABLE "audit"."ldg_entries", '
+            '"audit"."ldg_published", "audit"."ldg_snapshots"',
+            grant_sql,
+        )
         self.assertNotIn("UPDATE", grant_sql)
         self.assertNotIn("DELETE", grant_sql)
 
@@ -342,6 +380,110 @@ class TestPostgresLedgerStorage(unittest.IsolatedAsyncioTestCase):
             ro_storage = PostgresLedgerStorage(pool=ro_pool, auto_create_tables=False)
             await ro_storage.ensure_indexes("orders")
             self.assertEqual(ro_pool.ddl_calls, 0)
+
+    async def test_snapshots_and_bounded_history_without_updates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            signer = LocalSigner(Path(tmp) / "pg.pem")
+            resolver = LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
+            pool = _FakePool()
+            storage = PostgresLedgerStorage(pool=pool, schema="audit", table_prefix="ledger")
+
+            runtime = LedgerRuntime.create(
+                app_id="pg-app",
+                storage=storage,
+                signer=signer,
+                publisher=_FailingPublisher(),
+                key_resolver=resolver,
+                snapshot_interval=2,
+            )
+            writer = runtime.get_ledger("orders")
+            for i in range(1, 6):
+                await writer.append("s1", {"step": i}, actor="alice", notes=f"n{i}")
+
+            # Auto-snapshots at v2 and v4 -> latest is v4
+            latest_snap = await storage.get_latest_snapshot("orders", "s1")
+            self.assertIsNotNone(latest_snap)
+            self.assertEqual(latest_snap.snapshot.version, 4)  # type: ignore[union-attr]
+
+            # Manual snapshot at tip (v5) + idempotent put_snapshot
+            manual_snap = await writer.create_snapshot("s1")
+            self.assertIsNotNone(manual_snap)
+            self.assertEqual(manual_snap.snapshot.version, 5)  # type: ignore[union-attr]
+            await storage.put_snapshot("orders", manual_snap)  # type: ignore[arg-type]
+
+            # Append v6 (triggers auto-snap v6) and v7; cold read on fresh Ledger skips v1..v5
+            await writer.append("s1", {"step": 6}, actor="alice", notes="n6")
+            await writer.append("s1", {"step": 7}, actor="alice", notes="n7")
+            cold = Ledger(
+                app_id="pg-app",
+                ledger_id="orders",
+                storage=storage,
+                signer=signer,
+                publisher=NullPublisher(),
+                key_resolver=resolver,
+            )
+            stmt_start = len(pool.statements)
+            cold_latest = await cold.get_latest("s1")
+            self.assertIsNotNone(cold_latest)
+            self.assertEqual(cold_latest.version, 7)  # type: ignore[union-attr]
+            cold_queries = pool.statements[stmt_start:]
+            hist_queries = [q for q in cold_queries if "e.version >= %s" in q[0]]
+            self.assertEqual(len(hist_queries), 1)
+            self.assertEqual(hist_queries[0][1], ("orders", "s1", 6))
+
+            # Bounded get_history + edge cases
+            self.assertEqual(
+                [
+                    e.version
+                    for e in await storage.get_history("orders", "s1", min_version=2, max_version=4)
+                ],
+                [2, 3, 4],
+            )
+            self.assertEqual(
+                [
+                    e.version
+                    for e in await storage.get_history("orders", "s1", min_version=2, limit=2)
+                ],
+                [2, 3],
+            )
+            self.assertEqual(
+                await storage.get_history("orders", "s1", min_version=5, max_version=3),
+                [],
+            )
+            with self.assertRaises(ValueError):
+                await storage.get_history("orders", "s1", limit=0)
+
+            # iter_history & iter_history_unverified pagination
+            self.assertEqual(
+                [e.version async for e in cold.iter_history("s1", page_size=2)],
+                [1, 2, 3, 4, 5, 6, 7],
+            )
+            self.assertEqual(
+                [
+                    e.version
+                    async for e in cold.iter_history_unverified("s1", min_version=3, page_size=2)
+                ],
+                [3, 4, 5, 6, 7],
+            )
+
+            # Bounded list_unpublished + retry_unpublished batch drain
+            self.assertEqual(len(await storage.list_unpublished("orders", limit=2)), 2)
+            with self.assertRaises(ValueError):
+                await storage.list_unpublished("orders", limit=0)
+            drained = await cold.retry_unpublished(batch_size=2)
+            self.assertEqual(drained, 7)
+            self.assertEqual(await storage.list_unpublished("orders"), [])
+
+            # Corrupted snapshot raises LedgerTamperedError
+            pool.snapshots[("orders", "s1", 99)] = {"corrupt": True}
+            with self.assertRaises(LedgerTamperedError) as ctx:
+                await storage.get_latest_snapshot("orders", "s1")
+            self.assertIn("corrupted_snapshot", ctx.exception.reasons)
+
+            # Verify zero UPDATE or DELETE statements across all operations
+            for sql_text, _ in pool.statements:
+                head_kw = sql_text.strip().split(None, 1)[0].upper()
+                self.assertNotIn(head_kw, ("UPDATE", "DELETE"))
 
 
 if __name__ == "__main__":
