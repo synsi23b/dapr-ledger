@@ -23,6 +23,7 @@ from dapr_ledger import (  # noqa: E402
     AllowlistPolicy,
     CheckpointReceiver,
     DaprStateCheckpointStorage,
+    DaprStateLedgerStorage,
     FileCheckpointStorage,
     Ledger,
     LedgerRollbackError,
@@ -587,3 +588,60 @@ class TestSecurityReview3(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             await kv_signer.sign(b"x" * 32)
         await kv_signer.close()
+
+    async def test_f9_corrupted_history_retention_stream_dedup_and_azure_retry(self) -> None:
+        # InMemoryLedgerStorage.get_history(min_version>1) retains invalid versions
+        led = Ledger(
+            app_id=APP,
+            ledger_id=LEDGER,
+            storage=self.storage,
+            signer=self.signer,
+            publisher=self.pub,
+        )
+        await led.append(STREAM, {"n": 1}, actor="a", notes="v1")
+        await led.append(STREAM, {"n": 2}, actor="a", notes="v2")
+        self.storage._docs[LEDGER].append({**self.storage._docs[LEDGER][1], "version": "bad"})
+        hist = await self.storage.get_history(LEDGER, STREAM, min_version=2)
+        self.assertTrue(any(isinstance(d, dict) and d.get("version") == "bad" for d in hist))
+
+        # DaprStateLedgerStorage.list_stream_keys deduplicates entries
+        sidecar = FakeDaprSidecar()
+        dapr_st = DaprStateLedgerStorage("statestore", transport=sidecar.transport())
+        sidecar.items[dapr_st._streams_key(LEDGER)] = (["s2", "s1", "s1"], 1)
+        sidecar.partitions[dapr_st._streams_key(LEDGER)] = LEDGER
+        self.assertEqual(await dapr_st.list_stream_keys(LEDGER), ["s1", "s2"])
+        await dapr_st.close()
+
+        # MongoLedgerStorage.list_stream_keys deduplicates entries
+        from dapr_ledger.mongo import MongoLedgerStorage
+
+        class _DupDistinctCol:
+            def with_options(self, **_kw: object) -> _DupDistinctCol:
+                return self
+
+            async def distinct(self, _field: str) -> list[str]:
+                return ["b", "a", "b"]
+
+        self.assertEqual(
+            await MongoLedgerStorage({LEDGER: _DupDistinctCol()}).list_stream_keys(LEDGER),
+            ["a", "b"],
+        )
+
+        # AzureBlobCheckpointStorage.put_incident is idempotent on ResourceExistsError retry
+        az = AzureBlobCheckpointStorage(blob_service_client=_FakeBlobSvc())
+        inc = SecurityIncident(
+            incident_id="i-dup",
+            detected_at="2026-12-12T12:00:00Z",
+            reason="fork_detected:v1",
+            app_id=APP,
+            ledger_id=LEDGER,
+            stream_key=STREAM,
+            version=1,
+            halted=True,
+            raw_event={},
+        )
+        await az.put_incident(inc)
+        await az.put_incident(inc)
+        halt = await az.get_halt(APP, LEDGER, STREAM)
+        assert halt is not None
+        self.assertEqual(halt.incident_id, "i-dup")

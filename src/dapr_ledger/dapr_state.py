@@ -364,7 +364,7 @@ class DaprStateLedgerStorage(_DaprClientMixin):
         )
         if not isinstance(streams_raw, list):
             return []
-        return sorted(str(s) for s in streams_raw)
+        return sorted({str(s) for s in streams_raw})
 
 
 class UnsafeDaprStateLedgerStorage(DaprStateLedgerStorage):

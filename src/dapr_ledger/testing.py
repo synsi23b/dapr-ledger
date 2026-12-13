@@ -153,9 +153,10 @@ class InMemoryLedgerStorage:
             stream_docs = [
                 d
                 for d in stream_docs
-                if isinstance(ver := d.get("version"), int)
-                and not isinstance(ver, bool)
-                and ver >= min_version
+                if not isinstance(ver := d.get("version"), int)
+                or isinstance(ver, bool)
+                or ver < 1
+                or ver >= min_version
             ]
         stream_docs.sort(key=self._version_sort_key)
         return [deserialize_stored_entry(d) for d in stream_docs]

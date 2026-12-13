@@ -35,7 +35,7 @@ ADAPTER_SLOC_BUDGET: dict[str, int] = {
     "dapr_state.py": 535,
     "file_storage.py": 469,
     "mongo.py": 104,
-    "testing.py": 225,
+    "testing.py": 226,
 }
 
 _IGNORED_TOKENS = frozenset(

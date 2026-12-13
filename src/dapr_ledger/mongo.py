@@ -126,4 +126,4 @@ class MongoLedgerStorage:
     async def list_stream_keys(self, ledger_id: str) -> list[str]:
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
         keys = await self._collection(ledger_id).distinct("stream_key")
-        return sorted(str(k) for k in keys)
+        return sorted({str(k) for k in keys})
