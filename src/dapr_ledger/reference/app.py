@@ -12,7 +12,7 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi import Path as PathParam
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 
 from dapr_ledger.checkpoint import AllowlistPolicy, CheckpointReceiver
 from dapr_ledger.errors import StorageUnavailableError
@@ -132,6 +132,40 @@ def _verify_dapr_app_token(request: Request) -> None:
         )
 
 
+def format_prometheus_metrics(summary: MetricsSummary) -> str:
+    """Render MetricsSummary in Prometheus text exposition format (0.0.4)."""
+    lines = [
+        "# HELP dapr_ledger_streams_total Total tracked ledger streams.",
+        "# TYPE dapr_ledger_streams_total gauge",
+        f"dapr_ledger_streams_total {summary.total_streams}",
+        "# HELP dapr_ledger_streams_active Active (non-halted) ledger streams.",
+        "# TYPE dapr_ledger_streams_active gauge",
+        f"dapr_ledger_streams_active {summary.active_streams}",
+        "# HELP dapr_ledger_streams_halted Halted ledger streams requiring operator review.",
+        "# TYPE dapr_ledger_streams_halted gauge",
+        f"dapr_ledger_streams_halted {summary.halted_streams}",
+        "# HELP dapr_ledger_checkpoints_written_total Total immutable checkpoints written.",
+        "# TYPE dapr_ledger_checkpoints_written_total counter",
+        f"dapr_ledger_checkpoints_written_total {summary.checkpoints_written}",
+        "# HELP dapr_ledger_duplicates_accepted_total Total duplicate checkpoints accepted.",
+        "# TYPE dapr_ledger_duplicates_accepted_total counter",
+        f"dapr_ledger_duplicates_accepted_total {summary.duplicates_accepted}",
+        "# HELP dapr_ledger_gaps_deferred_total Total out-of-order events deferred for retry.",
+        "# TYPE dapr_ledger_gaps_deferred_total counter",
+        f"dapr_ledger_gaps_deferred_total {summary.gaps_deferred}",
+        "# HELP dapr_ledger_gap_timeouts_total Total version gap timeouts recorded.",
+        "# TYPE dapr_ledger_gap_timeouts_total counter",
+        f"dapr_ledger_gap_timeouts_total {summary.gap_timeouts}",
+        "# HELP dapr_ledger_incidents_recorded_total Total security incidents recorded.",
+        "# TYPE dapr_ledger_incidents_recorded_total counter",
+        f"dapr_ledger_incidents_recorded_total {summary.incidents_recorded}",
+        "# HELP dapr_ledger_attestations_verified_total Total head attestations verified.",
+        "# TYPE dapr_ledger_attestations_verified_total counter",
+        f"dapr_ledger_attestations_verified_total {summary.attestations_verified}",
+    ]
+    return "\n".join(lines) + "\n"
+
+
 def create_app(
     *,
     storage: CheckpointStorage | None = None,
@@ -142,6 +176,7 @@ def create_app(
     ledger_topic: str | None = None,
     app_api_token: str | None = None,
     read_role: str | None = None,
+    readyz_fail_on_halted: bool | None = None,
     config: ReferenceConfig | None = None,
 ) -> FastAPI:
     """Create the reference FastAPI Checkpoint Receiver application.
@@ -227,6 +262,9 @@ def create_app(
     )
     app.state.app_api_token = resolved_app_api_token
     app.state.read_role = (read_role.strip() or None) if read_role is not None else cfg.read_role
+    app.state.readyz_fail_on_halted = (
+        cfg.readyz_fail_on_halted if readyz_fail_on_halted is None else readyz_fail_on_halted
+    )
 
     @app.exception_handler(StorageUnavailableError)
     async def _storage_unavailable_handler(_request: Request, _exc: StorageUnavailableError):
@@ -238,6 +276,40 @@ def create_app(
     @app.get("/health")
     async def health():
         return {"status": "ok", "service": "dapr-ledger-checkpoint"}
+
+    @app.get("/readyz")
+    async def readyz(request: Request):
+        receiver: CheckpointReceiver = request.app.state.receiver
+        try:
+            summary = await receiver.get_metrics()
+        except Exception:
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={
+                    "status": "not_ready",
+                    "service": "dapr-ledger-checkpoint",
+                    "storage": "unavailable",
+                },
+            )
+        degraded = summary.halted_streams > 0 or summary.gap_timeouts > 0
+        fail_on_halted = bool(getattr(request.app.state, "readyz_fail_on_halted", False))
+        code = (
+            status.HTTP_503_SERVICE_UNAVAILABLE
+            if (degraded and fail_on_halted)
+            else status.HTTP_200_OK
+        )
+        return JSONResponse(
+            status_code=code,
+            content={
+                "status": "degraded" if degraded else "ready",
+                "service": "dapr-ledger-checkpoint",
+                "storage": "ok",
+                "total_streams": summary.total_streams,
+                "active_streams": summary.active_streams,
+                "halted_streams": summary.halted_streams,
+                "gap_timeouts": summary.gap_timeouts,
+            },
+        )
 
     @app.get("/dapr/subscribe", dependencies=[Depends(_verify_dapr_app_token)])
     async def dapr_subscribe(request: Request):
@@ -279,6 +351,18 @@ def create_app(
     ):
         receiver: CheckpointReceiver = request.app.state.receiver
         return await receiver.get_metrics()
+
+    @app.get("/metrics/prometheus")
+    async def get_prometheus_metrics(
+        request: Request,
+        _actor: AuthenticatedActor = Depends(get_current_actor),
+    ):
+        receiver: CheckpointReceiver = request.app.state.receiver
+        summary = await receiver.get_metrics()
+        return PlainTextResponse(
+            format_prometheus_metrics(summary),
+            media_type="text/plain; version=0.0.4; charset=utf-8",
+        )
 
     def _validate_path_ids(app_id: str, ledger_id: str, stream_key: str) -> None:
         try:

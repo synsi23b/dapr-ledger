@@ -84,6 +84,7 @@ class ReferenceConfig:
     allowed_key_names: tuple[str, ...] = ()
     attestation_clock_skew_seconds: float = 60.0
     gap_timeout_seconds: float | None = 60.0
+    readyz_fail_on_halted: bool = False
     log_format: str = "text"
     insecure_dev: bool = False
     _environ: dict[str, str] = field(default_factory=dict, repr=False)
@@ -198,6 +199,8 @@ class ReferenceConfig:
             ),
             attestation_clock_skew_seconds=attestation_clock_skew_seconds,
             gap_timeout_seconds=gap_timeout_seconds,
+            readyz_fail_on_halted=env.get("READYZ_FAIL_ON_HALTED", "").strip().lower()
+            in ("1", "true", "yes"),
             log_format=log_format,
             insecure_dev=env.get(INSECURE_DEV_ENV, "").strip().lower() in ("1", "true", "yes"),
             _environ=env,

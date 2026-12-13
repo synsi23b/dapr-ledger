@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import os
+import sys
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping
@@ -42,6 +43,7 @@ from dapr_ledger.verification import (
     verify_entry,
     verify_head_attestation,
 )
+from dapr_ledger.version import __version__
 
 logger = logging.getLogger(__name__)
 
@@ -215,6 +217,19 @@ class _GapState:
     incident_recorded: bool = False
 
 
+def _resolve_otel_meter(meter: Any) -> Any:
+    if meter is not None:
+        return meter
+    if "opentelemetry" not in sys.modules:
+        return None
+    try:
+        from opentelemetry import metrics
+
+        return metrics.get_meter("dapr_ledger.checkpoint", __version__)
+    except Exception:
+        return None
+
+
 class CheckpointReceiver:
     """Framework-agnostic WORM Checkpoint Receiver verifying LedgerEntryAppended events."""
 
@@ -227,6 +242,7 @@ class CheckpointReceiver:
         attestation_clock_skew_seconds: float = 60.0,
         gap_timeout_seconds: float | None = 60.0,
         clock: Callable[[], float] = time.monotonic,
+        meter: Any = None,
     ) -> None:
         """`attestation_clock_skew_seconds` must exceed producer clock skew plus the time
         between taking an entry timestamp and committing the entry (includes signing)."""
@@ -240,6 +256,8 @@ class CheckpointReceiver:
         self._attestation_skew = timedelta(seconds=attestation_clock_skew_seconds)
         self._gap_timeout_seconds = gap_timeout_seconds
         self._clock = clock
+        self._meter = meter
+        self._otel_counters: dict[str, Any] = {}
         self._stream_locks: dict[tuple[str, str, str], _StreamLock] = {}
         self._gap_states: dict[tuple[str, str, str], _GapState] = {}
         self._checked_unhalted: set[tuple[str, str, str]] = set()
@@ -252,6 +270,24 @@ class CheckpointReceiver:
         self._last_accepted_at: str | None = None
         self._attestations_verified = 0
         self._last_attestation_at: str | None = None
+
+    def _emit_counter(
+        self, name: str, amount: int = 1, attributes: dict[str, Any] | None = None
+    ) -> None:
+        meter = _resolve_otel_meter(self._meter)
+        if meter is None:
+            return
+        try:
+            counter = self._otel_counters.get(name)
+            if counter is None:
+                counter = meter.create_counter(name)
+                self._otel_counters[name] = counter
+            if attributes:
+                counter.add(amount, attributes=attributes)
+            else:
+                counter.add(amount)
+        except Exception:
+            return
 
     @asynccontextmanager
     async def _acquire_stream_lock(
@@ -360,6 +396,10 @@ class CheckpointReceiver:
             self._checked_unhalted.discard((entry.app_id, entry.ledger_id, entry.stream_key))
         await self._storage.put_incident(incident)
         self._incidents_recorded += 1
+        self._emit_counter(
+            "dapr_ledger.incidents_recorded",
+            attributes={"reason": safe_reason, "halted": halted},
+        )
         logger.error(
             "Security incident recorded (%s): %s",
             incident.incident_id,
@@ -429,6 +469,7 @@ class CheckpointReceiver:
         )
         state.incident_recorded = True
         self._gap_timeouts += 1
+        self._emit_counter("dapr_ledger.gap_timeouts")
         return incident
 
     async def _defer_version_gap(
@@ -440,6 +481,7 @@ class CheckpointReceiver:
         detail: str,
     ) -> ProcessResult:
         self._gaps_deferred += 1
+        self._emit_counter("dapr_ledger.gaps_deferred")
         entry = event.entry
         incident = await self._maybe_record_gap_timeout(
             stream_id=(entry.app_id, entry.ledger_id, entry.stream_key),
@@ -737,6 +779,7 @@ class CheckpointReceiver:
             )
             if existing is not None and _entries_equivalent(existing, event):
                 self._duplicates_accepted += 1
+                self._emit_counter("dapr_ledger.duplicates_accepted")
                 return ProcessResult(action="SUCCESS", detail="duplicate_accepted")
             return await self._drop_with_incident(
                 reason=(
@@ -901,10 +944,12 @@ class CheckpointReceiver:
 
         if created_blob:
             self._checkpoints_written += 1
+            self._emit_counter("dapr_ledger.checkpoints_written")
             self._last_accepted_at = now
             return ProcessResult(action="SUCCESS", detail="checkpoint_created")
 
         self._duplicates_accepted += 1
+        self._emit_counter("dapr_ledger.duplicates_accepted")
         return ProcessResult(action="SUCCESS", detail="recovered_existing_checkpoint")
 
     async def process_head_attestation(self, raw_event: dict[str, Any]) -> ProcessResult:
@@ -975,6 +1020,7 @@ class CheckpointReceiver:
                 )
 
             self._attestations_verified += 1
+            self._emit_counter("dapr_ledger.attestations_verified")
             self._last_attestation_at = utc_now_iso()
             counts: dict[str, int] = {}
             incidents: list[SecurityIncident] = []
