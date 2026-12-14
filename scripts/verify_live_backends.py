@@ -75,8 +75,10 @@ async def _verify_dapr_state_ledger(
         v1 = await ledger_a.append("stream-1", {"step": 1}, actor="it", notes="v1")
         v2 = await ledger_a.append("stream-1", {"step": 2}, actor="it", notes="v2")
         _expect(v1.version == 1 and v2.version == 2, "expected v1 and v2")
+        _expect(len(pub.events) == 2, f"expected 2 published events, got {len(pub.events)}")
         _expect(
-            v1.published and v2.published, "expected published=True with InMemoryEventPublisher"
+            len(await storage_a.list_unpublished("orders")) == 0,
+            "expected 0 unpublished entries with InMemoryEventPublisher",
         )
 
         # Concurrent appends across distinct streams and same-stream contention
