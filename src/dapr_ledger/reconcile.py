@@ -525,13 +525,9 @@ async def reconcile_stream(
         and worm_start_ver > 1
         and (worm_start_ver - 1) not in prod_by_ver
     )
-    is_halted = halt_incident is not None or (
-        cursor is not None and cursor.status == "halted"
-    )
+    is_halted = halt_incident is not None or (cursor is not None and cursor.status == "halted")
     cursor_status = (
-        "halted"
-        if halt_incident is not None
-        else (cursor.status if cursor is not None else None)
+        "halted" if halt_incident is not None else (cursor.status if cursor is not None else None)
     )
     halted_reason = (
         halt_incident.reason

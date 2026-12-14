@@ -88,7 +88,9 @@ class CliConfig:
             or not math.isfinite(self.timeout_seconds)
             or self.timeout_seconds <= 0
         ):
-            raise ValueError(f"timeout_seconds must be finite and > 0, got {self.timeout_seconds!r}")
+            raise ValueError(
+                f"timeout_seconds must be finite and > 0, got {self.timeout_seconds!r}"
+            )
 
     @classmethod
     def from_env(
