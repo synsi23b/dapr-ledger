@@ -43,6 +43,7 @@ from ledger_cli.client import (
     op_loop,
     op_read,
     op_receiver,
+    op_reconcile,
     op_retry_unpublished,
     op_verify,
     parse_payload,
@@ -187,6 +188,48 @@ def build_parser() -> argparse.ArgumentParser:
     p_vw.add_argument("--filter-app-id", help="Filter verification to a single app_id")
     p_vw.add_argument("--filter-ledger-id", help="Filter verification to a single ledger_id")
     p_vw.add_argument("--stream", help="Filter verification to a single stream_key")
+
+    # reconcile
+    p_rec = sub.add_parser(
+        "reconcile",
+        help="Diff producer storage against WORM checkpoints and optionally restore or cut over.",
+    )
+    p_rec.add_argument("--stream", required=True, help="Target stream_key")
+    p_rec.add_argument(
+        "--worm-jsonl",
+        type=Path,
+        help="Optional checkpoints.jsonl path (default: query receiver HTTP API)",
+    )
+    p_rec.add_argument(
+        "--public-key",
+        type=Path,
+        help="Optional public PEM file or directory for verifying WORM checkpoints",
+    )
+    rec_act = p_rec.add_mutually_exclusive_group()
+    rec_act.add_argument(
+        "--restore",
+        action="store_true",
+        help="Restore rolled-back producer entries from verified WORM checkpoints",
+    )
+    rec_act.add_argument(
+        "--cutover-to",
+        help="Cut over a halted stream to a new epoch stream_key anchored to WORM",
+    )
+    p_rec.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview --restore changes without modifying producer storage",
+    )
+    p_rec.add_argument(
+        "--actor",
+        default="cli-operator@example.com",
+        help="Actor recorded on --cutover-to genesis entry",
+    )
+    p_rec.add_argument(
+        "--notes",
+        default="epoch cutover",
+        help="Audit notes recorded on --cutover-to genesis entry",
+    )
 
     # receiver
     p_recv = sub.add_parser("receiver", help="Query Checkpoint Receiver read endpoints.")
@@ -478,6 +521,22 @@ async def _dispatch(args: argparse.Namespace, cfg: CliConfig) -> tuple[int, Any]
         return 0, op_key_info(cfg)
     if cmd == "verify-worm":
         return await _run_verify_worm(args)
+    if cmd == "reconcile":
+        res = await op_reconcile(
+            cfg,
+            stream=args.stream,
+            worm_jsonl=args.worm_jsonl,
+            public_key=args.public_key,
+            restore=args.restore,
+            dry_run=args.dry_run,
+            cutover_to=args.cutover_to,
+            actor=args.actor,
+            notes=args.notes,
+        )
+        cls = res["report"]["classification"]
+        remediated = (args.restore and not args.dry_run) or args.cutover_to is not None
+        bad = cls in ("rollback_detected", "fork_detected", "tampered") and not remediated
+        return (2 if bad else 0), res
     if cmd == "receiver":
         if args.receiver_cmd == "metrics":
             return 0, await op_receiver(cfg, action="metrics")

@@ -12,7 +12,7 @@ SRC_DIR = Path(__file__).resolve().parents[1] / "src" / "dapr_ledger"
 # Neither any individual core file nor the total core SLOC may exceed these caps.
 CORE_SLOC_BUDGET: dict[str, int] = {
     "__init__.py": 83,
-    "_dapr_http.py": 259,
+    "_dapr_http.py": 264,
     "checkpoint.py": 1279,
     "errors.py": 16,
     "jcs.py": 102,
@@ -36,6 +36,7 @@ ADAPTER_SLOC_BUDGET: dict[str, int] = {
     "file_storage.py": 469,
     "mongo.py": 161,
     "postgres.py": 418,
+    "reconcile.py": 535,
     "testing.py": 249,
     "worm.py": 436,
 }
