@@ -459,11 +459,11 @@ class TestProducerBackgroundWorker(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(asyncio.CancelledError):
                 await w3.stop()
         # Clean up real tasks
-        w3.cancel_nowait()
-        await asyncio.gather(*w3._tasks, *w3._bootstrap_tasks, return_exceptions=True)
+        tasks = w3.cancel_nowait()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     def test_retire_prev_state_sync_publisher_cleanup_paths(self) -> None:
-        # Exercise _retire_prev_state outside a running event loop with owned publisher
+        # Exercise _retire_prev_state with close_nowait() and fallback close()
         rt = LedgerRuntime.create(
             app_id="sync-retire",
             storage=InMemoryLedgerStorage(),
@@ -473,41 +473,67 @@ class TestProducerBackgroundWorker(unittest.IsolatedAsyncioTestCase):
         )
         closed: list[str] = []
 
-        class _SyncOwnPub:
-            def __init__(self, loop: Any = None, *, is_closed: bool = False) -> None:
-                self._http = SimpleNamespace(
-                    _owned_client=SimpleNamespace(is_closed=is_closed),
-                    _client_loop=loop,
-                )
+        class _SyncNowaitPub:
+            def close_nowait(self) -> None:
+                closed.append("nowait")
 
+        class _SyncClosePub:
             async def close(self) -> None:
-                closed.append("closed")
+                closed.append("close")
+
+        class _NonAsyncClosePub:
+            def close(self) -> None:
+                closed.append("sync-close")
 
         assert rt._config is not None
-        # 1) Already-closed owned client -> early return
         rt._config.owns_publisher = True
-        rt._config.publisher = _SyncOwnPub(is_closed=True)  # type: ignore[assignment]
-        rt._retire_prev_state(rt._config, None)
-        self.assertEqual(closed, [])
 
-        # 2) No client loop -> falls back to asyncio.run(close_fn())
-        rt._config.publisher = _SyncOwnPub(loop=None, is_closed=False)  # type: ignore[assignment]
+        # 1) Publisher implementing close_nowait() -> uses it directly without reading _http
+        rt._config.publisher = _SyncNowaitPub()  # type: ignore[assignment]
         rt._retire_prev_state(rt._config, None)
-        self.assertEqual(closed, ["closed"])
+        self.assertEqual(closed, ["nowait"])
 
-        # 3) Stopped non-closed client loop -> uses client_loop.run_until_complete
+        # 2) Custom async close() without close_nowait() outside event loop -> asyncio.run
         closed.clear()
-        idle_loop = asyncio.new_event_loop()
-        try:
-            rt._config.publisher = _SyncOwnPub(loop=idle_loop, is_closed=False)  # type: ignore[assignment]
-            rt._retire_prev_state(rt._config, None)
-            self.assertEqual(closed, ["closed"])
-        finally:
-            idle_loop.close()
+        rt._config.publisher = _SyncClosePub()  # type: ignore[assignment]
+        rt._retire_prev_state(rt._config, None)
+        self.assertEqual(closed, ["close"])
+
+        # 3) Custom sync close() outside event loop -> invoked synchronously
+        closed.clear()
+        rt._config.publisher = _NonAsyncClosePub()  # type: ignore[assignment]
+        rt._retire_prev_state(rt._config, None)
+        self.assertEqual(closed, ["sync-close"])
 
         # 4) Non-callable close -> early return
         rt._config.publisher = SimpleNamespace()  # type: ignore[assignment]
         rt._retire_prev_state(rt._config, None)
+
+        # 5) Inside a running loop, close_nowait() and fallback close() track tasks
+        async def _async_checks() -> None:
+            class _TaskNowaitPub:
+                def close_nowait(self) -> asyncio.Task[None]:
+                    async def _close() -> None:
+                        closed.append("task-nowait")
+
+                    return asyncio.create_task(_close())
+
+            class _PlainLoopClosePub:
+                def close(self) -> None:
+                    closed.append("sync-in-loop")
+
+            assert rt._config is not None
+            closed.clear()
+            rt._config.publisher = _TaskNowaitPub()  # type: ignore[assignment]
+            rt._retire_prev_state(rt._config, None)
+            rt._config.publisher = _SyncClosePub()  # type: ignore[assignment]
+            rt._retire_prev_state(rt._config, None)
+            rt._config.publisher = _PlainLoopClosePub()  # type: ignore[assignment]
+            rt._retire_prev_state(rt._config, None)
+            await asyncio.gather(*list(rt._closing_tasks), return_exceptions=True)
+            self.assertEqual(sorted(closed), ["close", "sync-in-loop", "task-nowait"])
+
+        asyncio.run(_async_checks())
 
 
 if __name__ == "__main__":

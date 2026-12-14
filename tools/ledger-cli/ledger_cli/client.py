@@ -27,7 +27,7 @@ from dapr_ledger import (
     reconcile_stream,
     restore_stream_from_worm,
 )
-from dapr_ledger._dapr_http import _validate_dapr_url, _validate_path_segment
+from dapr_ledger.dapr_http import resolve_dapr_http_url, validate_dapr_url, validate_path_segment
 from dapr_ledger.models import (
     CheckpointRecord,
     SecurityIncident,
@@ -37,16 +37,6 @@ from dapr_ledger.models import (
 from dapr_ledger.signing import KeyResolver
 from dapr_ledger.storage import _encode_seg
 from dapr_ledger.verification import utc_now_iso
-
-
-def _default_dapr_url(env: Mapping[str, str]) -> str:
-    raw = env.get("DAPR_HTTP_URL", "").strip()
-    if raw:
-        return _validate_dapr_url(raw)
-    port = env.get("DAPR_HTTP_PORT", "3500").strip() or "3500"
-    if not (port.isascii() and port.isdigit() and 1 <= int(port) <= 65535):
-        raise ValueError(f"Invalid DAPR_HTTP_PORT: {port!r}")
-    return f"http://localhost:{int(port)}"
 
 
 def _receiver_stream_path(app_id: str, ledger_id: str, stream: str) -> str:
@@ -77,13 +67,11 @@ class CliConfig:
     timeout_seconds: float = 5.0
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "dapr_http_url", _validate_dapr_url(self.dapr_http_url))
-        object.__setattr__(self, "receiver_url", _validate_dapr_url(self.receiver_url))
-        object.__setattr__(
-            self, "statestore", _validate_path_segment(self.statestore, "statestore")
-        )
-        object.__setattr__(self, "pubsub", _validate_path_segment(self.pubsub, "pubsub"))
-        object.__setattr__(self, "topic", _validate_path_segment(self.topic, "topic"))
+        object.__setattr__(self, "dapr_http_url", validate_dapr_url(self.dapr_http_url))
+        object.__setattr__(self, "receiver_url", validate_dapr_url(self.receiver_url))
+        object.__setattr__(self, "statestore", validate_path_segment(self.statestore, "statestore"))
+        object.__setattr__(self, "pubsub", validate_path_segment(self.pubsub, "pubsub"))
+        object.__setattr__(self, "topic", validate_path_segment(self.topic, "topic"))
         if (
             isinstance(self.timeout_seconds, bool)
             or not isinstance(self.timeout_seconds, (int, float))
@@ -106,7 +94,7 @@ class CliConfig:
         pub_export_raw = env.get("PUBLIC_KEY_EXPORT_PATH", "").strip()
         return cls(
             dapr_http_url=(
-                ov["dapr_http_url"] if "dapr_http_url" in ov else _default_dapr_url(env)
+                ov["dapr_http_url"] if "dapr_http_url" in ov else resolve_dapr_http_url(environ=env)
             ),
             dapr_api_token=(
                 ov["dapr_api_token"]

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import math
 import os
 import threading
 import time
@@ -15,6 +14,7 @@ from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, utils
 
+from dapr_ledger._internal import stat_fingerprint, validate_reload_interval
 from dapr_ledger.errors import KeyNotFoundError
 
 logger = logging.getLogger(__name__)
@@ -141,14 +141,6 @@ class LocalSigner:
         return r.to_bytes(32, "big") + s.to_bytes(32, "big")
 
 
-def _stat_fp(path: Path) -> tuple[int, int, int] | None:
-    try:
-        st = os.stat(path)
-    except OSError:
-        return None
-    return (st.st_mtime_ns, st.st_size, st.st_ino)
-
-
 class LocalPemKeyResolver:
     """Resolves ES256 public keys from local PEM file(s) or in-memory PEM bytes."""
 
@@ -161,13 +153,9 @@ class LocalPemKeyResolver:
         reload_interval_seconds: float | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        if reload_interval_seconds is not None and (
-            not math.isfinite(reload_interval_seconds) or reload_interval_seconds < 0
-        ):
-            raise ValueError("reload_interval_seconds must be finite and >= 0 or None")
         self._key_path = Path(key_path) if key_path is not None else None
         self._keys_by_id = {k: Path(v) for k, v in (keys_by_id or {}).items()}
-        self._reload_interval_seconds = reload_interval_seconds
+        self._reload_interval_seconds = validate_reload_interval(reload_interval_seconds)
         self._clock = clock
         self._lock = threading.RLock()
         self._inline_keys: dict[str, ec.EllipticCurvePublicKey] = {}
@@ -203,15 +191,17 @@ class LocalPemKeyResolver:
     def _compute_fingerprint(self) -> Any:
         kp_fp: Any = None
         if self._key_path is not None:
-            kp_stat = _stat_fp(self._key_path)
+            kp_stat = stat_fingerprint(self._key_path)
             if kp_stat is None:
                 kp_fp = ("missing",)
             elif self._key_path.is_dir():
-                entries = tuple((p.name, _stat_fp(p)) for p in sorted(self._key_path.glob("*.pem")))
+                entries = tuple(
+                    (p.name, stat_fingerprint(p)) for p in sorted(self._key_path.glob("*.pem"))
+                )
                 kp_fp = ("dir", kp_stat, entries)
             else:
                 kp_fp = ("file", kp_stat)
-        by_id_fp = tuple((kid, _stat_fp(p)) for kid, p in sorted(self._keys_by_id.items()))
+        by_id_fp = tuple((kid, stat_fingerprint(p)) for kid, p in sorted(self._keys_by_id.items()))
         return (kp_fp, by_id_fp)
 
     def _load_disk_keys(
@@ -241,7 +231,7 @@ class LocalPemKeyResolver:
                     del self._ignored_bad_files[stale]
                 dir_keys = 0
                 for pem_file in pem_files:
-                    fp = _stat_fp(pem_file)
+                    fp = stat_fingerprint(pem_file)
                     try:
                         key_id, pub_key = self._load_pem(pem_file)
                         loaded[key_id] = pub_key

@@ -1,17 +1,15 @@
 from __future__ import annotations
 
-import asyncio
 import base64
 import logging
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterable
-from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Generic, Literal, TypeVar
 
 from pydantic import BaseModel, ValidationError
 
+from dapr_ledger._internal import KeyedAsyncLock
 from dapr_ledger.errors import LedgerRollbackError, LedgerTamperedError
 from dapr_ledger.models import (
     HeadAttestationData,
@@ -48,12 +46,6 @@ TPayload = TypeVar("TPayload")
 
 StreamHeadRef = tuple[int, str]
 """(version, entry_hash) of a Ledger Stream head."""
-
-
-@dataclass
-class _StreamLock:
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    users: int = 0
 
 
 class Ledger(Generic[TPayload]):
@@ -101,7 +93,7 @@ class Ledger(Generic[TPayload]):
         self._known_heads: dict[str, StreamHeadRef] = {}
         # Highest head whose full prefix v1..version was verified in this process.
         self._verified_heads: dict[str, StreamHeadRef] = {}
-        self._stream_locks: dict[str, _StreamLock] = {}
+        self._stream_locks: KeyedAsyncLock[str] = KeyedAsyncLock()
         self._on_async_activity = _on_async_activity
 
     @property
@@ -109,24 +101,36 @@ class Ledger(Generic[TPayload]):
         """Signing key IDs accepted by this Ledger, or None when any resolved key is valid."""
         return self._allowed_key_ids
 
+    @property
+    def schema(self) -> type[BaseModel] | None:
+        """Payload schema registered with this Ledger, if any."""
+        return self._schema
+
+    def reconcile_registration(
+        self,
+        *,
+        topic: str | None = None,
+        schema: type[BaseModel] | None = None,
+        stream_key: str | None = None,
+    ) -> None:
+        """Verify repeated get_ledger parameters match and bind a schema if previously unset."""
+        if topic is not None and topic != self.topic_name:
+            raise ValueError(f"Ledger {self.ledger_id!r} topic conflict: {self.topic_name!r}")
+        if schema is not None and self._schema is not None and schema is not self._schema:
+            raise ValueError(f"Ledger {self.ledger_id!r} schema conflict: {self._schema.__name__}")
+        if (
+            stream_key is not None
+            and self._validate_stream_key_field(stream_key, schema or self._schema)
+            != self.stream_key
+        ):
+            raise ValueError(f"Ledger {self.ledger_id!r} stream_key conflict: {self.stream_key!r}")
+        if self._schema is None and schema is not None:
+            self._validate_stream_key_field(self.stream_key, schema)
+            self._schema = schema
+
     def _notify_async_activity(self) -> None:
         if self._on_async_activity is not None:
             self._on_async_activity()
-
-    @asynccontextmanager
-    async def _acquire_stream_lock(self, stream_key: str) -> AsyncIterator[None]:
-        entry = self._stream_locks.get(stream_key)
-        if entry is None:
-            entry = _StreamLock()
-            self._stream_locks[stream_key] = entry
-        entry.users += 1
-        try:
-            async with entry.lock:
-                yield
-        finally:
-            entry.users -= 1
-            if entry.users == 0 and self._stream_locks.get(stream_key) is entry:
-                self._stream_locks.pop(stream_key, None)
 
     @staticmethod
     def _head_of(raw: StoredEntry | None) -> StreamHeadRef | None:
@@ -293,7 +297,7 @@ class Ledger(Generic[TPayload]):
             raise ValueError(f"payload is missing stream_key field {self.stream_key!r}")
         raw_key = payload_dict[self.stream_key] if stream_key is None else stream_key
         stream_clean = self._clean_stream_key(raw_key)
-        async with self._acquire_stream_lock(stream_clean):
+        async with self._stream_locks.acquire(stream_clean):
             latest = await self._storage.get_latest(self.ledger_id, stream_clean)
             if require_empty and latest is not None:
                 raise ValueError(f"Target stream {stream_clean!r} already exists")

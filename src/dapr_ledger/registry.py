@@ -5,9 +5,9 @@ import inspect
 import logging
 import math
 import os
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
-from types import TracebackType
+from types import MappingProxyType, TracebackType
 from typing import Any, Self, TypeVar, overload
 
 from pydantic import BaseModel
@@ -133,11 +133,10 @@ class BackgroundWorker:
         return self._stats
 
     def _target_ledgers(self) -> list[Ledger[Any]]:
+        ledgers = self._runtime.ledgers
         if self._ledger_ids is None:
-            return list(self._runtime._ledgers.values())
-        return [
-            self._runtime._ledgers[lid] for lid in self._ledger_ids if lid in self._runtime._ledgers
-        ]
+            return list(ledgers.values())
+        return [ledgers[lid] for lid in self._ledger_ids if lid in ledgers]
 
     async def _handle_error(self, op: str, ledger_id: str, exc: Exception) -> None:
         self._stats.errors += 1
@@ -171,11 +170,13 @@ class BackgroundWorker:
                 break
             await self._run_tick(op)
 
-    def cancel_nowait(self) -> None:
+    def cancel_nowait(self) -> list[asyncio.Task[None]]:
         self._stop_event.set()
-        for task in (*self._tasks, *self._bootstrap_tasks):
+        tasks = [*self._tasks, *self._bootstrap_tasks]
+        for task in tasks:
             if not task.done():
                 task.cancel()
+        return tasks
 
     async def stop(self) -> None:
         """Signal loops to stop and await clean task termination (idempotent)."""
@@ -281,6 +282,11 @@ class LedgerRuntime:
         )
         return runtime
 
+    @property
+    def ledgers(self) -> Mapping[str, Ledger[Any]]:
+        """Read-only view of registered ledgers on this runtime."""
+        return MappingProxyType(self._ledgers)
+
     def _track_task(self, task: asyncio.Task[Any]) -> None:
         if not task.done():
             self._closing_tasks.add(task)
@@ -290,29 +296,22 @@ class LedgerRuntime:
         self, prev_cfg: _RuntimeConfig | None, prev_worker: BackgroundWorker | None
     ) -> None:
         if prev_worker is not None:
-            prev_worker.cancel_nowait()
-            for task in (*prev_worker._tasks, *prev_worker._bootstrap_tasks):
+            for task in prev_worker.cancel_nowait():
                 self._track_task(task)
         if prev_cfg is None or not prev_cfg.owns_publisher:
             return
-        http = getattr(prev_cfg.publisher, "_http", None)
-        if http is not None:
-            owned = getattr(http, "_owned_client", None)
-            if owned is None or owned.is_closed:
-                return
+        close_nowait = getattr(prev_cfg.publisher, "close_nowait", None)
+        if callable(close_nowait):
+            task = close_nowait()
+            if isinstance(task, asyncio.Task):
+                self._track_task(task)
+            return
         close_fn = getattr(prev_cfg.publisher, "close", None)
         if not callable(close_fn):
             return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
-            client_loop = getattr(http, "_client_loop", None)
-            if client_loop is not None and not client_loop.is_closed():
-                if client_loop.is_running():
-                    asyncio.run_coroutine_threadsafe(close_fn(), client_loop)
-                else:
-                    client_loop.run_until_complete(close_fn())
-                return
             res = close_fn()
             if inspect.isawaitable(res):
                 asyncio.run(res)
@@ -444,26 +443,7 @@ class LedgerRuntime:
         clean_id = validate_identifier(ledger_id.strip(), field_name="ledger_id", is_ledger_id=True)
         existing = self._ledgers.get(clean_id)
         if existing is not None:
-            if topic is not None and topic != existing.topic_name:
-                raise ValueError(f"Ledger {clean_id!r} topic conflict: {existing.topic_name!r}")
-            if (
-                schema is not None
-                and existing._schema is not None
-                and schema is not existing._schema
-            ):
-                raise ValueError(
-                    f"Ledger {clean_id!r} schema conflict: {existing._schema.__name__}"
-                )
-            if stream_key is not None and (
-                Ledger._validate_stream_key_field(stream_key, schema or existing._schema)
-                != existing.stream_key
-            ):
-                raise ValueError(
-                    f"Ledger {clean_id!r} stream_key conflict: {existing.stream_key!r}"
-                )
-            if existing._schema is None and schema is not None:
-                Ledger._validate_stream_key_field(existing.stream_key, schema)
-                existing._schema = schema
+            existing.reconcile_registration(topic=topic, schema=schema, stream_key=stream_key)
             return existing
 
         if stream_key is None:

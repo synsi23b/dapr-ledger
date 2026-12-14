@@ -21,10 +21,10 @@ from dapr_ledger import (  # noqa: E402
     LocalPemKeyResolver,
     LocalSigner,
 )
+from dapr_ledger._internal import parse_reload_interval  # noqa: E402
 from dapr_ledger.checkpoint import (  # noqa: E402
     _MAX_INFLIGHT_ATTESTATION_CHUNKS,
     _cap_str,
-    _parse_reload_interval,
     _parse_utc,
     _resolve_otel_meter,
 )
@@ -241,7 +241,7 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual((await receiver.handle_event(ev)).action, "SUCCESS")
             # Stream locks pruned once idle
-            self.assertEqual(receiver._stream_locks, {})
+            self.assertEqual(len(receiver._stream_locks), 0)
 
             # Storage outage while persisting incident (schema or signature) -> RETRY
             cp_storage.put_incident_errors.append(StorageUnavailableError("state down"))
@@ -285,7 +285,7 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
             raw_after, _ = await cp_storage.get_cursor("orders", "orders_ledger", "ord-1")
             assert raw_after is not None
             self.assertEqual(raw_after.status, "halted")
-            self.assertEqual(receiver._stream_locks, {})
+            self.assertEqual(len(receiver._stream_locks), 0)
 
             # Blob naming preserves standard paths and escapes '/' segments safely
             self.assertEqual(
@@ -384,12 +384,12 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
                 await receiver.list_cursors(status="bogus")  # type: ignore[arg-type]
 
     async def test_checkpoint_helpers_state_machine_and_attestation_edges(self) -> None:
-        # _parse_reload_interval, AllowlistPolicy, _cap_str, _parse_utc, _resolve_otel_meter
-        self.assertIsNone(_parse_reload_interval(None))
-        self.assertIsNone(_parse_reload_interval("  "))
-        self.assertIsNone(_parse_reload_interval("off"))
+        # parse_reload_interval, AllowlistPolicy, _cap_str, _parse_utc, _resolve_otel_meter
+        self.assertIsNone(parse_reload_interval(None))
+        self.assertIsNone(parse_reload_interval("  "))
+        self.assertIsNone(parse_reload_interval("off"))
         with self.assertRaisesRegex(ValueError, "Reload interval"):
-            _parse_reload_interval("-1")
+            parse_reload_interval("-1")
         with self.assertRaisesRegex(ValueError, "reload_interval_seconds"):
             AllowlistPolicy(AllowlistConfig(allow_all_local=True), reload_interval_seconds=-1.0)
         self.assertIsNone(_cap_str(None))

@@ -1,24 +1,27 @@
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import logging
-import math
 import os
 import sys
 import threading
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable, Iterable, Mapping
-from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import ValidationError
 
+from dapr_ledger._internal import (
+    KeyedAsyncLock,
+    parse_reload_interval,
+    stat_fingerprint,
+    validate_reload_interval,
+)
 from dapr_ledger.errors import (
     BlobAlreadyExistsError,
     KeyResolutionTransientError,
@@ -60,28 +63,6 @@ class ProcessResult:
     incident: SecurityIncident | None = None
 
 
-def _stat_fingerprint(path: Path) -> tuple[int, int, int] | None:
-    try:
-        st = os.stat(path)
-    except OSError:
-        return None
-    return (st.st_mtime_ns, st.st_size, st.st_ino)
-
-
-def _parse_reload_interval(raw: str | None) -> float | None:
-    if raw is None:
-        return None
-    clean = raw.strip().lower()
-    if not clean:
-        return None
-    if clean in ("none", "off", "disabled"):
-        return None
-    val = float(clean)
-    if not math.isfinite(val) or val < 0:
-        raise ValueError(f"Reload interval must be >= 0 or 'none', got {raw!r}")
-    return val
-
-
 class AllowlistPolicy:
     """Enforces app_id -> (ledgers + key_ids) authorization and optional start version pins."""
 
@@ -94,19 +75,15 @@ class AllowlistPolicy:
         strict: bool = True,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        if reload_interval_seconds is not None and (
-            not math.isfinite(reload_interval_seconds) or reload_interval_seconds < 0
-        ):
-            raise ValueError("reload_interval_seconds must be finite and >= 0 or None")
         self._config = config
         self._source_path = Path(source_path) if source_path is not None else None
-        self._reload_interval_seconds = reload_interval_seconds
+        self._reload_interval_seconds = validate_reload_interval(reload_interval_seconds)
         self._strict = strict
         self._clock = clock
         self._lock = threading.RLock()
         self._last_checked: float | None = clock() if self._source_path is not None else None
         self._last_stat: tuple[int, int, int] | None = (
-            _stat_fingerprint(self._source_path) if self._source_path is not None else None
+            stat_fingerprint(self._source_path) if self._source_path is not None else None
         )
 
     @property
@@ -133,7 +110,7 @@ class AllowlistPolicy:
             ):
                 return False
             self._last_checked = now
-            fp = _stat_fingerprint(self._source_path)
+            fp = stat_fingerprint(self._source_path)
             if fp is None:
                 logger.warning(
                     "Allowlist file unavailable at %s; keeping last known-good policy",
@@ -223,7 +200,7 @@ class AllowlistPolicy:
         env = os.environ if environ is None else environ
         raw_interval = env.get("ALLOWLIST_RELOAD_INTERVAL_SECONDS")
         interval = (
-            _parse_reload_interval(raw_interval)
+            parse_reload_interval(raw_interval)
             if raw_interval is not None and raw_interval.strip()
             else reload_interval_seconds
         )
@@ -328,12 +305,6 @@ def _cap_raw_event(raw_event: dict[str, Any]) -> dict[str, Any]:
 
 
 @dataclass
-class _StreamLock:
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    users: int = 0
-
-
-@dataclass
 class _GapState:
     expected_version: int
     first_seen: float
@@ -431,7 +402,7 @@ class CheckpointReceiver:
         self._clock = clock
         self._meter = meter
         self._otel_counters: dict[str, Any] = {}
-        self._stream_locks: dict[tuple[str, str, str], _StreamLock] = {}
+        self._stream_locks: KeyedAsyncLock[tuple[str, str, str]] = KeyedAsyncLock()
         self._gap_states: dict[tuple[str, str, str], _GapState] = {}
         self._attestation_chunks: dict[tuple[str, str, str, str, int], dict[int, set[str]]] = {}
         self._checkpoints_written = 0
@@ -460,24 +431,6 @@ class CheckpointReceiver:
                 counter.add(amount)
         except Exception:
             return
-
-    @asynccontextmanager
-    async def _acquire_stream_lock(
-        self, app_id: str, ledger_id: str, stream_key: str
-    ) -> AsyncIterator[None]:
-        key = (app_id, ledger_id, stream_key)
-        entry = self._stream_locks.get(key)
-        if entry is None:
-            entry = _StreamLock()
-            self._stream_locks[key] = entry
-        entry.users += 1
-        try:
-            async with entry.lock:
-                yield
-        finally:
-            entry.users -= 1
-            if entry.users == 0 and self._stream_locks.get(key) is entry:
-                self._stream_locks.pop(key, None)
 
     async def _persist_halted_cursor(
         self,
@@ -721,7 +674,9 @@ class CheckpointReceiver:
                 )
 
             entry = event.entry
-            async with self._acquire_stream_lock(entry.app_id, entry.ledger_id, entry.stream_key):
+            async with self._stream_locks.acquire(
+                (entry.app_id, entry.ledger_id, entry.stream_key)
+            ):
                 return await self._apply_state_machine(raw_event, event)
         except (
             StorageUnavailableError,
@@ -1227,7 +1182,9 @@ class CheckpointReceiver:
             counts: dict[str, int] = {}
             incidents: list[SecurityIncident] = []
             for head in data.heads:
-                async with self._acquire_stream_lock(data.app_id, data.ledger_id, head.stream_key):
+                async with self._stream_locks.acquire(
+                    (data.app_id, data.ledger_id, head.stream_key)
+                ):
                     outcome = await self._check_attested_head(raw_event, event, head)
                 if isinstance(outcome, SecurityIncident):
                     incidents.append(outcome)
@@ -1269,8 +1226,8 @@ class CheckpointReceiver:
                         and cur.status == "active"
                         and cur.stream_key not in complete_keys
                     ):
-                        async with self._acquire_stream_lock(
-                            data.app_id, data.ledger_id, cur.stream_key
+                        async with self._stream_locks.acquire(
+                            (data.app_id, data.ledger_id, cur.stream_key)
                         ):
                             outcome = await self._check_missing_attested_stream(
                                 raw_event, event, cur.stream_key, attested_at=attested_at_dt

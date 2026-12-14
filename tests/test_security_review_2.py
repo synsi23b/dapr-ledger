@@ -34,12 +34,12 @@ from dapr_ledger import (  # noqa: E402
     LocalSigner,
     NullPublisher,
 )
-from dapr_ledger._dapr_http import DaprHttpClient  # noqa: E402
 from dapr_ledger.azure import (  # noqa: E402
     AzureBlobCheckpointStorage,
     AzureKeyVaultKeyResolver,
     _jwk_to_ec_public_key,
 )
+from dapr_ledger.dapr_http import DaprHttpClient  # noqa: E402
 from dapr_ledger.errors import (  # noqa: E402
     KeyNotFoundError,
     StorageUnavailableError,

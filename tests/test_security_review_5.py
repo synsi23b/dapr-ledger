@@ -893,7 +893,7 @@ class TestSecurityReview5Medium(unittest.IsolatedAsyncioTestCase):
     async def test_f8_dapr_http_url_path_segment_and_bulk_decode_guards(self) -> None:
         import httpx2
 
-        from dapr_ledger._dapr_http import DaprHttpClient, _validate_dapr_url
+        from dapr_ledger.dapr_http import DaprHttpClient, validate_dapr_url
         from dapr_ledger.errors import StorageUnavailableError
 
         for bad_url in (
@@ -903,7 +903,7 @@ class TestSecurityReview5Medium(unittest.IsolatedAsyncioTestCase):
             "http://localhost:3500/\x00",
         ):
             with self.assertRaises(ValueError):
-                _validate_dapr_url(bad_url)
+                validate_dapr_url(bad_url)
 
         seen_paths: list[str] = []
 

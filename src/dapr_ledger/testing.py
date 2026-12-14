@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-import asyncio
 import logging
 import uuid
 from typing import Any
 
 from pydantic import ValidationError
 
+from dapr_ledger._internal import KeyedAsyncLock
 from dapr_ledger.errors import (
     BlobAlreadyExistsError,
     PreconditionFailedError,
@@ -70,20 +70,14 @@ class InMemoryLedgerStorage:
 
     def __init__(self) -> None:
         self.docs: dict[str, list[dict[str, Any]]] = {}
-        self._locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._locks: KeyedAsyncLock[tuple[str, str]] = KeyedAsyncLock()
         self.snapshots: dict[tuple[str, str], StreamSnapshot] = {}
-
-    def _get_lock(self, ledger_id: str, stream_key: str) -> asyncio.Lock:
-        key = (ledger_id, stream_key)
-        if key not in self._locks:
-            self._locks[key] = asyncio.Lock()
-        return self._locks[key]
 
     async def ensure_indexes(self, ledger_id: str) -> None:
         self.docs.setdefault(ledger_id, [])
 
     async def append_entry(self, ledger_id: str, record: StoredLedgerEntry) -> StoredLedgerEntry:
-        async with self._get_lock(ledger_id, record.stream_key):
+        async with self._locks.acquire((ledger_id, record.stream_key)):
             docs = self.docs.setdefault(ledger_id, [])
             stream_docs = [d for d in docs if d.get("stream_key") == record.stream_key]
             if not stream_docs:

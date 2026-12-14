@@ -30,8 +30,8 @@ from dapr_ledger import (  # noqa: E402
     LocalPemKeyResolver,
     LocalSigner,
 )
-from dapr_ledger._dapr_http import DaprHttpClient, resolve_dapr_http_url  # noqa: E402
 from dapr_ledger.azure import AzureBlobCheckpointStorage  # noqa: E402
+from dapr_ledger.dapr_http import DaprHttpClient, resolve_dapr_http_url  # noqa: E402
 from dapr_ledger.models import (  # noqa: E402
     AllowlistConfig,
     AppAllowlistEntry,

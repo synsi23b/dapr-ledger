@@ -29,8 +29,8 @@ from dapr_ledger import (  # noqa: E402
     LocalSigner,
     NullPublisher,
 )
-from dapr_ledger._dapr_http import DaprHttpClient  # noqa: E402
 from dapr_ledger.azure import AzureBlobCheckpointStorage  # noqa: E402
+from dapr_ledger.dapr_http import DaprHttpClient  # noqa: E402
 from dapr_ledger.errors import StorageUnavailableError  # noqa: E402
 from dapr_ledger.models import (  # noqa: E402
     AllowlistConfig,
@@ -465,7 +465,7 @@ class TestAuditedBugFixes(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(sorted(e.version for e in entries), list(range(1, 11)))
         self.assertEqual(len(await led.get_history("hot-stream")), 10)
-        self.assertEqual(led._stream_locks, {})
+        self.assertEqual(len(led._stream_locks), 0)
 
     async def test_footgun7_runtime_shares_ledger_instance_and_rejects_conflicts(self) -> None:
         rt = LedgerRuntime.create(
@@ -479,7 +479,7 @@ class TestAuditedBugFixes(unittest.IsolatedAsyncioTestCase):
         again = rt.get_ledger("cfg")
         self.assertIs(untyped, typed)
         self.assertIs(typed, again)
-        self.assertIs(typed._schema, _SamplePayload)
+        self.assertIs(typed.schema, _SamplePayload)
 
         with self.assertRaises(ValueError):
             rt.get_ledger("cfg", schema=_OtherPayload)

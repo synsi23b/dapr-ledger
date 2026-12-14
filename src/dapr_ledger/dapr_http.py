@@ -16,7 +16,7 @@ from dapr_ledger.errors import PreconditionFailedError, StorageUnavailableError
 _CONFLICT_MARKERS = ("etag mismatch", "no item was updated", "could not serialize access")
 
 
-def _validate_dapr_url(url: str) -> str:
+def validate_dapr_url(url: str) -> str:
     if any(ord(c) < 0x20 or ord(c) == 0x7F for c in url):
         raise ValueError(f"Invalid Dapr HTTP URL: {url!r}")
     clean = url.strip().rstrip("/")
@@ -41,7 +41,7 @@ def _validate_dapr_url(url: str) -> str:
     return clean
 
 
-def _validate_path_segment(value: str, name: str) -> str:
+def validate_path_segment(value: str, name: str) -> str:
     if (
         not isinstance(value, str)
         or not value
@@ -53,14 +53,17 @@ def _validate_path_segment(value: str, name: str) -> str:
     return value
 
 
-def resolve_dapr_http_url(dapr_http_url: str | None = None) -> str:
+def resolve_dapr_http_url(
+    dapr_http_url: str | None = None, *, environ: Mapping[str, str] | None = None
+) -> str:
     """Resolve and validate the base Dapr sidecar HTTP URL from argument or environment."""
     if dapr_http_url is not None and dapr_http_url.strip():
-        return _validate_dapr_url(dapr_http_url)
-    env_url = os.getenv("DAPR_HTTP_URL", "").strip()
+        return validate_dapr_url(dapr_http_url)
+    env = os.environ if environ is None else environ
+    env_url = env.get("DAPR_HTTP_URL", "").strip()
     if env_url:
-        return _validate_dapr_url(env_url)
-    port_raw = os.getenv("DAPR_HTTP_PORT", "3500").strip() or "3500"
+        return validate_dapr_url(env_url)
+    port_raw = env.get("DAPR_HTTP_PORT", "3500").strip() or "3500"
     if not (port_raw.isascii() and port_raw.isdigit() and 1 <= int(port_raw) <= 65535):
         raise ValueError(f"Invalid DAPR_HTTP_PORT: {port_raw!r}")
     return f"http://localhost:{int(port_raw)}"
@@ -144,6 +147,37 @@ class DaprHttpClient:
         self._owned_client = None
         self._client_loop = None
 
+    def close_nowait(self) -> asyncio.Task[None] | None:
+        """Retire any internally owned client from sync or async contexts."""
+        if self._owned_client is None or self._owned_client.is_closed:
+            self._owned_client = None
+            self._client_loop = None
+            return None
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            client_loop = self._client_loop
+            if client_loop is not None and not client_loop.is_closed():
+                if client_loop.is_running():
+                    asyncio.run_coroutine_threadsafe(self.close(), client_loop)
+                else:
+                    client_loop.run_until_complete(self.close())
+                return None
+            asyncio.run(self.close())
+            return None
+        return loop.create_task(self.close())
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        await self.close()
+
     async def publish(
         self,
         pubsub_name: str,
@@ -153,8 +187,8 @@ class DaprHttpClient:
         metadata: Mapping[str, str] | None = None,
     ) -> None:
         """Publish a JSON payload to a Dapr Pub/Sub topic."""
-        pubsub_clean = _validate_path_segment(pubsub_name, "pubsub_name")
-        topic_clean = _validate_path_segment(topic, "topic")
+        pubsub_clean = validate_path_segment(pubsub_name, "pubsub_name")
+        topic_clean = validate_path_segment(topic, "topic")
         url = (
             f"{self.dapr_http_url}/v1.0/publish/"
             f"{quote(pubsub_clean, safe='')}/{quote(topic_clean, safe='')}"
@@ -207,7 +241,7 @@ class DaprHttpClient:
         return params or None
 
     def _state_base(self, store_name: str) -> str:
-        store_clean = _validate_path_segment(store_name, "store_name")
+        store_clean = validate_path_segment(store_name, "store_name")
         return f"{self.dapr_http_url}/v1.0/state/{quote(store_clean, safe='')}"
 
     async def state_get(
@@ -218,7 +252,7 @@ class DaprHttpClient:
         consistency: str | None = "strong",
         metadata: Mapping[str, str] | None = None,
     ) -> tuple[Any | None, str | None]:
-        key_clean = _validate_path_segment(key, "key")
+        key_clean = validate_path_segment(key, "key")
         resp = await self._state_request(
             "GET",
             f"{self._state_base(store_name)}/{quote(key_clean, safe='')}",
@@ -243,6 +277,21 @@ class DaprHttpClient:
         params = {f"metadata.{k}": v for k, v in (metadata or {}).items()}
         await self._state_request(
             "POST", self._state_base(store_name), action="save", json=items, params=params or None
+        )
+
+    async def state_delete(
+        self,
+        store_name: str,
+        key: str,
+        *,
+        metadata: Mapping[str, str] | None = None,
+    ) -> None:
+        key_clean = validate_path_segment(key, "key")
+        await self._state_request(
+            "DELETE",
+            f"{self._state_base(store_name)}/{quote(key_clean, safe='')}",
+            action="delete",
+            params=self._state_params(metadata),
         )
 
     async def state_transaction(
@@ -312,6 +361,10 @@ class _DaprClientMixin:
     async def close(self) -> None:
         """Close any internally owned HTTP client."""
         await self._http.close()
+
+    def close_nowait(self) -> asyncio.Task[None] | None:
+        """Retire any internally owned HTTP client without awaiting."""
+        return self._http.close_nowait()
 
     async def __aenter__(self) -> Self:
         return self

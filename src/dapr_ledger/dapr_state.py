@@ -7,7 +7,7 @@ from typing import Any, TypeVar
 import httpx2
 from pydantic import ValidationError
 
-from dapr_ledger._dapr_http import DaprHttpClient, _DaprClientMixin
+from dapr_ledger.dapr_http import DaprHttpClient, _DaprClientMixin
 from dapr_ledger.errors import (
     BlobAlreadyExistsError,
     ConcurrentWriteError,

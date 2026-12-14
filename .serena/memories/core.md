@@ -4,7 +4,7 @@ Tamper-evident audit ledger and WORM checkpoint receiver for Dapr Python microse
 
 ## Source Map
 - `src/dapr_ledger/`: main library package
-  - Core kernel (SLOC-capped): `__init__.py`, `_dapr_http.py`, `checkpoint.py`, `errors.py`, `jcs.py`, `ledger.py`, `models.py`, `publisher.py`, `registry.py`, `signing.py`, `storage.py`, `verification.py`, `version.py`
+  - Core kernel (SLOC-capped): `__init__.py`, `_internal.py`, `dapr_http.py`, `checkpoint.py`, `errors.py`, `jcs.py`, `ledger.py`, `models.py`, `publisher.py`, `registry.py`, `signing.py`, `storage.py`, `verification.py`, `version.py`
   - Adapters & verification tools (per-file SLOC-capped): `azure.py`, `dapr_state.py`, `file_storage.py`, `mongo.py`, `postgres.py`, `reconcile.py`, `testing.py`, `worm.py`
   - Reference receiver server: `src/dapr_ledger/reference/` (`app.py`, `auth.py`, `config.py`)
 - `tools/ledger-cli/`: standalone CLI package (`dapr-ledger-cli`) and its tests

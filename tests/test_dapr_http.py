@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import ModuleType
@@ -28,7 +30,7 @@ from dapr_ledger import (  # noqa: E402
     LocalSigner,
     NullPublisher,
 )
-from dapr_ledger._dapr_http import (  # noqa: E402
+from dapr_ledger.dapr_http import (  # noqa: E402
     DaprHttpClient,
     inject_trace_headers,
     resolve_dapr_http_url,
@@ -384,6 +386,135 @@ class TestDaprHttpFeatures(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(got, {"k-ok": {"v": 1}})
         finally:
             await http.close()
+
+    async def test_resolve_url_environ_state_delete_and_context_manager(self) -> None:
+        self.assertEqual(
+            resolve_dapr_http_url(environ={"DAPR_HTTP_PORT": "3591"}),
+            "http://localhost:3591",
+        )
+        self.assertEqual(
+            resolve_dapr_http_url(environ={"DAPR_HTTP_URL": "http://127.0.0.1:3592/"}),
+            "http://127.0.0.1:3592",
+        )
+        self.assertEqual(resolve_dapr_http_url(environ={}), "http://localhost:3500")
+        with self.assertRaises(ValueError):
+            resolve_dapr_http_url(environ={"DAPR_HTTP_PORT": "99999"})
+
+        calls: list[tuple[str, str, str]] = []
+
+        def _handler(request: httpx2.Request) -> httpx2.Response:
+            calls.append((request.method, str(request.url.path), str(request.url.query.decode())))
+            if request.url.path.endswith("/conflict"):
+                return httpx2.Response(409)
+            if request.url.path.endswith("/boom"):
+                return httpx2.Response(500)
+            return httpx2.Response(204)
+
+        async with DaprHttpClient(
+            dapr_http_url="http://dapr:3500",
+            transport=httpx2.MockTransport(_handler),
+        ) as http:
+            await http.state_delete("statestore", "k1")
+            await http.state_delete("statestore", "k2", metadata={"partitionKey": "l1"})
+            with self.assertRaises(ValueError):
+                await http.state_delete("statestore", "..")
+            with self.assertRaises(PreconditionFailedError):
+                await http.state_delete("statestore", "conflict")
+            with self.assertRaises(StorageUnavailableError):
+                await http.state_delete("statestore", "boom")
+
+        self.assertEqual(calls[0], ("DELETE", "/v1.0/state/statestore/k1", ""))
+        self.assertEqual(
+            calls[1], ("DELETE", "/v1.0/state/statestore/k2", "metadata.partitionKey=l1")
+        )
+
+    async def test_close_nowait_async_loop_and_mixin(self) -> None:
+        http = DaprHttpClient(
+            dapr_http_url="http://dapr:3500",
+            transport=httpx2.MockTransport(lambda _r: httpx2.Response(204)),
+        )
+        self.assertIsNone(http.close_nowait())
+        await http.state_get("statestore", "k")
+        task = http.close_nowait()
+        self.assertIsInstance(task, asyncio.Task)
+        assert task is not None
+        await task
+        self.assertIsNone(http.close_nowait())
+
+        pub = DaprEventPublisher(
+            dapr_http_url="http://dapr:3500",
+            transport=httpx2.MockTransport(lambda _r: httpx2.Response(204)),
+        )
+        self.assertIsNone(pub.close_nowait())
+
+    def test_close_nowait_sync_loop_and_cross_thread_paths(self) -> None:
+        def _handler(_request: httpx2.Request) -> httpx2.Response:
+            return httpx2.Response(204)
+
+        # 1) No running loop and cleared _client_loop -> asyncio.run
+        http_no_loop = DaprHttpClient(
+            dapr_http_url="http://dapr:3500",
+            transport=httpx2.MockTransport(_handler),
+        )
+
+        async def _warm(client: DaprHttpClient) -> None:
+            await client.state_get("statestore", "k")
+
+        asyncio.run(_warm(http_no_loop))
+        self.assertIsNone(http_no_loop.close_nowait())
+
+        # Create owned client via asyncio.run and drop loop affinity so asyncio.run fallback hits
+        async def _warm_and_keep(client: DaprHttpClient) -> httpx2.AsyncClient:
+            return client.get_client()
+
+        # Re-test: open on idle_loop, then drop _client_loop -> asyncio.run
+        idle_loop = asyncio.new_event_loop()
+        try:
+            idle_loop.run_until_complete(_warm(http_no_loop))
+            http_no_loop._client_loop = None
+            self.assertIsNone(http_no_loop.close_nowait())
+        finally:
+            idle_loop.close()
+
+        # 2) Open stopped _client_loop -> run_until_complete
+        http_idle = DaprHttpClient(
+            dapr_http_url="http://dapr:3500",
+            transport=httpx2.MockTransport(_handler),
+        )
+        stopped_loop = asyncio.new_event_loop()
+        try:
+            stopped_loop.run_until_complete(_warm(http_idle))
+            self.assertIsNone(http_idle.close_nowait())
+            self.assertIsNone(http_idle._owned_client)
+        finally:
+            stopped_loop.close()
+
+        # 3) Running _client_loop on another thread -> run_coroutine_threadsafe
+        http_bg = DaprHttpClient(
+            dapr_http_url="http://dapr:3500",
+            transport=httpx2.MockTransport(_handler),
+        )
+        bg_loop = asyncio.new_event_loop()
+        ready = threading.Event()
+
+        def _run_bg() -> None:
+            asyncio.set_event_loop(bg_loop)
+            bg_loop.call_soon(ready.set)
+            bg_loop.run_forever()
+
+        thread = threading.Thread(target=_run_bg, daemon=True)
+        thread.start()
+        try:
+            ready.wait(timeout=2.0)
+            fut = asyncio.run_coroutine_threadsafe(_warm(http_bg), bg_loop)
+            fut.result(timeout=2.0)
+            self.assertIsNone(http_bg.close_nowait())
+            # Flush scheduled coroutine before stopping background loop
+            asyncio.run_coroutine_threadsafe(asyncio.sleep(0), bg_loop).result(timeout=2.0)
+        finally:
+            bg_loop.call_soon_threadsafe(bg_loop.stop)
+            thread.join(timeout=2.0)
+            bg_loop.close()
 
 
 if __name__ == "__main__":

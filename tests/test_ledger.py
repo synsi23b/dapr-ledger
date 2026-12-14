@@ -758,18 +758,18 @@ class TestLedgerEdgeCasesAndFallbacks(unittest.IsolatedAsyncioTestCase):
             key_resolver=self.resolver,
         )
 
-        # Concurrent _acquire_stream_lock keeps lock alive while waiter is queued
+        # Concurrent KeyedAsyncLock.acquire keeps lock alive while waiter is queued
         entered_first = asyncio.Event()
         allow_first_exit = asyncio.Event()
 
         async def _hold_first() -> None:
-            async with ledger._acquire_stream_lock("s-lock"):
+            async with ledger._stream_locks.acquire("s-lock"):
                 entered_first.set()
                 await allow_first_exit.wait()
 
         async def _wait_second() -> None:
             await entered_first.wait()
-            async with ledger._acquire_stream_lock("s-lock"):
+            async with ledger._stream_locks.acquire("s-lock"):
                 pass
 
         t1 = asyncio.create_task(_hold_first())
@@ -777,10 +777,12 @@ class TestLedgerEdgeCasesAndFallbacks(unittest.IsolatedAsyncioTestCase):
         await entered_first.wait()
         await asyncio.sleep(0)
         self.assertIn("s-lock", ledger._stream_locks)
-        self.assertGreaterEqual(ledger._stream_locks["s-lock"].users, 1)
+        self.assertGreaterEqual(ledger._stream_locks.active_users("s-lock"), 1)
         allow_first_exit.set()
         await asyncio.gather(t1, t2)
         self.assertNotIn("s-lock", ledger._stream_locks)
+        self.assertEqual(ledger._stream_locks.active_users("s-lock"), 0)
+        self.assertEqual(len(ledger._stream_locks), 0)
 
         # _guard_head error paths: corrupted get_latest, regression in fresh_docs, fork
         ledger._known_heads["s1"] = (2, "h2")

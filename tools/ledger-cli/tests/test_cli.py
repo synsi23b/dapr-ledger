@@ -818,7 +818,9 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
     async def test_f8_cli_segments_token_clear_raw_errors_and_readonly_reconcile(self) -> None:
         import os
 
-        from ledger_cli.attacks import _DaprRawClient
+        from dapr_ledger.errors import StorageUnavailableError
+
+        from ledger_cli.attacks import _open_dapr_http
         from ledger_cli.client import open_ledger_context
 
         for kw in ({"statestore": ".."}, {"pubsub": "a\\b"}, {"topic": "."}):
@@ -848,26 +850,29 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
             else:
                 os.environ["DAPR_API_TOKEN"] = prev_tok
 
-        # _DaprRawClient.state_get surfaces empty-body 401/500 instead of returning (None, None)
+        # DaprHttpClient.state_get surfaces empty-body 401/500 instead of returning (None, None)
         def _err_handler(request: httpx2.Request) -> httpx2.Response:
             if request.url.path.endswith("/unauth"):
                 return httpx2.Response(401, content=b"")
             return httpx2.Response(204, content=b"")
 
-        raw = _DaprRawClient(self.cfg)
-        await raw._client.aclose()
-        raw._client = httpx2.AsyncClient(
-            base_url=self.cfg.dapr_http_url,
-            transport=httpx2.MockTransport(_err_handler),
-        )
-        try:
+        async with _open_dapr_http(self.cfg, transport=httpx2.MockTransport(_err_handler)) as raw:
             self.assertEqual(
-                await raw.state_get("missing", ledger_id=self.cfg.ledger_id), (None, None)
+                await raw.state_get(
+                    self.cfg.statestore,
+                    "missing",
+                    consistency=None,
+                    metadata={"partitionKey": self.cfg.ledger_id},
+                ),
+                (None, None),
             )
-            with self.assertRaises(httpx2.HTTPStatusError):
-                await raw.state_get("unauth", ledger_id=self.cfg.ledger_id)
-        finally:
-            await raw._client.aclose()
+            with self.assertRaises(StorageUnavailableError):
+                await raw.state_get(
+                    self.cfg.statestore,
+                    "unauth",
+                    consistency=None,
+                    metadata={"partitionKey": self.cfg.ledger_id},
+                )
 
         # Read-only op_reconcile with public_key does not require/touch key_path or export path
         with tempfile.TemporaryDirectory() as ro_tmp:
@@ -989,6 +994,42 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
                 os.environ.pop("DAPR_HTTP_PORT", None)
             else:
                 os.environ["DAPR_HTTP_PORT"] = prev_port
+
+    async def test_attack_helpers_and_validation_edges(self) -> None:
+        from ledger_cli.attacks import AttackResult, _state_item
+        from ledger_cli.client import op_append
+
+        tr = self.dapr.transport()
+        res = AttackResult(
+            scenario="demo",
+            stream="s1",
+            expected_outcome="halt",
+            details={"ok": True},
+        )
+        self.assertEqual(res.to_dict()["scenario"], "demo")
+        self.assertEqual(_state_item("k1", {"v": 1}), [{"key": "k1", "value": {"v": 1}}])
+
+        with self.assertRaisesRegex(ValueError, "has no head"):
+            await attack_tamper_storage(self.cfg, stream="missing", transport=tr)
+        with self.assertRaisesRegex(ValueError, "has no head"):
+            await attack_rollback_storage(self.cfg, stream="missing", transport=tr)
+
+        await op_append(
+            self.cfg,
+            stream="edge-s",
+            payload={"step": 1},
+            actor="alice",
+            notes="init",
+            transport=tr,
+        )
+        with self.assertRaisesRegex(ValueError, "not found"):
+            await attack_tamper_storage(self.cfg, stream="edge-s", version=99, transport=tr)
+        tamper_res = await attack_tamper_storage(
+            self.cfg, stream="edge-s", version=1, payload={"override": True}, transport=tr
+        )
+        self.assertEqual(tamper_res.details["mutated_payload"], {"override": True})
+        with self.assertRaisesRegex(ValueError, "to_version must be between"):
+            await attack_rollback_storage(self.cfg, stream="edge-s", to_version=1, transport=tr)
 
 
 if __name__ == "__main__":

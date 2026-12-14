@@ -8,7 +8,8 @@
       "total_min": 97.9,
       "files": {
         "src/dapr_ledger/__init__.py": 100.0,
-        "src/dapr_ledger/_dapr_http.py": 100.0,
+        "src/dapr_ledger/_internal.py": 100.0,
+        "src/dapr_ledger/dapr_http.py": 100.0,
         "src/dapr_ledger/azure.py": 99.8,
         "src/dapr_ledger/checkpoint.py": 95.6,
         "src/dapr_ledger/dapr_state.py": 96.6,
