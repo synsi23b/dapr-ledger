@@ -18,11 +18,14 @@ from dapr_ledger import (  # noqa: E402
     AllowlistPolicy,
     CheckpointReceiver,
     DaprStateCheckpointStorage,
+    DaprStateLedgerStorage,
     FileCheckpointStorage,
     Ledger,
+    LedgerRollbackError,
     LedgerTamperedError,
     LocalPemKeyResolver,
     LocalSigner,
+    NullPublisher,
     cutover_stream_epoch,
     load_worm_checkpoints_for_stream,
     reconcile_stream,
@@ -428,6 +431,116 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
                     allowed_key_ids=[s_good.key_id],
                     policy=policy,
                 )
+
+    async def test_f3_iter_history_and_snapshot_binding_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            signer = LocalSigner(root / "k.pem", public_key_export_path=root / "k.pub.pem")
+            resolver = LocalPemKeyResolver(key_path=root / "k.pub.pem")
+
+            # 1. iter_history detects rollback & longer fork against _known_heads
+            storage = InMemoryLedgerStorage()
+            ledger = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                storage=storage,
+                signer=signer,
+                publisher=NullPublisher(),
+                key_resolver=resolver,
+            )
+            for i in range(1, 5):
+                await ledger.append("s1", {"step": i}, actor="alice", notes=f"v{i}")
+            await ledger.get_latest("s1")  # _known_heads["s1"] == v4
+
+            saved_docs = list(storage._docs["orders"])
+            storage._docs["orders"] = saved_docs[:2]  # roll back to v2
+            with self.assertRaises(LedgerRollbackError):
+                _ = [e async for e in ledger.iter_history("s1", page_size=2)]
+
+            # Longer fork at v4..v6 must raise before yielding v4' or updating _known_heads
+            fork_storage = InMemoryLedgerStorage()
+            fork_ledger = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                storage=fork_storage,
+                signer=signer,
+                publisher=NullPublisher(),
+                key_resolver=resolver,
+            )
+            for i in range(1, 7):
+                val = 999 if i == 4 else i
+                await fork_ledger.append("s1", {"step": val}, actor="mallory", notes=f"f{i}")
+            storage._docs["orders"] = list(fork_storage._docs["orders"])
+            with self.assertRaises(LedgerRollbackError):
+                _ = [e async for e in ledger.iter_history("s1", page_size=3)]
+
+            # 2. Cold snapshot > _known_heads must still verify _known_heads continuity
+            snap_storage = InMemoryLedgerStorage()
+            writer = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                storage=snap_storage,
+                signer=signer,
+                publisher=NullPublisher(),
+                key_resolver=resolver,
+            )
+            for i in range(1, 5):
+                await writer.append("s1", {"step": i}, actor="alice", notes=f"v{i}")
+            # Simulate warm _known_heads at v3 without _verified_heads (e.g. cold append at v3)
+            snap_ledger = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                storage=snap_storage,
+                signer=signer,
+                publisher=NullPublisher(),
+                key_resolver=resolver,
+            )
+            snap_ledger._remember_head("s1", (3, "0" * 64))
+            snap_at_4 = await writer.create_snapshot("s1")
+            assert snap_at_4 is not None
+            with self.assertRaises(LedgerRollbackError):
+                await snap_ledger.get_latest("s1")
+            self.assertNotIn("s1", snap_ledger._verified_heads)
+
+            # 3. Adapter snapshot binding checks (DaprState + Postgres)
+            sidecar = FakeDaprSidecar()
+            async with DaprStateLedgerStorage(
+                "statestore", transport=sidecar.transport()
+            ) as dapr_st:
+                d_ledger = Ledger(
+                    app_id="app1",
+                    ledger_id="orders",
+                    storage=dapr_st,
+                    signer=signer,
+                    publisher=NullPublisher(),
+                    key_resolver=resolver,
+                )
+                await d_ledger.append("ds", {"x": 1}, actor="a", notes="v1")
+                snap_ds = await d_ledger.create_snapshot("ds")
+                assert snap_ds is not None
+                # Plant valid snapshot from orders/ds into another stream key's snapshot slot
+                snap_other_key = dapr_st._snapshot_key("orders", "other")
+                sidecar.items[snap_other_key] = (
+                    snap_ds.model_dump(mode="json"),
+                    1,
+                )
+                sidecar.partitions[snap_other_key] = "orders"
+                with self.assertRaises(LedgerTamperedError):
+                    await dapr_st.get_latest_snapshot("orders", "other")
+                with self.assertRaises(ValueError):
+                    await dapr_st.put_snapshot("other_ledger", snap_ds)
+
+            if importlib.util.find_spec("psycopg") is not None:
+                from dapr_ledger.postgres import PostgresLedgerStorage
+                from tests.test_postgres import _FakePool
+
+                pool = _FakePool()
+                pg = PostgresLedgerStorage(pool=pool)
+                # Downgrade attack: valid v1 snapshot stored at SQL version=999
+                pool.snapshots[("orders", "ds", 999)] = snap_ds.model_dump(mode="json")
+                with self.assertRaises(LedgerTamperedError) as ctx:
+                    await pg.get_latest_snapshot("orders", "ds")
+                self.assertIn("corrupted_snapshot", ctx.exception.reasons)
 
 
 if __name__ == "__main__":

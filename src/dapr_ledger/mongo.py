@@ -153,6 +153,8 @@ class MongoLedgerStorage:
     async def put_snapshot(self, ledger_id: str, snapshot: StreamSnapshot) -> None:
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
         validate_identifier(snapshot.snapshot.stream_key, field_name="stream_key")
+        if snapshot.snapshot.ledger_id != ledger_id:
+            raise ValueError(f"Snapshot ledger_id {snapshot.snapshot.ledger_id!r} != {ledger_id!r}")
         if ledger_id not in self._indexed_ledgers:
             await self.ensure_indexes(ledger_id)
         try:
@@ -179,9 +181,12 @@ class MongoLedgerStorage:
         clean = dict(doc)
         clean.pop("_id", None)
         try:
-            return StreamSnapshot.model_validate(clean)
+            snap = StreamSnapshot.model_validate(clean)
         except ValidationError as exc:
             raise LedgerTamperedError(stream_key, ["corrupted_snapshot"]) from exc
+        if snap.snapshot.ledger_id != ledger_id or snap.snapshot.stream_key != stream_key:
+            raise LedgerTamperedError(stream_key, ["corrupted_snapshot"])
+        return snap
 
     async def list_stream_keys(self, ledger_id: str) -> list[str]:
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)

@@ -410,6 +410,8 @@ class PostgresLedgerStorage:
     async def put_snapshot(self, ledger_id: str, snapshot: StreamSnapshot) -> None:
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
         stream_key = validate_identifier(snapshot.snapshot.stream_key, field_name="stream_key")
+        if snapshot.snapshot.ledger_id != ledger_id:
+            raise ValueError(f"Snapshot ledger_id {snapshot.snapshot.ledger_id!r} != {ledger_id!r}")
         sql, _, _ = _require_psycopg()
         if self._auto_create_tables and ledger_id not in self._initialized_ledgers:
             await self.ensure_indexes(ledger_id)
@@ -431,7 +433,7 @@ class PostgresLedgerStorage:
         stream_key = validate_identifier(stream_key, field_name="stream_key")
         sql, _, _ = _require_psycopg()
         query = sql.SQL(
-            "SELECT snapshot FROM {snaps} "
+            "SELECT version, snapshot FROM {snaps} "
             "WHERE ledger_id = %s AND stream_key = %s "
             "ORDER BY version DESC LIMIT 1"
         ).format(snaps=self._tbl(sql, self.snapshots_table))
@@ -441,16 +443,23 @@ class PostgresLedgerStorage:
             row = await cur.fetchone()
         if row is None:
             return None
-        raw = row[0]
+        row_version, raw = row[0], row[1]
         if isinstance(raw, str):
             try:
                 raw = json.loads(raw)
             except ValueError as exc:
                 raise LedgerTamperedError(stream_key, ["corrupted_snapshot"]) from exc
         try:
-            return StreamSnapshot.model_validate(raw)
+            snap = StreamSnapshot.model_validate(raw)
         except ValidationError as exc:
             raise LedgerTamperedError(stream_key, ["corrupted_snapshot"]) from exc
+        if (
+            snap.snapshot.version != row_version
+            or snap.snapshot.ledger_id != ledger_id
+            or snap.snapshot.stream_key != stream_key
+        ):
+            raise LedgerTamperedError(stream_key, ["corrupted_snapshot"])
+        return snap
 
     async def list_stream_keys(self, ledger_id: str) -> list[str]:
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)

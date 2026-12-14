@@ -389,6 +389,8 @@ class DaprStateLedgerStorage(_DaprClientMixin):
         return [deserialize_stored_entry(d) for d in docs]
 
     async def put_snapshot(self, ledger_id: str, snapshot: StreamSnapshot) -> None:
+        if snapshot.snapshot.ledger_id != ledger_id:
+            raise ValueError(f"Snapshot ledger_id {snapshot.snapshot.ledger_id!r} != {ledger_id!r}")
         meta = _ledger_meta(ledger_id)
         key = self._snapshot_key(ledger_id, snapshot.snapshot.stream_key)
         payload = snapshot.model_dump(mode="json")
@@ -422,9 +424,12 @@ class DaprStateLedgerStorage(_DaprClientMixin):
         if raw is None:
             return None
         try:
-            return StreamSnapshot.model_validate(raw)
+            snap = StreamSnapshot.model_validate(raw)
         except ValidationError as exc:
             raise LedgerTamperedError(stream_key, ["corrupted_snapshot"]) from exc
+        if snap.snapshot.ledger_id != ledger_id or snap.snapshot.stream_key != stream_key:
+            raise LedgerTamperedError(stream_key, ["corrupted_snapshot"])
+        return snap
 
     async def list_stream_keys(self, ledger_id: str) -> list[str]:
         streams_raw, _ = await self._http.state_get(

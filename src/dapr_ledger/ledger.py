@@ -732,6 +732,7 @@ class Ledger(Generic[TPayload]):
         for attempt in range(4):
             known_before = self._known_heads.get(stream_clean)
             anchor = self._verified_heads.get(stream_clean)
+            snap_target: StreamHeadRef | None = None
             if anchor is None and self._storage_supports_snapshots:
                 snap = await self._storage.get_latest_snapshot(self.ledger_id, stream_clean)  # type: ignore[attr-defined]
                 if snap is not None:
@@ -747,9 +748,19 @@ class Ledger(Generic[TPayload]):
                         raise LedgerTamperedError(
                             stream_clean, [f"snapshot:{r}" for r in snap_check.tamper_reasons]
                         )
-                    anchor = (snap.snapshot.version, snap.snapshot.entry_hash)
-                    self._remember_head(stream_clean, anchor)
-                    self._remember_verified_head(stream_clean, anchor)
+                    snap_anchor = (snap.snapshot.version, snap.snapshot.entry_hash)
+                    snap_target = snap_anchor
+                    if known_before is None:
+                        self._remember_head(stream_clean, snap_anchor)
+                        anchor = snap_anchor
+                    elif snap_anchor[0] == known_before[0] and snap_anchor[1] != known_before[1]:
+                        raise LedgerRollbackError(
+                            stream_clean, [f"fork:known_v{known_before[0]}_hash_changed"]
+                        )
+                    elif snap_anchor[0] > known_before[0]:
+                        anchor = known_before
+                    else:
+                        anchor = snap_anchor
             entries: list[LedgerEntry[TPayload]] | None = None
             if anchor is not None:
                 anchor_ver, anchor_hash = anchor
@@ -806,6 +817,18 @@ class Ledger(Generic[TPayload]):
                     await self._guard_head(stream_clean, None)
                     return None
                 entries = self._collect_verified_entries(stream_clean, verified)
+
+            if snap_target is not None:
+                if not entries or entries[-1].version < snap_target[0]:
+                    got_v = entries[-1].version if entries else "empty"
+                    raise LedgerRollbackError(
+                        stream_clean, [f"rollback:known_v{snap_target[0]}_got_v{got_v}"]
+                    )
+                at_snap = next((e for e in entries if e.version == snap_target[0]), None)
+                if at_snap is not None and at_snap.entry_hash != snap_target[1]:
+                    raise LedgerRollbackError(
+                        stream_clean, [f"fork:known_v{snap_target[0]}_hash_changed"]
+                    )
 
             if await self._finish_verified_read(
                 stream_clean, entries, known_before, attempt=attempt
@@ -953,6 +976,13 @@ class Ledger(Generic[TPayload]):
                 raise LedgerTamperedError(stream_clean, [f"v{first.version}:prev_hash_mismatch"])
             if not seen_any and min_version > 1 and not first.prev_hash:
                 raise LedgerTamperedError(stream_clean, [f"v{first.version}:prev_hash_mismatch"])
+            known = self._known_heads.get(stream_clean)
+            if known is not None:
+                for entry in entries:
+                    if entry.version == known[0] and entry.entry_hash != known[1]:
+                        raise LedgerRollbackError(
+                            stream_clean, [f"fork:known_v{known[0]}_hash_changed"]
+                        )
             for entry in entries:
                 yield entry
             seen_any = True
@@ -963,10 +993,12 @@ class Ledger(Generic[TPayload]):
 
         if not seen_any:
             await self._guard_head(stream_clean, None)
-        elif min_version == 1:
+        else:
             last_head = (cursor_ver - 1, expected_prev_hash or "")
-            self._remember_head(stream_clean, last_head)
-            self._remember_verified_head(stream_clean, last_head)
+            await self._guard_head(stream_clean, last_head)
+            if min_version == 1:
+                self._remember_head(stream_clean, last_head)
+                self._remember_verified_head(stream_clean, last_head)
 
     async def iter_history_unverified(
         self,

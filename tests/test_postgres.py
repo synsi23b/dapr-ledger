@@ -130,7 +130,7 @@ class _FakeConn:
             self._pool.snapshots.setdefault(key, json.loads(params[3]))
             return _FakeCursor([])
 
-        if "SELECT snapshot FROM" in sql_text and "_snapshots" in sql_text:
+        if "SELECT version, snapshot FROM" in sql_text and "_snapshots" in sql_text:
             ledger_id, stream_key = params
             matches = [
                 (ver, snap)
@@ -138,7 +138,7 @@ class _FakeConn:
                 if lid == ledger_id and sk == stream_key
             ]
             matches.sort(key=lambda pair: pair[0], reverse=True)
-            return _FakeCursor([(matches[0][1],)] if matches else [])
+            return _FakeCursor([(matches[0][0], matches[0][1])] if matches else [])
 
         if "SELECT DISTINCT stream_key FROM" in sql_text:
             ledger_id = params[0]

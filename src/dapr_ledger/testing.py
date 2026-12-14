@@ -178,6 +178,8 @@ class InMemoryLedgerStorage:
         return [deserialize_stored_entry(d) for d in stream_docs]
 
     async def put_snapshot(self, ledger_id: str, snapshot: StreamSnapshot) -> None:
+        if snapshot.snapshot.ledger_id != ledger_id:
+            raise ValueError(f"Snapshot ledger_id {snapshot.snapshot.ledger_id!r} != {ledger_id!r}")
         key = (ledger_id, snapshot.snapshot.stream_key)
         existing = self._snapshots.get(key)
         if existing is None or snapshot.snapshot.version > existing.snapshot.version:
