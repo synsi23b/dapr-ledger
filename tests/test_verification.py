@@ -20,13 +20,22 @@ from dapr_ledger import (  # noqa: E402
     NullPublisher,
 )
 from dapr_ledger.errors import KeyNotFoundError, KeyResolutionTransientError  # noqa: E402
-from dapr_ledger.models import LedgerEntryData  # noqa: E402
+from dapr_ledger.models import (  # noqa: E402
+    HeadAttestationData,
+    LedgerEntryData,
+    StreamSnapshot,
+    StreamSnapshotData,
+)
 from dapr_ledger.testing import InMemoryLedgerStorage  # noqa: E402
 from dapr_ledger.verification import (  # noqa: E402
     canonical_entry_digest,
+    canonical_snapshot_digest,
     normalize_timestamp,
     verify_chain,
     verify_entry,
+    verify_es256_signature,
+    verify_head_attestation,
+    verify_stream_snapshot,
 )
 
 
@@ -207,6 +216,103 @@ class TestVerificationModule(unittest.IsolatedAsyncioTestCase):
             self.assertIn("schema_violation", reasons)
             self.assertIn("notes_missing_or_invalid", reasons)
             self.assertIn("actor_missing_or_invalid", reasons)
+
+    async def test_signature_attestation_and_snapshot_edge_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            signer = LocalSigner(Path(tmp) / "k.pem")
+            resolver = LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
+
+            # Malformed base64 and non-64-byte decoded signature
+            self.assertFalse(verify_es256_signature(signer.public_key, b"0" * 32, "!!!not-b64!!!"))
+            self.assertFalse(
+                verify_es256_signature(
+                    signer.public_key, b"0" * 32, base64.b64encode(b"short").decode("ascii")
+                )
+            )
+
+            # Uncanonicalizable head attestation payload
+            bad_att = HeadAttestationData.model_construct(
+                app_id="\ud800",
+                ledger_id="l1",
+                ledger_module_version="0.1.0",
+                attested_at="2026-12-12T12:00:00Z",
+                streams={"s1": (1, "a" * 64)},
+            )
+            bad_att_res = await verify_head_attestation(
+                bad_att,
+                attestation_hash="0" * 64,
+                key_id=signer.key_id,
+                algorithm="ES256",
+                signature=base64.b64encode(b"x" * 64).decode("ascii"),
+                key_resolver=resolver,
+            )
+            self.assertEqual(bad_att_res.tamper_reasons, ["non_canonical_payload"])
+
+            # Snapshot context mismatch + invalid timestamp + uncanonicalizable data
+            bad_snap_data = StreamSnapshotData.model_construct(
+                app_id="wrong-app",
+                ledger_id="wrong-ledger",
+                stream_key="\ud800",
+                version=1,
+                entry_hash="a" * 64,
+                created_at="not-a-timestamp",
+                ledger_module_version="0.1.0",
+            )
+            bad_snap = StreamSnapshot.model_construct(
+                snapshot=bad_snap_data,
+                snapshot_hash="0" * 64,
+                key_id=signer.key_id,
+                algorithm="ES256",
+                signature=base64.b64encode(b"x" * 64).decode("ascii"),
+            )
+            bad_snap_res = await verify_stream_snapshot(
+                bad_snap,
+                key_resolver=resolver,
+                expected_app_id="cfg",
+                expected_ledger_id="l1",
+                expected_stream_key="s1",
+            )
+            self.assertEqual(
+                bad_snap_res.tamper_reasons,
+                [
+                    "context_mismatch:app_id",
+                    "context_mismatch:ledger_id",
+                    "context_mismatch:stream_key",
+                    "timestamp_missing_or_invalid",
+                    "non_canonical_payload",
+                ],
+            )
+
+            # Valid canonicalizable snapshot with context mismatch + invalid timestamp -> combines
+            snap_data = StreamSnapshotData(
+                app_id="wrong-app",
+                ledger_id="l1",
+                stream_key="s1",
+                version=1,
+                entry_hash="a" * 64,
+                created_at="bad-ts",
+                ledger_module_version="0.1.0",
+            )
+            digest = canonical_snapshot_digest(snap_data)
+            sig = base64.b64encode(await signer.sign(digest)).decode("ascii")
+            snap = StreamSnapshot(
+                snapshot=snap_data,
+                snapshot_hash=digest.hex(),
+                key_id=signer.key_id,
+                algorithm="ES256",
+                signature=sig,
+            )
+            snap_res = await verify_stream_snapshot(
+                snap,
+                key_resolver=resolver,
+                expected_app_id="cfg",
+                expected_ledger_id="l1",
+                expected_stream_key="s1",
+            )
+            self.assertEqual(
+                snap_res.tamper_reasons,
+                ["context_mismatch:app_id", "timestamp_missing_or_invalid"],
+            )
 
 
 if __name__ == "__main__":

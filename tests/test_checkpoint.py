@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import sys
 import tempfile
 import unittest
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -17,16 +21,29 @@ from dapr_ledger import (  # noqa: E402
     LocalPemKeyResolver,
     LocalSigner,
 )
+from dapr_ledger.checkpoint import (  # noqa: E402
+    _MAX_INFLIGHT_ATTESTATION_CHUNKS,
+    _cap_str,
+    _parse_reload_interval,
+    _parse_utc,
+    _resolve_otel_meter,
+)
 from dapr_ledger.errors import (  # noqa: E402
     BlobAlreadyExistsError,
+    KeyResolutionTransientError,
     PreconditionFailedError,
     StorageUnavailableError,
 )
+from dapr_ledger.jcs import canonicalize  # noqa: E402
 from dapr_ledger.models import (  # noqa: E402
     AllowlistConfig,
     AppAllowlistEntry,
+    HeadAttestationData,
+    HeadAttestationEvent,
+    LedgerEntryData,
     SecurityIncident,
     StreamCursor,
+    StreamHead,
 )
 from dapr_ledger.storage import checkpoint_blob_name, cursor_blob_name  # noqa: E402
 from dapr_ledger.testing import (  # noqa: E402
@@ -363,6 +380,397 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
                 await receiver.list_cursors(limit=0)
             with self.assertRaises(ValueError):
                 await receiver.list_cursors(offset=-1)
+            with self.assertRaises(ValueError):
+                await receiver.list_cursors(status="bogus")  # type: ignore[arg-type]
+
+    async def test_checkpoint_helpers_state_machine_and_attestation_edges(self) -> None:
+        # _parse_reload_interval, AllowlistPolicy, _cap_str, _parse_utc, _resolve_otel_meter
+        self.assertIsNone(_parse_reload_interval(None))
+        self.assertIsNone(_parse_reload_interval("  "))
+        self.assertIsNone(_parse_reload_interval("off"))
+        with self.assertRaisesRegex(ValueError, "Reload interval"):
+            _parse_reload_interval("-1")
+        with self.assertRaisesRegex(ValueError, "reload_interval_seconds"):
+            AllowlistPolicy(AllowlistConfig(allow_all_local=True), reload_interval_seconds=-1.0)
+        self.assertIsNone(_cap_str(None))
+        with self.assertRaises(ValueError):
+            _parse_utc("not-a-date")
+
+        pol_no_src = AllowlistPolicy(
+            AllowlistConfig(apps={"a": AppAllowlistEntry(ledgers=["l1"], key_ids=["k1"])})
+        )
+        self.assertFalse(pol_no_src.reload())
+        self.assertEqual(
+            pol_no_src.is_authorized("a", "other-l", "k1"),
+            (False, "unauthorized_ledger_id:a/other-l"),
+        )
+        env_json = AllowlistPolicy._load_allowlist_from_env(
+            {"ALLOWLIST_JSON": AllowlistConfig(allow_all_local=True).model_dump_json()}
+        )
+        assert env_json is not None and env_json.allow_all_local
+
+        with patch.dict(sys.modules, {"opentelemetry": object()}):
+            self.assertIsNone(_resolve_otel_meter(None))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            priv_pem = Path(tmp) / "priv.pem"
+            signer = LocalSigner(priv_pem)
+            resolver = LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
+            policy = AllowlistPolicy(
+                AllowlistConfig(
+                    apps={"app1": AppAllowlistEntry(ledgers=["orders"], key_ids=[signer.key_id])}
+                )
+            )
+            cp_storage = _FaultyCheckpointStorage()
+
+            with self.assertRaisesRegex(ValueError, "attestation_clock_skew_seconds"):
+                CheckpointReceiver(
+                    storage=cp_storage,
+                    key_resolver=resolver,
+                    policy=policy,
+                    attestation_clock_skew_seconds=-1.0,
+                )
+            with self.assertRaisesRegex(ValueError, "gap_timeout_seconds"):
+                CheckpointReceiver(
+                    storage=cp_storage,
+                    key_resolver=resolver,
+                    policy=policy,
+                    gap_timeout_seconds=0.0,
+                )
+
+            receiver = CheckpointReceiver(
+                storage=cp_storage,
+                key_resolver=resolver,
+                policy=policy,
+                attestation_clock_skew_seconds=0.0,
+                meter=None,
+            )
+            receiver._emit_counter("dapr_ledger.test")
+
+            # Transient storage error when dropping invalid non-dict payload -> RETRY
+            cp_storage.put_incident_errors = [StorageUnavailableError("inc disk full")]
+            self.assertEqual((await receiver.handle_event("not-a-dict")).action, "RETRY")
+
+            # Missing actor/notes & non-canonical/invalid timestamp on signed entry -> DROP incident
+            for bad_actor, bad_notes in (("  ", "n"), ("a", " ")):
+                ed = LedgerEntryData(
+                    app_id="app1",
+                    ledger_id="orders",
+                    ledger_module_version="0.1.0",
+                    stream_key="s-bad",
+                    version=1,
+                    actor=bad_actor,
+                    notes=bad_notes,
+                    timestamp="2026-12-12T12:00:00Z",
+                    prev_hash=None,
+                    payload={"x": 1},
+                )
+                digest = hashlib.sha256(canonicalize(ed.model_dump(mode="json"))).digest()
+                sig = base64.b64encode(await signer.sign(digest)).decode("ascii")
+                ev = {
+                    "event_type": "ledger_entry_appended",
+                    "event_version": 1,
+                    "event_id": "bad-actor-notes",
+                    "entry": ed.model_dump(mode="json"),
+                    "entry_hash": digest.hex(),
+                    "key_id": signer.key_id,
+                    "algorithm": "ES256",
+                    "signature": sig,
+                }
+                res_bad = await receiver.handle_event(ev)
+                self.assertEqual(
+                    (res_bad.action, res_bad.detail), ("DROP", "missing_actor_or_notes")
+                )
+
+            ed_ts = LedgerEntryData(
+                app_id="app1",
+                ledger_id="orders",
+                ledger_module_version="0.1.0",
+                stream_key="s-bad",
+                version=1,
+                actor="a",
+                notes="n",
+                timestamp="2026-12-12T12:00:00Z",
+                prev_hash=None,
+                payload={"x": 1},
+            )
+            d_ts = hashlib.sha256(canonicalize(ed_ts.model_dump(mode="json"))).digest()
+            s_ts = base64.b64encode(await signer.sign(d_ts)).decode("ascii")
+            ev_ts = {
+                "event_type": "ledger_entry_appended",
+                "event_version": 1,
+                "event_id": "bad-ts",
+                "entry": ed_ts.model_dump(mode="json"),
+                "entry_hash": d_ts.hex(),
+                "key_id": signer.key_id,
+                "algorithm": "ES256",
+                "signature": s_ts,
+            }
+            with patch("dapr_ledger.checkpoint._parse_utc", side_effect=ValueError("bad utc")):
+                res_ts = await receiver.handle_event(ev_ts)
+            self.assertEqual((res_ts.action, res_ts.detail), ("DROP", "invalid_timestamp"))
+
+            # Build valid events on stream s1
+            pub = InMemoryEventPublisher()
+            ledger = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="stream_key",
+                storage=InMemoryLedgerStorage(),
+                signer=signer,
+                publisher=pub,
+            )
+            await ledger.append({"v": 1}, actor="a", notes="v1", stream_key="s1")
+            await ledger.append({"v": 2}, actor="a", notes="v2", stream_key="s1")
+            await ledger.append({"v": 3}, actor="a", notes="v3", stream_key="s1")
+
+            # Transient KeyResolutionTransientError -> RETRY
+            with patch.object(
+                resolver, "get_public_key", side_effect=KeyResolutionTransientError("kv down")
+            ):
+                self.assertEqual(
+                    (await receiver.handle_event(pub.events[0].model_dump(mode="json"))).action,
+                    "RETRY",
+                )
+
+            # Ingest v1 and v2
+            self.assertEqual(
+                (await receiver.handle_event(pub.events[0].model_dump(mode="json"))).action,
+                "SUCCESS",
+            )
+            self.assertEqual(
+                (await receiver.handle_event(pub.events[1].model_dump(mode="json"))).action,
+                "SUCCESS",
+            )
+
+            # Fast-forward stale cursor where refreshed WORM checkpoint vanished -> RETRY
+            cp1_saved = await cp_storage.get_checkpoint("app1", "orders", "s1", 1)
+            assert cp1_saved is not None
+            stale_cur, stale_etag = await cp_storage.get_cursor("app1", "orders", "s1")
+            assert stale_cur is not None
+            await cp_storage.put_cursor(
+                stale_cur.model_copy(
+                    update={
+                        "last_version": 1,
+                        "last_entry_hash": cp1_saved.entry_hash,
+                        "last_checkpoint_hash": cp1_saved.checkpoint_hash,
+                    }
+                ),
+                stale_etag,
+            )
+            # Ingest v3 (entry.version=3 > last_version+1=2) while get_checkpoint returns None
+            orig_get_cp = cp_storage.get_checkpoint
+            get_cp_calls = 0
+
+            async def _vanish_on_refresh(app_id: str, ledger_id: str, stream_key: str, ver: int):
+                nonlocal get_cp_calls
+                get_cp_calls += 1
+                # Call 1: _verify_or_heal_cursor(v1), Call 2: _fast_forward(v2),
+                # Call 3: _scan_worm_tip(v3->None), Call 4: refresh get_checkpoint(v2) -> None
+                if get_cp_calls == 4:
+                    return None
+                return await orig_get_cp(app_id, ledger_id, stream_key, ver)
+
+            with patch.object(cp_storage, "get_checkpoint", _vanish_on_refresh):
+                res_vanished = await receiver.handle_event(pub.events[2].model_dump(mode="json"))
+                self.assertEqual(res_vanished.action, "RETRY")
+
+            # prev_hash_mismatch on v3 (signed v3 with wrong prev_hash)
+            await receiver.handle_event(pub.events[2].model_dump(mode="json"))
+            # Already halted cursor fast-forward + _persist_halted_cursor fetch_first=False shortcut
+            halted_cur = StreamCursor(
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="s-halted",
+                start_version=1,
+                last_version=1,
+                last_entry_hash="a" * 64,
+                last_checkpoint_hash="b" * 64,
+                status="halted",
+                halted_reason="manual_halt",
+                halted_at="2026-12-12T12:00:00Z",
+                updated_at="2026-12-12T12:00:00Z",
+            )
+            await cp_storage.put_cursor(halted_cur, None)
+            got_h, _ = await receiver._persist_halted_cursor(
+                "app1",
+                "orders",
+                "s-halted",
+                start_version=1,
+                reason="r",
+                halted_at="2026-12-12T12:00:00Z",
+                cursor=halted_cur,
+                etag=None,
+                fetch_first=False,
+            )
+            self.assertEqual(got_h.status, "halted")
+
+            # _verify_or_heal_cursor returns (None, etag, None) when WORM missing
+            orphan_cur = halted_cur.model_copy(
+                update={"stream_key": "s-orphan", "status": "active", "halted_reason": None}
+            )
+            self.assertEqual(
+                await receiver._verify_or_heal_cursor(
+                    "app1", "orders", "s-orphan", orphan_cur, None
+                ),
+                (None, None, None),
+            )
+
+            # prev_hash_mismatch on v4 when v1..v3 exist: sign valid v4 with wrong prev_hash
+            bad_v4_ed = LedgerEntryData(
+                app_id="app1",
+                ledger_id="orders",
+                ledger_module_version="0.1.0",
+                stream_key="s1",
+                version=4,
+                actor="a",
+                notes="v4",
+                timestamp="2026-12-12T12:00:00Z",
+                prev_hash="0" * 64,
+                payload={"v": 4},
+            )
+            d4 = hashlib.sha256(canonicalize(bad_v4_ed.model_dump(mode="json"))).digest()
+            s4 = base64.b64encode(await signer.sign(d4)).decode("ascii")
+            res_prev = await receiver.handle_event(
+                {
+                    "event_type": "ledger_entry_appended",
+                    "event_version": 1,
+                    "event_id": "v4-bad-prev",
+                    "entry": bad_v4_ed.model_dump(mode="json"),
+                    "entry_hash": d4.hex(),
+                    "key_id": signer.key_id,
+                    "algorithm": "ES256",
+                    "signature": s4,
+                }
+            )
+            self.assertEqual((res_prev.action, res_prev.detail), ("DROP", "prev_hash_mismatch"))
+
+            # Attestation edge cases: bad version/algo, rogue app, eviction, skip branches
+            async def _make_attest_ev(
+                *,
+                app_id: str = "app1",
+                ledger_id: str = "orders",
+                heads: list[StreamHead] | None = None,
+                chunk_index: int | None = None,
+                total_chunks: int | None = None,
+                batch_id: str | None = None,
+                attested_at: str = "2026-12-12T12:10:00Z",
+                event_version: int = 1,
+            ) -> dict[str, object]:
+                data = HeadAttestationData(
+                    app_id=app_id,
+                    ledger_id=ledger_id,
+                    ledger_module_version="0.1.0",
+                    attested_at=attested_at,
+                    heads=heads or [],
+                    chunk_index=chunk_index,
+                    total_chunks=total_chunks,
+                    batch_id=batch_id,
+                )
+                ah = hashlib.sha256(
+                    canonicalize(data.model_dump(mode="json", exclude_none=True))
+                ).digest()
+                asig = base64.b64encode(await signer.sign(ah)).decode("ascii")
+                return HeadAttestationEvent(
+                    event_version=event_version,
+                    event_id=f"att-{app_id}-{batch_id}-{chunk_index}",
+                    attestation=data,
+                    attestation_hash=ah.hex(),
+                    key_id=signer.key_id,
+                    algorithm="ES256",
+                    signature=asig,
+                ).model_dump(mode="json")
+
+            res_ver = await receiver.handle_event(await _make_attest_ev(event_version=2))
+            self.assertIn("unsupported_attestation_version_or_algorithm", res_ver.detail or "")
+
+            res_unauth = await receiver.handle_event(await _make_attest_ev(app_id="rogue-app"))
+            self.assertIn("unauthorized_app_id:rogue-app", res_unauth.detail or "")
+
+            # Eviction in _attestation_chunks when exceeding _MAX_INFLIGHT_ATTESTATION_CHUNKS
+            for i in range(_MAX_INFLIGHT_ATTESTATION_CHUNKS):
+                receiver._attestation_chunks[("app1", "orders", f"old-{i}", "t", 2)] = {0: set()}
+            await receiver.handle_event(
+                await _make_attest_ev(
+                    heads=[StreamHead(stream_key="s-halted", version=1, entry_hash="a" * 64)],
+                    chunk_index=0,
+                    total_chunks=2,
+                    batch_id="new-batch",
+                )
+            )
+            self.assertLessEqual(
+                len(receiver._attestation_chunks), _MAX_INFLIGHT_ATTESTATION_CHUNKS
+            )
+
+            # _check_attested_head skip branches: halted, below pinned, missing checkpoint
+            pinned_pol = AllowlistPolicy(
+                AllowlistConfig(
+                    apps={"app1": AppAllowlistEntry(ledgers=["orders"], key_ids=[signer.key_id])},
+                    expected_start_versions={"app1/orders/s-pinned": 5},
+                )
+            )
+            receiver._policy = pinned_pol
+            att_skip = await _make_attest_ev(
+                heads=[
+                    StreamHead(stream_key="s-halted", version=1, entry_hash="a" * 64),
+                    StreamHead(stream_key="s-pinned", version=2, entry_hash="a" * 64),
+                ]
+            )
+            res_skip = await receiver.handle_event(att_skip)
+            self.assertEqual(res_skip.action, "SUCCESS")
+
+            # _check_missing_attested_stream skip + _authoritative_cursors without list_halts
+            # Wrap with a minimal object lacking list_halts
+            class _PlainStore:
+                async def list_cursors(self) -> list[StreamCursor]:
+                    return [halted_cur]
+
+            plain_rcv = CheckpointReceiver(
+                storage=_PlainStore(),  # type: ignore[arg-type]
+                key_resolver=resolver,
+                policy=policy,
+            )
+            self.assertEqual(await plain_rcv._authoritative_cursors(), [halted_cur])
+
+            # Direct calls for missing/halted/missing-first-cp in _check_missing_attested_stream
+            att_obj = HeadAttestationEvent.model_validate(att_skip)
+            now_dt = datetime.now(tz=UTC)
+            self.assertEqual(
+                await receiver._check_missing_attested_stream(
+                    att_skip, att_obj, "never-seen", attested_at=now_dt
+                ),
+                "skipped",
+            )
+            self.assertEqual(
+                await receiver._check_missing_attested_stream(
+                    att_skip, att_obj, "s-halted", attested_at=now_dt
+                ),
+                "skipped",
+            )
+            # Active cursor with missing checkpoint at start_version -> skipped
+            ghost_cur = halted_cur.model_copy(
+                update={"stream_key": "s-ghost", "status": "active", "halted_reason": None}
+            )
+            await cp_storage.put_cursor(ghost_cur, None)
+            self.assertEqual(
+                await receiver._check_missing_attested_stream(
+                    att_skip, att_obj, "s-ghost", attested_at=now_dt
+                ),
+                "skipped",
+            )
+            # Non-halting entry in list_halts skipped in _authoritative_cursors
+            cp_storage.halts["halts/app1/orders/non-halt.json"] = SecurityIncident(
+                incident_id="non-halt",
+                detected_at=(datetime.now(tz=UTC) - timedelta(seconds=1)).isoformat(),
+                reason="test",
+                halted=False,
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="non-halt",
+                raw_event={},
+            )
+            page = await receiver.list_cursors()
+            self.assertGreaterEqual(page.total, 1)
 
 
 if __name__ == "__main__":

@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import asyncio
+import base64
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from cryptography.hazmat.primitives.asymmetric import ec
 from pydantic import BaseModel
@@ -15,17 +18,23 @@ from dapr_ledger import (  # noqa: E402
     ConcurrentWriteError,
     Ledger,
     LedgerNotConfiguredError,
+    LedgerRollbackError,
     LedgerRuntime,
     LedgerTamperedError,
     LocalPemKeyResolver,
     LocalSigner,
 )
 from dapr_ledger.errors import KeyResolutionTransientError  # noqa: E402
-from dapr_ledger.models import LedgerEntryAppendedEvent, StoredLedgerEntry  # noqa: E402
+from dapr_ledger.models import (  # noqa: E402
+    LedgerEntryAppendedEvent,
+    StoredLedgerEntry,
+    VerifiedLedgerEntry,
+)
 from dapr_ledger.testing import (  # noqa: E402
     InMemoryEventPublisher,
     InMemoryLedgerStorage,
 )
+from dapr_ledger.verification import ChainEntryResult, canonical_entry_digest  # noqa: E402
 
 
 class _TamperableInMemoryLedgerStorage(InMemoryLedgerStorage):
@@ -374,6 +383,1040 @@ class TestLoggingStyleLedger(unittest.IsolatedAsyncioTestCase):
                 {"other": 1}, actor="a", notes="override", stream_key="custom-stream"
             )
             self.assertEqual(overridden.stream_key, "custom-stream")
+
+
+class TestLedgerEdgeCasesAndFallbacks(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.signer = LocalSigner(Path(self._tmp.name) / "key.pem")
+        self.resolver = LocalPemKeyResolver(
+            inline_pems={self.signer.key_id: self.signer.public_pem}
+        )
+
+    async def asyncTearDown(self) -> None:
+        self._tmp.cleanup()
+
+    async def test_constructor_payload_validation_and_snapshot_failure(self) -> None:
+        storage = _TamperableInMemoryLedgerStorage()
+        pub = InMemoryEventPublisher()
+        with self.assertRaisesRegex(ValueError, "snapshot_interval"):
+            Ledger(
+                app_id="app",
+                ledger_id="cfg",
+                stream_key="key",
+                storage=storage,
+                signer=self.signer,
+                publisher=pub,
+                snapshot_interval=0,
+            )
+        for bad_field in ("   ", 123):
+            with self.assertRaisesRegex(ValueError, "stream_key field name"):
+                Ledger(
+                    app_id="app",
+                    ledger_id="cfg",
+                    stream_key=bad_field,  # type: ignore[arg-type]
+                    storage=storage,
+                    signer=self.signer,
+                    publisher=pub,
+                )
+
+        untyped = Ledger(
+            app_id="app",
+            ledger_id="cfg",
+            stream_key="key",
+            storage=storage,
+            signer=self.signer,
+            publisher=pub,
+            snapshot_interval=1,
+        )
+        await untyped.ensure_indexes()
+
+        with self.assertRaisesRegex(ValueError, "actor must be a string"):
+            await untyped.append(
+                {"key": "s1"},
+                actor=123,  # type: ignore[arg-type]
+                notes="ok",
+            )
+        with self.assertRaisesRegex(TypeError, "Untyped ledger payload"):
+            await untyped.append(
+                ["not", "a", "dict"],  # type: ignore[arg-type]
+                actor="alice",
+                notes="ok",
+            )
+
+        # Untyped ledger accepts a BaseModel instance
+        e1 = await untyped.append(SampleConfig(key="s1"), actor="alice", notes="model payload")
+        self.assertEqual(e1.version, 1)
+
+        # Snapshot write error is logged as a warning and does not fail append
+        class _FailingSnapshotStorage(_TamperableInMemoryLedgerStorage):
+            async def put_snapshot(self, ledger_id: str, snapshot: object) -> None:
+                raise RuntimeError("snapshot disk full")
+
+        snap_fail_store = _FailingSnapshotStorage()
+        snap_ledger = Ledger(
+            app_id="app",
+            ledger_id="snap-fail",
+            stream_key="key",
+            storage=snap_fail_store,
+            signer=self.signer,
+            publisher=pub,
+            snapshot_interval=1,
+        )
+        with self.assertLogs("dapr_ledger.ledger", level="WARNING"):
+            e_snap = await snap_ledger.append({"key": "s1"}, actor="alice", notes="v1")
+        self.assertEqual(e_snap.version, 1)
+
+    async def test_iter_history_wrappers_validation_and_error_paths(self) -> None:
+        base = _TamperableInMemoryLedgerStorage()
+        pub = InMemoryEventPublisher()
+        writer = Ledger(
+            app_id="app",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=base,
+            signer=self.signer,
+            publisher=pub,
+        )
+        for i in range(1, 5):
+            await writer.append({"n": i}, actor="alice", notes=f"v{i}", stream_key="s1")
+
+        # Parameter validation
+        with self.assertRaisesRegex(ValueError, "min_version"):
+            async for _ in writer.iter_history("s1", min_version=0):
+                pass
+        with self.assertRaisesRegex(ValueError, "page_size"):
+            async for _ in writer.iter_history("s1", page_size=0):
+                pass
+        with self.assertRaisesRegex(ValueError, "min_version"):
+            async for _ in writer.iter_history_unverified("s1", min_version=0):
+                pass
+        with self.assertRaisesRegex(ValueError, "page_size"):
+            async for _ in writer.iter_history_unverified("s1", page_size=0):
+                pass
+
+        # Wrapper storages exposing narrower get_history signatures
+        class _BareHistoryStorage:
+            def __init__(self, inner: InMemoryLedgerStorage) -> None:
+                self._inner = inner
+
+            async def get_latest(self, ledger_id: str, stream_key: str):
+                return await self._inner.get_latest(ledger_id, stream_key)
+
+            async def get_history(self, ledger_id: str, stream_key: str):
+                return await self._inner.get_history(ledger_id, stream_key)
+
+            async def append_entry(self, *args, **kwargs):
+                return await self._inner.append_entry(*args, **kwargs)
+
+            async def mark_published(self, *args, **kwargs):
+                return await self._inner.mark_published(*args, **kwargs)
+
+            async def list_unpublished(self, ledger_id: str):
+                return await self._inner.list_unpublished(ledger_id)
+
+            async def list_streams(self, ledger_id: str):
+                return await self._inner.list_streams(ledger_id)
+
+            async def ensure_indexes(self, ledger_id: str):
+                return await self._inner.ensure_indexes(ledger_id)
+
+        class _MinAndLimitStorage(_BareHistoryStorage):
+            async def get_history(
+                self, ledger_id: str, stream_key: str, *, min_version: int = 1, limit: int = 100
+            ):
+                return await self._inner.get_history(
+                    ledger_id, stream_key, min_version=min_version, limit=limit
+                )
+
+        class _MinOnlyStorage(_BareHistoryStorage):
+            async def get_history(self, ledger_id: str, stream_key: str, *, min_version: int = 1):
+                return await self._inner.get_history(ledger_id, stream_key, min_version=min_version)
+
+        for wrapper_cls in (_MinAndLimitStorage, _MinOnlyStorage, _BareHistoryStorage):
+            rdr = Ledger(
+                app_id="app",
+                ledger_id="orders",
+                stream_key="stream_key",
+                storage=wrapper_cls(base),  # type: ignore[arg-type]
+                signer=self.signer,
+                publisher=pub,
+                key_resolver=self.resolver,
+            )
+            got = [e.version async for e in rdr.iter_history("s1", min_version=2, page_size=2)]
+            self.assertEqual(got, [2, 3, 4])
+            # Empty stream exercises _guard_head when seen_any is False
+            empty_got = [e async for e in rdr.iter_history("missing")]
+            self.assertEqual(empty_got, [])
+
+        # min_version > known[0] path, plus rollback & fork on tail_anchor
+        latest = await writer.get_latest("s1")
+        assert latest is not None and latest.version == 4
+        tail = [e.version async for e in writer.iter_history("s1", min_version=5)]
+        self.assertEqual(tail, [])
+
+        # Missing prev_hash on signed v2 when min_version > 1 -> LedgerTamperedError
+        tamper_store = _TamperableInMemoryLedgerStorage()
+        tamper_ledger = Ledger(
+            app_id="app",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=tamper_store,
+            signer=self.signer,
+            publisher=pub,
+            key_resolver=self.resolver,
+        )
+        await tamper_ledger.append({"n": 1}, actor="a", notes="v1", stream_key="s1")
+        v2_entry = await tamper_ledger.append({"n": 2}, actor="a", notes="v2", stream_key="s1")
+        forged_digest = canonical_entry_digest(
+            {
+                "app_id": "app",
+                "ledger_id": "orders",
+                "ledger_module_version": v2_entry.ledger_module_version,
+                "stream_key": "s1",
+                "version": 2,
+                "actor": "a",
+                "notes": "v2",
+                "timestamp": v2_entry.timestamp,
+                "prev_hash": None,
+                "payload": {"n": 2},
+            }
+        )
+        forged_sig = base64.b64encode(await self.signer.sign(forged_digest)).decode("ascii")
+        tamper_store.tamper(
+            "orders",
+            1,
+            prev_hash=None,
+            entry_hash=forged_digest.hex(),
+            signature=forged_sig,
+        )
+        with self.assertRaisesRegex(LedgerTamperedError, "prev_hash_mismatch"):
+            async for _ in tamper_ledger.iter_history("s1", min_version=2):
+                pass
+
+        # Corrupted head on get_latest when len(page_docs) < page_size -> LedgerTamperedError
+        class _CorruptLatestStorage(_MinOnlyStorage):
+            async def get_latest(self, ledger_id: str, stream_key: str):
+                return {"version": "not-an-int", "entry_hash": "x"}
+
+        corrupt_latest_ledger = Ledger(
+            app_id="app",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=_CorruptLatestStorage(base),  # type: ignore[arg-type]
+            signer=self.signer,
+            publisher=pub,
+            key_resolver=self.resolver,
+        )
+        with self.assertRaisesRegex(LedgerTamperedError, "corrupted_head"):
+            async for _ in corrupt_latest_ledger.iter_history("s1", page_size=10):
+                pass
+
+        # iter_history_unverified yields raw dict fallback for corrupted documents
+        bad_unver_store = _TamperableInMemoryLedgerStorage()
+        bad_unver_ledger = Ledger(
+            app_id="app",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=bad_unver_store,
+            signer=self.signer,
+            publisher=pub,
+        )
+        await bad_unver_ledger.append({"n": 1}, actor="a", notes="v1", stream_key="s1")
+        bad_unver_store._docs["orders"].append({"stream_key": "s1", "version": 2, "corrupt": True})
+        items = [x async for x in bad_unver_ledger.iter_history_unverified("s1", page_size=5)]
+        self.assertEqual(len(items), 2)
+        self.assertIsInstance(items[1], dict)
+        self.assertTrue(items[1]["corrupt"])  # type: ignore[index]
+
+    async def test_verify_append_base_and_fetch_from_known_paths(self) -> None:
+        base = _TamperableInMemoryLedgerStorage()
+        pub = InMemoryEventPublisher()
+        writer_a = Ledger(
+            app_id="app",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=base,
+            signer=self.signer,
+            publisher=pub,
+            key_resolver=self.resolver,
+        )
+        writer_b = Ledger(
+            app_id="app",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=base,
+            signer=self.signer,
+            publisher=pub,
+            key_resolver=self.resolver,
+        )
+        # writer_a sees v1; writer_b advances to v2; writer_a catches up on append (v3)
+        await writer_a.append({"n": 1}, actor="a", notes="v1", stream_key="s1")
+        await writer_b.append({"n": 2}, actor="b", notes="v2", stream_key="s1")
+        v3 = await writer_a.append({"n": 3}, actor="a", notes="v3", stream_key="s1")
+        self.assertEqual(v3.version, 3)
+
+        # Fork at known_ver when latest matches known_ver with altered hash
+        base.tamper("orders", 2, entry_hash="f" * 64)
+        with self.assertRaisesRegex(LedgerRollbackError, "fork:known_v3_hash_changed"):
+            await writer_a.append({"n": 4}, actor="a", notes="v4", stream_key="s1")
+
+        # Bare storage without min_version support in _fetch_from_known
+        bare_base = _TamperableInMemoryLedgerStorage()
+
+        class _BareAppendStorage:
+            def __init__(self, inner: _TamperableInMemoryLedgerStorage) -> None:
+                self._inner = inner
+
+            async def get_latest(self, ledger_id: str, stream_key: str):
+                return await self._inner.get_latest(ledger_id, stream_key)
+
+            async def get_history(self, ledger_id: str, stream_key: str):
+                return await self._inner.get_history(ledger_id, stream_key)
+
+            async def append_entry(self, *args, **kwargs):
+                return await self._inner.append_entry(*args, **kwargs)
+
+            async def mark_published(self, *args, **kwargs):
+                return await self._inner.mark_published(*args, **kwargs)
+
+            async def list_unpublished(self, ledger_id: str):
+                return await self._inner.list_unpublished(ledger_id)
+
+            async def list_streams(self, ledger_id: str):
+                return await self._inner.list_streams(ledger_id)
+
+            async def ensure_indexes(self, ledger_id: str):
+                return await self._inner.ensure_indexes(ledger_id)
+
+        bare_ledger = Ledger(
+            app_id="app",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=_BareAppendStorage(bare_base),  # type: ignore[arg-type]
+            signer=self.signer,
+            publisher=pub,
+            key_resolver=self.resolver,
+        )
+        await bare_ledger.append({"n": 1}, actor="a", notes="v1", stream_key="s1")
+        await bare_ledger.append({"n": 2}, actor="a", notes="v2", stream_key="s1")
+        # Delete v2 out-of-band so tip < known_ver=2 -> rollback
+        bare_base._docs["orders"].pop()
+        with self.assertRaisesRegex(LedgerRollbackError, "rollback:known_v2_got_v1"):
+            await bare_ledger.append({"n": 3}, actor="a", notes="v3", stream_key="s1")
+
+        # Clear all docs so _fetch_from_known returns [] -> rollback empty
+        bare_base._docs["orders"].clear()
+        with self.assertRaisesRegex(LedgerRollbackError, "rollback:known_v2_got_empty"):
+            await bare_ledger.append({"n": 3}, actor="a", notes="v3", stream_key="s1")
+
+        # Corrupted head doc in bare storage -> LedgerTamperedError
+        bare_base._docs["orders"].append({"stream_key": "s1", "version": "bad", "entry_hash": "x"})
+        with self.assertRaisesRegex(LedgerTamperedError, "corrupted_head"):
+            await bare_ledger.append({"n": 3}, actor="a", notes="v3", stream_key="s1")
+
+    async def test_ledger_remaining_validation_snapshot_and_verify_edges(self) -> None:
+        storage = _TamperableInMemoryLedgerStorage()
+        pub = InMemoryEventPublisher()
+        ledger = Ledger(
+            app_id="app",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=storage,
+            signer=self.signer,
+            publisher=pub,
+            key_resolver=self.resolver,
+            snapshot_interval=1,
+        )
+        # Blank actor/notes, batch_size=0, max_streams_per_event=0, snapshot unsupported
+        with self.assertRaisesRegex(ValueError, "actor is required"):
+            await ledger.append({"n": 1}, actor="   ", notes="ok", stream_key="s1")
+        with self.assertRaisesRegex(ValueError, "batch_size"):
+            await ledger.retry_unpublished(batch_size=0)
+        with self.assertRaisesRegex(ValueError, "max_streams_per_event"):
+            await ledger.publish_head_attestation(max_streams_per_event=0)
+
+        # Storage lacking get_latest_snapshot / put_snapshot raises NotImplementedError
+        class _MinimalLedgerStorage:
+            async def append_entry(self, *args, **kwargs): ...
+            async def mark_published(self, *args, **kwargs): ...
+            async def list_unpublished(self, ledger_id: str):
+                return []
+
+            async def get_latest(self, ledger_id: str, stream_key: str):
+                return None
+
+            async def get_history(self, ledger_id: str, stream_key: str):
+                return []
+
+            async def list_stream_keys(self, ledger_id: str):
+                return []
+
+            async def ensure_indexes(self, ledger_id: str):
+                return None
+
+        no_snap_ledger = Ledger(
+            app_id="app",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=_MinimalLedgerStorage(),  # type: ignore[arg-type]
+            signer=self.signer,
+            publisher=pub,
+        )
+        with self.assertRaises(NotImplementedError):
+            await no_snap_ledger.create_snapshot("s1")
+
+        # Empty stream: get_history=[], iter_history_unverified empty, _slice_from_anchor None
+        self.assertEqual(await ledger.get_history("empty"), [])
+        self.assertEqual([x async for x in ledger.iter_history_unverified("empty")], [])
+        self.assertIsNone(Ledger._slice_from_anchor([{"version": "bad"}], 1))
+
+        # Build v1, v2 and warm _known_heads to v2
+        e1 = await ledger.append({"n": 1}, actor="a", notes="v1", stream_key="s1")
+        e2 = await ledger.append({"n": 2}, actor="a", notes="v2", stream_key="s1")
+        self.assertEqual(e2.version, 2)
+
+        # verify_stream detects fork at known_ver and rollback when truncated
+        storage.tamper("orders", 1, entry_hash="0" * 64)
+        vs_fork = await ledger.verify_stream("s1")
+        self.assertEqual(vs_fork[1].status, "tampered")
+        self.assertIn("fork:known_v2_hash_changed", vs_fork[1].tamper_reasons)
+
+        # verify_all detects fork at known_ver when storage advanced past known_ver
+        storage.tamper("orders", 1, entry_hash=e2.entry_hash)
+        writer2 = Ledger(
+            app_id="app",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=storage,
+            signer=self.signer,
+            publisher=pub,
+            key_resolver=self.resolver,
+        )
+        await writer2.append({"n": 3}, actor="a", notes="v3", stream_key="s1")
+        storage.tamper("orders", 1, entry_hash="f" * 64)
+        va_res = await ledger.verify_all()
+        self.assertEqual(va_res[0].status, "tampered")
+        self.assertIn("fork:known_v2_hash_changed", va_res[0].tamper_reasons)
+
+        # _build_stream_summary fallback for invalid timestamp & invalid entry envelope
+        sum_bad = ledger._build_stream_summary(
+            "s-bad",
+            {
+                "version": 1,
+                "payload": {"k": 1},
+                "timestamp": "not-an-iso-ts",
+                "actor": "alice",
+                "key_id": "k1",
+                "algorithm": "ES256",
+            },
+            status="valid",
+            tamper_reasons=[],
+        )
+        self.assertEqual(sum_bad.status, "tampered")
+        self.assertIn("v1:invalid_entry_envelope", sum_bad.tamper_reasons)
+        self.assertEqual(sum_bad.timestamp, "not-an-iso-ts")
+
+        sum_dt = ledger._build_stream_summary(
+            "s-dt",
+            {
+                "version": 1,
+                "payload": {"k": 1},
+                "timestamp": e1.timestamp,
+                "actor": "alice",
+            },
+            status="unverified",
+            tamper_reasons=[],
+        )
+        self.assertEqual(sum_dt.timestamp, e1.timestamp)
+
+        # list_streams skips stream where get_latest returns None
+        class _GhostStreamStorage(_MinimalLedgerStorage):
+            async def list_stream_keys(self, ledger_id: str):
+                return ["ghost"]
+
+        ghost_ledger = Ledger(
+            app_id="app",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=_GhostStreamStorage(),  # type: ignore[arg-type]
+            signer=self.signer,
+            publisher=pub,
+        )
+        self.assertEqual(await ghost_ledger.list_streams(), [])
+
+        # Snapshot vs known_head fork check inside get_latest (known_v2 != snap_v2)
+        snap_fork_store = _TamperableInMemoryLedgerStorage()
+        snap_fork_ledger = Ledger(
+            app_id="app",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=snap_fork_store,
+            signer=self.signer,
+            publisher=pub,
+            key_resolver=self.resolver,
+            snapshot_interval=2,
+        )
+        await snap_fork_ledger.append({"n": 1}, actor="a", notes="v1", stream_key="sf")
+        sf2 = await snap_fork_ledger.append({"n": 2}, actor="a", notes="v2", stream_key="sf")
+        snap_fork_ledger._verified_heads.clear()
+        forged_snap = await snap_fork_ledger._sign_snapshot("sf", 2, "a" * 64)
+        snap_fork_store._snapshots[("orders", "sf")] = forged_snap
+        with self.assertRaisesRegex(LedgerRollbackError, "fork:known_v2_hash_changed"):
+            await snap_fork_ledger.get_latest("sf")
+        self.assertEqual(sf2.version, 2)
+
+    async def test_ledger_signature_fallback_stream_lock_and_guard_edges(self) -> None:
+        storage = _TamperableInMemoryLedgerStorage()
+        pub = InMemoryEventPublisher()
+        with patch("dapr_ledger.ledger.inspect.signature", side_effect=ValueError("no sig")):
+            fallback_ledger = Ledger(
+                app_id="app",
+                ledger_id="orders",
+                stream_key="stream_key",
+                storage=storage,
+                signer=self.signer,
+                publisher=pub,
+                key_resolver=self.resolver,
+            )
+        self.assertFalse(fallback_ledger._storage_supports_min_version)
+        self.assertFalse(fallback_ledger._storage_supports_max_version)
+        self.assertFalse(fallback_ledger._storage_supports_limit)
+        self.assertFalse(fallback_ledger._storage_supports_unpub_limit)
+
+        ledger = Ledger(
+            app_id="app",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=storage,
+            signer=self.signer,
+            publisher=pub,
+            key_resolver=self.resolver,
+        )
+
+        # Concurrent _acquire_stream_lock keeps lock alive while waiter is queued
+        entered_first = asyncio.Event()
+        allow_first_exit = asyncio.Event()
+
+        async def _hold_first() -> None:
+            async with ledger._acquire_stream_lock("s-lock"):
+                entered_first.set()
+                await allow_first_exit.wait()
+
+        async def _wait_second() -> None:
+            await entered_first.wait()
+            async with ledger._acquire_stream_lock("s-lock"):
+                pass
+
+        t1 = asyncio.create_task(_hold_first())
+        t2 = asyncio.create_task(_wait_second())
+        await entered_first.wait()
+        await asyncio.sleep(0)
+        self.assertIn("s-lock", ledger._stream_locks)
+        self.assertGreaterEqual(ledger._stream_locks["s-lock"].users, 1)
+        allow_first_exit.set()
+        await asyncio.gather(t1, t2)
+        self.assertNotIn("s-lock", ledger._stream_locks)
+
+        # Legacy storage _fetch_from_known corrupted head and failed slice
+        class _LegacyHistoryStorage(InMemoryLedgerStorage):
+            def __init__(self) -> None:
+                super().__init__()
+                self.next_history: list[dict[str, object]] = []
+                self.next_latest: dict[str, object] | None = None
+
+            async def get_history(self, ledger_id: str, stream_key: str):
+                return list(self.next_history)
+
+            async def get_latest(self, ledger_id: str, stream_key: str):
+                return self.next_latest
+
+        leg_store = _LegacyHistoryStorage()
+        leg_ledger = Ledger(
+            app_id="app",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=leg_store,
+            signer=self.signer,
+            publisher=pub,
+            key_resolver=self.resolver,
+        )
+        leg_store.next_history = [{"version": "bad"}]
+        with self.assertRaisesRegex(LedgerTamperedError, "corrupted_head"):
+            await leg_ledger._fetch_from_known("s1", 1)
+
+        leg_store.next_history = [{"version": 3, "entry_hash": "h3"}]
+        with self.assertRaisesRegex(LedgerTamperedError, "corrupted_head"):
+            await leg_ledger._fetch_from_known("s1", 2)
+
+        # _guard_head error paths: corrupted get_latest, regression in fresh_docs, fork
+        leg_ledger._known_heads["s1"] = (2, "h2")
+        leg_store.next_history = []
+        leg_store.next_latest = {"version": "bad"}
+        with self.assertRaisesRegex(LedgerTamperedError, "corrupted_head"):
+            await leg_ledger._guard_head("s1", (1, "h1"))
+
+        leg_store.next_history = [{"version": 1, "entry_hash": "h1"}]
+        with self.assertRaisesRegex(LedgerRollbackError, "rollback:known_v2_got_v1"):
+            await leg_ledger._guard_head("s1", (1, "h1"))
+
+        leg_store.next_history = [
+            {"version": 2, "entry_hash": "wrong"},
+            {"version": 3, "entry_hash": "h3"},
+        ]
+        with self.assertRaisesRegex(LedgerRollbackError, "fork:known_v2_hash_changed"):
+            await leg_ledger._guard_head("s1", (1, "h1"))
+
+        # _finish_verified_read edge paths
+        e1 = await ledger.append({"n": 1}, actor="a", notes="v1", stream_key="s1")
+        e2 = await ledger.append({"n": 2}, actor="a", notes="v2", stream_key="s1")
+        self.assertTrue(await ledger._finish_verified_read("unseen", [], None, attempt=0))
+
+        with self.assertRaisesRegex(LedgerRollbackError, "rollback:known_v2_got_empty"):
+            await ledger._finish_verified_read("s1", [], (2, e2.entry_hash), attempt=0)
+
+        ledger._known_heads["s1"] = (2, "other-hash")
+        with self.assertRaisesRegex(LedgerRollbackError, "fork:known_v2_hash_changed"):
+            await ledger._finish_verified_read("s1", [e1, e2], (2, e2.entry_hash), attempt=0)
+
+        ledger._known_heads["s1"] = (2, e2.entry_hash)
+        with self.assertRaisesRegex(LedgerRollbackError, "rollback:known_v2_got_v1"):
+            await ledger._finish_verified_read(
+                "s1", [e1], (2, e2.entry_hash), attempt=3, max_attempts=4
+            )
+        self.assertTrue(
+            await ledger._finish_verified_read("s1", [e1], None, attempt=3, max_attempts=4)
+        )
+
+    async def test_ledger_resolve_append_head_and_collect_edges(self) -> None:
+        storage = _TamperableInMemoryLedgerStorage()
+        pub = InMemoryEventPublisher()
+        ledger = Ledger(
+            app_id="app",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=storage,
+            signer=self.signer,
+            publisher=pub,
+            key_resolver=self.resolver,
+        )
+        e1 = await ledger.append({"n": 1}, actor="a", notes="v1", stream_key="s1")
+        e2 = await ledger.append({"n": 2}, actor="a", notes="v2", stream_key="s1")
+        v2_doc = dict(storage._docs["orders"][1])
+
+        # anchor_ok False (verified_heads cleared while known_heads points to v1)
+        ledger._verified_heads.clear()
+        ledger._known_heads["s1"] = (1, e1.entry_hash)
+        self.assertEqual(
+            await ledger._verify_append_base("s1", v2_doc),
+            (3, e2.entry_hash, False),
+        )
+
+        # Hash mismatch at known_ver inside _verify_append_base
+        ledger._known_heads["s1"] = (1, "wrong-hash")
+        with self.assertRaisesRegex(LedgerRollbackError, "fork:known_v1_hash_changed"):
+            await ledger._verify_append_base("s1", v2_doc)
+
+        # Corrupted tip doc after _verify_docs -> corrupted_head
+        ledger._known_heads["s1"] = (1, e1.entry_hash)
+        bad_tip_res = [
+            ChainEntryResult(
+                doc={"version": 1, "entry_hash": e1.entry_hash},
+                status="valid",
+                tamper_reasons=[],
+            ),
+            ChainEntryResult(doc={"version": "bad"}, status="valid", tamper_reasons=[]),
+        ]
+        with patch.object(ledger, "_verify_docs", return_value=bad_tip_res):
+            with self.assertRaisesRegex(LedgerTamperedError, "corrupted_head"):
+                await ledger._verify_append_base("s1", v2_doc)
+
+        # _head_of returning None for tip after _verify_docs -> corrupted_head
+        good_tip_res = [
+            ChainEntryResult(
+                doc={"version": 1, "entry_hash": e1.entry_hash},
+                status="valid",
+                tamper_reasons=[],
+            ),
+            ChainEntryResult(
+                doc={"version": 2, "entry_hash": e2.entry_hash},
+                status="valid",
+                tamper_reasons=[],
+            ),
+        ]
+        with patch.object(ledger, "_verify_docs", return_value=good_tip_res):
+            with patch.object(ledger, "_head_of", side_effect=[(2, e2.entry_hash), None]):
+                with self.assertRaisesRegex(LedgerTamperedError, "corrupted_head"):
+                    await ledger._verify_append_base("s1", v2_doc)
+
+        # tip[0] < known_ver inside _verify_append_base -> rollback
+        ledger._known_heads["s1"] = (2, e2.entry_hash)
+        rollback_docs = [
+            {"version": 2, "entry_hash": e2.entry_hash},
+            {"version": 1, "entry_hash": e1.entry_hash},
+        ]
+        rollback_res = [
+            ChainEntryResult(doc=rollback_docs[0], status="valid", tamper_reasons=[]),
+            ChainEntryResult(doc=rollback_docs[1], status="valid", tamper_reasons=[]),
+        ]
+        with patch.object(ledger, "_fetch_from_known", return_value=rollback_docs):
+            with patch.object(ledger, "_verify_docs", return_value=rollback_res):
+                with self.assertRaisesRegex(LedgerRollbackError, "rollback:known_v2_got_v1"):
+                    await ledger._verify_append_base("s1", None)
+
+        # Missing prev_hash on ver > 1 when _known_heads is empty -> prev_hash_mismatch
+        ledger._known_heads.clear()
+        v2_no_prev = dict(v2_doc)
+        v2_no_prev["prev_hash"] = ""
+        with self.assertRaisesRegex(LedgerTamperedError, "v2:prev_hash_mismatch"):
+            await ledger._verify_append_base("s1", v2_no_prev)
+
+        # publish_head_attestation skips streams where get_latest returns None
+        class _GhostHeadStorage(InMemoryLedgerStorage):
+            async def list_stream_keys(self, ledger_id: str) -> list[str]:
+                return ["ghost"]
+
+            async def get_latest(self, ledger_id: str, stream_key: str):
+                return None
+
+        ghost_ledger = Ledger(
+            app_id="app",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=_GhostHeadStorage(),
+            signer=self.signer,
+            publisher=pub,
+        )
+        self.assertEqual(await ghost_ledger.publish_head_attestation(), 1)
+
+        # _collect_verified_entries adds invalid_entry_envelope when dict missing that reason
+        with self.assertRaisesRegex(LedgerTamperedError, "v1:invalid_entry_envelope"):
+            ledger._collect_verified_entries(
+                "s1",
+                [
+                    VerifiedLedgerEntry(
+                        entry={"version": 1},
+                        status="tampered",
+                        tamper_reasons=["signature_invalid"],
+                    )
+                ],
+            )
+
+        # _verify_incremental_tail with empty tail returns []
+        self.assertEqual(
+            await ledger._verify_incremental_tail("s1", [], anchor_version=1, anchor_hash="h1"),
+            [],
+        )
+
+    async def test_ledger_get_latest_snapshot_and_retry_edges(self) -> None:
+        storage = _TamperableInMemoryLedgerStorage()
+        pub = InMemoryEventPublisher()
+        ledger = Ledger(
+            app_id="app",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=storage,
+            signer=self.signer,
+            publisher=pub,
+            key_resolver=self.resolver,
+            snapshot_interval=2,
+        )
+        e1 = await ledger.append({"n": 1}, actor="a", notes="v1", stream_key="s")
+        e2 = await ledger.append({"n": 2}, actor="a", notes="v2", stream_key="s")
+        e3 = await ledger.append({"n": 3}, actor="a", notes="v3", stream_key="s")
+
+        # snap_anchor < known_before uses snapshot anchor directly (v2 < v3)
+        ledger._verified_heads.clear()
+        got_v3 = await ledger.get_latest("s")
+        self.assertIsNotNone(got_v3)
+        assert got_v3 is not None
+        self.assertEqual(got_v3.version, 3)
+
+        # snap_target rollback when snapshot is at v3 while storage only has v1..v2
+        rb_store = _TamperableInMemoryLedgerStorage()
+        rb_ledger = Ledger(
+            app_id="app",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=rb_store,
+            signer=self.signer,
+            publisher=pub,
+            key_resolver=self.resolver,
+            snapshot_interval=1,
+        )
+        re1 = await rb_ledger.append({"n": 1}, actor="a", notes="v1", stream_key="s")
+        await rb_ledger.append({"n": 2}, actor="a", notes="v2", stream_key="s")
+        rb_ledger._known_heads["s"] = (1, re1.entry_hash)
+        rb_ledger._verified_heads.clear()
+        rb_store._snapshots[("orders", "s")] = await rb_ledger._sign_snapshot("s", 3, "a" * 64)
+        with self.assertRaisesRegex(LedgerRollbackError, "rollback:known_v3_got_v2"):
+            await rb_ledger.get_latest("s")
+
+        # snap_target fork when snapshot at v2 (> known v1) has mismatched entry_hash
+        rb_store._snapshots[("orders", "s")] = await rb_ledger._sign_snapshot("s", 2, "b" * 64)
+        with self.assertRaisesRegex(LedgerRollbackError, "fork:known_v2_hash_changed"):
+            await rb_ledger.get_latest("s")
+
+        # min_version tail empty on retries -> full stream fallback
+        docs_s = [dict(d) for d in storage._docs["orders"]]
+        orig_get_history = storage.get_history
+        tail_calls = 0
+
+        async def _flaky_min_ver(
+            ledger_id: str,
+            stream_key: str,
+            *,
+            min_version: int = 1,
+            max_version: int | None = None,
+            limit: int | None = None,
+        ):
+            nonlocal tail_calls
+            if min_version > 1:
+                tail_calls += 1
+                # Odd calls (1,3,5,7) come from get_latest tail read; even from _guard_head
+                if tail_calls % 2 == 1:
+                    return []
+                return [dict(d) for d in docs_s if d["version"] >= min_version]
+            return await orig_get_history(
+                ledger_id,
+                stream_key,
+                min_version=min_version,
+                max_version=max_version,
+                limit=limit,
+            )
+
+        ledger._verified_heads["s"] = (e2.version, e2.entry_hash)
+        ledger._known_heads["s"] = (e3.version, e3.entry_hash)
+        with patch.object(storage, "get_history", side_effect=_flaky_min_ver):
+            fallback_res = await ledger.get_latest("s")
+        self.assertIsNotNone(fallback_res)
+        assert fallback_res is not None
+        self.assertEqual(fallback_res.version, 3)
+
+        # Legacy (no min_version) storage branches in get_latest
+        class _ScriptedLegacyStorage(InMemoryLedgerStorage):
+            def __init__(self) -> None:
+                super().__init__()
+                self.responses: list[list[dict[str, object]]] = []
+
+            async def get_history(self, ledger_id: str, stream_key: str):
+                return self.responses.pop(0)
+
+        leg_store = _ScriptedLegacyStorage()
+        leg_ledger = Ledger(
+            app_id="app",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=leg_store,
+            signer=self.signer,
+            publisher=pub,
+            key_resolver=self.resolver,
+        )
+        # Case A: corrupted tail triggers stale_head = None -> _guard_head + retry
+        leg_ledger._verified_heads["s"] = (2, e2.entry_hash)
+        leg_ledger._known_heads["s"] = (2, e2.entry_hash)
+        leg_store.responses = [[{"version": "bad"}], docs_s[:2], docs_s[:2]]
+        leg_res = await leg_ledger.get_latest("s")
+        self.assertIsNotNone(leg_res)
+        assert leg_res is not None
+        self.assertEqual(leg_res.version, 2)
+
+        # Case B: _slice_from_anchor None with valid higher head & no known_heads -> full verify
+        leg_ledger._verified_heads["s"] = (2, e2.entry_hash)
+        leg_ledger._known_heads.clear()
+        leg_store.responses = [[docs_s[0], docs_s[2]]]
+        with self.assertRaisesRegex(LedgerTamperedError, "version_gap"):
+            await leg_ledger.get_latest("s")
+
+        # Case C: empty all_docs -> _guard_head + retry
+        leg_ledger._verified_heads["s"] = (1, e1.entry_hash)
+        leg_ledger._known_heads["s"] = (1, e1.entry_hash)
+        leg_store.responses = [[], [docs_s[0]], [docs_s[0]]]
+        leg_retry = await leg_ledger.get_latest("s")
+        self.assertIsNotNone(leg_retry)
+        assert leg_retry is not None
+        self.assertEqual(leg_retry.version, 1)
+
+        # Full-read empty retry in get_latest (813-814) and get_history (895-896)
+        no_snap_ledger = Ledger(
+            app_id="app",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=storage,
+            signer=self.signer,
+            publisher=pub,
+            key_resolver=self.resolver,
+        )
+        no_snap_ledger._known_heads["s"] = (1, e1.entry_hash)
+        storage._snapshots.clear()
+        full_empty_seq = [[], [docs_s[0]], [docs_s[0]]]
+        with patch.object(
+            storage, "get_history", side_effect=lambda *a, **kw: full_empty_seq.pop(0)
+        ):
+            r_latest = await no_snap_ledger.get_latest("s")
+            self.assertIsNotNone(r_latest)
+        full_empty_seq_h = [[], [docs_s[0]], [docs_s[0]]]
+        no_snap_ledger._known_heads["s"] = (1, e1.entry_hash)
+        with patch.object(
+            storage, "get_history", side_effect=lambda *a, **kw: full_empty_seq_h.pop(0)
+        ):
+            r_hist = await no_snap_ledger.get_history("s")
+            self.assertEqual(len(r_hist), 1)
+
+        # _finish_verified_read retry loop in get_latest when replica lags briefly behind known_v2
+        no_snap_ledger._verified_heads.clear()
+        no_snap_ledger._known_heads["s"] = (2, e2.entry_hash)
+        lag_seq = [[docs_s[0]], [docs_s[1]], docs_s[:2]]
+        with patch.object(storage, "get_history", side_effect=lambda *a, **kw: lag_seq.pop(0)):
+            r_lag = await no_snap_ledger.get_latest("s")
+            self.assertIsNotNone(r_lag)
+            assert r_lag is not None
+            self.assertEqual(r_lag.version, 2)
+
+        # get_latest_unverified fallback on corrupted dict & invalid typed StoredLedgerEntry
+        storage.tamper("orders", 0, timestamp="not-a-ts")
+        storage._docs["orders"] = [storage._docs["orders"][0]]
+        raw_unv = await ledger.get_latest_unverified("s")
+        self.assertIsInstance(raw_unv, dict)
+
+        class _TypedOnlyStorage(InMemoryLedgerStorage):
+            async def get_latest(self, ledger_id: str, stream_key: str):
+                return StoredLedgerEntry.model_validate(
+                    {**docs_s[0], "payload": {"wrong_field": 1}}
+                )
+
+        class _ReqSchema(BaseModel):
+            key: str
+            required_count: int
+
+        typed_ledger = Ledger(
+            app_id="app",
+            ledger_id="orders",
+            stream_key="key",
+            schema=_ReqSchema,
+            storage=_TypedOnlyStorage(),
+            signer=self.signer,
+            publisher=pub,
+        )
+        raw_typed = await typed_ledger.get_latest_unverified("rate-limits")
+        self.assertIsInstance(raw_typed, dict)
+        self.assertEqual(raw_typed["payload"], {"wrong_field": 1})
+
+    async def test_ledger_iter_history_and_verify_remaining_edges(self) -> None:
+        storage = _TamperableInMemoryLedgerStorage()
+        pub = InMemoryEventPublisher()
+        ledger = Ledger(
+            app_id="app",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=storage,
+            signer=self.signer,
+            publisher=pub,
+            key_resolver=self.resolver,
+        )
+        e1 = await ledger.append({"n": 1}, actor="a", notes="v1", stream_key="s1")
+        await ledger.append({"n": 2}, actor="a", notes="v2", stream_key="s1")
+
+        # iter_history with empty tail_anchor when min_version > known[0]
+        with patch.object(ledger, "_fetch_from_known", return_value=[]):
+            with self.assertRaisesRegex(LedgerRollbackError, "rollback:known_v2_got_empty"):
+                async for _ in ledger.iter_history("s1", min_version=3):
+                    pass
+
+        # iter_history with corrupted tail_anchor entry
+        v2_doc = dict(storage._docs["orders"][1])
+        with patch.object(ledger, "_fetch_from_known", return_value=[v2_doc, {"version": "bad"}]):
+            with self.assertRaisesRegex(LedgerTamperedError, "corrupted_head"):
+                async for _ in ledger.iter_history("s1", min_version=3):
+                    pass
+
+        # iter_history cross-page prev_hash_mismatch
+        alt_store = _TamperableInMemoryLedgerStorage()
+        alt_ledger = Ledger(
+            app_id="app",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=alt_store,
+            signer=self.signer,
+            publisher=pub,
+            key_resolver=self.resolver,
+        )
+        await alt_ledger.append({"n": 999}, actor="a", notes="alt1", stream_key="s1")
+        await alt_ledger.append({"n": 2}, actor="a", notes="alt2", stream_key="s1")
+        alt_v2 = dict(alt_store._docs["orders"][1])
+        orig_v1 = dict(storage._docs["orders"][0])
+
+        ledger._known_heads.clear()
+        pages = [[orig_v1], [alt_v2]]
+        with patch.object(ledger, "_get_history_page", side_effect=lambda *a, **kw: pages.pop(0)):
+            with self.assertRaisesRegex(LedgerTamperedError, "v2:prev_hash_mismatch"):
+                async for _ in ledger.iter_history("s1", page_size=1):
+                    pass
+
+        # iter_history_unverified handles non-int version in corrupted dict
+        corrupt_store = InMemoryLedgerStorage()
+        corrupt_store._docs["orders"] = [
+            {"ledger_id": "orders", "stream_key": "s-bad", "version": "bad", "payload": {}}
+        ]
+        corrupt_ledger = Ledger(
+            app_id="app",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=corrupt_store,
+            signer=self.signer,
+            publisher=pub,
+        )
+        unv = [x async for x in corrupt_ledger.iter_history_unverified("s-bad")]
+        self.assertEqual(len(unv), 1)
+        self.assertIsInstance(unv[0], dict)
+
+        # _wrap_verified_docs preserves existing invalid_entry_envelope without duplicating
+        wrapped = ledger._wrap_verified_docs(
+            [
+                ChainEntryResult(
+                    doc={"version": 1},
+                    status="tampered",
+                    tamper_reasons=["invalid_entry_envelope"],
+                )
+            ]
+        )
+        self.assertEqual(wrapped[0].tamper_reasons, ["invalid_entry_envelope"])
+
+        # verify_stream returns [] when stream absent and valid list when not in _known_heads
+        self.assertEqual(await ledger.verify_stream("never-written"), [])
+        fresh_ledger = Ledger(
+            app_id="app",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=storage,
+            signer=self.signer,
+            publisher=pub,
+            key_resolver=self.resolver,
+        )
+        vs = await fresh_ledger.verify_stream("s1")
+        self.assertEqual([item.status for item in vs], ["valid", "valid"])
+
+        # verify_all skips ghost stream key absent from _known_heads and updates valid advancement
+        class _GhostAndRealStorage(InMemoryLedgerStorage):
+            async def list_stream_keys(self, ledger_id: str) -> list[str]:
+                return sorted([*(await super().list_stream_keys(ledger_id)), "ghost"])
+
+        gr_store = _GhostAndRealStorage()
+        gr_store._docs["orders"] = [dict(d) for d in storage._docs["orders"]]
+        gr_ledger = Ledger(
+            app_id="app",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=gr_store,
+            signer=self.signer,
+            publisher=pub,
+            key_resolver=self.resolver,
+        )
+        gr_ledger._known_heads["s1"] = (1, e1.entry_hash)
+        va = await gr_ledger.verify_all()
+        self.assertEqual(len(va), 1)
+        self.assertEqual(va[0].status, "valid")
+        self.assertEqual(va[0].latest_version, 2)
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import ModuleType
 from unittest.mock import patch
 
 import httpx2
@@ -27,7 +28,11 @@ from dapr_ledger import (  # noqa: E402
     LocalSigner,
     NullPublisher,
 )
-from dapr_ledger._dapr_http import DaprHttpClient  # noqa: E402
+from dapr_ledger._dapr_http import (  # noqa: E402
+    DaprHttpClient,
+    inject_trace_headers,
+    resolve_dapr_http_url,
+)
 from dapr_ledger.errors import PreconditionFailedError, StorageUnavailableError  # noqa: E402
 from dapr_ledger.models import AllowlistConfig  # noqa: E402
 from dapr_ledger.testing import InMemoryEventPublisher, InMemoryLedgerStorage  # noqa: E402
@@ -302,6 +307,81 @@ class TestDaprHttpFeatures(unittest.IsolatedAsyncioTestCase):
                 await http.state_get("statestore", "k")
             with self.assertRaises(StorageUnavailableError):
                 await http.state_bulk_get("statestore", ["k"])
+        finally:
+            await http.close()
+
+    async def test_http_env_otel_and_state_error_edge_cases(self) -> None:
+        with patch.dict(os.environ, {"DAPR_HTTP_URL": "http://127.0.0.1:3599/"}):
+            self.assertEqual(resolve_dapr_http_url(None), "http://127.0.0.1:3599")
+
+        # inject_trace_headers with opentelemetry absent and with failing propagate.inject
+        hdrs: dict[str, str] = {}
+        with patch.dict(sys.modules):
+            sys.modules.pop("opentelemetry", None)
+            sys.modules.pop("opentelemetry.propagate", None)
+            inject_trace_headers(hdrs)
+        self.assertEqual(hdrs, {})
+
+        fake_otel = ModuleType("opentelemetry")
+        fake_prop = ModuleType("opentelemetry.propagate")
+
+        def _boom_inject(_carrier: dict[str, str]) -> None:
+            raise RuntimeError("otel broken")
+
+        fake_prop.inject = _boom_inject  # type: ignore[attr-defined]
+        with patch.dict(
+            sys.modules,
+            {"opentelemetry": fake_otel, "opentelemetry.propagate": fake_prop},
+        ):
+            inject_trace_headers(hdrs)
+        self.assertEqual(hdrs, {})
+
+        def _handler(request: httpx2.Request) -> httpx2.Response:
+            if request.url.path.endswith("/transport-err"):
+                raise httpx2.ConnectError("connection refused", request=request)
+            if request.url.path.endswith("/bad-json"):
+                return httpx2.Response(200, content=b"{not-json")
+            if request.url.path.endswith("/bulk"):
+                body = request.content.decode("utf-8")
+                if "bad-json" in body:
+                    return httpx2.Response(200, content=b"{not-json")
+                if "not-list" in body:
+                    return httpx2.Response(200, json={"unexpected": True})
+                return httpx2.Response(
+                    200,
+                    json=[
+                        "not-a-dict",
+                        {"data": "ignored-without-key"},
+                        {"key": "k-none", "data": None},
+                        {"key": "k-ok", "data": {"v": 1}},
+                    ],
+                )
+            return httpx2.Response(204)
+
+        http = DaprHttpClient(
+            dapr_http_url="http://dapr:3500",
+            transport=httpx2.MockTransport(_handler),
+        )
+        try:
+            with self.assertRaisesRegex(StorageUnavailableError, "transport error"):
+                await http.state_get("statestore", "transport-err")
+            with self.assertRaisesRegex(
+                StorageUnavailableError, "Invalid JSON from Dapr state get"
+            ):
+                await http.state_get("statestore", "bad-json")
+
+            self.assertEqual(await http.state_bulk_get("statestore", []), {})
+            with self.assertRaisesRegex(
+                StorageUnavailableError, "Invalid JSON from Dapr state bulk_get"
+            ):
+                await http.state_bulk_get("statestore", ["bad-json"], consistency=None)
+            with self.assertRaisesRegex(
+                StorageUnavailableError, "Expected list from Dapr state bulk_get"
+            ):
+                await http.state_bulk_get("statestore", ["not-list"])
+
+            got = await http.state_bulk_get("statestore", ["k-ok"], consistency=None)
+            self.assertEqual(got, {"k-ok": {"v": 1}})
         finally:
             await http.close()
 

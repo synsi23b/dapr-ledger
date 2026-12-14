@@ -980,7 +980,7 @@ class TestSecurityReview5Medium(unittest.IsolatedAsyncioTestCase):
 
     async def test_f9_reference_app_lifespan_closes_on_error(self) -> None:
         try:
-            from dapr_ledger.reference.app import create_checkpoint_app
+            from dapr_ledger.reference.app import create_app
         except ImportError:
             self.skipTest("reference app optional deps (fastapi/pyjwt) not installed")
 
@@ -998,6 +998,8 @@ class TestSecurityReview5Medium(unittest.IsolatedAsyncioTestCase):
                 closed.append("resolver")
                 raise RuntimeError("resolver close failure")
 
+        from unittest.mock import patch
+
         from dapr_ledger.models import AllowlistConfig
         from dapr_ledger.reference.auth import Authenticator
         from dapr_ledger.reference.config import ReferenceConfig
@@ -1007,25 +1009,31 @@ class TestSecurityReview5Medium(unittest.IsolatedAsyncioTestCase):
             allow_p.write_text(
                 AllowlistConfig(allow_all_local=True).model_dump_json(), encoding="utf-8"
             )
-            cfg = ReferenceConfig(
-                storage_backend="file",
-                file_storage_dir=Path(tmp) / "cp",
-                key_resolver="local-pem",
-                allowlist_path=allow_p,
-                auth_mode="insecure-headers",
-                insecure_dev=True,
-                startup_retry_attempts=1,
+            cfg = ReferenceConfig.from_env(
+                {
+                    "CHECKPOINT_STORAGE_BACKEND": "file",
+                    "CHECKPOINT_DIR": str(Path(tmp) / "cp"),
+                    "KEY_RESOLVER_BACKEND": "local",
+                    "ALLOWLIST_PATH": str(allow_p),
+                    "AUTH_MODE": "insecure-headers",
+                    "DAPR_LEDGER_INSECURE_DEV": "1",
+                    "STARTUP_RETRY_ATTEMPTS": "1",
+                }
             )
-            cfg.build_storage = lambda: _OwnedStorage()  # type: ignore[method-assign]
-            cfg.build_key_resolver = lambda: _FailingCloseResolver()  # type: ignore[method-assign]
-            app = create_checkpoint_app(
-                cfg,
-                authenticator=Authenticator(mode="insecure-headers"),
-            )
-            with self.assertRaisesRegex(RuntimeError, "resolver close failure"):
-                async with app.router.lifespan_context(app):
-                    pass
-            self.assertEqual(set(closed), {"storage", "resolver"})
+            with (
+                patch.object(ReferenceConfig, "build_storage", lambda _self: _OwnedStorage()),
+                patch.object(
+                    ReferenceConfig, "build_key_resolver", lambda _self: _FailingCloseResolver()
+                ),
+            ):
+                app = create_app(
+                    config=cfg,
+                    authenticator=Authenticator(mode="insecure-headers"),
+                )
+                with self.assertRaisesRegex(RuntimeError, "resolver close failure"):
+                    async with app.router.lifespan_context(app):
+                        pass
+                self.assertEqual(set(closed), {"storage", "resolver"})
 
     async def test_f11_resolver_limits_azure_parsers_and_file_log_offset(self) -> None:
         from dapr_ledger.azure import AzureBlobCheckpointStorage, AzureKeyVaultKeyResolver

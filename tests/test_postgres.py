@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 from psycopg.errors import UniqueViolation
 
@@ -21,7 +22,11 @@ from dapr_ledger import (  # noqa: E402
     NullPublisher,
 )
 from dapr_ledger.models import StoredLedgerEntry  # noqa: E402
-from dapr_ledger.postgres import PostgresLedgerStorage  # noqa: E402
+from dapr_ledger.postgres import (  # noqa: E402
+    PostgresLedgerStorage,
+    _require_psycopg,
+    _row_to_stored_entry,
+)
 
 
 class _FakeCursor:
@@ -496,6 +501,141 @@ class TestPostgresLedgerStorage(unittest.IsolatedAsyncioTestCase):
             for sql_text, _ in pool.statements:
                 head_kw = sql_text.strip().split(None, 1)[0].upper()
                 self.assertNotIn(head_kw, ("UPDATE", "DELETE"))
+
+    async def test_postgres_require_row_decode_lazy_pool_and_snapshot_edges(self) -> None:
+        with patch.dict(sys.modules, {"psycopg": None}):
+            with self.assertRaisesRegex(ImportError, r"dapr-ledger\[postgres\]"):
+                _require_psycopg()
+
+        # _row_to_stored_entry handles valid JSON string payload and falls back on invalid JSON
+        doc_ok = _row_to_stored_entry(
+            (
+                "app",
+                "orders",
+                "0.1.0",
+                "s1",
+                1,
+                "alice",
+                "n",
+                "2026-12-12T12:00:00Z",
+                None,
+                '{"k":1}',
+                "h",
+                "k",
+                "ES256",
+                "sig",
+            )
+        )
+        self.assertIsInstance(doc_ok, StoredLedgerEntry)
+        assert isinstance(doc_ok, StoredLedgerEntry)
+        self.assertEqual(doc_ok.payload, {"k": 1})
+        doc_bad = _row_to_stored_entry(
+            (
+                "app",
+                "orders",
+                "0.1.0",
+                "s1",
+                1,
+                "alice",
+                "n",
+                "2026-12-12T12:00:00Z",
+                None,
+                "{not-json",
+                "h",
+                "k",
+                "ES256",
+                "sig",
+            )
+        )
+        self.assertIsInstance(doc_bad, dict)
+        self.assertEqual(doc_bad["payload"], "{not-json")
+
+        # Lazy pool creation + async context manager
+        events: list[str] = []
+
+        class _FakeAsyncPool:
+            def __init__(self, conninfo: str, *, min_size: int, max_size: int, open: bool) -> None:
+                events.append(f"init:{conninfo}:{min_size}:{max_size}:{open}")
+
+            async def open(self, wait: bool = True) -> None:
+                events.append(f"open:{wait}")
+
+            async def close(self) -> None:
+                events.append("close")
+
+        with patch(
+            "dapr_ledger.postgres._require_psycopg",
+            return_value=(object(), object(), _FakeAsyncPool),
+        ):
+            async with PostgresLedgerStorage("postgresql://user:pass@localhost/db") as st:
+                self.assertIsNotNone(st._pool)
+        self.assertEqual(
+            events, ["init:postgresql://user:pass@localhost/db:1:10:False", "open:True", "close"]
+        )
+
+        # Non-UniqueViolation error re-raises; snapshot mismatch, auto_create, bad json
+        pool = _FakePool()
+        storage = PostgresLedgerStorage(pool=pool, auto_create_tables=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            signer = LocalSigner(Path(tmp) / "k.pem")
+            led = LedgerRuntime.create(
+                app_id="app",
+                storage=storage,
+                signer=signer,
+                publisher=NullPublisher(),
+            ).get_ledger("orders", stream_key="stream_key")
+            e1 = await led.append({"step": 1}, actor="alice", notes="v1", stream_key="s1")
+            snap = await led.create_snapshot("s1")
+            assert snap is not None
+
+            with self.assertRaisesRegex(ValueError, "Snapshot ledger_id"):
+                await storage.put_snapshot("other", snap)
+
+            # Clear _initialized_ledgers/_tables_ensured to cover ensure_indexes in put_snapshot
+            storage._initialized_ledgers.discard("orders")
+            storage._tables_ensured = False
+            await storage.put_snapshot("orders", snap)
+            self.assertTrue(storage._tables_ensured)
+
+            # Corrupted string JSON snapshot -> LedgerTamperedError
+            pool.snapshots[("orders", "s1", 99)] = "{corrupt-json"  # type: ignore[assignment]
+            with self.assertRaisesRegex(LedgerTamperedError, "corrupted_snapshot"):
+                await storage.get_latest_snapshot("orders", "s1")
+
+            # Non-unique error during append_entry re-raises
+            class _ErrConn(_FakeConn):
+                async def execute(self, query: Any, params: tuple[Any, ...] = ()) -> _FakeCursor:
+                    sql_text = query.as_string(None) if hasattr(query, "as_string") else str(query)
+                    if sql_text.startswith("INSERT INTO") and "entries" in sql_text:
+                        raise RuntimeError("pg network drop")
+                    return await super().execute(query, params)
+
+            class _ErrConnCtx:
+                async def __aenter__(self) -> _ErrConn:
+                    return _ErrConn(pool)
+
+                async def __aexit__(self, *_: Any) -> None:
+                    return None
+
+            with patch.object(pool, "connection", return_value=_ErrConnCtx()):
+                rec2 = StoredLedgerEntry(
+                    app_id="app",
+                    ledger_id="orders",
+                    ledger_module_version="0.1.0",
+                    stream_key="s1",
+                    version=2,
+                    payload={"step": 2},
+                    notes="v2",
+                    actor="alice",
+                    timestamp="2026-12-12T12:00:00Z",
+                    prev_hash=e1.entry_hash,
+                    entry_hash="f" * 64,
+                    key_id=signer.key_id,
+                    algorithm="ES256",
+                    signature="s" * 88,
+                )
+                with self.assertRaisesRegex(RuntimeError, "pg network drop"):
+                    await storage.append_entry("orders", rec2)
 
 
 if __name__ == "__main__":

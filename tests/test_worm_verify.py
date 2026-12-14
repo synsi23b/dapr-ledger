@@ -6,8 +6,9 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -430,6 +431,152 @@ class TestOfflineWormVerifier(unittest.IsolatedAsyncioTestCase):
         # Clean JSON check for report serialization
         dumped = json.loads(report.model_dump_json())
         self.assertTrue(dumped["valid"])
+
+    async def test_verify_checkpoint_chain_genesis_and_metadata_branches(self) -> None:
+        records, resolver, policy = await _make_checkpoints(self.signer, stream_counts={"s1": 2})
+        by_ver = {r.entry.version: r for r in records}
+        v1 = by_ver[1]
+        v2 = by_ver[2]
+
+        # Unsupported format_version
+        bad_fmt = v1.model_copy(update={"format_version": 2})
+        r_fmt = await verify_checkpoint_chain([bad_fmt], key_resolver=resolver)
+        self.assertFalse(r_fmt.valid)
+        self.assertIn("unsupported_format_version:2", r_fmt.streams[0].issues[0].reasons)
+
+        # Genesis: version != start_version, non-null prev_checkpoint_hash, v1 non-null prev_hash,
+        # pinned start_version mismatch, blank actor/notes, invalid timestamp & accepted_at
+        bad_genesis_entry = v1.entry.model_copy(
+            update={
+                "actor": "   ",
+                "notes": "   ",
+                "timestamp": "not-a-timestamp",
+                "prev_hash": "0" * 64,
+            }
+        )
+        bad_genesis = v1.model_copy(
+            update={
+                "entry": bad_genesis_entry,
+                "start_version": 2,
+                "prev_checkpoint_hash": "f" * 64,
+                "accepted_at": "also-bad",
+            }
+        )
+        pinned = AllowlistPolicy(
+            AllowlistConfig(
+                apps={"app1": AppAllowlistEntry(ledgers=["orders"], key_ids=[self.signer.key_id])},
+                expected_start_versions={"app1/orders/s1": 3},
+            )
+        )
+        r_gen = await verify_checkpoint_chain([bad_genesis], key_resolver=resolver, policy=pinned)
+        self.assertFalse(r_gen.valid)
+        reasons = r_gen.streams[0].issues[0].reasons
+        for expected in (
+            "start_version_mismatch:expected_2_got_1",
+            "invalid_genesis_prev_checkpoint_hash",
+            "invalid_genesis_prev_hash",
+            "start_version_below_pin:expected_3_got_2",
+            "actor_missing_or_invalid",
+            "notes_missing_or_invalid",
+            "timestamp_missing_or_invalid",
+            "accepted_at_missing_or_invalid",
+        ):
+            self.assertIn(expected, reasons)
+
+        # Genesis with start_version > 1 missing entry.prev_hash
+        bad_non_v1 = v2.model_copy(
+            update={
+                "start_version": 2,
+                "prev_checkpoint_hash": None,
+                "entry": v2.entry.model_copy(update={"prev_hash": None}),
+            }
+        )
+        r_non_v1 = await verify_checkpoint_chain([bad_non_v1], key_resolver=resolver)
+        self.assertFalse(r_non_v1.valid)
+        self.assertIn("invalid_non_genesis_prev_hash", r_non_v1.streams[0].issues[0].reasons)
+
+        # Mid-stream start_version change (idx > 0)
+        changed_start = v2.model_copy(update={"start_version": 2})
+        r_changed = await verify_checkpoint_chain([v1, changed_start], key_resolver=resolver)
+        self.assertFalse(r_changed.valid)
+        self.assertIn(
+            "start_version_changed:expected_1_got_2", r_changed.streams[0].issues[0].reasons
+        )
+
+    async def test_verify_worm_azure_blob_connection_paths(self) -> None:
+        records, resolver, policy = await _make_checkpoints(self.signer, stream_counts={"s1": 1})
+
+        with patch.dict(sys.modules, {"azure.storage.blob.aio": None}):
+            with self.assertRaisesRegex(ImportError, r"dapr-ledger\[azure\]"):
+                await verify_worm_azure_blob(
+                    connection_string="UseDevelopmentStorage=true",
+                    key_resolver=resolver,
+                )
+
+        events: list[str] = []
+
+        class _OwnedFakeService(_FakeBlobService):
+            def __init__(self, label: str) -> None:
+                super().__init__()
+                self._label = label
+                self.containers["checkpoints"] = {}
+
+            async def close(self) -> None:
+                events.append(f"svc:{self._label}")
+
+        class _FakeAsyncCredential:
+            async def close(self) -> None:
+                events.append("cred")
+
+        svc_conn = _OwnedFakeService("conn")
+        svc_url = _OwnedFakeService("url")
+        storage = AzureBlobCheckpointStorage(blob_service_client=svc_conn)
+        await storage.put_checkpoint_if_absent(records[0])
+        svc_url.containers["checkpoints"] = dict(svc_conn.containers["checkpoints"])
+
+        class _FakeBlobServiceClientFactory:
+            @classmethod
+            def from_connection_string(cls, conn: str) -> _OwnedFakeService:
+                return svc_conn
+
+            def __new__(cls, *, account_url: str, credential: Any) -> _OwnedFakeService:
+                return svc_url
+
+        blob_aio_mod = ModuleType("azure.storage.blob.aio")
+        blob_aio_mod.BlobServiceClient = _FakeBlobServiceClientFactory  # type: ignore[attr-defined]
+        id_aio_mod = ModuleType("azure.identity.aio")
+        id_aio_mod.DefaultAzureCredential = _FakeAsyncCredential  # type: ignore[attr-defined]
+
+        with patch.dict(
+            sys.modules,
+            {
+                "azure.storage.blob.aio": blob_aio_mod,
+                "azure.identity.aio": id_aio_mod,
+            },
+        ):
+            with self.assertRaisesRegex(ValueError, "Either connection_string, account_url"):
+                await verify_worm_azure_blob(key_resolver=resolver)
+
+            rep_conn = await verify_worm_azure_blob(
+                connection_string="conn-str",
+                key_resolver=resolver,
+                policy=policy,
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="s1",
+            )
+            self.assertTrue(rep_conn.valid)
+            self.assertEqual(rep_conn.total_records, 1)
+            self.assertEqual(events, ["svc:conn"])
+
+            events.clear()
+            rep_url = await verify_worm_azure_blob(
+                account_url="https://acct.blob.core.windows.net",
+                key_resolver=resolver,
+                policy=policy,
+            )
+            self.assertTrue(rep_url.valid)
+            self.assertEqual(events, ["svc:url", "cred"])
 
 
 if __name__ == "__main__":
