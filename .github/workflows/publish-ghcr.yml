@@ -41,14 +41,13 @@ jobs:
               )
           print(f"Verified release version: {tag_version}")
           EOF
-      - name: Run lint, format, security audit, and unit tests
+      - name: Run lint, format, security audit, tests, and coverage ratchet
         run: |
           pip install -e ".[all,dev]" -e ./tools/ledger-cli
           pip-audit --skip-editable --progress-spinner off
           ruff check src tests tools/ledger-cli playground scripts
           ruff format --check src tests tools/ledger-cli playground scripts
-          python -m unittest discover -s tests -v
-          python -m unittest discover -s tools/ledger-cli/tests -v
+          python scripts/check_coverage.py
       - name: Build and verify hardened container image
         run: |
           docker build -t dapr-ledger-checkpoint:verify .

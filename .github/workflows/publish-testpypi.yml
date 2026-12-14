@@ -87,15 +87,14 @@ jobs:
               fh.write(f"package_name={package_name}\n")
               fh.write(f"version={target_version}\n")
           EOF
-      - name: Run lint, format, and full test suite
+      - name: Run lint, format, tests, and coverage ratchet
         run: |
           pip install -e ".[all,dev]"
           pip install --no-deps -e ./tools/ledger-cli
           pip-audit --skip-editable --progress-spinner off
           ruff check src tests tools/ledger-cli playground scripts
           ruff format --check src tests tools/ledger-cli playground scripts
-          python -m unittest discover -s tests -v
-          python -m unittest discover -s tools/ledger-cli/tests -v
+          python scripts/check_coverage.py
       - name: Build and validate sdist and wheel
         run: |
           rm -rf dist/ build/

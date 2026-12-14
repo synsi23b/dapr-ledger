@@ -60,7 +60,7 @@ usage() {
 Usage: ./scripts/check.sh [target ...]
 
 Targets (default: all):
-  tests        Run unit tests (core + ledger-cli) and SLOC budget checks in container
+  tests        Run unit tests (core + ledger-cli), SLOC budgets, and coverage ratchet in container
   lint         Run Ruff lint (incl. Bandit SAST) and format checks
   audit        Run pip-audit against installed dependencies
   container    Build hardened distroless image, verify invariants/smoke test, and run Trivy
@@ -79,10 +79,8 @@ ensure_test_image() {
 
 run_tests() {
   ensure_test_image
-  echo "==> Running unit tests & SLOC budgets"
+  echo "==> Running unit tests, SLOC budgets, and coverage ratchet"
   "${CONTAINER_RUNTIME}" run --rm "${TEST_IMAGE}"
-  echo "==> Running ledger-cli unit tests"
-  "${CONTAINER_RUNTIME}" run --rm "${TEST_IMAGE}" python -m unittest discover -s tools/ledger-cli/tests -v
 }
 
 run_lint() {
