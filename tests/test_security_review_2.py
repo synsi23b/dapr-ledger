@@ -619,11 +619,12 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
 
         sparse = _SparseLargeStorage(25_000)
         rcv_large = self._receiver(sparse)
-        cur, _ = await rcv_large._recover_cursor_if_worm_exists(
+        state = await rcv_large._resolve_stream_state(
             APP, LEDGER, STREAM, probe_versions=[1, 25_005]
         )
-        assert cur is not None
-        self.assertEqual(cur.last_version, 25_000)
+        self.assertEqual(state.status, "active")
+        assert state.cursor is not None
+        self.assertEqual(state.cursor.last_version, 25_000)
         self.assertLess(sparse.get_calls, 50)
 
         # "any"-pinned mid-history stream (v50..v52) with deleted cursor blocks re-genesis on v54

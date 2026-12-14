@@ -605,15 +605,15 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(got_h.status, "halted")
 
-            # _verify_or_heal_cursor returns (None, etag, None) when WORM missing
+            # Orphan active cursor with no WORM checkpoints resolves as empty
             orphan_cur = halted_cur.model_copy(
                 update={"stream_key": "s-orphan", "status": "active", "halted_reason": None}
             )
+            await cp_storage.put_cursor(orphan_cur, None)
+            orphan_state = await receiver._resolve_stream_state("app1", "orders", "s-orphan")
             self.assertEqual(
-                await receiver._verify_or_heal_cursor(
-                    "app1", "orders", "s-orphan", orphan_cur, None
-                ),
-                (None, None, None),
+                (orphan_state.status, orphan_state.cursor, orphan_state.tip),
+                ("empty", None, None),
             )
 
             # prev_hash_mismatch on v4 when v1..v3 exist: sign valid v4 with wrong prev_hash
@@ -719,20 +719,7 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
             res_skip = await receiver.handle_event(att_skip)
             self.assertEqual(res_skip.action, "SUCCESS")
 
-            # _check_missing_attested_stream skip + _authoritative_cursors without list_halts
-            # Wrap with a minimal object lacking list_halts
-            class _PlainStore:
-                async def list_cursors(self) -> list[StreamCursor]:
-                    return [halted_cur]
-
-            plain_rcv = CheckpointReceiver(
-                storage=_PlainStore(),  # type: ignore[arg-type]
-                key_resolver=resolver,
-                policy=policy,
-            )
-            self.assertEqual(await plain_rcv._authoritative_cursors(), [halted_cur])
-
-            # Direct calls for missing/halted/missing-first-cp in _check_missing_attested_stream
+            # Missing/halted/orphan streams are skipped in _check_missing_attested_stream
             att_obj = HeadAttestationEvent.model_validate(att_skip)
             now_dt = datetime.now(tz=UTC)
             self.assertEqual(
