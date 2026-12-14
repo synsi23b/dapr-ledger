@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Collection, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,11 +11,13 @@ from typing import Any, Literal
 
 import httpx2
 from dapr_ledger import (
+    AllowlistPolicy,
     DaprEventPublisher,
     DaprStateLedgerStorage,
     Ledger,
     LedgerEntry,
     LedgerRuntime,
+    LedgerTamperedError,
     LocalPemKeyResolver,
     LocalSigner,
     UnsafeDaprStateLedgerStorage,
@@ -23,7 +25,15 @@ from dapr_ledger import (
     reconcile_stream,
     restore_stream_from_worm,
 )
-from dapr_ledger.models import CheckpointRecord, SecurityIncident, StreamCursor
+from dapr_ledger._dapr_http import _validate_dapr_url
+from dapr_ledger.models import (
+    CheckpointRecord,
+    SecurityIncident,
+    StreamCursor,
+    validate_identifier,
+)
+from dapr_ledger.signing import KeyResolver
+from dapr_ledger.storage import _encode_seg
 from dapr_ledger.verification import utc_now_iso
 
 StorageMode = Literal["safe", "unsafe"]
@@ -32,9 +42,21 @@ StorageMode = Literal["safe", "unsafe"]
 def _default_dapr_url(env: Mapping[str, str]) -> str:
     raw = env.get("DAPR_HTTP_URL", "").strip()
     if raw:
-        return raw.rstrip("/")
+        return _validate_dapr_url(raw)
     port = env.get("DAPR_HTTP_PORT", "3500").strip() or "3500"
-    return f"http://localhost:{port}"
+    if not (port.isascii() and port.isdigit() and 1 <= int(port) <= 65535):
+        raise ValueError(f"Invalid DAPR_HTTP_PORT: {port!r}")
+    return f"http://localhost:{int(port)}"
+
+
+def _receiver_stream_path(app_id: str, ledger_id: str, stream: str) -> str:
+    clean_app = validate_identifier(app_id, field_name="app_id")
+    clean_ledger = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
+    clean_stream = validate_identifier(stream, field_name="stream_key")
+    return (
+        f"/checkpoints/{_encode_seg(clean_app)}/"
+        f"{_encode_seg(clean_ledger)}/{_encode_seg(clean_stream)}"
+    )
 
 
 @dataclass(frozen=True)
@@ -54,6 +76,10 @@ class CliConfig:
     receiver_url: str = "http://localhost:8000"
     receiver_actor: str = "ledger-cli"
     timeout_seconds: float = 5.0
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "dapr_http_url", _validate_dapr_url(self.dapr_http_url))
+        object.__setattr__(self, "receiver_url", _validate_dapr_url(self.receiver_url))
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> CliConfig:
@@ -124,6 +150,8 @@ def entry_to_dict(entry: LedgerEntry[Any] | dict[str, Any]) -> dict[str, Any]:
 async def open_ledger_context(
     cfg: CliConfig,
     *,
+    key_resolver: KeyResolver | None = None,
+    allowed_key_ids: Collection[str] | None = None,
     transport: httpx2.AsyncBaseTransport | None = None,
 ) -> AsyncIterator[LedgerContext]:
     """Build and cleanly tear down a Dapr-backed LedgerRuntime context."""
@@ -152,6 +180,8 @@ async def open_ledger_context(
         signer=signer,
         publisher=publisher,
         topic=cfg.topic,
+        key_resolver=key_resolver,
+        allowed_key_ids=allowed_key_ids,
     )
     try:
         ledger = runtime.get_ledger(cfg.ledger_id)
@@ -440,12 +470,14 @@ async def op_receiver(
     elif action == "cursor":
         if not stream:
             raise ValueError("stream is required for receiver cursor")
-        path = f"/checkpoints/{cfg.app_id}/{cfg.ledger_id}/{stream}"
+        path = _receiver_stream_path(cfg.app_id, cfg.ledger_id, stream)
         params = None
     elif action == "checkpoint":
-        if not stream or version is None:
-            raise ValueError("stream and version are required for receiver checkpoint")
-        path = f"/checkpoints/{cfg.app_id}/{cfg.ledger_id}/{stream}/{version}"
+        if not stream or not isinstance(version, int) or isinstance(version, bool) or version < 1:
+            raise ValueError(
+                "stream and positive integer version are required for receiver checkpoint"
+            )
+        path = f"{_receiver_stream_path(cfg.app_id, cfg.ledger_id, stream)}/{version}"
         params = None
     else:
         raise ValueError(f"Unsupported receiver action: {action!r}")
@@ -472,6 +504,7 @@ async def _fetch_worm_from_receiver(
     stream: str,
     transport: httpx2.AsyncBaseTransport | None = None,
 ) -> tuple[list[CheckpointRecord], StreamCursor | None, SecurityIncident | None]:
+    stream_path = _receiver_stream_path(cfg.app_id, cfg.ledger_id, stream)
     headers = {"X-Actor": cfg.receiver_actor}
     async with httpx2.AsyncClient(
         base_url=cfg.receiver_url.rstrip("/"),
@@ -479,7 +512,7 @@ async def _fetch_worm_from_receiver(
         transport=transport,
     ) as client:
         cur_resp = await client.get(
-            f"/checkpoints/{cfg.app_id}/{cfg.ledger_id}/{stream}",
+            stream_path,
             headers=headers,
         )
         if cur_resp.status_code == 404:
@@ -491,11 +524,11 @@ async def _fetch_worm_from_receiver(
         if cursor.last_version >= cursor.start_version and cursor.start_version >= 1:
             for ver in range(cursor.start_version, cursor.last_version + 1):
                 cp_resp = await client.get(
-                    f"/checkpoints/{cfg.app_id}/{cfg.ledger_id}/{stream}/{ver}",
+                    f"{stream_path}/{ver}",
                     headers=headers,
                 )
                 if cp_resp.status_code == 404:
-                    break
+                    raise LedgerTamperedError(stream, [f"missing_worm_checkpoint:v{ver}"])
                 cp_resp.raise_for_status()
                 records.append(CheckpointRecord.model_validate(cp_resp.json()))
 
@@ -546,16 +579,24 @@ async def op_reconcile(
     cutover_to: str | None = None,
     actor: str = "cli-operator@example.com",
     notes: str = "epoch cutover",
+    allowed_key_ids: Collection[str] | None = None,
+    policy: AllowlistPolicy | None = None,
     transport: httpx2.AsyncBaseTransport | None = None,
     receiver_transport: httpx2.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
     """Diff producer storage against WORM checkpoints and optionally restore or cut over."""
-    async with open_ledger_context(cfg, transport=transport) as ctx:
-        resolver = (
-            LocalPemKeyResolver(key_path=public_key)
-            if public_key is not None
-            else LocalPemKeyResolver(inline_pems={ctx.signer.key_id: ctx.signer.public_pem})
-        )
+    signer_probe = LocalSigner(cfg.key_path, public_key_export_path=cfg.public_key_export_path)
+    resolver = (
+        LocalPemKeyResolver(key_path=public_key)
+        if public_key is not None
+        else LocalPemKeyResolver(inline_pems={signer_probe.key_id: signer_probe.public_pem})
+    )
+    async with open_ledger_context(
+        cfg,
+        key_resolver=resolver,
+        allowed_key_ids=allowed_key_ids,
+        transport=transport,
+    ) as ctx:
         cursor: StreamCursor | None = None
         halt_incident: SecurityIncident | None = None
         if worm_jsonl is not None:
@@ -576,6 +617,8 @@ async def op_reconcile(
             key_resolver=resolver,
             cursor=cursor,
             halt_incident=halt_incident,
+            allowed_key_ids=allowed_key_ids,
+            policy=policy,
         )
         out: dict[str, Any] = {"report": report.model_dump(mode="json")}
 
@@ -587,6 +630,9 @@ async def op_reconcile(
                 worm_checkpoints=worm_records,
                 key_resolver=resolver,
                 dry_run=dry_run,
+                app_id=cfg.app_id,
+                allowed_key_ids=allowed_key_ids,
+                policy=policy,
             )
             out["restore"] = res.model_dump(mode="json")
         elif cutover_to is not None:
@@ -599,6 +645,8 @@ async def op_reconcile(
                 actor=actor,
                 notes=notes,
                 halt_incident=halt_incident,
+                allowed_key_ids=allowed_key_ids,
+                policy=policy,
             )
             out["cutover"] = cut.model_dump(mode="json")
         return out

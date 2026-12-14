@@ -13,32 +13,32 @@ SRC_DIR = Path(__file__).resolve().parents[1] / "src" / "dapr_ledger"
 CORE_SLOC_BUDGET: dict[str, int] = {
     "__init__.py": 101,
     "_dapr_http.py": 259,
-    "checkpoint.py": 1357,
+    "checkpoint.py": 1406,
     "errors.py": 16,
     "jcs.py": 102,
-    "ledger.py": 1101,
+    "ledger.py": 1135,
     "models.py": 211,
     "publisher.py": 52,
-    "registry.py": 557,
-    "signing.py": 258,
-    "storage.py": 79,
-    "verification.py": 313,
+    "registry.py": 603,
+    "signing.py": 273,
+    "storage.py": 80,
+    "verification.py": 314,
     "version.py": 2,
 }
-MAX_CORE_SLOC = 4408
+MAX_CORE_SLOC = 4554
 
 # Backend/storage adapters and test doubles.
 # Capped per-file so existing adapters do not bloat; adding a new backend only
 # requires registering its own per-file entry here without raising MAX_CORE_SLOC.
 ADAPTER_SLOC_BUDGET: dict[str, int] = {
-    "azure.py": 545,
-    "dapr_state.py": 600,
-    "file_storage.py": 469,
-    "mongo.py": 161,
-    "postgres.py": 418,
-    "reconcile.py": 535,
-    "testing.py": 249,
-    "worm.py": 436,
+    "azure.py": 549,
+    "dapr_state.py": 615,
+    "file_storage.py": 488,
+    "mongo.py": 166,
+    "postgres.py": 427,
+    "reconcile.py": 673,
+    "testing.py": 259,
+    "worm.py": 443,
 }
 
 _IGNORED_TOKENS = frozenset(

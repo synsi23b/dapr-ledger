@@ -182,6 +182,7 @@ class LedgerRuntime:
         self._config: _RuntimeConfig | None = None
         self._ledgers: dict[str, Ledger[Any]] = {}
         self._worker: BackgroundWorker | None = None
+        self._closing_tasks: set[asyncio.Task[Any]] = set()
 
     @classmethod
     def create(
@@ -253,6 +254,46 @@ class LedgerRuntime:
         )
         return runtime
 
+    def _track_task(self, task: asyncio.Task[Any]) -> None:
+        if not task.done():
+            self._closing_tasks.add(task)
+            task.add_done_callback(self._closing_tasks.discard)
+
+    def _retire_prev_state(
+        self, prev_cfg: _RuntimeConfig | None, prev_worker: BackgroundWorker | None
+    ) -> None:
+        if prev_worker is not None:
+            prev_worker.cancel_nowait()
+            for task in prev_worker._tasks:
+                self._track_task(task)
+        if prev_cfg is None or not prev_cfg.owns_publisher:
+            return
+        http = getattr(prev_cfg.publisher, "_http", None)
+        if http is not None:
+            owned = getattr(http, "_owned_client", None)
+            if owned is None or owned.is_closed:
+                return
+        close_fn = getattr(prev_cfg.publisher, "close", None)
+        if not callable(close_fn):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            client_loop = getattr(http, "_client_loop", None)
+            if client_loop is not None and not client_loop.is_closed():
+                if client_loop.is_running():
+                    asyncio.run_coroutine_threadsafe(close_fn(), client_loop)
+                else:
+                    client_loop.run_until_complete(close_fn())
+                return
+            res = close_fn()
+            if inspect.isawaitable(res):
+                asyncio.run(res)
+            return
+        res = close_fn()
+        if inspect.isawaitable(res):
+            self._track_task(loop.create_task(res))
+
     def _apply_config(
         self,
         *,
@@ -272,12 +313,15 @@ class LedgerRuntime:
         if snapshot_interval is not None and snapshot_interval < 1:
             raise ValueError("snapshot_interval must be >= 1 or None")
         resolved_app_id = _resolve_app_id(app_id)
+        allowed_set = frozenset(allowed_key_ids) if allowed_key_ids is not None else None
         owns_publisher = publisher is None
         resolved_publisher = publisher or DaprEventPublisher(
             dapr_http_url=dapr_http_url,
             pubsub_name=pubsub,
             api_token=dapr_api_token,
         )
+        prev_cfg, prev_worker = self._config, self._worker
+        self._worker = None
         self._config = _RuntimeConfig(
             app_id=resolved_app_id,
             storage=storage,
@@ -286,11 +330,12 @@ class LedgerRuntime:
             topic=topic,
             ledger_module_version=ledger_module_version,
             key_resolver=key_resolver,
-            allowed_key_ids=frozenset(allowed_key_ids) if allowed_key_ids is not None else None,
+            allowed_key_ids=allowed_set,
             snapshot_interval=snapshot_interval,
             owns_publisher=owns_publisher,
         )
         self._ledgers.clear()
+        self._retire_prev_state(prev_cfg, prev_worker)
 
     def configure(
         self,
@@ -498,6 +543,9 @@ class LedgerRuntime:
                     res = close_fn()
                     if inspect.isawaitable(res):
                         await res
+            if self._closing_tasks:
+                await asyncio.gather(*list(self._closing_tasks), return_exceptions=True)
+                self._closing_tasks.clear()
         finally:
             self.reset()
 

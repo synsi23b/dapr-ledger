@@ -98,7 +98,7 @@ import importlib.metadata, importlib.util, os, pathlib, shutil, ssl, httpx2
 assert os.getuid() == 65532 and os.getgid() == 65532, (os.getuid(), os.getgid())
 assert shutil.which('pip') is None and shutil.which('uv') is None and shutil.which('sh') is None
 dists = {d.metadata['Name'].lower() for d in importlib.metadata.distributions()}
-for forbidden in ('pip', 'setuptools', 'wheel', 'hatchling', 'pymongo', 'ruff', 'uvloop', 'pyyaml', 'websockets', 'watchfiles', 'python-dotenv', 'httptools', 'httpx'):
+for forbidden in ('pip', 'setuptools', 'wheel', 'hatchling', 'pymongo', 'psycopg', 'psycopg-pool', 'ruff', 'uvloop', 'pyyaml', 'websockets', 'watchfiles', 'python-dotenv', 'httptools', 'httpx'):
     assert forbidden not in dists, f'unexpected dist: {forbidden}'
 assert 'httpx2' in dists and importlib.util.find_spec('httpx') is None
 with httpx2.Client() as c:

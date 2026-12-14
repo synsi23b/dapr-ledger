@@ -307,7 +307,8 @@ async def verify_chain(
             if expected is not None and doc.get(field) != expected
         ]
         version = doc.get("version")
-        if version != expected_version:
+        valid_ver = isinstance(version, int) and not isinstance(version, bool)
+        if not valid_ver or version != expected_version:
             reasons.append(f"version_gap:expected_{expected_version}_got_{version}")
 
         if (seen_any or expected_start_version == 1) and doc.get("prev_hash") != expected_prev_hash:
@@ -368,7 +369,7 @@ async def verify_chain(
         results.append(ChainEntryResult(doc=doc, status=status, tamper_reasons=reasons))
 
         seen_any = True
-        expected_version = (version + 1) if isinstance(version, int) else expected_version + 1
+        expected_version = (version + 1) if valid_ver else expected_version + 1
         expected_prev_hash = doc.get("entry_hash")
 
     return results

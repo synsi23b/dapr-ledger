@@ -526,5 +526,26 @@ class FileCheckpointStorage:
         except (OSError, ValidationError) as exc:
             raise StorageUnavailableError(f"Failed reading halt marker: {exc}") from exc
 
+    def _list_halts_sync(self) -> list[SecurityIncident]:
+        with self._lock:
+            self._sync_incidents_locked()
+            targets = [self._halt_offsets[k] for k in sorted(self._halt_offsets)]
+            raws = [_read_slice(self.incidents_path, off, length) for off, length in targets]
+        out: list[SecurityIncident] = []
+        for raw in raws:
+            try:
+                out.append(SecurityIncident.model_validate_json(raw))
+            except ValidationError as exc:
+                logger.warning("Skipping corrupted halt record: %s", exc)
+        return out
+
+    async def list_halts(self) -> list[SecurityIncident]:
+        try:
+            return await asyncio.to_thread(self._list_halts_sync)
+        except StorageUnavailableError:
+            raise
+        except (OSError, ValidationError) as exc:
+            raise StorageUnavailableError(f"Failed listing halt markers: {exc}") from exc
+
     async def close(self) -> None:
         return None

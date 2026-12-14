@@ -110,11 +110,13 @@ class AllowlistPolicy:
 
     @property
     def config(self) -> AllowlistConfig:
-        return self._config
+        with self._lock:
+            return self._config
 
     @config.setter
     def config(self, value: AllowlistConfig) -> None:
-        self._config = value
+        with self._lock:
+            self._config = value
 
     def reload(self, *, force: bool = False) -> bool:
         """Reload allowlist JSON from disk if changed, failing closed to last known-good."""
@@ -161,7 +163,7 @@ class AllowlistPolicy:
 
     def is_authorized(self, app_id: str, ledger_id: str, key_id: str) -> tuple[bool, str | None]:
         self._maybe_reload()
-        cfg = self._config
+        cfg = self.config
         if cfg.allow_all_local and not cfg.apps:
             return True, None
         entry = cfg.apps.get(app_id)
@@ -175,7 +177,7 @@ class AllowlistPolicy:
 
     def expected_start_version(self, app_id: str, ledger_id: str, stream_key: str) -> int | None:
         self._maybe_reload()
-        pins = self._config.expected_start_versions
+        pins = self.config.expected_start_versions
         for candidate in (
             f"{app_id}/{ledger_id}/{stream_key}",
             f"{app_id}/{ledger_id}/*",
@@ -364,6 +366,10 @@ class _GapState:
     incident_recorded: bool = False
 
 
+def _incident_metric_reason(reason: str) -> str:
+    return reason.split(":", 1)[0] or "unknown"
+
+
 def _resolve_otel_meter(meter: Any) -> Any:
     if meter is not None:
         return meter
@@ -545,7 +551,7 @@ class CheckpointReceiver:
         self._incidents_recorded += 1
         self._emit_counter(
             "dapr_ledger.incidents_recorded",
-            attributes={"reason": safe_reason, "halted": halted},
+            attributes={"reason": _incident_metric_reason(safe_reason), "halted": halted},
         )
         logger.error(
             "Security incident recorded (%s): %s",
@@ -1420,9 +1426,56 @@ class CheckpointReceiver:
             reason=f"rollback_detected:attested_missing_checkpointed_v{cursor.last_version}",
         )
 
+    @staticmethod
+    def _overlay_worm_halt(cursor: StreamCursor | None, h: SecurityIncident) -> StreamCursor:
+        if cursor is None:
+            return StreamCursor(
+                app_id=h.app_id or "",
+                ledger_id=h.ledger_id or "",
+                stream_key=h.stream_key or "",
+                start_version=h.version or 1,
+                last_version=0,
+                last_entry_hash="",
+                last_checkpoint_hash="",
+                status="halted",
+                halted_reason=h.reason,
+                halted_at=h.detected_at,
+                updated_at=h.detected_at,
+            )
+        if cursor.status == "halted":
+            return cursor
+        return cursor.model_copy(
+            update={
+                "status": "halted",
+                "halted_reason": cursor.halted_reason or h.reason,
+                "halted_at": cursor.halted_at or h.detected_at,
+            }
+        )
+
     async def get_cursor(self, app_id: str, ledger_id: str, stream_key: str) -> StreamCursor | None:
         cursor, _ = await self._storage.get_cursor(app_id, ledger_id, stream_key)
+        if cursor is not None and cursor.status == "halted":
+            return cursor
+        get_halt = getattr(self._storage, "get_halt", None)
+        if callable(get_halt):
+            halt_inc = await get_halt(app_id, ledger_id, stream_key)
+            if halt_inc is not None and halt_inc.halted:
+                return self._overlay_worm_halt(cursor, halt_inc)
         return cursor
+
+    async def _authoritative_cursors(self) -> list[StreamCursor]:
+        cursors = await self._storage.list_cursors()
+        list_halts = getattr(self._storage, "list_halts", None)
+        if not callable(list_halts):
+            return cursors
+        halts = await list_halts()
+        by_sid = {(c.app_id, c.ledger_id, c.stream_key): c for c in cursors}
+        for h in halts:
+            if not (h.halted and h.app_id and h.ledger_id and h.stream_key):
+                continue
+            sid = (h.app_id, h.ledger_id, h.stream_key)
+            by_sid[sid] = self._overlay_worm_halt(by_sid.get(sid), h)
+        return [by_sid[sid] for sid in sorted(by_sid)]
 
     async def list_cursors(
         self,
@@ -1445,7 +1498,7 @@ class CheckpointReceiver:
         if offset < 0:
             raise ValueError("offset must be >= 0")
 
-        cursors = await self._storage.list_cursors()
+        cursors = await self._authoritative_cursors()
         filtered = [
             c
             for c in cursors
@@ -1472,7 +1525,7 @@ class CheckpointReceiver:
         return await self._storage.list_incidents(limit=limit)
 
     async def get_metrics(self) -> MetricsSummary:
-        cursors = await self._storage.list_cursors()
+        cursors = await self._authoritative_cursors()
         halted = sum(1 for c in cursors if c.status == "halted")
         return MetricsSummary(
             total_streams=len(cursors),

@@ -251,9 +251,12 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
                 PreconditionFailedError("c3"),
             ]
             self.assertEqual((await receiver.handle_event(fork)).action, "RETRY")
+            raw_before, _ = await cp_storage.get_cursor("orders", "orders_ledger", "ord-1")
+            assert raw_before is not None
+            self.assertEqual(raw_before.status, "active")
             cur_before = await receiver.get_cursor("orders", "orders_ledger", "ord-1")
             assert cur_before is not None
-            self.assertEqual(cur_before.status, "active")
+            self.assertEqual(cur_before.status, "halted")
 
             # Transient halt conflict recovers via bounded CAS retry and halts stream
             cp_storage.put_cursor_errors = [PreconditionFailedError("c1")]
@@ -262,6 +265,9 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
             cur_after = await receiver.get_cursor("orders", "orders_ledger", "ord-1")
             assert cur_after is not None
             self.assertEqual(cur_after.status, "halted")
+            raw_after, _ = await cp_storage.get_cursor("orders", "orders_ledger", "ord-1")
+            assert raw_after is not None
+            self.assertEqual(raw_after.status, "halted")
             self.assertEqual(receiver._stream_locks, {})
 
             # Blob naming preserves standard paths and escapes '/' segments safely

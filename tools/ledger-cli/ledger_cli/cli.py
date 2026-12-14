@@ -205,6 +205,17 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="Optional public PEM file or directory for verifying WORM checkpoints",
     )
+    p_rec.add_argument(
+        "--allowlist-path",
+        type=Path,
+        help="Optional allowlist JSON policy path enforced during reconciliation",
+    )
+    p_rec.add_argument(
+        "--allowed-key-id",
+        action="append",
+        dest="allowed_key_ids",
+        help="Optional allowlisted key_id (may be repeated)",
+    )
     rec_act = p_rec.add_mutually_exclusive_group()
     rec_act.add_argument(
         "--restore",
@@ -522,6 +533,11 @@ async def _dispatch(args: argparse.Namespace, cfg: CliConfig) -> tuple[int, Any]
     if cmd == "verify-worm":
         return await _run_verify_worm(args)
     if cmd == "reconcile":
+        rec_policy = (
+            AllowlistPolicy.from_env({"ALLOWLIST_PATH": str(args.allowlist_path)})
+            if args.allowlist_path is not None
+            else None
+        )
         res = await op_reconcile(
             cfg,
             stream=args.stream,
@@ -532,6 +548,8 @@ async def _dispatch(args: argparse.Namespace, cfg: CliConfig) -> tuple[int, Any]
             cutover_to=args.cutover_to,
             actor=args.actor,
             notes=args.notes,
+            allowed_key_ids=args.allowed_key_ids,
+            policy=rec_policy,
         )
         cls = res["report"]["classification"]
         remediated = (args.restore and not args.dry_run) or args.cutover_to is not None

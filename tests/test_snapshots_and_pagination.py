@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import importlib.util
 import sys
 import tempfile
 import unittest
@@ -355,39 +356,40 @@ class TestSnapshotsAndPagination(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(latest.version, 4)  # type: ignore[union-attr]
 
         # 2. MongoLedgerStorage
-        db = _MongoDB()
-        mongo_st = MongoLedgerStorage(db)
-        mongo_ledger = Ledger(
-            app_id="m-app",
-            ledger_id="orders",
-            storage=mongo_st,
-            signer=self.signer,
-            publisher=_AlwaysFailPub(),
-            key_resolver=self.resolver,
-        )
-        for i in range(1, 5):
-            await mongo_ledger.append("ms", {"n": i}, actor="a", notes=f"n{i}")
-        created = await mongo_ledger.create_snapshot("ms")
-        self.assertIsNotNone(created)
-        self.assertEqual(created.snapshot.version, 4)  # type: ignore[union-attr]
+        if importlib.util.find_spec("pymongo") is not None:
+            db = _MongoDB()
+            mongo_st = MongoLedgerStorage(db)
+            mongo_ledger = Ledger(
+                app_id="m-app",
+                ledger_id="orders",
+                storage=mongo_st,
+                signer=self.signer,
+                publisher=_AlwaysFailPub(),
+                key_resolver=self.resolver,
+            )
+            for i in range(1, 5):
+                await mongo_ledger.append("ms", {"n": i}, actor="a", notes=f"n{i}")
+            created = await mongo_ledger.create_snapshot("ms")
+            self.assertIsNotNone(created)
+            self.assertEqual(created.snapshot.version, 4)  # type: ignore[union-attr]
 
-        m_hist = await mongo_st.get_history("orders", "ms", min_version=2, limit=2)
-        self.assertEqual([e.version for e in m_hist], [2, 3])
-        m_unpub = await mongo_st.list_unpublished("orders", limit=2)
-        self.assertEqual(len(m_unpub), 2)
-        self.assertIn(2, db["orders"].limits_seen)
+            m_hist = await mongo_st.get_history("orders", "ms", min_version=2, limit=2)
+            self.assertEqual([e.version for e in m_hist], [2, 3])
+            m_unpub = await mongo_st.list_unpublished("orders", limit=2)
+            self.assertEqual(len(m_unpub), 2)
+            self.assertIn(2, db["orders"].limits_seen)
 
-        cold_mongo = Ledger(
-            app_id="m-app",
-            ledger_id="orders",
-            storage=mongo_st,
-            signer=self.signer,
-            publisher=NullPublisher(),
-            key_resolver=self.resolver,
-        )
-        m_latest = await cold_mongo.get_latest("ms")
-        self.assertIsNotNone(m_latest)
-        self.assertEqual(m_latest.version, 4)  # type: ignore[union-attr]
+            cold_mongo = Ledger(
+                app_id="m-app",
+                ledger_id="orders",
+                storage=mongo_st,
+                signer=self.signer,
+                publisher=NullPublisher(),
+                key_resolver=self.resolver,
+            )
+            m_latest = await cold_mongo.get_latest("ms")
+            self.assertIsNotNone(m_latest)
+            self.assertEqual(m_latest.version, 4)  # type: ignore[union-attr]
 
 
 if __name__ == "__main__":

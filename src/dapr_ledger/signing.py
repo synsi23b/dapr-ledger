@@ -11,6 +11,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol
 
+from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, utils
 
@@ -171,6 +172,7 @@ class LocalPemKeyResolver:
         self._lock = threading.RLock()
         self._inline_keys: dict[str, ec.EllipticCurvePublicKey] = {}
         self._file_keys: dict[str, ec.EllipticCurvePublicKey] = {}
+        self._had_key_path_keys = False
         self._ignored_bad_files: dict[Path, tuple[int, int, int] | None] = {}
         self._last_checked: float | None = None
         self._last_fingerprint: Any = None
@@ -184,7 +186,7 @@ class LocalPemKeyResolver:
     def _parse_pem_bytes(pub_bytes: bytes, *, source: str) -> tuple[str, ec.EllipticCurvePublicKey]:
         try:
             key = serialization.load_pem_public_key(pub_bytes)
-        except (ValueError, TypeError) as exc:
+        except (ValueError, TypeError, UnsupportedAlgorithm) as exc:
             raise KeyNotFoundError(f"Invalid public key PEM in {source}: {exc}") from exc
         if not isinstance(key, ec.EllipticCurvePublicKey) or not isinstance(
             key.curve, ec.SECP256R1
@@ -211,7 +213,9 @@ class LocalPemKeyResolver:
         by_id_fp = tuple((kid, _stat_fp(p)) for kid, p in sorted(self._keys_by_id.items()))
         return (kp_fp, by_id_fp)
 
-    def _load_disk_keys(self, *, fail_on_error: bool) -> dict[str, ec.EllipticCurvePublicKey]:
+    def _load_disk_keys(
+        self, *, fail_on_error: bool
+    ) -> tuple[dict[str, ec.EllipticCurvePublicKey], bool]:
         loaded: dict[str, ec.EllipticCurvePublicKey] = {}
         for kid, path in self._keys_by_id.items():
             if not path.exists():
@@ -221,17 +225,24 @@ class LocalPemKeyResolver:
             _, pub_key = self._load_pem(path)
             loaded[kid] = pub_key
 
+        kp_loaded = False
         if self._key_path is not None:
             if not self._key_path.exists():
-                if fail_on_error and self._file_keys:
+                if fail_on_error and self._had_key_path_keys:
                     raise KeyNotFoundError(f"Public key path missing: {self._key_path}")
-                return loaded
+                return loaded, False
             if self._key_path.is_dir():
-                for pem_file in sorted(self._key_path.glob("*.pem")):
+                pem_files = sorted(self._key_path.glob("*.pem"))
+                pem_set = set(pem_files)
+                for stale in set(self._ignored_bad_files) - pem_set:
+                    del self._ignored_bad_files[stale]
+                dir_keys = 0
+                for pem_file in pem_files:
                     fp = _stat_fp(pem_file)
                     try:
                         key_id, pub_key = self._load_pem(pem_file)
                         loaded[key_id] = pub_key
+                        dir_keys += 1
                     except (KeyNotFoundError, OSError) as exc:
                         if fail_on_error and self._ignored_bad_files.get(pem_file, object()) != fp:
                             raise KeyNotFoundError(
@@ -240,12 +251,14 @@ class LocalPemKeyResolver:
                         if not fail_on_error:
                             self._ignored_bad_files[pem_file] = fp
                         logger.warning("Skipping invalid public key PEM %s: %s", pem_file, exc)
-                if fail_on_error and self._file_keys and not loaded:
+                if fail_on_error and self._had_key_path_keys and dir_keys == 0:
                     raise KeyNotFoundError(f"No valid public keys found in {self._key_path}")
+                kp_loaded = dir_keys > 0
             else:
                 key_id, pub_key = self._load_pem(self._key_path)
                 loaded[key_id] = pub_key
-        return loaded
+                kp_loaded = True
+        return loaded, kp_loaded
 
     def reload(self, *, force: bool = False) -> bool:
         """Reload public keys from disk if changed, failing closed to last known-good."""
@@ -265,13 +278,14 @@ class LocalPemKeyResolver:
             if not force and self._initialized and fp == self._last_fingerprint:
                 return False
             try:
-                new_keys = self._load_disk_keys(fail_on_error=self._initialized)
+                new_keys, kp_loaded = self._load_disk_keys(fail_on_error=self._initialized)
             except (KeyNotFoundError, OSError, ValueError) as exc:
                 logger.warning(
                     "Failed reloading public keys; keeping last known-good keys: %s", exc
                 )
                 return False
             self._file_keys = new_keys
+            self._had_key_path_keys = kp_loaded
             self._last_fingerprint = fp
             self._initialized = True
             return True
@@ -280,8 +294,9 @@ class LocalPemKeyResolver:
         with self._lock:
             if not self._initialized:
                 fp = self._compute_fingerprint()
-                new_keys = self._load_disk_keys(fail_on_error=False)
+                new_keys, kp_loaded = self._load_disk_keys(fail_on_error=False)
                 self._file_keys = new_keys
+                self._had_key_path_keys = kp_loaded
                 self._last_fingerprint = fp
                 self._last_checked = self._clock()
                 self._initialized = True

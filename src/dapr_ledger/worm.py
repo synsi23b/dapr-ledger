@@ -70,7 +70,7 @@ def _records_equivalent(a: CheckpointRecord, b: CheckpointRecord) -> bool:
 
 async def _verify_single_stream(
     stream_id: tuple[str, str, str],
-    items: list[tuple[str, CheckpointRecord]],
+    items: list[tuple[int, str, CheckpointRecord]],
     *,
     key_resolver: KeyResolver,
     policy: AllowlistPolicy | None,
@@ -80,12 +80,12 @@ async def _verify_single_stream(
     allowed_set: frozenset[str] | None,
 ) -> WormStreamReport:
     app_id, ledger_id, stream_key = stream_id
-    items_sorted = sorted(items, key=lambda pair: (pair[1].entry.version, pair[0]))
+    items_sorted = sorted(items, key=lambda triple: (triple[2].entry.version, triple[0]))
     issues: list[WormRecordIssue] = []
 
     seen_by_version: dict[int, CheckpointRecord] = {}
     unique_items: list[tuple[str, CheckpointRecord]] = []
-    for src, rec in items_sorted:
+    for _, src, rec in items_sorted:
         ver = rec.entry.version
         existing = seen_by_version.get(ver)
         if existing is not None:
@@ -248,7 +248,7 @@ async def verify_checkpoint_chain(
         raise ValueError("sources length must match records length")
 
     allowed_set = frozenset(allowed_key_ids) if allowed_key_ids is not None else None
-    grouped: dict[tuple[str, str, str], list[tuple[str, CheckpointRecord]]] = {}
+    grouped: dict[tuple[str, str, str], list[tuple[int, str, CheckpointRecord]]] = {}
     global_issues: list[WormRecordIssue] = []
     corrupted = 0
 
@@ -261,7 +261,7 @@ async def verify_checkpoint_chain(
             global_issues.append(WormRecordIssue(source=src, reasons=["invalid_checkpoint_record"]))
             continue
         key = (rec.entry.app_id, rec.entry.ledger_id, rec.entry.stream_key)
-        grouped.setdefault(key, []).append((src, rec))
+        grouped.setdefault(key, []).append((idx, src, rec))
 
     streams: list[WormStreamReport] = []
     for stream_id in sorted(grouped):
@@ -429,6 +429,7 @@ async def verify_worm_azure_blob(
         records: list[CheckpointRecord] = []
         sources: list[str] = []
         parse_issues: list[WormRecordIssue] = []
+        misplaced_issues: list[WormRecordIssue] = []
         path_mismatches: dict[tuple[str, str, str], list[WormRecordIssue]] = {}
 
         for name, raw in downloaded:
@@ -439,23 +440,28 @@ async def verify_worm_azure_blob(
                     WormRecordIssue(source=name, reasons=["corrupted_checkpoint_blob"])
                 )
                 continue
-            if not _matches_filter(rec, app_id, ledger_id, stream_key):
-                continue
             expected_name = checkpoint_blob_name(
                 rec.entry.app_id, rec.entry.ledger_id, rec.entry.stream_key, rec.entry.version
             )
-            if name != expected_name:
-                sid = (rec.entry.app_id, rec.entry.ledger_id, rec.entry.stream_key)
-                path_mismatches.setdefault(sid, []).append(
-                    WormRecordIssue(
-                        source=name,
-                        app_id=rec.entry.app_id,
-                        ledger_id=rec.entry.ledger_id,
-                        stream_key=rec.entry.stream_key,
-                        version=rec.entry.version,
-                        reasons=[f"blob_path_mismatch:expected_{expected_name}"],
-                    )
+            mismatch_issue = (
+                WormRecordIssue(
+                    source=name,
+                    app_id=rec.entry.app_id,
+                    ledger_id=rec.entry.ledger_id,
+                    stream_key=rec.entry.stream_key,
+                    version=rec.entry.version,
+                    reasons=[f"blob_path_mismatch:expected_{expected_name}"],
                 )
+                if name != expected_name
+                else None
+            )
+            if not _matches_filter(rec, app_id, ledger_id, stream_key):
+                if mismatch_issue is not None:
+                    misplaced_issues.append(mismatch_issue)
+                continue
+            if mismatch_issue is not None:
+                sid = (rec.entry.app_id, rec.entry.ledger_id, rec.entry.stream_key)
+                path_mismatches.setdefault(sid, []).append(mismatch_issue)
             records.append(rec)
             sources.append(name)
 
@@ -480,16 +486,17 @@ async def verify_worm_azure_blob(
             else:
                 updated_streams.append(s)
 
+        extra_global = [*parse_issues, *misplaced_issues]
         all_valid = (
-            not parse_issues and not report.global_issues and all(s.valid for s in updated_streams)
+            not extra_global and not report.global_issues and all(s.valid for s in updated_streams)
         )
         return report.model_copy(
             update={
                 "valid": all_valid,
-                "total_records": report.total_records + len(parse_issues),
+                "total_records": report.total_records + len(extra_global),
                 "corrupted_records": report.corrupted_records + len(parse_issues),
                 "streams": updated_streams,
-                "global_issues": [*parse_issues, *report.global_issues],
+                "global_issues": [*extra_global, *report.global_issues],
             }
         )
     finally:
