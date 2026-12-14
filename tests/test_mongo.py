@@ -297,9 +297,7 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             now = [1000.0]
             db = _FakeAsyncDatabase()
-            storage = MongoLedgerStorage(
-                db, orphan_grace_seconds=60.0, clock=lambda: now[0]
-            )
+            storage = MongoLedgerStorage(db, orphan_grace_seconds=60.0, clock=lambda: now[0])
             signer = LocalSigner(Path(tmp) / "k.pem")
 
             rt = LedgerRuntime.create(
@@ -356,9 +354,7 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ConcurrentWriteError):
                 await storage.append_entry(
                     "orders",
-                    loser_record.model_copy(
-                        update={"version": 2, "prev_hash": winner.entry_hash}
-                    ),
+                    loser_record.model_copy(update={"version": 2, "prev_hash": winner.entry_hash}),
                 )
             hashes = {d["entry_hash"] for d in outbox.docs}
             self.assertIn(winner.entry_hash, hashes)

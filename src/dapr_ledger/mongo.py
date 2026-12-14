@@ -98,8 +98,7 @@ class MongoLedgerStorage:
         )
         role_doc = {"role": role_name.strip(), "privileges": privileges, "roles": []}
         return (
-            f"db.getSiblingDB({json.dumps(db_name)})"
-            f".createRole({json.dumps(role_doc, indent=2)});"
+            f"db.getSiblingDB({json.dumps(db_name)}).createRole({json.dumps(role_doc, indent=2)});"
         )
 
     def _collection(self, name: str) -> Any:
@@ -208,9 +207,7 @@ class MongoLedgerStorage:
         results: list[StoredEntry] = []
         seen: set[tuple[str, int]] = set()
         while True:
-            cursor = outbox.find(
-                {"ledger_id": ledger_id}, sort=[("stream_key", 1), ("version", 1)]
-            )
+            cursor = outbox.find({"ledger_id": ledger_id}, sort=[("stream_key", 1), ("version", 1)])
             if limit is not None:
                 cursor = cursor.limit(limit)
             queue_docs = await cursor.to_list(length=limit)
