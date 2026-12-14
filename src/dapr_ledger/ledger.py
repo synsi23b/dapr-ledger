@@ -485,6 +485,12 @@ class Ledger(Generic[TPayload]):
             signature=doc["signature"],
         )
 
+    def _doc_to_entry_or_raw(self, raw: StoredEntry) -> LedgerEntry[TPayload] | dict[str, Any]:
+        try:
+            return self._doc_to_entry(raw)
+        except (ValidationError, KeyError, TypeError, ValueError):
+            return raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else raw
+
     def _build_event(self, raw: StoredEntry) -> LedgerEntryAppendedEvent:
         doc = raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else raw
         ts_iso = normalize_timestamp(doc["timestamp"])
@@ -807,12 +813,7 @@ class Ledger(Generic[TPayload]):
         self._notify_async_activity()
         stream_clean = self._clean_stream_key(stream_key)
         raw = await self._storage.get_latest(self.ledger_id, stream_clean)
-        if raw is None:
-            return None
-        try:
-            return self._doc_to_entry(raw)
-        except (ValidationError, KeyError, TypeError, ValueError):
-            return raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else raw
+        return None if raw is None else self._doc_to_entry_or_raw(raw)
 
     async def get_history(self, stream_key: str) -> list[LedgerEntry[TPayload]]:
         """Safe read: verifies the full stream chain and raises LedgerTamperedError if invalid."""
@@ -841,15 +842,7 @@ class Ledger(Generic[TPayload]):
         self._notify_async_activity()
         stream_clean = self._clean_stream_key(stream_key)
         docs = await self._storage.get_history(self.ledger_id, stream_clean)
-        out: list[LedgerEntry[TPayload] | dict[str, Any]] = []
-        for raw in docs:
-            try:
-                out.append(self._doc_to_entry(raw))
-            except (ValidationError, KeyError, TypeError, ValueError):
-                out.append(
-                    raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else raw
-                )
-        return out
+        return [self._doc_to_entry_or_raw(raw) for raw in docs]
 
     async def _get_history_page(
         self, stream_clean: str, *, start_ver: int, page_size: int
@@ -984,16 +977,14 @@ class Ledger(Generic[TPayload]):
                 break
             last_ver: int | None = None
             for raw in page_docs:
-                try:
-                    entry = self._doc_to_entry(raw)
-                    last_ver = entry.version
-                    yield entry
-                except (ValidationError, KeyError, TypeError, ValueError):
-                    doc = raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else raw
-                    raw_ver = doc.get("version")
+                item = self._doc_to_entry_or_raw(raw)
+                if isinstance(item, LedgerEntry):
+                    last_ver = item.version
+                else:
+                    raw_ver = item.get("version")
                     if isinstance(raw_ver, int) and not isinstance(raw_ver, bool):
                         last_ver = raw_ver
-                    yield doc
+                yield item
             if len(page_docs) < page_size or last_ver is None:
                 break
             cursor_ver = last_ver + 1
@@ -1107,9 +1098,6 @@ class Ledger(Generic[TPayload]):
                     parsed_ts = raw_ts
             else:
                 parsed_ts = None
-            raw_actor = doc.get("actor")
-            raw_key_id = doc.get("key_id")
-            raw_alg = doc.get("algorithm")
             if status == "valid":
                 status = "tampered"
                 reasons.append(f"v{latest_version}:invalid_entry_envelope")
@@ -1117,10 +1105,10 @@ class Ledger(Generic[TPayload]):
                 stream_key=stream_key,
                 latest_version=latest_version,
                 payload=doc.get("payload"),
-                actor=raw_actor if isinstance(raw_actor, str) else None,
+                actor=v if isinstance(v := doc.get("actor"), str) else None,
                 timestamp=parsed_ts,
-                key_id=raw_key_id if isinstance(raw_key_id, str) else None,
-                algorithm=raw_alg if isinstance(raw_alg, str) else None,
+                key_id=v if isinstance(v := doc.get("key_id"), str) else None,
+                algorithm=v if isinstance(v := doc.get("algorithm"), str) else None,
                 status=status,
                 tamper_reasons=reasons,
             )

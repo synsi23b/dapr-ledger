@@ -193,10 +193,10 @@ class DaprHttpClient:
             f"{self.dapr_http_url}/v1.0/publish/"
             f"{quote(pubsub_clean, safe='')}/{quote(topic_clean, safe='')}"
         )
-        params = {f"metadata.{k}": v for k, v in (metadata or {}).items()}
         client = self.get_client()
+        params = self._state_params(metadata)
         resp = await client.post(
-            url, json=payload, params=params or None, headers=self.build_headers() or None
+            url, json=payload, params=params, headers=self.build_headers() or None
         )
         resp.raise_for_status()
 
@@ -274,9 +274,12 @@ class DaprHttpClient:
         *,
         metadata: dict[str, str] | None = None,
     ) -> None:
-        params = {f"metadata.{k}": v for k, v in (metadata or {}).items()}
         await self._state_request(
-            "POST", self._state_base(store_name), action="save", json=items, params=params or None
+            "POST",
+            self._state_base(store_name),
+            action="save",
+            json=items,
+            params=self._state_params(metadata),
         )
 
     async def state_delete(

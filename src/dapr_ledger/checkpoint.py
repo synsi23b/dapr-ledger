@@ -168,13 +168,6 @@ class AllowlistPolicy:
         return 1
 
     @staticmethod
-    def _load_allowlist_from_env(
-        environ: Mapping[str, str] | None = None,
-    ) -> AllowlistConfig | None:
-        cfg, _ = AllowlistPolicy._load_allowlist_source(environ)
-        return cfg
-
-    @staticmethod
     def _load_allowlist_source(
         environ: Mapping[str, str] | None = None,
     ) -> tuple[AllowlistConfig | None, Path | None]:
@@ -191,12 +184,30 @@ class AllowlistPolicy:
         return None, None
 
     @classmethod
-    def _resolve_reload_args(
+    def _from_env_common(
         cls,
         environ: Mapping[str, str] | None,
+        *,
+        strict: bool,
         reload_interval_seconds: float | None,
         clock: Callable[[], float],
-    ) -> dict[str, Any]:
+    ) -> AllowlistPolicy:
+        cfg, source_path = cls._load_allowlist_source(environ)
+        if cfg is None:
+            if strict:
+                raise ValueError(
+                    "ALLOWLIST_JSON or ALLOWLIST_PATH is required "
+                    "(use AllowlistPolicy.from_env_insecure_dev() for local development)"
+                )
+            logger.warning("No allowlist configured: accepting any producer (insecure dev mode)")
+            cfg = AllowlistConfig(allow_all_local=True)
+        elif strict and cfg.allow_all_local and not cfg.apps:
+            raise ValueError(
+                "allow_all_local without apps accepts any producer; "
+                "use AllowlistPolicy.from_env_insecure_dev() for local development"
+            )
+        if source_path is None:
+            return cls(cfg, strict=strict)
         env = os.environ if environ is None else environ
         raw_interval = env.get("ALLOWLIST_RELOAD_INTERVAL_SECONDS")
         interval = (
@@ -204,7 +215,13 @@ class AllowlistPolicy:
             if raw_interval is not None and raw_interval.strip()
             else reload_interval_seconds
         )
-        return {"reload_interval_seconds": interval, "clock": clock}
+        return cls(
+            cfg,
+            source_path=source_path,
+            reload_interval_seconds=interval,
+            strict=strict,
+            clock=clock,
+        )
 
     @classmethod
     def from_env(
@@ -215,23 +232,12 @@ class AllowlistPolicy:
         clock: Callable[[], float] = time.monotonic,
     ) -> AllowlistPolicy:
         """Build AllowlistPolicy from env, requiring ALLOWLIST_JSON or ALLOWLIST_PATH."""
-        cfg, source_path = cls._load_allowlist_source(environ)
-        if cfg is None:
-            raise ValueError(
-                "ALLOWLIST_JSON or ALLOWLIST_PATH is required "
-                "(use AllowlistPolicy.from_env_insecure_dev() for local development)"
-            )
-        if cfg.allow_all_local and not cfg.apps:
-            raise ValueError(
-                "allow_all_local without apps accepts any producer; "
-                "use AllowlistPolicy.from_env_insecure_dev() for local development"
-            )
-        extra = (
-            cls._resolve_reload_args(environ, reload_interval_seconds, clock)
-            if source_path is not None
-            else {}
+        return cls._from_env_common(
+            environ,
+            strict=True,
+            reload_interval_seconds=reload_interval_seconds,
+            clock=clock,
         )
-        return cls(cfg, source_path=source_path, strict=True, **extra)
 
     @classmethod
     def from_env_insecure_dev(
@@ -245,22 +251,19 @@ class AllowlistPolicy:
 
         Local development only: any key the resolver knows may then sign for any app_id.
         """
-        cfg, source_path = cls._load_allowlist_source(environ)
-        if cfg is None:
-            logger.warning("No allowlist configured: accepting any producer (insecure dev mode)")
-            cfg = AllowlistConfig(allow_all_local=True)
-        extra = (
-            cls._resolve_reload_args(environ, reload_interval_seconds, clock)
-            if source_path is not None
-            else {}
+        return cls._from_env_common(
+            environ,
+            strict=False,
+            reload_interval_seconds=reload_interval_seconds,
+            clock=clock,
         )
-        return cls(cfg, source_path=source_path, strict=False, **extra)
 
 
 def _parse_utc(ts: str) -> datetime:
     return datetime.fromisoformat(normalize_timestamp(ts).replace("Z", "+00:00"))
 
 
+_TRANSIENT_ERRORS = (StorageUnavailableError, PreconditionFailedError, KeyResolutionTransientError)
 _MAX_UNTRUSTED_RAW_BYTES = 4096
 _MAX_INCIDENT_STR = 256
 _MAX_INFLIGHT_ATTESTATION_CHUNKS = 64
@@ -612,11 +615,14 @@ class CheckpointReceiver:
         *,
         reason: str,
         raw_event: dict[str, Any],
+        event: LedgerEntryAppendedEvent | None = None,
         entry: LedgerEntryData | None = None,
         key_id: str | None = None,
         event_id: str | None = None,
         halt_stream: bool = True,
     ) -> ProcessResult:
+        if event is not None:
+            entry, key_id, event_id = event.entry, event.key_id, event.event_id
         incident = await self._record_incident(
             reason=reason,
             raw_event=raw_event,
@@ -637,11 +643,7 @@ class CheckpointReceiver:
                     raw_event={"raw": payload},
                     halt_stream=False,
                 )
-            except (
-                StorageUnavailableError,
-                PreconditionFailedError,
-                KeyResolutionTransientError,
-            ) as exc:
+            except _TRANSIENT_ERRORS as exc:
                 return ProcessResult(action="RETRY", detail=str(exc))
         if raw_event.get("event_type") == "head_attestation":
             return await self.process_head_attestation(raw_event)
@@ -667,9 +669,7 @@ class CheckpointReceiver:
                 return await self._drop_with_incident(
                     reason=reject,
                     raw_event=raw_event,
-                    entry=event.entry,
-                    key_id=event.key_id,
-                    event_id=event.event_id,
+                    event=event,
                     halt_stream=False,
                 )
 
@@ -678,11 +678,7 @@ class CheckpointReceiver:
                 (entry.app_id, entry.ledger_id, entry.stream_key)
             ):
                 return await self._apply_state_machine(raw_event, event)
-        except (
-            StorageUnavailableError,
-            PreconditionFailedError,
-            KeyResolutionTransientError,
-        ) as exc:
+        except _TRANSIENT_ERRORS as exc:
             return ProcessResult(action="RETRY", detail=str(exc))
 
     async def _authenticate_entry(self, event: LedgerEntryAppendedEvent) -> str | None:
@@ -907,9 +903,7 @@ class CheckpointReceiver:
             return await self._drop_with_incident(
                 reason=f"stream_halted:{halted_reason}",
                 raw_event=raw_event,
-                entry=entry,
-                key_id=event.key_id,
-                event_id=event.event_id,
+                event=event,
                 halt_stream=False,
             )
         if state.status == "empty" or state.cursor is None or state.tip is None:
@@ -921,9 +915,7 @@ class CheckpointReceiver:
             return await self._drop_with_incident(
                 reason=f"version_before_start:{entry.version}<{prev_cp.start_version}",
                 raw_event=raw_event,
-                entry=entry,
-                key_id=event.key_id,
-                event_id=event.event_id,
+                event=event,
             )
 
         if entry.version <= cursor.last_version:
@@ -941,9 +933,7 @@ class CheckpointReceiver:
                     else f"checkpoint_missing_for_known_version:v{entry.version}"
                 ),
                 raw_event=raw_event,
-                entry=entry,
-                key_id=event.key_id,
-                event_id=event.event_id,
+                event=event,
             )
 
         if entry.version > cursor.last_version + 1:
@@ -958,9 +948,7 @@ class CheckpointReceiver:
             return await self._drop_with_incident(
                 reason="prev_hash_mismatch",
                 raw_event=raw_event,
-                entry=entry,
-                key_id=event.key_id,
-                event_id=event.event_id,
+                event=event,
             )
 
         return await self._persist_checkpoint_and_cursor(
@@ -993,27 +981,21 @@ class CheckpointReceiver:
             return await self._drop_with_incident(
                 reason=f"start_version_below_pin:{entry.version}<{pinned}",
                 raw_event=raw_event,
-                entry=entry,
-                key_id=event.key_id,
-                event_id=event.event_id,
+                event=event,
             )
 
         if entry.version == 1 and entry.prev_hash is not None:
             return await self._drop_with_incident(
                 reason="invalid_genesis_prev_hash",
                 raw_event=raw_event,
-                entry=entry,
-                key_id=event.key_id,
-                event_id=event.event_id,
+                event=event,
             )
 
         if entry.version > 1 and entry.prev_hash is None:
             return await self._drop_with_incident(
                 reason="invalid_non_genesis_prev_hash",
                 raw_event=raw_event,
-                entry=entry,
-                key_id=event.key_id,
-                event_id=event.event_id,
+                event=event,
             )
 
         return await self._persist_checkpoint_and_cursor(
@@ -1068,9 +1050,7 @@ class CheckpointReceiver:
                 return await self._drop_with_incident(
                     reason=f"checkpoint_missing_for_known_version:v{entry.version}",
                     raw_event=raw_event,
-                    entry=entry,
-                    key_id=event.key_id,
-                    event_id=event.event_id,
+                    event=event,
                 )
             tip = await self._scan_worm_tip(existing)
             if not checkpoint_matches_event(existing, event):
@@ -1079,9 +1059,7 @@ class CheckpointReceiver:
                 return await self._drop_with_incident(
                     reason=f"fork_detected:v{entry.version}",
                     raw_event=raw_event,
-                    entry=entry,
-                    key_id=event.key_id,
-                    event_id=event.event_id,
+                    event=event,
                 )
             record = tip
 
@@ -1185,7 +1163,9 @@ class CheckpointReceiver:
                 async with self._stream_locks.acquire(
                     (data.app_id, data.ledger_id, head.stream_key)
                 ):
-                    outcome = await self._check_attested_head(raw_event, event, head)
+                    outcome = await self._check_attested_head(
+                        raw_event, event, head, attested_at=attested_at_dt
+                    )
                 if isinstance(outcome, SecurityIncident):
                     incidents.append(outcome)
                     outcome = "incident"
@@ -1247,15 +1227,16 @@ class CheckpointReceiver:
                     incident=incidents[0],
                 )
             return ProcessResult(action="SUCCESS", detail=f"attestation_checked:{summary}")
-        except (
-            StorageUnavailableError,
-            PreconditionFailedError,
-            KeyResolutionTransientError,
-        ) as exc:
+        except _TRANSIENT_ERRORS as exc:
             return ProcessResult(action="RETRY", detail=str(exc))
 
     async def _check_attested_head(
-        self, raw_event: dict[str, Any], event: HeadAttestationEvent, head: StreamHead
+        self,
+        raw_event: dict[str, Any],
+        event: HeadAttestationEvent,
+        head: StreamHead,
+        *,
+        attested_at: datetime,
     ) -> str | SecurityIncident:
         data = event.attestation
         stream_id = (data.app_id, data.ledger_id, head.stream_key)
@@ -1296,10 +1277,6 @@ class CheckpointReceiver:
                 data.app_id, data.ledger_id, head.stream_key, cursor.start_version
             )
             if first_cp is None:
-                return "skipped"
-            try:
-                attested_at = _parse_utc(data.attested_at)
-            except (TypeError, ValueError):
                 return "skipped"
             return await self._check_rollback_skew(
                 raw_event=raw_event,
@@ -1343,10 +1320,6 @@ class CheckpointReceiver:
             data.app_id, data.ledger_id, head.stream_key, head.version + 1
         )
         if next_cp is None:
-            return "skipped"
-        try:
-            attested_at = _parse_utc(data.attested_at)
-        except (TypeError, ValueError):
             return "skipped"
         return await self._check_rollback_skew(
             raw_event=raw_event,

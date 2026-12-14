@@ -404,7 +404,7 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
             pol_no_src.is_authorized("a", "other-l", "k1"),
             (False, "unauthorized_ledger_id:a/other-l"),
         )
-        env_json = AllowlistPolicy._load_allowlist_from_env(
+        env_json, _ = AllowlistPolicy._load_allowlist_source(
             {"ALLOWLIST_JSON": AllowlistConfig(allow_all_local=True).model_dump_json()}
         )
         assert env_json is not None and env_json.allow_all_local

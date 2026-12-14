@@ -8,7 +8,7 @@ import os
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType, TracebackType
-from typing import Any, Self, TypeVar, overload
+from typing import Any, Self, TypedDict, TypeVar, Unpack, overload
 
 from pydantic import BaseModel
 
@@ -195,6 +195,25 @@ class BackgroundWorker:
 
 
 @dataclass
+class _ConfigureOptions(TypedDict, total=False):
+    app_id: str | None
+    publisher: EventPublisher | None
+    pubsub: str
+    topic: str
+    dapr_http_url: str | None
+    dapr_api_token: str | None
+    ledger_module_version: str
+    key_resolver: KeyResolver | None
+    allowed_key_ids: Iterable[str] | None
+    snapshot_interval: int | None
+    background_worker: bool
+    outbox_interval: float | None
+    attest_interval: float | None
+    run_on_start: bool
+    worker_on_error: Callable[[str, str, Exception], Any] | None
+
+
+@dataclass
 class _RuntimeConfig:
     app_id: str
     storage: LedgerStorage
@@ -243,43 +262,11 @@ class LedgerRuntime:
         *,
         storage: LedgerStorage,
         signer: Signer,
-        app_id: str | None = None,
-        publisher: EventPublisher | None = None,
-        pubsub: str = "pubsub",
-        topic: str = "ledger-entries",
-        dapr_http_url: str | None = None,
-        dapr_api_token: str | None = None,
-        ledger_module_version: str = __version__,
-        key_resolver: KeyResolver | None = None,
-        allowed_key_ids: Iterable[str] | None = None,
-        snapshot_interval: int | None = None,
-        background_worker: bool = True,
-        outbox_interval: float | None = 5.0,
-        attest_interval: float | None = 300.0,
-        run_on_start: bool = True,
-        worker_on_error: Callable[[str, str, Exception], Any] | None = None,
+        **kwargs: Unpack[_ConfigureOptions],
     ) -> LedgerRuntime:
         """Create and configure an isolated LedgerRuntime with transactional storage."""
         runtime = cls()
-        runtime.configure(
-            storage=storage,
-            signer=signer,
-            app_id=app_id,
-            publisher=publisher,
-            pubsub=pubsub,
-            topic=topic,
-            dapr_http_url=dapr_http_url,
-            dapr_api_token=dapr_api_token,
-            ledger_module_version=ledger_module_version,
-            key_resolver=key_resolver,
-            allowed_key_ids=allowed_key_ids,
-            snapshot_interval=snapshot_interval,
-            background_worker=background_worker,
-            outbox_interval=outbox_interval,
-            attest_interval=attest_interval,
-            run_on_start=run_on_start,
-            worker_on_error=worker_on_error,
-        )
+        runtime.configure(storage=storage, signer=signer, **kwargs)
         return runtime
 
     @property
@@ -554,114 +541,14 @@ class LedgerRuntime:
 
 
 _default_runtime = LedgerRuntime()
-
-
-def configure(
-    *,
-    storage: LedgerStorage,
-    signer: Signer,
-    app_id: str | None = None,
-    publisher: EventPublisher | None = None,
-    pubsub: str = "pubsub",
-    topic: str = "ledger-entries",
-    dapr_http_url: str | None = None,
-    dapr_api_token: str | None = None,
-    ledger_module_version: str = __version__,
-    key_resolver: KeyResolver | None = None,
-    allowed_key_ids: Iterable[str] | None = None,
-    snapshot_interval: int | None = None,
-    background_worker: bool = True,
-    outbox_interval: float | None = 5.0,
-    attest_interval: float | None = 300.0,
-    run_on_start: bool = True,
-    worker_on_error: Callable[[str, str, Exception], Any] | None = None,
-) -> None:
-    """Configure dapr-ledger once at startup."""
-    _default_runtime.configure(
-        storage=storage,
-        signer=signer,
-        app_id=app_id,
-        publisher=publisher,
-        pubsub=pubsub,
-        topic=topic,
-        dapr_http_url=dapr_http_url,
-        dapr_api_token=dapr_api_token,
-        ledger_module_version=ledger_module_version,
-        key_resolver=key_resolver,
-        allowed_key_ids=allowed_key_ids,
-        snapshot_interval=snapshot_interval,
-        background_worker=background_worker,
-        outbox_interval=outbox_interval,
-        attest_interval=attest_interval,
-        run_on_start=run_on_start,
-        worker_on_error=worker_on_error,
-    )
-
-
-@overload
-def get_ledger(
-    ledger_id: str,
-    schema: None = None,
-    *,
-    stream_key: str | None = None,
-    topic: str | None = None,
-) -> Ledger[dict[str, Any]]: ...
-
-
-@overload
-def get_ledger(
-    ledger_id: str,
-    schema: type[TModel],
-    *,
-    stream_key: str | None = None,
-    topic: str | None = None,
-) -> Ledger[TModel]: ...
-
-
-def get_ledger(
-    ledger_id: str,
-    schema: type[BaseModel] | None = None,
-    *,
-    stream_key: str | None = None,
-    topic: str | None = None,
-) -> Ledger[Any]:
-    """Return a configured Ledger instance by ledger_id (analogous to logging.getLogger)."""
-    return _default_runtime.get_ledger(ledger_id, schema, stream_key=stream_key, topic=topic)
-
-
-def reset() -> None:
-    """Clear global configuration and cached Ledger instances (intended for tests)."""
-    _default_runtime.reset()
-
-
-async def close() -> None:
-    """Close runtime-owned resources on the default runtime and reset global state."""
-    await _default_runtime.close()
-
-
-def start_background_worker(
-    *,
-    outbox_interval: float | None = 5.0,
-    attest_interval: float | None = 300.0,
-    ledger_ids: Iterable[str] | None = None,
-    on_error: Callable[[str, str, Exception], Any] | None = None,
-    run_on_start: bool = True,
-) -> BackgroundWorker:
-    """Start background outbox-retry and head-attestation loops on the default runtime."""
-    return _default_runtime.start_background_worker(
-        outbox_interval=outbox_interval,
-        attest_interval=attest_interval,
-        ledger_ids=ledger_ids,
-        on_error=on_error,
-        run_on_start=run_on_start,
-    )
+configure = _default_runtime.configure
+get_ledger = _default_runtime.get_ledger
+reset = _default_runtime.reset
+close = _default_runtime.close
+start_background_worker = _default_runtime.start_background_worker
+stop_background_worker = _default_runtime.stop_background_worker
 
 
 def get_background_worker() -> BackgroundWorker | None:
     """Return the default runtime's background worker if one has been created."""
     return _default_runtime.background_worker
-
-
-async def stop_background_worker() -> None:
-    """Stop the default runtime's background worker if running."""
-    await _default_runtime.stop_background_worker()
