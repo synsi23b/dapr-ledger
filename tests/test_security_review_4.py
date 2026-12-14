@@ -810,6 +810,109 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(chain_res[0].status, "tampered")
             self.assertIn("version_gap:expected_1_got_True", chain_res[0].tamper_reasons)
 
+    async def test_f7_pem_resolver_unsupported_algo_absent_key_path_and_policy_lock(self) -> None:
+        from unittest.mock import patch
+
+        from cryptography.exceptions import UnsupportedAlgorithm
+
+        from dapr_ledger.signing import compute_local_key_id
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            s1 = LocalSigner(root / "s1.pem")
+            s2 = LocalSigner(root / "s2.pem")
+
+            # 1. UnsupportedAlgorithm during reload must fail closed to last known-good key
+            single_pub = root / "active.pub.pem"
+            single_pub.write_bytes(s1.public_pem)
+            res_algo = LocalPemKeyResolver(key_path=single_pub, reload_interval_seconds=0)
+            self.assertIsNotNone(await res_algo.get_public_key(s1.key_id))
+            single_pub.write_bytes(s2.public_pem)
+            with patch(
+                "dapr_ledger.signing.serialization.load_pem_public_key",
+                side_effect=UnsupportedAlgorithm("unsupported curve"),
+            ):
+                self.assertFalse(res_algo.reload(force=True))
+                k_after = await res_algo.get_public_key(s1.key_id)
+                self.assertEqual(compute_local_key_id(k_after)[0], s1.key_id)
+
+            # 2. Absent never-existed key_path must not block keys_by_id reloads,
+            # while a previously populated key_path losing its files must fail closed
+            by_id_path = root / "kid-active.pub.pem"
+            by_id_path.write_bytes(s1.public_pem)
+            absent_dir = root / "never-existed"
+            res_by_id = LocalPemKeyResolver(
+                key_path=absent_dir,
+                keys_by_id={"active": by_id_path},
+                reload_interval_seconds=0,
+            )
+            got1 = await res_by_id.get_public_key("active")
+            self.assertEqual(compute_local_key_id(got1)[0], s1.key_id)
+
+            by_id_path.write_bytes(s2.public_pem)
+            self.assertTrue(res_by_id.reload(force=True))
+            got2 = await res_by_id.get_public_key("active")
+            self.assertEqual(compute_local_key_id(got2)[0], s2.key_id)
+
+            # Previously loaded key_path disappearing or becoming empty dir must fail closed
+            pop_dir = root / "pop-dir"
+            pop_dir.mkdir()
+            (pop_dir / "s1.pem").write_bytes(s1.public_pem)
+            (pop_dir / "bad.pem").write_bytes(b"corrupt")
+            res_pop = LocalPemKeyResolver(
+                key_path=pop_dir,
+                keys_by_id={"extra": by_id_path},
+                reload_interval_seconds=0,
+            )
+            self.assertIsNotNone(await res_pop.get_public_key(s1.key_id))
+            self.assertIn(pop_dir / "bad.pem", res_pop._ignored_bad_files)
+
+            # Removing bad.pem should prune it from _ignored_bad_files
+            (pop_dir / "bad.pem").unlink()
+            self.assertTrue(res_pop.reload(force=True))
+            self.assertNotIn(pop_dir / "bad.pem", res_pop._ignored_bad_files)
+
+            # Removing last valid PEM from populated dir fails closed even when keys_by_id is set
+            (pop_dir / "s1.pem").unlink()
+            self.assertFalse(res_pop.reload(force=True))
+            self.assertIsNotNone(await res_pop.get_public_key(s1.key_id))
+
+            # Unlinking a populated key_path fails closed
+            (pop_dir / "s1.pem").write_bytes(s1.public_pem)
+            self.assertTrue(res_pop.reload(force=True))
+            (pop_dir / "s1.pem").unlink()
+            pop_dir.rmdir()
+            self.assertFalse(res_pop.reload(force=True))
+
+            # 3. AllowlistPolicy.config getter & setter must acquire _lock
+            cfg_a = AllowlistConfig(
+                apps={"app1": AppAllowlistEntry(ledgers=["orders"], key_ids=[s1.key_id])}
+            )
+            cfg_b = AllowlistConfig(
+                apps={"app2": AppAllowlistEntry(ledgers=["billing"], key_ids=[s2.key_id])}
+            )
+            policy = AllowlistPolicy(cfg_a)
+
+            class _LockSpy:
+                def __init__(self, inner: Any) -> None:
+                    self._inner = inner
+                    self.enters = 0
+
+                def __enter__(self) -> Any:
+                    self.enters += 1
+                    return self._inner.__enter__()
+
+                def __exit__(self, *args: Any) -> Any:
+                    return self._inner.__exit__(*args)
+
+            spy = _LockSpy(policy._lock)
+            policy._lock = spy  # type: ignore[assignment]
+            _ = policy.config
+            self.assertEqual(spy.enters, 1)
+            policy.config = cfg_b
+            self.assertEqual(spy.enters, 2)
+            self.assertEqual(policy.config, cfg_b)
+
 
 if __name__ == "__main__":
     unittest.main()

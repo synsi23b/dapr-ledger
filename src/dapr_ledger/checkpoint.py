@@ -110,11 +110,13 @@ class AllowlistPolicy:
 
     @property
     def config(self) -> AllowlistConfig:
-        return self._config
+        with self._lock:
+            return self._config
 
     @config.setter
     def config(self, value: AllowlistConfig) -> None:
-        self._config = value
+        with self._lock:
+            self._config = value
 
     def reload(self, *, force: bool = False) -> bool:
         """Reload allowlist JSON from disk if changed, failing closed to last known-good."""
@@ -161,7 +163,7 @@ class AllowlistPolicy:
 
     def is_authorized(self, app_id: str, ledger_id: str, key_id: str) -> tuple[bool, str | None]:
         self._maybe_reload()
-        cfg = self._config
+        cfg = self.config
         if cfg.allow_all_local and not cfg.apps:
             return True, None
         entry = cfg.apps.get(app_id)
@@ -175,7 +177,7 @@ class AllowlistPolicy:
 
     def expected_start_version(self, app_id: str, ledger_id: str, stream_key: str) -> int | None:
         self._maybe_reload()
-        pins = self._config.expected_start_versions
+        pins = self.config.expected_start_versions
         for candidate in (
             f"{app_id}/{ledger_id}/{stream_key}",
             f"{app_id}/{ledger_id}/*",
