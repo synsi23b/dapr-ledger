@@ -15,7 +15,9 @@ from pydantic import BaseModel, ValidationError
 from dapr_ledger.errors import KeyNotFoundError
 from dapr_ledger.jcs import canonicalize
 from dapr_ledger.models import (
+    CheckpointRecord,
     HeadAttestationData,
+    LedgerEntryAppendedEvent,
     LedgerEntryData,
     StoredLedgerEntry,
     StreamSnapshot,
@@ -376,3 +378,79 @@ async def verify_chain(
         expected_prev_hash = doc.get("entry_hash")
 
     return results
+
+
+def compute_checkpoint_hash(
+    *,
+    entry_hash: str,
+    prev_checkpoint_hash: str | None,
+    start_version: int,
+    key_id: str,
+    algorithm: str,
+    signature: str,
+) -> str:
+    """Compute the deterministic SHA-256 hash of a checkpoint chain record."""
+    payload = {
+        "format_version": 1,
+        "entry_hash": entry_hash,
+        "prev_checkpoint_hash": prev_checkpoint_hash,
+        "start_version": start_version,
+        "key_id": key_id,
+        "algorithm": algorithm,
+        "signature": signature,
+    }
+    return hashlib.sha256(canonicalize(payload)).hexdigest()
+
+
+def safe_compute_checkpoint_hash(
+    *,
+    entry_hash: str,
+    prev_checkpoint_hash: str | None,
+    start_version: int,
+    key_id: str,
+    algorithm: str,
+    signature: str,
+) -> str | None:
+    """Compute a checkpoint hash, returning None when canonicalization rejects inputs."""
+    try:
+        return compute_checkpoint_hash(
+            entry_hash=entry_hash,
+            prev_checkpoint_hash=prev_checkpoint_hash,
+            start_version=start_version,
+            key_id=key_id,
+            algorithm=algorithm,
+            signature=signature,
+        )
+    except (TypeError, ValueError, RecursionError):
+        return None
+
+
+def _normalized_entry_dict(entry: LedgerEntryData) -> dict[str, Any]:
+    dumped = entry.model_dump(mode="json")
+    try:
+        dumped["timestamp"] = normalize_timestamp(entry.timestamp)
+    except (TypeError, ValueError):
+        pass
+    return dumped
+
+
+def checkpoint_records_equivalent(
+    a: CheckpointRecord, b: CheckpointRecord | LedgerEntryAppendedEvent
+) -> bool:
+    """Return whether two checkpoint/event records carry identical signed entry content."""
+    if a.entry_hash != b.entry_hash or a.key_id != b.key_id or a.algorithm != b.algorithm:
+        return False
+    try:
+        return canonicalize(_normalized_entry_dict(a.entry)) == canonicalize(
+            _normalized_entry_dict(b.entry)
+        )
+    except (TypeError, ValueError, RecursionError):
+        return False
+
+
+def checkpoint_matches_event(
+    existing: CheckpointRecord, incoming: LedgerEntryAppendedEvent
+) -> bool:
+    """Same signed entry content. Signature bytes are ignored on purpose: ECDSA signatures are
+    malleable ((r, s) and (r, n - s) are both valid), and the incoming one is already verified."""
+    return checkpoint_records_equivalent(existing, incoming)

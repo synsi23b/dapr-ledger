@@ -21,7 +21,9 @@ from dapr_ledger import (  # noqa: E402
 )
 from dapr_ledger.errors import KeyNotFoundError, KeyResolutionTransientError  # noqa: E402
 from dapr_ledger.models import (  # noqa: E402
+    CheckpointRecord,
     HeadAttestationData,
+    LedgerEntryAppendedEvent,
     LedgerEntryData,
     StreamSnapshot,
     StreamSnapshotData,
@@ -30,7 +32,11 @@ from dapr_ledger.testing import InMemoryLedgerStorage  # noqa: E402
 from dapr_ledger.verification import (  # noqa: E402
     canonical_entry_digest,
     canonical_snapshot_digest,
+    checkpoint_matches_event,
+    checkpoint_records_equivalent,
+    compute_checkpoint_hash,
     normalize_timestamp,
+    safe_compute_checkpoint_hash,
     verify_chain,
     verify_entry,
     verify_es256_signature,
@@ -313,6 +319,89 @@ class TestVerificationModule(unittest.IsolatedAsyncioTestCase):
                 snap_res.tamper_reasons,
                 ["context_mismatch:app_id", "timestamp_missing_or_invalid"],
             )
+
+    def test_checkpoint_proof_helpers_and_edge_cases(self) -> None:
+        entry = LedgerEntryData(
+            app_id="cfg",
+            ledger_id="l1",
+            ledger_module_version="0.1.0",
+            stream_key="s1",
+            version=1,
+            actor="alice",
+            notes="init",
+            timestamp="2026-12-12T12:00:00Z",
+            prev_hash=None,
+            payload={"ok": True},
+        )
+        cp_hash = compute_checkpoint_hash(
+            entry_hash="a" * 64,
+            prev_checkpoint_hash=None,
+            start_version=1,
+            key_id="kid-1",
+            algorithm="ES256",
+            signature="sig-a",
+        )
+        self.assertEqual(
+            safe_compute_checkpoint_hash(
+                entry_hash="a" * 64,
+                prev_checkpoint_hash=None,
+                start_version=1,
+                key_id="kid-1",
+                algorithm="ES256",
+                signature="sig-a",
+            ),
+            cp_hash,
+        )
+        self.assertIsNone(
+            safe_compute_checkpoint_hash(
+                entry_hash="a" * 64,
+                prev_checkpoint_hash=None,
+                start_version=(1 << 53) + 1,
+                key_id="kid-1",
+                algorithm="ES256",
+                signature="sig-a",
+            )
+        )
+
+        rec_a = CheckpointRecord(
+            entry=entry,
+            entry_hash="a" * 64,
+            checkpoint_hash=cp_hash,
+            prev_checkpoint_hash=None,
+            start_version=1,
+            key_id="kid-1",
+            algorithm="ES256",
+            signature="sig-a",
+            accepted_at="2026-12-12T12:00:01Z",
+        )
+        rec_b = rec_a.model_copy(
+            update={
+                "entry": entry.model_copy(update={"timestamp": "2026-12-12T14:00:00+02:00"}),
+                "signature": "sig-b",
+            }
+        )
+        self.assertTrue(checkpoint_records_equivalent(rec_a, rec_b))
+        self.assertFalse(
+            checkpoint_records_equivalent(rec_a, rec_a.model_copy(update={"key_id": "kid-2"}))
+        )
+        bad_ts_rec = rec_a.model_copy(
+            update={"entry": entry.model_copy(update={"timestamp": "not-a-timestamp"})}
+        )
+        self.assertFalse(checkpoint_records_equivalent(rec_a, bad_ts_rec))
+        non_jcs_rec = rec_a.model_copy(
+            update={"entry": entry.model_copy(update={"payload": {"big": (1 << 53) + 1}})}
+        )
+        self.assertFalse(checkpoint_records_equivalent(rec_a, non_jcs_rec))
+
+        ev = LedgerEntryAppendedEvent(
+            event_id="ev-1",
+            entry=rec_b.entry,
+            entry_hash="a" * 64,
+            key_id="kid-1",
+            algorithm="ES256",
+            signature="sig-b",
+        )
+        self.assertTrue(checkpoint_matches_event(rec_a, ev))
 
 
 if __name__ == "__main__":

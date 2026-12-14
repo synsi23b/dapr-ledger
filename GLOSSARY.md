@@ -1,0 +1,49 @@
+# dapr-ledger
+
+Tamper-evident audit ledger and independent write-once checkpoint receiver for distributed applications.
+
+## Language
+
+**Ledger**:
+A named collection of **Streams** owned by one application.
+_Avoid_: Table, bucket, topic.
+
+**Stream**:
+One ordered, append-only sequence of **Entries** identified by a stream key inside a **Ledger**.
+_Avoid_: Log, chain, sequence.
+
+**Entry**:
+A single versioned, signed record appended to a **Stream**, cryptographically linked to the previous **Entry**.
+_Avoid_: Row, event, message.
+
+**Checkpoint**:
+An immutable receipt written to write-once storage after an independent receiver verifies an **Entry**.
+_Avoid_: Receipt, snapshot, record.
+
+**Checkpoint Chain**:
+The ordered sequence of **Checkpoints** for one **Stream**, where each **Checkpoint** hashes the previous **Checkpoint**.
+_Avoid_: Audit trail, WORM log.
+
+**WORM Stream**:
+The authoritative set of **Checkpoints** persisted in write-once-read-many storage for a single **Stream**.
+_Avoid_: Backup, archive.
+
+**Stream Cursor**:
+A mutable pointer tracking the latest accepted **Checkpoint** version and status for a **Stream**.
+_Avoid_: Pointer, offset, bookmark.
+
+**Halt Marker**:
+A write-once flag persisted when a **Security Incident** freezes a **Stream** against further writes.
+_Avoid_: Lock, stop flag.
+
+**Security Incident**:
+An immutable record of a rejected, forged, rolled-back, or forked **Entry** detected by the receiver.
+_Avoid_: Alert, error log.
+
+**Reconciliation**:
+Comparing producer **Stream** history against the authoritative **WORM Stream** to detect rollbacks, forks, or tampering and guide recovery.
+_Avoid_: Sync, diff.
+
+**Allowlist**:
+The authorization policy declaring which applications, **Ledgers**, and signing keys the receiver trusts.
+_Avoid_: ACL, whitelist, config.

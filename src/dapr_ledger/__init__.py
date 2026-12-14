@@ -19,6 +19,7 @@ from dapr_ledger.models import LedgerEntry, StreamSnapshot, StreamSnapshotData
 from dapr_ledger.publisher import DaprEventPublisher, NullPublisher
 from dapr_ledger.reconcile import (
     EpochCutoverResult,
+    LoadedWormStream,
     ReconcileReport,
     RestoreResult,
     VersionDiff,
@@ -42,10 +43,12 @@ from dapr_ledger.registry import (
 from dapr_ledger.signing import LocalPemKeyResolver, LocalSigner
 from dapr_ledger.version import __version__
 from dapr_ledger.worm import (
+    StreamVerificationResult,
     WormRecordIssue,
     WormStreamReport,
     WormVerificationReport,
     verify_checkpoint_chain,
+    verify_stream_checkpoints,
     verify_worm_azure_blob,
     verify_worm_jsonl,
 )
@@ -69,6 +72,7 @@ __all__ = [
     "LedgerRollbackError",
     "LedgerRuntime",
     "LedgerTamperedError",
+    "LoadedWormStream",
     "LocalPemKeyResolver",
     "LocalSigner",
     "NullPublisher",
@@ -77,6 +81,7 @@ __all__ = [
     "RestoreResult",
     "StreamSnapshot",
     "StreamSnapshotData",
+    "StreamVerificationResult",
     "VersionDiff",
     "WormRecordIssue",
     "WormStreamReport",
@@ -94,6 +99,7 @@ __all__ = [
     "start_background_worker",
     "stop_background_worker",
     "verify_checkpoint_chain",
+    "verify_stream_checkpoints",
     "verify_worm_azure_blob",
     "verify_worm_jsonl",
 ]

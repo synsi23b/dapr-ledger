@@ -301,12 +301,14 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
                 cur_obj.model_copy(update={"start_version": 3}).model_dump_json(),
                 '"tampered-start"',
             )
-            worm, _, _ = await load_worm_checkpoints_for_stream(
-                checkpoint_storage=cp_store,
-                app_id="app1",
-                ledger_id="orders",
-                stream_key="s1",
-            )
+            worm = (
+                await load_worm_checkpoints_for_stream(
+                    reader=cp_store,
+                    app_id="app1",
+                    ledger_id="orders",
+                    stream_key="s1",
+                )
+            ).records
             self.assertEqual([w.entry.version for w in worm], [1, 2, 3, 4])
 
             # 2. Unauthorized key_id / policy / wrong app_id rejected by reconcile/restore/cutover
@@ -334,12 +336,14 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
                 ).action,
                 "SUCCESS",
             )
-            rogue_worm, _, _ = await load_worm_checkpoints_for_stream(
-                checkpoint_storage=cp_rogue,
-                app_id="app1",
-                ledger_id="orders",
-                stream_key="rogue",
-            )
+            rogue_worm = (
+                await load_worm_checkpoints_for_stream(
+                    reader=cp_rogue,
+                    app_id="app1",
+                    ledger_id="orders",
+                    stream_key="rogue",
+                )
+            ).records
             rep_unauth = await reconcile_stream(
                 app_id="app1",
                 ledger_id="orders",
@@ -393,12 +397,13 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(
                     (await rec.handle_event(ev.model_dump(mode="json"))).action, "SUCCESS"
                 )
-            mid_worm, mid_cur, _ = await load_worm_checkpoints_for_stream(
-                checkpoint_storage=cp_store,
+            mid_loaded = await load_worm_checkpoints_for_stream(
+                reader=cp_store,
                 app_id="app1",
                 ledger_id="orders",
                 stream_key="mid",
             )
+            mid_worm, mid_cur = mid_loaded.records, mid_loaded.cursor
             rep_mid = await reconcile_stream(
                 app_id="app1",
                 ledger_id="orders",

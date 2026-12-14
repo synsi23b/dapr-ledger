@@ -1,23 +1,23 @@
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, Field, ValidationError
 
-from dapr_ledger.checkpoint import (
-    AllowlistPolicy,
-    _records_equivalent,
-    _safe_compute_checkpoint_hash,
-)
+from dapr_ledger.azure import download_blobs_with_prefix
+from dapr_ledger.checkpoint import AllowlistPolicy
 from dapr_ledger.models import CheckpointRecord, validate_identifier
 from dapr_ledger.signing import KeyResolver
 from dapr_ledger.storage import _encode_seg, checkpoint_blob_name
-from dapr_ledger.verification import normalize_timestamp, verify_entry
-
-_DOWNLOAD_CONCURRENCY = 16
+from dapr_ledger.verification import (
+    checkpoint_records_equivalent,
+    normalize_timestamp,
+    safe_compute_checkpoint_hash,
+    verify_entry,
+)
 
 
 class WormRecordIssue(BaseModel):
@@ -57,20 +57,45 @@ class WormVerificationReport(BaseModel):
     global_issues: list[WormRecordIssue] = Field(default_factory=list)
 
 
-async def _verify_single_stream(
-    stream_id: tuple[str, str, str],
-    items: list[tuple[int, str, CheckpointRecord]],
+@dataclass(frozen=True)
+class StreamVerificationResult:
+    """Single-stream WORM checkpoint-chain verification outcome."""
+
+    report: WormStreamReport
+    records_by_version: dict[int, CheckpointRecord]
+    reasons_by_version: dict[int, list[str]]
+    all_reasons: list[str]
+
+
+async def verify_stream_checkpoints(
+    records: Sequence[CheckpointRecord],
     *,
+    app_id: str,
+    ledger_id: str,
+    stream_key: str,
     key_resolver: KeyResolver,
-    policy: AllowlistPolicy | None,
-    expected_app_id: str | None,
-    expected_ledger_id: str | None,
-    expected_stream_key: str | None,
-    allowed_set: frozenset[str] | None,
-) -> WormStreamReport:
-    app_id, ledger_id, stream_key = stream_id
-    items_sorted = sorted(items, key=lambda triple: (triple[2].entry.version, triple[0]))
+    policy: AllowlistPolicy | None = None,
+    expected_app_id: str | None = None,
+    expected_ledger_id: str | None = None,
+    expected_stream_key: str | None = None,
+    allowed_key_ids: Collection[str] | None = None,
+    sources: Sequence[str] | None = None,
+) -> StreamVerificationResult:
+    """Verify all WORM checkpoints for a single stream and return indexed records and issues."""
+    if sources is not None and len(sources) != len(records):
+        raise ValueError("sources length must match records length")
+
+    items_sorted = sorted(
+        (
+            (idx, sources[idx] if sources is not None else f"record:{idx}", rec)
+            for idx, rec in enumerate(records)
+        ),
+        key=lambda triple: (triple[2].entry.version, triple[0]),
+    )
+    allowed_set = frozenset(allowed_key_ids) if allowed_key_ids is not None else None
     issues: list[WormRecordIssue] = []
+    reasons_by_version: dict[int, list[str]] = {}
+    all_reasons: list[str] = []
 
     seen_by_version: dict[int, CheckpointRecord] = {}
     unique_items: list[tuple[str, CheckpointRecord]] = []
@@ -80,9 +105,11 @@ async def _verify_single_stream(
         if existing is not None:
             reason = (
                 f"duplicate_version:v{ver}"
-                if _records_equivalent(existing, rec)
+                if checkpoint_records_equivalent(existing, rec)
                 else f"fork_detected:v{ver}"
             )
+            reasons_by_version.setdefault(ver, []).append(reason)
+            all_reasons.append(f"v{ver}:{reason}")
             issues.append(
                 WormRecordIssue(
                     source=src,
@@ -97,11 +124,9 @@ async def _verify_single_stream(
         seen_by_version[ver] = rec
         unique_items.append((src, rec))
 
-    expected_context = (
-        ("app_id", app_id, expected_app_id),
-        ("ledger_id", ledger_id, expected_ledger_id),
-        ("stream_key", stream_key, expected_stream_key),
-    )
+    eff_app = expected_app_id if expected_app_id is not None else app_id
+    eff_ledger = expected_ledger_id if expected_ledger_id is not None else ledger_id
+    eff_stream = expected_stream_key if expected_stream_key is not None else stream_key
 
     stream_start_version: int | None = None
     prev_version: int | None = None
@@ -112,10 +137,15 @@ async def _verify_single_stream(
     for idx, (src, rec) in enumerate(unique_items):
         entry = rec.entry
         ver = entry.version
+        expected_context = (
+            ("app_id", entry.app_id, eff_app),
+            ("ledger_id", entry.ledger_id, eff_ledger),
+            ("stream_key", entry.stream_key, eff_stream),
+        )
         reasons: list[str] = [
             f"context_mismatch:{field}"
             for field, actual, expected in expected_context
-            if expected is not None and actual != expected
+            if actual != expected
         ]
 
         if rec.format_version != 1:
@@ -150,7 +180,7 @@ async def _verify_single_stream(
             if rec.prev_checkpoint_hash != prev_checkpoint_hash:
                 reasons.append("prev_checkpoint_hash_mismatch")
 
-        expected_cp_hash = _safe_compute_checkpoint_hash(
+        expected_cp_hash = safe_compute_checkpoint_hash(
             entry_hash=rec.entry_hash,
             prev_checkpoint_hash=rec.prev_checkpoint_hash,
             start_version=rec.start_version,
@@ -165,14 +195,11 @@ async def _verify_single_stream(
             reasons.append("actor_missing_or_invalid")
         if not entry.notes.strip():
             reasons.append("notes_missing_or_invalid")
-        try:
-            normalize_timestamp(entry.timestamp)
-        except (TypeError, ValueError):
-            reasons.append("timestamp_missing_or_invalid")
-        try:
-            normalize_timestamp(rec.accepted_at)
-        except (TypeError, ValueError):
-            reasons.append("accepted_at_missing_or_invalid")
+        for ts_val, label in ((entry.timestamp, "timestamp"), (rec.accepted_at, "accepted_at")):
+            try:
+                normalize_timestamp(ts_val)
+            except (TypeError, ValueError):
+                reasons.append(f"{label}_missing_or_invalid")
 
         if policy is not None:
             authorized, auth_reason = policy.is_authorized(app_id, ledger_id, rec.key_id)
@@ -191,6 +218,8 @@ async def _verify_single_stream(
         reasons.extend(check.tamper_reasons)
 
         if reasons:
+            reasons_by_version.setdefault(ver, []).extend(reasons)
+            all_reasons.extend(f"v{ver}:{r}" for r in reasons)
             issues.append(
                 WormRecordIssue(
                     source=src,
@@ -207,17 +236,23 @@ async def _verify_single_stream(
         prev_checkpoint_hash = rec.checkpoint_hash
         last_record = rec
 
-    return WormStreamReport(
+    report = WormStreamReport(
         app_id=app_id,
         ledger_id=ledger_id,
         stream_key=stream_key,
         valid=not issues,
-        record_count=len(items),
+        record_count=len(records),
         start_version=stream_start_version,
         last_version=last_record.entry.version if last_record is not None else None,
         last_entry_hash=last_record.entry_hash if last_record is not None else None,
         last_checkpoint_hash=last_record.checkpoint_hash if last_record is not None else None,
         issues=issues,
+    )
+    return StreamVerificationResult(
+        report=report,
+        records_by_version=seen_by_version,
+        reasons_by_version=reasons_by_version,
+        all_reasons=all_reasons,
     )
 
 
@@ -236,8 +271,7 @@ async def verify_checkpoint_chain(
     if sources is not None and len(sources) != len(records):
         raise ValueError("sources length must match records length")
 
-    allowed_set = frozenset(allowed_key_ids) if allowed_key_ids is not None else None
-    grouped: dict[tuple[str, str, str], list[tuple[int, str, CheckpointRecord]]] = {}
+    grouped: dict[tuple[str, str, str], tuple[list[CheckpointRecord], list[str]]] = {}
     global_issues: list[WormRecordIssue] = []
     corrupted = 0
 
@@ -250,21 +284,27 @@ async def verify_checkpoint_chain(
             global_issues.append(WormRecordIssue(source=src, reasons=["invalid_checkpoint_record"]))
             continue
         key = (rec.entry.app_id, rec.entry.ledger_id, rec.entry.stream_key)
-        grouped.setdefault(key, []).append((idx, src, rec))
+        stream_recs, stream_srcs = grouped.setdefault(key, ([], []))
+        stream_recs.append(rec)
+        stream_srcs.append(src)
 
     streams: list[WormStreamReport] = []
     for stream_id in sorted(grouped):
-        report = await _verify_single_stream(
-            stream_id,
-            grouped[stream_id],
+        stream_recs, stream_srcs = grouped[stream_id]
+        result = await verify_stream_checkpoints(
+            stream_recs,
+            app_id=stream_id[0],
+            ledger_id=stream_id[1],
+            stream_key=stream_id[2],
             key_resolver=key_resolver,
             policy=policy,
             expected_app_id=expected_app_id,
             expected_ledger_id=expected_ledger_id,
             expected_stream_key=expected_stream_key,
-            allowed_set=allowed_set,
+            allowed_key_ids=allowed_key_ids,
+            sources=stream_srcs,
         )
-        streams.append(report)
+        streams.append(result.report)
 
     all_valid = not global_issues and all(s.valid for s in streams)
     return WormVerificationReport(
@@ -373,123 +413,84 @@ async def verify_worm_azure_blob(
     allowed_key_ids: Collection[str] | None = None,
 ) -> WormVerificationReport:
     """Verify an Azure Blob WORM `checkpoints` container offline using only public keys."""
-    owns_service = blob_service_client is None
-    credential: Any = None
-    if blob_service_client is not None:
-        service = blob_service_client
-    else:
+    prefix = _blob_prefix(app_id, ledger_id, stream_key)
+    downloaded = await download_blobs_with_prefix(
+        container_name=checkpoints_container,
+        prefix=prefix,
+        connection_string=connection_string,
+        account_url=account_url,
+        blob_service_client=blob_service_client,
+        caller_name="verify_worm_azure_blob",
+    )
+
+    records: list[CheckpointRecord] = []
+    sources: list[str] = []
+    parse_issues: list[WormRecordIssue] = []
+    misplaced_issues: list[WormRecordIssue] = []
+    path_mismatches: dict[tuple[str, str, str], list[WormRecordIssue]] = {}
+
+    for name, raw in downloaded:
         try:
-            from azure.storage.blob.aio import BlobServiceClient
-        except ImportError as exc:
-            raise ImportError(
-                'verify_worm_azure_blob requires the "azure" extra: '
-                'pip install "dapr-ledger[azure]"'
-            ) from exc
-        if connection_string:
-            service = BlobServiceClient.from_connection_string(connection_string)
-        elif account_url:
-            from azure.identity.aio import DefaultAzureCredential
-
-            credential = DefaultAzureCredential()
-            service = BlobServiceClient(account_url=account_url, credential=credential)
-        else:
-            raise ValueError(
-                "Either connection_string, account_url, or blob_service_client is required"
+            rec = CheckpointRecord.model_validate_json(raw)
+        except (ValidationError, ValueError):
+            parse_issues.append(WormRecordIssue(source=name, reasons=["corrupted_checkpoint_blob"]))
+            continue
+        expected_name = checkpoint_blob_name(
+            rec.entry.app_id, rec.entry.ledger_id, rec.entry.stream_key, rec.entry.version
+        )
+        mismatch_issue = (
+            WormRecordIssue(
+                source=name,
+                app_id=rec.entry.app_id,
+                ledger_id=rec.entry.ledger_id,
+                stream_key=rec.entry.stream_key,
+                version=rec.entry.version,
+                reasons=[f"blob_path_mismatch:expected_{expected_name}"],
             )
-
-    try:
-        prefix = _blob_prefix(app_id, ledger_id, stream_key)
-        container = service.get_container_client(checkpoints_container)
-        blob_names: list[str] = []
-        async for props in container.list_blobs(name_starts_with=prefix):
-            blob_names.append(props.name)
-        blob_names.sort()
-
-        sem = asyncio.Semaphore(_DOWNLOAD_CONCURRENCY)
-
-        async def _download(name: str) -> tuple[str, bytes]:
-            blob = service.get_blob_client(checkpoints_container, name)
-            async with sem:
-                stream = await blob.download_blob()
-                return name, await stream.readall()
-
-        downloaded = await asyncio.gather(*(_download(n) for n in blob_names))
-
-        records: list[CheckpointRecord] = []
-        sources: list[str] = []
-        parse_issues: list[WormRecordIssue] = []
-        misplaced_issues: list[WormRecordIssue] = []
-        path_mismatches: dict[tuple[str, str, str], list[WormRecordIssue]] = {}
-
-        for name, raw in downloaded:
-            try:
-                rec = CheckpointRecord.model_validate_json(raw)
-            except (ValidationError, ValueError):
-                parse_issues.append(
-                    WormRecordIssue(source=name, reasons=["corrupted_checkpoint_blob"])
-                )
-                continue
-            expected_name = checkpoint_blob_name(
-                rec.entry.app_id, rec.entry.ledger_id, rec.entry.stream_key, rec.entry.version
-            )
-            mismatch_issue = (
-                WormRecordIssue(
-                    source=name,
-                    app_id=rec.entry.app_id,
-                    ledger_id=rec.entry.ledger_id,
-                    stream_key=rec.entry.stream_key,
-                    version=rec.entry.version,
-                    reasons=[f"blob_path_mismatch:expected_{expected_name}"],
-                )
-                if name != expected_name
-                else None
-            )
-            if not _matches_filter(rec, app_id, ledger_id, stream_key):
-                if mismatch_issue is not None:
-                    misplaced_issues.append(mismatch_issue)
-                continue
+            if name != expected_name
+            else None
+        )
+        if not _matches_filter(rec, app_id, ledger_id, stream_key):
             if mismatch_issue is not None:
-                sid = (rec.entry.app_id, rec.entry.ledger_id, rec.entry.stream_key)
-                path_mismatches.setdefault(sid, []).append(mismatch_issue)
-            records.append(rec)
-            sources.append(name)
+                misplaced_issues.append(mismatch_issue)
+            continue
+        if mismatch_issue is not None:
+            sid = (rec.entry.app_id, rec.entry.ledger_id, rec.entry.stream_key)
+            path_mismatches.setdefault(sid, []).append(mismatch_issue)
+        records.append(rec)
+        sources.append(name)
 
-        report = await verify_checkpoint_chain(
-            records,
-            key_resolver=key_resolver,
-            policy=policy,
-            expected_app_id=app_id,
-            expected_ledger_id=ledger_id,
-            expected_stream_key=stream_key,
-            allowed_key_ids=allowed_key_ids,
-            sources=sources,
-        )
+    report = await verify_checkpoint_chain(
+        records,
+        key_resolver=key_resolver,
+        policy=policy,
+        expected_app_id=app_id,
+        expected_ledger_id=ledger_id,
+        expected_stream_key=stream_key,
+        allowed_key_ids=allowed_key_ids,
+        sources=sources,
+    )
 
-        updated_streams: list[WormStreamReport] = []
-        for s in report.streams:
-            extra = path_mismatches.get((s.app_id, s.ledger_id, s.stream_key), [])
-            if extra:
-                updated_streams.append(
-                    s.model_copy(update={"valid": False, "issues": [*s.issues, *extra]})
-                )
-            else:
-                updated_streams.append(s)
+    updated_streams: list[WormStreamReport] = []
+    for s in report.streams:
+        extra = path_mismatches.get((s.app_id, s.ledger_id, s.stream_key), [])
+        if extra:
+            updated_streams.append(
+                s.model_copy(update={"valid": False, "issues": [*s.issues, *extra]})
+            )
+        else:
+            updated_streams.append(s)
 
-        extra_global = [*parse_issues, *misplaced_issues]
-        all_valid = (
-            not extra_global and not report.global_issues and all(s.valid for s in updated_streams)
-        )
-        return report.model_copy(
-            update={
-                "valid": all_valid,
-                "total_records": report.total_records + len(extra_global),
-                "corrupted_records": report.corrupted_records + len(parse_issues),
-                "streams": updated_streams,
-                "global_issues": [*extra_global, *report.global_issues],
-            }
-        )
-    finally:
-        if owns_service:
-            await service.close()
-        if credential is not None:
-            await credential.close()
+    extra_global = [*parse_issues, *misplaced_issues]
+    all_valid = (
+        not extra_global and not report.global_issues and all(s.valid for s in updated_streams)
+    )
+    return report.model_copy(
+        update={
+            "valid": all_valid,
+            "total_records": report.total_records + len(extra_global),
+            "corrupted_records": report.corrupted_records + len(parse_issues),
+            "streams": updated_streams,
+            "global_issues": [*extra_global, *report.global_issues],
+        }
+    )

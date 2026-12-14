@@ -444,12 +444,13 @@ class TestSecurityReview5ReconcileAndWorm(unittest.IsolatedAsyncioTestCase):
             await strict_led.append(StrictPayload(sk="s-old", val=1), actor="a", notes="n1")
             await receiver.handle_event(pub.events[-1].model_dump(mode="json"))
 
-            worm, _, halt = await load_worm_checkpoints_for_stream(
-                checkpoint_storage=cp_store,
+            loaded = await load_worm_checkpoints_for_stream(
+                reader=cp_store,
                 app_id=APP,
                 ledger_id=LEDGER,
                 stream_key="s-old",
             )
+            worm, halt = loaded.records, loaded.halt_incident
             with self.assertRaisesRegex(ValueError, "epoch_cutover"):
                 await cutover_stream_epoch(
                     ledger=strict_led,
@@ -540,13 +541,15 @@ class TestSecurityReview5ReconcileAndWorm(unittest.IsolatedAsyncioTestCase):
                 return await orig_get_cp(a, l_id, s, v)
 
             cp_store.get_checkpoint = _counted_get_cp  # type: ignore[method-assign]
-            worm, _, _ = await load_worm_checkpoints_for_stream(
-                checkpoint_storage=cp_store,
+            loaded_inf = await load_worm_checkpoints_for_stream(
+                reader=cp_store,
                 app_id=APP,
                 ledger_id=LEDGER,
                 stream_key=STREAM,
             )
+            worm = loaded_inf.records
             self.assertEqual([r.entry.version for r in worm], [1])
+            self.assertEqual(loaded_inf.missing_versions, [1_000_000_000])
             self.assertLess(get_calls, 10)
 
             # Trigger fork halt at v1 via legitimately signed conflicting v1
@@ -568,12 +571,13 @@ class TestSecurityReview5ReconcileAndWorm(unittest.IsolatedAsyncioTestCase):
                 halt_cur.model_copy(update={"status": "active", "halted_reason": None}),
                 halt_etag,
             )
-            worm2, cur2, halt2 = await load_worm_checkpoints_for_stream(
-                checkpoint_storage=cp_store,
+            loaded2 = await load_worm_checkpoints_for_stream(
+                reader=cp_store,
                 app_id=APP,
                 ledger_id=LEDGER,
                 stream_key=STREAM,
             )
+            worm2, cur2, halt2 = loaded2.records, loaded2.cursor, loaded2.halt_incident
             rep = await reconcile_stream(
                 app_id=APP,
                 ledger_id=LEDGER,
@@ -633,11 +637,16 @@ class TestSecurityReview5ReconcileAndWorm(unittest.IsolatedAsyncioTestCase):
             for ev in pub_mid.events[2:]:
                 await mid_rec.handle_event(ev.model_dump(mode="json"))
             prod_mid._docs[LEDGER].clear()
-            mid_worm, mid_cur, mid_halt = await load_worm_checkpoints_for_stream(
-                checkpoint_storage=cp_store,
+            mid_loaded = await load_worm_checkpoints_for_stream(
+                reader=cp_store,
                 app_id=APP,
                 ledger_id=LEDGER,
                 stream_key="mid",
+            )
+            mid_worm, mid_cur, mid_halt = (
+                mid_loaded.records,
+                mid_loaded.cursor,
+                mid_loaded.halt_incident,
             )
             mid_rep = await reconcile_stream(
                 app_id=APP,

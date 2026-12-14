@@ -468,8 +468,8 @@ from dapr_ledger import (
     restore_stream_from_worm,
 )
 
-records, cursor, halt_incident = await load_worm_checkpoints_for_stream(
-    checkpoint_storage=cp_storage,
+loaded = await load_worm_checkpoints_for_stream(
+    reader=cp_storage,
     app_id="time-tracker",
     ledger_id="verified_days",
     stream_key="alice",
@@ -479,17 +479,17 @@ report = await reconcile_stream(
     ledger_id="verified_days",
     stream_key="alice",
     producer_storage=prod_storage,
-    worm_checkpoints=records,
+    worm_checkpoints=loaded.records,
     key_resolver=resolver,
-    cursor=cursor,
-    halt_incident=halt_incident,
+    cursor=loaded.cursor,
+    halt_incident=loaded.halt_incident,
 )
 if report.recommended_action == "restore_from_worm":
     await restore_stream_from_worm(
         ledger_id="verified_days",
         stream_key="alice",
         producer_storage=prod_storage,
-        worm_checkpoints=records,
+        worm_checkpoints=loaded.records,
         key_resolver=resolver,
         app_id="time-tracker",
     )

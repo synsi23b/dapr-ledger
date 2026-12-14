@@ -19,9 +19,11 @@ from dapr_ledger import (
     LedgerEntry,
     LedgerRuntime,
     LedgerTamperedError,
+    LoadedWormStream,
     LocalPemKeyResolver,
     LocalSigner,
     cutover_stream_epoch,
+    load_worm_checkpoints_for_stream,
     reconcile_stream,
     restore_stream_from_worm,
 )
@@ -553,105 +555,83 @@ async def op_receiver(
         return {"result": data}
 
 
+class _ReceiverWormStreamReader:
+    """Read-only WormStreamReader adapter backed by the Checkpoint Receiver HTTP API."""
+
+    def __init__(self, client: httpx2.AsyncClient, *, receiver_actor: str) -> None:
+        self._client = client
+        self._headers = {"X-Actor": receiver_actor}
+
+    async def get_cursor(
+        self, app_id: str, ledger_id: str, stream_key: str
+    ) -> tuple[StreamCursor | None, str | None]:
+        resp = await self._client.get(
+            _receiver_stream_path(app_id, ledger_id, stream_key), headers=self._headers
+        )
+        if resp.status_code == 404:
+            return None, None
+        resp.raise_for_status()
+        return StreamCursor.model_validate(resp.json()), None
+
+    async def get_halt(
+        self, app_id: str, ledger_id: str, stream_key: str
+    ) -> SecurityIncident | None:
+        resp = await self._client.get("/incidents", params={"limit": 1000}, headers=self._headers)
+        if resp.status_code == 404:
+            return None
+        resp.raise_for_status()
+        for item in resp.json():
+            inc = SecurityIncident.model_validate(item)
+            if (
+                inc.halted
+                and inc.app_id == app_id
+                and inc.ledger_id == ledger_id
+                and inc.stream_key == stream_key
+            ):
+                return inc
+        return None
+
+    async def get_latest_checkpoint(
+        self, app_id: str, ledger_id: str, stream_key: str
+    ) -> CheckpointRecord | None:
+        return None
+
+    async def get_checkpoint(
+        self, app_id: str, ledger_id: str, stream_key: str, version: int
+    ) -> CheckpointRecord | None:
+        resp = await self._client.get(
+            f"{_receiver_stream_path(app_id, ledger_id, stream_key)}/{version}",
+            headers=self._headers,
+        )
+        if resp.status_code == 404:
+            return None
+        resp.raise_for_status()
+        return CheckpointRecord.model_validate(resp.json())
+
+
 async def _fetch_worm_from_receiver(
     cfg: CliConfig,
     *,
     stream: str,
     transport: httpx2.AsyncBaseTransport | None = None,
-) -> tuple[list[CheckpointRecord], StreamCursor | None, SecurityIncident | None]:
-    stream_path = _receiver_stream_path(cfg.app_id, cfg.ledger_id, stream)
-    headers = {"X-Actor": cfg.receiver_actor}
+) -> LoadedWormStream:
     async with httpx2.AsyncClient(
         base_url=cfg.receiver_url.rstrip("/"),
         timeout=cfg.timeout_seconds,
         transport=transport,
     ) as client:
-        cur_resp = await client.get(
-            stream_path,
-            headers=headers,
+        reader = _ReceiverWormStreamReader(client, receiver_actor=cfg.receiver_actor)
+        loaded = await load_worm_checkpoints_for_stream(
+            reader=reader,
+            app_id=cfg.app_id,
+            ledger_id=cfg.ledger_id,
+            stream_key=stream,
         )
-        cursor: StreamCursor | None = None
-        if cur_resp.status_code != 404:
-            cur_resp.raise_for_status()
-            cursor = StreamCursor.model_validate(cur_resp.json())
-
-        halt_incident: SecurityIncident | None = None
-        inc_resp = await client.get("/incidents", params={"limit": 1000}, headers=headers)
-        if inc_resp.status_code != 404:
-            inc_resp.raise_for_status()
-            for item in inc_resp.json():
-                inc = SecurityIncident.model_validate(item)
-                if (
-                    inc.halted
-                    and inc.app_id == cfg.app_id
-                    and inc.ledger_id == cfg.ledger_id
-                    and inc.stream_key == stream
-                ):
-                    halt_incident = inc
-                    break
-
-        fetched: dict[int, CheckpointRecord] = {}
-        start_ver: int | None = None
-        end_ver = 0
-
-        async def _probe(ver: int) -> CheckpointRecord | None:
-            if ver < 1:
-                return None
-            if ver in fetched:
-                return fetched[ver]
-            cp_resp = await client.get(f"{stream_path}/{ver}", headers=headers)
-            if cp_resp.status_code == 404:
-                return None
-            cp_resp.raise_for_status()
-            rec = CheckpointRecord.model_validate(cp_resp.json())
-            fetched[ver] = rec
-            return rec
-
-        def _adopt_bounds(rec: CheckpointRecord) -> None:
-            nonlocal start_ver, end_ver
-            rec_start = max(1, rec.start_version)
-            start_ver = rec_start if start_ver is None else min(start_ver, rec_start)
-            end_ver = max(end_ver, rec.entry.version)
-
-        if cursor is not None and cursor.last_version >= 1:
-            last_rec = await _probe(cursor.last_version)
-            if last_rec is None:
-                raise LedgerTamperedError(
-                    stream, [f"missing_worm_checkpoint:v{cursor.last_version}"]
-                )
-            _adopt_bounds(last_rec)
-
-        candidates = [1]
-        if cursor is not None:
-            candidates.append(cursor.start_version)
-        if halt_incident is not None and halt_incident.version is not None:
-            candidates.append(halt_incident.version)
-
-        for cand in candidates:
-            if cand < 1:
-                continue
-            if start_ver is not None and start_ver <= cand <= end_ver:
-                continue
-            rec = await _probe(cand)
-            if rec is not None:
-                _adopt_bounds(rec)
-
-        if start_ver is not None:
-            while await _probe(end_ver + 1) is not None:
-                end_ver += 1
-
-            for ver in range(start_ver, end_ver + 1):
-                if await _probe(ver) is None:
-                    raise LedgerTamperedError(stream, [f"missing_worm_checkpoint:v{ver}"])
-
-            min_rec_start = min(max(1, r.start_version) for r in fetched.values())
-            if min_rec_start < start_ver:
-                for ver in range(min_rec_start, start_ver):
-                    if await _probe(ver) is None:
-                        raise LedgerTamperedError(stream, [f"missing_worm_checkpoint:v{ver}"])
-
-        records = sorted(fetched.values(), key=lambda r: r.entry.version)
-        return records, cursor, halt_incident
+    if loaded.missing_versions:
+        raise LedgerTamperedError(
+            stream, [f"missing_worm_checkpoint:v{v}" for v in loaded.missing_versions]
+        )
+    return loaded
 
 
 def _load_worm_from_jsonl(
@@ -696,9 +676,10 @@ async def op_reconcile(
             worm_jsonl, app_id=cfg.app_id, ledger_id=cfg.ledger_id, stream=stream
         )
     else:
-        worm_records, cursor, halt_incident = await _fetch_worm_from_receiver(
-            cfg, stream=stream, transport=receiver_transport
-        )
+        loaded = await _fetch_worm_from_receiver(cfg, stream=stream, transport=receiver_transport)
+        worm_records = loaded.records
+        cursor = loaded.cursor
+        halt_incident = loaded.halt_incident
 
     async def _run_with_storage(
         storage: DaprStateLedgerStorage, resolver: KeyResolver, ledger: Ledger[Any] | None

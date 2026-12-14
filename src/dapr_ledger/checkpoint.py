@@ -25,7 +25,6 @@ from dapr_ledger.errors import (
     PreconditionFailedError,
     StorageUnavailableError,
 )
-from dapr_ledger.jcs import canonicalize
 from dapr_ledger.models import (
     AllowlistConfig,
     CheckpointRecord,
@@ -42,6 +41,8 @@ from dapr_ledger.models import (
 from dapr_ledger.signing import KeyResolver
 from dapr_ledger.storage import CheckpointStorage
 from dapr_ledger.verification import (
+    checkpoint_matches_event,
+    compute_checkpoint_hash,
     normalize_timestamp,
     utc_now_iso,
     verify_entry,
@@ -277,81 +278,6 @@ class AllowlistPolicy:
             else {}
         )
         return cls(cfg, source_path=source_path, strict=False, **extra)
-
-
-def _compute_checkpoint_hash(
-    *,
-    entry_hash: str,
-    prev_checkpoint_hash: str | None,
-    start_version: int,
-    key_id: str,
-    algorithm: str,
-    signature: str,
-) -> str:
-    payload = {
-        "format_version": 1,
-        "entry_hash": entry_hash,
-        "prev_checkpoint_hash": prev_checkpoint_hash,
-        "start_version": start_version,
-        "key_id": key_id,
-        "algorithm": algorithm,
-        "signature": signature,
-    }
-    return hashlib.sha256(canonicalize(payload)).hexdigest()
-
-
-def _normalized_entry_dict(entry: LedgerEntryData) -> dict[str, Any]:
-    dumped = entry.model_dump(mode="json")
-    try:
-        dumped["timestamp"] = normalize_timestamp(entry.timestamp)
-    except (TypeError, ValueError):
-        pass
-    return dumped
-
-
-def _safe_compute_checkpoint_hash(
-    *,
-    entry_hash: str,
-    prev_checkpoint_hash: str | None,
-    start_version: int,
-    key_id: str,
-    algorithm: str,
-    signature: str,
-) -> str | None:
-    try:
-        return _compute_checkpoint_hash(
-            entry_hash=entry_hash,
-            prev_checkpoint_hash=prev_checkpoint_hash,
-            start_version=start_version,
-            key_id=key_id,
-            algorithm=algorithm,
-            signature=signature,
-        )
-    except (TypeError, ValueError, RecursionError):
-        return None
-
-
-def _records_equivalent(a: CheckpointRecord, b: CheckpointRecord) -> bool:
-    if a.entry_hash != b.entry_hash or a.key_id != b.key_id or a.algorithm != b.algorithm:
-        return False
-    try:
-        return canonicalize(_normalized_entry_dict(a.entry)) == canonicalize(
-            _normalized_entry_dict(b.entry)
-        )
-    except (TypeError, ValueError, RecursionError):
-        return False
-
-
-def _entries_equivalent(existing: CheckpointRecord, incoming: LedgerEntryAppendedEvent) -> bool:
-    """Same signed entry content. Signature bytes are ignored on purpose: ECDSA signatures are
-    malleable ((r, s) and (r, n - s) are both valid), and the incoming one is already verified."""
-    return (
-        existing.entry_hash == incoming.entry_hash
-        and existing.key_id == incoming.key_id
-        and existing.algorithm == incoming.algorithm
-        and canonicalize(_normalized_entry_dict(existing.entry))
-        == canonicalize(_normalized_entry_dict(incoming.entry))
-    )
 
 
 def _parse_utc(ts: str) -> datetime:
@@ -1028,7 +954,7 @@ class CheckpointReceiver:
             existing = await self._storage.get_checkpoint(
                 entry.app_id, entry.ledger_id, entry.stream_key, entry.version
             )
-            if existing is not None and _entries_equivalent(existing, event):
+            if existing is not None and checkpoint_matches_event(existing, event):
                 self._duplicates_accepted += 1
                 self._emit_counter("dapr_ledger.duplicates_accepted")
                 return ProcessResult(action="SUCCESS", detail="duplicate_accepted")
@@ -1133,7 +1059,7 @@ class CheckpointReceiver:
     ) -> ProcessResult:
         entry = event.entry
         now = utc_now_iso()
-        checkpoint_hash = _compute_checkpoint_hash(
+        checkpoint_hash = compute_checkpoint_hash(
             entry_hash=event.entry_hash,
             prev_checkpoint_hash=prev_checkpoint_hash,
             start_version=start_version,
@@ -1171,7 +1097,7 @@ class CheckpointReceiver:
                     event_id=event.event_id,
                 )
             tip = await self._scan_worm_tip(existing)
-            if not _entries_equivalent(existing, event):
+            if not checkpoint_matches_event(existing, event):
                 if etag is None or tip.entry.version > entry.version:
                     await self._advance_cursor_to_checkpoint(tip, etag)
                 return await self._drop_with_incident(

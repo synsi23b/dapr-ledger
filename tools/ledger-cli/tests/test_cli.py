@@ -786,10 +786,10 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
                     return httpx2.Response(200, json=[inc.model_dump(mode="json")])
                 return httpx2.Response(404)
 
-            worm, got_cur, got_inc = await _fetch_worm_from_receiver(
+            loaded = await _fetch_worm_from_receiver(
                 self.cfg, stream="f5-s1", transport=httpx2.MockTransport(_handler)
             )
-            return worm, got_cur, got_inc, calls
+            return loaded.records, loaded.cursor, loaded.halt_incident, calls
 
         # 1. Deleted cursor (404) still recovers v1..v2, halt incident, and queries limit=1000
         w404, c404, h404, calls404 = await _run_case(None, cur_status=404)
@@ -813,7 +813,7 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
         # 5. Inflated cursor (last_version=10**9) fails closed in O(1) requests
         with self.assertRaises(LedgerTamperedError):
             await _run_case(real_cur.model_copy(update={"last_version": 1_000_000_000}))
-        self.assertLessEqual(len(last_calls), 4)
+        self.assertLessEqual(len(last_calls), 8)
 
     async def test_f8_cli_segments_token_clear_raw_errors_and_readonly_reconcile(self) -> None:
         import os

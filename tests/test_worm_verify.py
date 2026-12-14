@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import shutil
 import sys
@@ -20,11 +21,11 @@ from dapr_ledger import (  # noqa: E402
     LocalPemKeyResolver,
     LocalSigner,
     verify_checkpoint_chain,
+    verify_stream_checkpoints,
     verify_worm_azure_blob,
     verify_worm_jsonl,
 )
 from dapr_ledger.azure import AzureBlobCheckpointStorage  # noqa: E402
-from dapr_ledger.checkpoint import _compute_checkpoint_hash  # noqa: E402
 from dapr_ledger.models import (  # noqa: E402
     AllowlistConfig,
     AppAllowlistEntry,
@@ -36,6 +37,7 @@ from dapr_ledger.testing import (  # noqa: E402
     InMemoryEventPublisher,
     InMemoryLedgerStorage,
 )
+from dapr_ledger.verification import compute_checkpoint_hash  # noqa: E402
 
 
 class _ResourceNotFoundError(Exception):
@@ -148,7 +150,7 @@ async def _make_checkpoints(
 def _rehash_checkpoint(
     rec: CheckpointRecord, *, prev_cp_hash: str | None = None
 ) -> CheckpointRecord:
-    cp_hash = _compute_checkpoint_hash(
+    cp_hash = compute_checkpoint_hash(
         entry_hash=rec.entry_hash,
         prev_checkpoint_hash=prev_cp_hash,
         start_version=rec.start_version,
@@ -540,6 +542,8 @@ class TestOfflineWormVerifier(unittest.IsolatedAsyncioTestCase):
                 return svc_conn
 
             def __new__(cls, *, account_url: str, credential: Any) -> _OwnedFakeService:
+                if "fail" in account_url:
+                    raise RuntimeError("bad account_url")
                 return svc_url
 
         blob_aio_mod = ModuleType("azure.storage.blob.aio")
@@ -577,6 +581,68 @@ class TestOfflineWormVerifier(unittest.IsolatedAsyncioTestCase):
             )
             self.assertTrue(rep_url.valid)
             self.assertEqual(events, ["svc:url", "cred"])
+
+            events.clear()
+            with self.assertRaisesRegex(RuntimeError, "bad account_url"):
+                await verify_worm_azure_blob(
+                    account_url="https://fail.blob.core.windows.net",
+                    key_resolver=resolver,
+                )
+            await asyncio.sleep(0)
+            self.assertEqual(events, ["cred"])
+
+    async def test_verify_stream_checkpoints_direct_and_sources_validation(self) -> None:
+        records, resolver, policy = await _make_checkpoints(self.signer, stream_counts={"s1": 2})
+        res = await verify_stream_checkpoints(
+            records,
+            app_id="app1",
+            ledger_id="orders",
+            stream_key="s1",
+            key_resolver=resolver,
+            policy=policy,
+        )
+        self.assertTrue(res.report.valid)
+        self.assertEqual(sorted(res.records_by_version), [1, 2])
+        self.assertEqual(res.all_reasons, [])
+
+        with self.assertRaisesRegex(ValueError, "sources length"):
+            await verify_stream_checkpoints(
+                records,
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="s1",
+                key_resolver=resolver,
+                sources=["only-one"],
+            )
+
+        with self.assertRaisesRegex(ValueError, "sources length"):
+            await verify_checkpoint_chain(
+                records,
+                key_resolver=resolver,
+                sources=["only-one"],
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            jsonl_path = Path(tmp) / "cp.jsonl"
+            jsonl_path.write_text("\n" + records[0].model_dump_json() + "\n\n", encoding="utf-8")
+            filtered = await verify_worm_jsonl(
+                jsonl_path,
+                key_resolver=resolver,
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="other-stream",
+            )
+            self.assertEqual(filtered.total_records, 0)
+
+        bad_ctx = await verify_stream_checkpoints(
+            records,
+            app_id="other-app",
+            ledger_id="orders",
+            stream_key="s1",
+            key_resolver=resolver,
+        )
+        self.assertFalse(bad_ctx.report.valid)
+        self.assertIn("context_mismatch:app_id", bad_ctx.reasons_by_version[1])
 
 
 if __name__ == "__main__":

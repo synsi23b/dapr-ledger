@@ -353,6 +353,78 @@ class AzureKeyVaultKeyResolver:
         await _close_resources(*clients, self._credential)
 
 
+def _open_blob_service_client(
+    *,
+    connection_string: str | None,
+    account_url: str | None,
+    blob_service_client: Any,
+    caller_name: str,
+) -> tuple[Any, Any, bool]:
+    if blob_service_client is not None:
+        return blob_service_client, None, False
+    try:
+        from azure.storage.blob.aio import BlobServiceClient
+    except ImportError as exc:
+        raise ImportError(
+            f'{caller_name} requires the "azure" extra: pip install "dapr-ledger[azure]"'
+        ) from exc
+    if connection_string:
+        return BlobServiceClient.from_connection_string(connection_string), None, True
+    if account_url:
+        from azure.identity.aio import DefaultAzureCredential
+
+        credential = DefaultAzureCredential()
+        try:
+            service = BlobServiceClient(account_url=account_url, credential=credential)
+        except BaseException:
+            _close_on_init_error(credential)
+            raise
+        return service, credential, True
+    raise ValueError("Either connection_string, account_url, or blob_service_client is required")
+
+
+async def download_blobs_with_prefix(
+    *,
+    container_name: str,
+    prefix: str,
+    connection_string: str | None = None,
+    account_url: str | None = None,
+    blob_service_client: Any = None,
+    concurrency: int = _LIST_DOWNLOAD_CONCURRENCY,
+    caller_name: str = "download_blobs_with_prefix",
+) -> list[tuple[str, bytes]]:
+    """List blobs matching `prefix` sorted by name and download their bytes concurrently."""
+    service, credential, owns_service = _open_blob_service_client(
+        connection_string=connection_string,
+        account_url=account_url,
+        blob_service_client=blob_service_client,
+        caller_name=caller_name,
+    )
+    try:
+        container = service.get_container_client(container_name)
+        blob_names: list[str] = []
+        async for props in container.list_blobs(name_starts_with=prefix):
+            blob_names.append(props.name)
+        blob_names.sort()
+
+        sem = asyncio.Semaphore(concurrency)
+
+        async def _download(name: str) -> tuple[str, bytes]:
+            blob = service.get_blob_client(container_name, name)
+            async with sem:
+                stream = await blob.download_blob()
+                return name, await stream.readall()
+
+        return await asyncio.gather(*(_download(n) for n in blob_names))
+    finally:
+        try:
+            if owns_service:
+                await service.close()
+        finally:
+            if credential is not None:
+                await credential.close()
+
+
 class AzureBlobCheckpointStorage:
     """Three-container Azure Blob Storage adapter (checkpoints, incidents, mutable state)."""
 
@@ -370,37 +442,12 @@ class AzureBlobCheckpointStorage:
             raise ValueError(
                 "checkpoints_container, incidents_container, and state_container must be distinct"
             )
-        self._credential: Any = None
-        if blob_service_client is not None:
-            self._service = blob_service_client
-        else:
-            try:
-                from azure.storage.blob.aio import BlobServiceClient
-            except ImportError as exc:
-                raise ImportError(
-                    'AzureBlobCheckpointStorage requires the "azure" extra: '
-                    'pip install "dapr-ledger[azure]"'
-                ) from exc
-
-            if connection_string:
-                self._service = BlobServiceClient.from_connection_string(connection_string)
-            elif account_url:
-                from azure.identity.aio import DefaultAzureCredential
-
-                self._credential = DefaultAzureCredential()
-                try:
-                    self._service = BlobServiceClient(
-                        account_url=account_url,
-                        credential=self._credential,
-                    )
-                except BaseException:
-                    _close_on_init_error(self._credential)
-                    raise
-            else:
-                raise ValueError(
-                    "Either connection_string, account_url, or blob_service_client is required"
-                )
-
+        self._service, self._credential, _ = _open_blob_service_client(
+            connection_string=connection_string,
+            account_url=account_url,
+            blob_service_client=blob_service_client,
+            caller_name="AzureBlobCheckpointStorage",
+        )
         self._checkpoints_container = checkpoints_container
         self._incidents_container = incidents_container
         self._state_container = state_container
