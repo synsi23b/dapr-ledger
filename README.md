@@ -499,7 +499,7 @@ Each entry stores the hash of the previous entry (`prev_hash: null` on `v1`). Ea
   "entry": {
     "app_id": "config-ledger",
     "ledger_id": "app_config_ledger",
-    "ledger_module_version": "0.1.1",
+    "ledger_module_version": "0.2.0",
     "stream_key": "rate-limits",
     "version": 1,
     "actor": "alice@example.com",

@@ -4,13 +4,13 @@ build-backend = "hatchling.build"
 
 [project]
 name = "dapr-ledger-cli"
-version = "0.1.1"
+version = "0.2.0"
 description = "Interactive Dapr-attached CLI client and bad-actor simulator for dapr-ledger."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
 dependencies = [
-  "dapr-ledger>=0.1.1",
+  "dapr-ledger>=0.2.0",
 ]
 
 [project.scripts]
