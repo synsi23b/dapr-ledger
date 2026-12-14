@@ -16,19 +16,25 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    outputs:
+      package-name: ${{ steps.version.outputs.package_name }}
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v7
         with:
           python-version: "3.14"
       - name: Verify tag matches package version
+        id: version
         run: |
           python - <<'EOF'
           import os, re, tomllib
           from pathlib import Path
 
           tag_version = os.environ["GITHUB_REF_NAME"].removeprefix("v")
-          pyproject_version = tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"]
+          project = tomllib.loads(Path("pyproject.toml").read_text())["project"]
+          package_name = project["name"]
+          pyproject_version = project["version"]
           module_text = Path("src/dapr_ledger/version.py").read_text()
           match = re.search(r'^__version__\s*=\s*"([^"]+)"', module_text, re.MULTILINE)
           module_version = match.group(1) if match else None
@@ -40,6 +46,10 @@ jobs:
                   f"version.py={module_version!r}"
               )
           print(f"Verified release version: {tag_version}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"package_name={package_name}\n")
+              fh.write(f"version={tag_version}\n")
           EOF
       - name: Run lint, format, and full test suite
         run: |
@@ -74,3 +84,59 @@ jobs:
           name: dist
           path: dist/
       - uses: pypa/gh-action-pypi-publish@release/v1
+
+  smoke-test:
+    needs: [build, publish]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - name: Install from PyPI in a clean venv and run smoke checks
+        env:
+          PACKAGE_NAME: ${{ needs.build.outputs.package-name }}
+          PACKAGE_VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          python -m venv /tmp/smoke-venv
+          /tmp/smoke-venv/bin/python -m pip install --upgrade pip
+          max_attempts=18
+          for attempt in $(seq 1 "$max_attempts"); do
+            if /tmp/smoke-venv/bin/pip install \
+              --no-cache-dir \
+              --only-binary="${PACKAGE_NAME}" \
+              "${PACKAGE_NAME}==${PACKAGE_VERSION}"; then
+              break
+            fi
+            if [ "$attempt" -eq "$max_attempts" ]; then
+              echo "Failed to install ${PACKAGE_NAME}==${PACKAGE_VERSION} from PyPI after ${max_attempts} attempts"
+              exit 1
+            fi
+            echo "Waiting for PyPI index propagation (attempt ${attempt}/${max_attempts})..."
+            sleep 10
+          done
+          cd /tmp
+          /tmp/smoke-venv/bin/python - <<'EOF'
+          import asyncio, base64, hashlib, os, tempfile
+          from pathlib import Path
+          import dapr_ledger
+          from dapr_ledger import CheckpointReceiver, LocalSigner
+          from dapr_ledger.testing import InMemoryLedgerStorage
+          from dapr_ledger.jcs import canonicalize
+          from dapr_ledger.verification import verify_es256_signature
+
+          expected = os.environ["PACKAGE_VERSION"]
+          assert dapr_ledger.__version__ == expected, (dapr_ledger.__version__, expected)
+          payload = canonicalize({"b": 1, "a": 2})
+          assert payload == b'{"a":2,"b":1}'
+          with tempfile.TemporaryDirectory() as tmp:
+              signer = LocalSigner(Path(tmp) / "key.pem")
+              assert signer.key_id.startswith("local-es256-")
+              digest = hashlib.sha256(payload).digest()
+              sig = asyncio.run(signer.sign(digest))
+              assert verify_es256_signature(
+                  signer.public_key, digest, base64.b64encode(sig).decode("ascii")
+              )
+          assert InMemoryLedgerStorage is not None
+          assert CheckpointReceiver is not None
+          print(f"Smoke test passed for dapr-ledger {dapr_ledger.__version__}")
+          EOF
