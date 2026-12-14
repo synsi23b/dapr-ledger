@@ -289,33 +289,29 @@ class DaprStateLedgerStorage(_DaprClientMixin):
         )
         if not isinstance(unpub_raw, list) or not unpub_raw:
             return []
-        keys: list[str] = []
+        pairs: set[tuple[str, int]] = set()
         for item in unpub_raw:
             if not isinstance(item, dict):
                 continue
             sk, ver = item.get("stream_key"), item.get("version")
             if isinstance(sk, str) and isinstance(ver, int) and not isinstance(ver, bool):
-                keys.append(self._entry_key(ledger_id, sk, ver))
-        if limit is not None:
-            keys = keys[:limit]
-        fetched = await _chunked_bulk_get(self._http, self.store_name, keys, metadata=meta)
-        entries = [
-            deserialize_stored_entry(doc)
-            for k in keys
-            if isinstance((doc := fetched.get(k)), dict) and doc.get("published") is False
-        ]
-        entries.sort(
-            key=lambda e: (
-                str(e.stream_key if isinstance(e, StoredLedgerEntry) else e.get("stream_key", "")),
-                int(e.version)
-                if isinstance(e := e, StoredLedgerEntry)
-                else (
-                    e["version"]
-                    if isinstance(e.get("version"), int) and not isinstance(e.get("version"), bool)
-                    else 0
-                ),
-            )
+                pairs.add((sk, ver))
+        keys = [self._entry_key(ledger_id, sk, ver) for sk, ver in sorted(pairs)]
+        chunk_size = (
+            min(_BULK_GET_CHUNK_SIZE, max(limit, 64)) if limit is not None else _BULK_GET_CHUNK_SIZE
         )
+        entries: list[StoredEntry] = []
+        for start in range(0, len(keys), chunk_size):
+            batch_keys = keys[start : start + chunk_size]
+            fetched = await _chunked_bulk_get(
+                self._http, self.store_name, batch_keys, metadata=meta
+            )
+            for k in batch_keys:
+                doc = fetched.get(k)
+                if isinstance(doc, dict) and doc.get("published") is False:
+                    entries.append(deserialize_stored_entry(doc))
+                    if limit is not None and len(entries) >= limit:
+                        return entries
         return entries
 
     async def get_latest(self, ledger_id: str, stream_key: str) -> StoredEntry | None:

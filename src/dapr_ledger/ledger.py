@@ -576,42 +576,45 @@ class Ledger(Generic[TPayload]):
         if batch_size < 1:
             raise ValueError("batch_size must be >= 1")
         retried = 0
-        failed: set[tuple[str, int]] = set()
+        failed: set[tuple[str, Any]] = set()
         while True:
+            query_limit = batch_size + len(failed)
             docs = (
-                await self._storage.list_unpublished(self.ledger_id, limit=batch_size)
+                await self._storage.list_unpublished(self.ledger_id, limit=query_limit)
                 if self._storage_supports_unpub_limit
                 else await self._storage.list_unpublished(self.ledger_id)
             )
             if not docs:
                 break
-            batch_retried = 0
+            attempted = 0
             for raw in docs:
                 doc = raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else raw
-                key = (str(doc.get("stream_key", "")), int(doc.get("version", 0)))
+                raw_ver = doc.get("version")
+                ver_key: Any = (
+                    raw_ver
+                    if isinstance(raw_ver, int) and not isinstance(raw_ver, bool)
+                    else f"corrupt:{raw_ver!r}"
+                )
+                key = (str(doc.get("stream_key", "")), ver_key)
                 if key in failed:
                     continue
+                attempted += 1
                 try:
+                    if not isinstance(ver_key, int) or ver_key < 1:
+                        raise ValueError(f"Invalid unpublished entry version: {raw_ver!r}")
                     event = self._build_event(raw)
                     await self._publisher.publish(self.topic_name, event)
-                    await self._storage.mark_published(
-                        self.ledger_id, doc["stream_key"], int(doc["version"])
-                    )
+                    await self._storage.mark_published(self.ledger_id, doc["stream_key"], ver_key)
                     retried += 1
-                    batch_retried += 1
                 except Exception as exc:
                     failed.add(key)
                     logger.warning(
                         "Retry publish failed for %s v%s: %s",
                         doc.get("stream_key"),
-                        doc.get("version"),
+                        raw_ver,
                         exc,
                     )
-            if (
-                not self._storage_supports_unpub_limit
-                or len(docs) < batch_size
-                or batch_retried == 0
-            ):
+            if not self._storage_supports_unpub_limit or len(docs) < query_limit or attempted == 0:
                 break
         return retried
 

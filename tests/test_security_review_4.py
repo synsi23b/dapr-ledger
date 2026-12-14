@@ -542,6 +542,89 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
                     await pg.get_latest_snapshot("orders", "ds")
                 self.assertIn("corrupted_snapshot", ctx.exception.reasons)
 
+    async def test_f4_retry_unpublished_starvation_corrupt_ver_and_dapr_filter(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            signer = LocalSigner(Path(tmp) / "k.pem")
+
+            class _HeadFailPub(InMemoryEventPublisher):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.fail_streams: set[str] = set()
+
+                async def publish(self, topic: str, event: Any) -> None:
+                    if event.entry.stream_key in self.fail_streams:
+                        raise RuntimeError("poison stream")
+                    await super().publish(topic, event)
+
+            # 1. Poison entries at head (>= batch_size) must not starve tail entries
+            pub = _HeadFailPub()
+            pub.fail_streams = {"a-bad", "b-bad"}
+            st = InMemoryLedgerStorage()
+            ledger = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                storage=st,
+                signer=signer,
+                publisher=pub,
+            )
+            await ledger.append("a-bad", {"x": 1}, actor="a", notes="n1")
+            await ledger.append("b-bad", {"x": 2}, actor="a", notes="n2")
+            pub.fail_streams = {"a-bad", "b-bad", "c-good"}
+            await ledger.append("c-good", {"x": 3}, actor="a", notes="n3")
+            await ledger.append("c-good", {"x": 4}, actor="a", notes="n4")
+            pub.fail_streams = {"a-bad", "b-bad"}
+
+            # Also inject a corrupted unpublished doc with non-numeric version
+            st._docs["orders"].append(
+                {
+                    "app_id": "app1",
+                    "ledger_id": "orders",
+                    "ledger_module_version": "0.1.1",
+                    "stream_key": "0-corrupt",
+                    "version": None,
+                    "actor": "a",
+                    "notes": "bad",
+                    "timestamp": "2026-01-01T00:00:00Z",
+                    "prev_hash": None,
+                    "payload": {},
+                    "entry_hash": "0" * 64,
+                    "key_id": signer.key_id,
+                    "algorithm": "ES256",
+                    "signature": "A" * 86 + "==",
+                    "published": False,
+                }
+            )
+            drained = await ledger.retry_unpublished(batch_size=2)
+            self.assertEqual(drained, 2)
+            self.assertEqual(len(pub.events), 2)
+
+            # 2. DaprStateLedgerStorage.list_unpublished filters published & sorts BEFORE limit
+            sidecar = FakeDaprSidecar()
+            async with DaprStateLedgerStorage(
+                "statestore", transport=sidecar.transport()
+            ) as dapr_st:
+                pub_off = _HeadFailPub()
+                pub_off.fail_streams = {"s-a", "s-b", "s-c"}
+                dl = Ledger(
+                    app_id="app1",
+                    ledger_id="orders",
+                    storage=dapr_st,
+                    signer=signer,
+                    publisher=pub_off,
+                )
+                await dl.append("s-b", {"v": 1}, actor="a", notes="b1")
+                await dl.append("s-a", {"v": 1}, actor="a", notes="a1")
+                await dl.append("s-c", {"v": 1}, actor="a", notes="c1")
+
+                # Simulate stale published item still lingering at head of unpublished index
+                b_ekey = dapr_st._entry_key("orders", "s-b", 1)
+                doc, ver = sidecar.items[b_ekey]
+                doc["published"] = True
+                sidecar.items[b_ekey] = (doc, ver + 1)
+
+                got = await dapr_st.list_unpublished("orders", limit=2)
+                self.assertEqual([e.stream_key for e in got], ["s-a", "s-c"])  # type: ignore[union-attr]
+
 
 if __name__ == "__main__":
     unittest.main()
