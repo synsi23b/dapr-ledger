@@ -30,6 +30,8 @@ from dapr_ledger import (  # noqa: E402
     load_worm_checkpoints_for_stream,
     reconcile_stream,
     restore_stream_from_worm,
+    verify_worm_azure_blob,
+    verify_worm_jsonl,
 )
 from dapr_ledger.azure import AzureBlobCheckpointStorage  # noqa: E402
 from dapr_ledger.models import (  # noqa: E402
@@ -43,6 +45,7 @@ from dapr_ledger.testing import (  # noqa: E402
     InMemoryEventPublisher,
     InMemoryLedgerStorage,
 )
+from dapr_ledger.verification import verify_chain  # noqa: E402
 
 
 class ResourceNotFoundError(Exception):
@@ -684,6 +687,128 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
                 if attrs
             }
             self.assertEqual(reasons_seen, {"unauthorized_key_id", "unauthorized_app_id"})
+
+    async def test_f6_worm_prefix_mismatch_duplicate_ordering_and_bool_version(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pub_path = root / "k.pub.pem"
+            signer = LocalSigner(root / "k.pem", public_key_export_path=pub_path)
+            resolver = LocalPemKeyResolver(key_path=pub_path)
+            policy = AllowlistPolicy(
+                AllowlistConfig(
+                    apps={
+                        "app1": AppAllowlistEntry(ledgers=["orders"], key_ids=[signer.key_id]),
+                        "app2": AppAllowlistEntry(ledgers=["orders"], key_ids=[signer.key_id]),
+                    }
+                )
+            )
+
+            # 1. Misplaced foreign-app blob under filtered prefix must fail verification
+            blob_svc = _BlobServiceFake()
+            az = AzureBlobCheckpointStorage(blob_service_client=blob_svc)
+            await az.ensure_containers()
+            rec_az = CheckpointReceiver(storage=az, key_resolver=resolver, policy=policy)
+
+            p1 = InMemoryEventPublisher()
+            l1 = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                storage=InMemoryLedgerStorage(),
+                signer=signer,
+                publisher=p1,
+            )
+            await l1.append("s1", {"n": 1}, actor="alice", notes="v1")
+            await rec_az.handle_event(p1.events[0].model_dump(mode="json"))
+
+            p2 = InMemoryEventPublisher()
+            l2 = Ledger(
+                app_id="app2",
+                ledger_id="orders",
+                storage=InMemoryLedgerStorage(),
+                signer=signer,
+                publisher=p2,
+            )
+            await l2.append("s2", {"n": 1}, actor="bob", notes="v1")
+            await rec_az.handle_event(p2.events[0].model_dump(mode="json"))
+            foreign_blob = blob_svc.containers["checkpoints"]["app2/orders/s2/0000000001.json"]
+            blob_svc.containers["checkpoints"]["app1/orders/s1/0000000002.json"] = foreign_blob
+
+            rep_az = await verify_worm_azure_blob(
+                blob_service_client=blob_svc,
+                key_resolver=resolver,
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="s1",
+            )
+            self.assertFalse(rep_az.valid)
+            self.assertTrue(
+                any(
+                    r.startswith("blob_path_mismatch:")
+                    for iss in rep_az.global_issues
+                    for r in iss.reasons
+                )
+            )
+
+            # 2. Multi-digit JSONL lines: valid v1 on line 9 + conflicting fork on line 10
+            # must flag line 10 as the fork while reporting line 9 as canonical
+            p_multi = InMemoryEventPublisher()
+            lm = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                storage=InMemoryLedgerStorage(),
+                signer=signer,
+                publisher=p_multi,
+            )
+            for i in range(1, 10):
+                await lm.append("other", {"n": i}, actor="alice", notes=f"n{i}")
+            await lm.append(
+                "target", {"n": 1}, actor="alice", notes="t1"
+            )  # line 10 overall -> wait:
+            p_fork = InMemoryEventPublisher()
+            lf = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                storage=InMemoryLedgerStorage(),
+                signer=signer,
+                publisher=p_fork,
+            )
+            await lf.append("target", {"n": 999}, actor="mallory", notes="fork")
+
+            file_cp = FileCheckpointStorage(root / "file-cp")
+            await file_cp.ensure_containers()
+            rec_file = CheckpointReceiver(storage=file_cp, key_resolver=resolver, policy=policy)
+            for ev in p_multi.events[:8]:
+                await rec_file.handle_event(ev.model_dump(mode="json"))
+            await rec_file.handle_event(p_multi.events[-1].model_dump(mode="json"))  # line 9
+            # Append conflicting target v1 directly to JSONL on line 10
+            tmp_mem = InMemoryCheckpointStorage()
+            rec_tmp = CheckpointReceiver(storage=tmp_mem, key_resolver=resolver, policy=policy)
+            await rec_tmp.handle_event(p_fork.events[0].model_dump(mode="json"))
+            fork_cp_json = next(iter(tmp_mem.checkpoints.values()))
+            with file_cp.checkpoints_path.open("ab") as fh:
+                fh.write(fork_cp_json.encode("utf-8") + b"\n")
+
+            rep_jsonl = await verify_worm_jsonl(
+                file_cp.checkpoints_path,
+                key_resolver=resolver,
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="target",
+            )
+            self.assertFalse(rep_jsonl.valid)
+            self.assertEqual(rep_jsonl.streams[0].issues[0].reasons, ["fork_detected:v1"])
+            self.assertTrue(rep_jsonl.streams[0].issues[0].source.endswith(":line:10"))
+
+            # 3. verify_chain must reject boolean version=True even at expected_version=1
+            tampered_bool = p1.events[0].entry.model_dump(mode="json")
+            tampered_bool["version"] = True
+            tampered_bool["entry_hash"] = p1.events[0].entry_hash
+            tampered_bool["key_id"] = p1.events[0].key_id
+            tampered_bool["algorithm"] = p1.events[0].algorithm
+            tampered_bool["signature"] = p1.events[0].signature
+            chain_res = await verify_chain([tampered_bool], key_resolver=resolver)
+            self.assertEqual(chain_res[0].status, "tampered")
+            self.assertIn("version_gap:expected_1_got_True", chain_res[0].tamper_reasons)
 
 
 if __name__ == "__main__":

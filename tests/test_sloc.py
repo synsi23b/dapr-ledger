@@ -22,10 +22,10 @@ CORE_SLOC_BUDGET: dict[str, int] = {
     "registry.py": 557,
     "signing.py": 258,
     "storage.py": 80,
-    "verification.py": 313,
+    "verification.py": 314,
     "version.py": 2,
 }
-MAX_CORE_SLOC = 4490
+MAX_CORE_SLOC = 4491
 
 # Backend/storage adapters and test doubles.
 # Capped per-file so existing adapters do not bloat; adding a new backend only
@@ -38,7 +38,7 @@ ADAPTER_SLOC_BUDGET: dict[str, int] = {
     "postgres.py": 427,
     "reconcile.py": 673,
     "testing.py": 259,
-    "worm.py": 436,
+    "worm.py": 443,
 }
 
 _IGNORED_TOKENS = frozenset(
