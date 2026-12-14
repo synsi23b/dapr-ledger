@@ -303,33 +303,54 @@ The receiver enforces authentication, stream integrity, and trust boundaries for
 
 The receiver routes each incoming event by `event_type` to either entry handling or head-attestation handling. In Phase 1, it inspects the schema, allowlist, and ES256 signature. Validly signed entries then enter Phase 2, where the receiver acquires a per-stream lock and compares the entry version against the cursor.
 
+Entry events (`ledger_entry_appended`):
+
 ```mermaid
 flowchart TD
-    In["Incoming Event (CloudEvent or JSON)"] --> Route{"event_type?"}
-    Route -->|"head_attestation"| Attest["Verify Attestation Signature & Allowlist"]
-    Route -->|"ledger_entry_appended"| Auth["Phase 1: Schema, Allowlist & ES256 Check"]
+    EAuth["Phase 1: Schema, Allowlist & ES256 Check"]
+    ENonHalt["Record 4 KB Incident, No Halt - Return DROP"]
+    ERetry1["Return RETRY"]
+    EHalted{"Phase 2 Lock, Cursor Halted?"}
+    EDropHalted["Record stream_halted - Return DROP"]
+    EVer{"Compare entry.version vs cursor"}
+    EWrite["Write WORM & Advance Cursor - Return SUCCESS"]
+    EDup["Accept Duplicate - Return SUCCESS"]
+    EFork["Record fork_detected & HALT - Return DROP"]
+    EGap["Defer Gap (Timeout After gap_timeout_seconds) - Return RETRY"]
+    EConflict["Record Conflict & HALT - Return DROP"]
 
-    Auth -->|"Invalid / Unauthorized"| NonHalt["Record 4 KB-Capped Incident (Stream NOT Halted)"] --> Drop1["Return DROP"]
-    Auth -->|"Transient Key/Storage Error"| Retry1["Return RETRY"]
-    Auth -->|"Validly Signed"| Lock["Phase 2: Per-Stream Lock & Cursor Check"]
+    EAuth -->|"Invalid / Unauthorized"| ENonHalt
+    EAuth -->|"Transient Key/Storage Error"| ERetry1
+    EAuth -->|"Validly Signed"| EHalted
+    EHalted -->|"Yes"| EDropHalted
+    EHalted -->|"No"| EVer
+    EVer -->|"== last_version + 1 & prev_hash OK"| EWrite
+    EVer -->|"<= last_version & Same Content"| EDup
+    EVer -->|"<= last_version & Different Hash"| EFork
+    EVer -->|"> last_version + 1 (or missing v1)"| EGap
+    EVer -->|"Bad prev_hash / Bad Genesis / < start"| EConflict
+```
 
-    Lock --> Halted{"Cursor Halted?"}
-    Halted -->|"Yes"| DropHalted["Record stream_halted Incident & Return DROP"]
-    Halted -->|"No"| Ver{"Compare entry.version vs cursor"}
+Head attestations (`head_attestation`):
 
-    Ver -->|"== last_version + 1 & prev_hash OK"| Write["Write WORM Checkpoint & Advance Cursor"] --> Ok["Return SUCCESS"]
-    Ver -->|"<= last_version & Same Content"| Dup["Duplicate Accepted"] --> Ok
-    Ver -->|"<= last_version & Different Hash"| Fork["Record fork_detected & HALT Stream"] --> Drop2["Return DROP"]
-    Ver -->|"> last_version + 1 (or missing v1)"| Gap["Defer Version Gap (Non-Halting Timeout After gap_timeout_seconds)"] --> Retry2["Return RETRY"]
-    Ver -->|"Bad prev_hash / Bad Genesis / < start"| Conflict["Record Conflict Incident & HALT Stream"] --> Drop2
+```mermaid
+flowchart TD
+    AAttest["Verify Signature & Allowlist"]
+    ANonHalt["Record 4 KB Incident, No Halt - Return DROP"]
+    ARetry["Return RETRY"]
+    ACmp{"Compare Attested Head vs Checkpoint"}
+    AOk["Return SUCCESS"]
+    AStale["Ignore Stale Attestation - Return SUCCESS"]
+    AFork["Record fork_detected & HALT - Return DROP"]
+    ARollback["Record rollback_detected & HALT - Return DROP"]
 
-    Attest -->|"Invalid / Unauthorized"| NonHalt
-    Attest -->|"Transient Key/Storage Error"| Retry1
-    Attest -->|"Validly Signed"| Cmp{"Compare Attested Head vs Checkpoint"}
-    Cmp -->|"In Sync / Producer Ahead / Unknown"| Ok
-    Cmp -->|"Hash Differs"| Fork
-    Cmp -->|"Older or Missing Stream (Past Clock Skew)"| Rollback["Record rollback_detected & HALT Stream"] --> Drop2
-    Cmp -->|"Older But Within Clock Skew"| Stale["Ignore Stale Attestation"] --> Ok
+    AAttest -->|"Invalid / Unauthorized"| ANonHalt
+    AAttest -->|"Transient Key/Storage Error"| ARetry
+    AAttest -->|"Validly Signed"| ACmp
+    ACmp -->|"In Sync / Producer Ahead / Unknown"| AOk
+    ACmp -->|"Older Within Clock Skew"| AStale
+    ACmp -->|"Hash Differs"| AFork
+    ACmp -->|"Older or Missing Stream (Past Clock Skew)"| ARollback
 ```
 
 `DaprStateCheckpointStorage` uses application-level `first-write` and ETag comparisons instead of WORM retention. `FileCheckpointStorage` opens existing `.jsonl` logs with `O_WRONLY | O_APPEND` and `fsync`. On a Linux host, run these commands as root to lock the log files. Kernel rules then block tampering even if the receiver process is compromised:
