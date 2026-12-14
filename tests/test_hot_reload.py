@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import sys
@@ -18,7 +19,6 @@ from dapr_ledger import (  # noqa: E402
 )
 from dapr_ledger.errors import KeyNotFoundError  # noqa: E402
 from dapr_ledger.models import AllowlistConfig, AppAllowlistEntry  # noqa: E402
-from dapr_ledger.reference.config import ReferenceConfig  # noqa: E402
 from dapr_ledger.testing import (  # noqa: E402
     InMemoryCheckpointStorage,
     InMemoryEventPublisher,
@@ -181,6 +181,10 @@ class TestHotReloadPolicyAndKeys(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(await dir_res.get_public_key(s2.key_id))
 
     async def test_reference_config_and_live_receiver_onboarding(self) -> None:
+        if importlib.util.find_spec("fastapi") is None or importlib.util.find_spec("jwt") is None:
+            self.skipTest("fastapi extra not installed")
+        from dapr_ledger.reference.config import ReferenceConfig
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             keys_dir = root / "keys"
