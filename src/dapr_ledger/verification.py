@@ -56,7 +56,10 @@ def normalize_timestamp(ts: datetime | str) -> str:
         raise TypeError(f"Expected datetime or ISO-8601 str, got {type(ts).__name__}")
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=UTC)
-    return dt.astimezone(UTC).isoformat().replace("+00:00", "Z")
+    try:
+        return dt.astimezone(UTC).isoformat().replace("+00:00", "Z")
+    except OverflowError as exc:
+        raise ValueError(f"Timestamp out of UTC range: {ts!r}") from exc
 
 
 def utc_now_iso() -> str:

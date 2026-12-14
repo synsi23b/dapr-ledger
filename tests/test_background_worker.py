@@ -54,8 +54,8 @@ class TestProducerBackgroundWorker(unittest.IsolatedAsyncioTestCase):
             publisher=pub,
             background_worker=False,
         )
-        orders = runtime.get_ledger("orders")
-        entry = await orders.append("s1", {"v": 1}, actor="alice", notes="queued")
+        orders = runtime.get_ledger("orders", stream_key="stream_key")
+        entry = await orders.append({"v": 1}, actor="alice", notes="queued", stream_key="s1")
         self.assertEqual(entry.version, 1)
         self.assertEqual(len(await storage.list_unpublished("orders")), 1)
         self.assertEqual(len(pub.events), 0)
@@ -68,8 +68,8 @@ class TestProducerBackgroundWorker(unittest.IsolatedAsyncioTestCase):
             runtime.start_background_worker(outbox_interval=0.05, attest_interval=None)
 
         # Dynamically discovered second ledger after worker started
-        audit = runtime.get_ledger("audit")
-        await audit.append("a1", {"v": 1}, actor="bob", notes="audit queued")
+        audit = runtime.get_ledger("audit", stream_key="stream_key")
+        await audit.append({"v": 1}, actor="bob", notes="audit queued", stream_key="a1")
 
         # Recover pubsub; worker drains both ledgers and publishes head attestations
         pub.fail_entries = False
@@ -100,9 +100,9 @@ class TestProducerBackgroundWorker(unittest.IsolatedAsyncioTestCase):
             publisher=pub,
             background_worker=False,
         )
-        orders = runtime.get_ledger("orders")
-        await orders.append("s1", {"v": 1}, actor="alice", notes="v1")
-        await orders.append("s1", {"v": 2}, actor="alice", notes="v2")
+        orders = runtime.get_ledger("orders", stream_key="stream_key")
+        await orders.append({"v": 1}, actor="alice", notes="v1", stream_key="s1")
+        await orders.append({"v": 2}, actor="alice", notes="v2", stream_key="s1")
         # Warm known head to v2, then wipe storage to trigger LedgerRollbackError on attestation
         await orders.get_latest("s1")
         storage._docs["orders"] = [d for d in storage._docs["orders"] if d["version"] == 1]
@@ -161,7 +161,9 @@ class TestProducerBackgroundWorker(unittest.IsolatedAsyncioTestCase):
             on_error=lambda op, lid, exc: sync_errors.append(f"{op}:{lid}:{exc}"),
         )
         self.assertTrue(worker.is_running)
-        await dapr_ledger.get_ledger("billing").append("b1", {"n": 1}, actor="a", notes="n1")
+        await dapr_ledger.get_ledger("billing", stream_key="stream_key").append(
+            {"n": 1}, actor="a", notes="n1", stream_key="b1"
+        )
         for _ in range(30):
             if worker.stats.outbox_ticks >= 1:
                 break
@@ -193,7 +195,9 @@ class TestProducerBackgroundWorker(unittest.IsolatedAsyncioTestCase):
             publisher=seed_pub,
             background_worker=False,
         )
-        await seed_rt.get_ledger("orders").append("s1", {"v": 1}, actor="alice", notes="crash")
+        await seed_rt.get_ledger("orders", stream_key="stream_key").append(
+            {"v": 1}, actor="alice", notes="crash", stream_key="s1"
+        )
         self.assertEqual(len(await storage.list_unpublished("orders")), 1)
         await seed_rt.close()
 
@@ -210,7 +214,7 @@ class TestProducerBackgroundWorker(unittest.IsolatedAsyncioTestCase):
         assert worker is not None
         self.assertTrue(worker.is_running)
 
-        orders = runtime.get_ledger("orders")
+        orders = runtime.get_ledger("orders", stream_key="stream_key")
         self.assertIsNotNone(orders)
         for _ in range(50):
             if worker.stats.outbox_ticks >= 1 and worker.stats.attest_ticks >= 1:
@@ -223,7 +227,7 @@ class TestProducerBackgroundWorker(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pub.order, ["ledger_entry_appended", "head_attestation"])
 
         # Dynamically added second ledger also runs immediate startup pass
-        audit = runtime.get_ledger("audit")
+        audit = runtime.get_ledger("audit", stream_key="stream_key")
         self.assertIsNotNone(audit)
         for _ in range(50):
             if worker.stats.outbox_ticks >= 2 and worker.stats.attest_ticks >= 2:
@@ -246,11 +250,11 @@ class TestProducerBackgroundWorker(unittest.IsolatedAsyncioTestCase):
             outbox_interval=60.0,
             attest_interval=60.0,
         )
-        ledger = runtime.get_ledger("orders")
+        ledger = runtime.get_ledger("orders", stream_key="stream_key")
         self.assertIsNone(runtime.background_worker)
 
         async def _run_activity() -> None:
-            await ledger.append("s1", {"v": 1}, actor="alice", notes="v1")
+            await ledger.append({"v": 1}, actor="alice", notes="v1", stream_key="s1")
             worker = runtime.background_worker
             assert worker is not None
             self.assertTrue(worker.is_running)
@@ -263,7 +267,7 @@ class TestProducerBackgroundWorker(unittest.IsolatedAsyncioTestCase):
             # Stopping explicitly must not auto-restart on later Ledger calls
             await runtime.stop_background_worker()
             self.assertFalse(worker.is_running)
-            await ledger.append("s1", {"v": 2}, actor="alice", notes="v2")
+            await ledger.append({"v": 2}, actor="alice", notes="v2", stream_key="s1")
             self.assertIsNone(runtime.background_worker)
             await runtime.close()
 
@@ -279,7 +283,7 @@ class TestProducerBackgroundWorker(unittest.IsolatedAsyncioTestCase):
             outbox_interval=60.0,
             attest_interval=60.0,
         )
-        ledger2 = runtime2.get_ledger("orders")
+        ledger2 = runtime2.get_ledger("orders", stream_key="stream_key")
         self.assertIsNone(runtime2.background_worker)
 
         async def _run_ctx() -> None:
@@ -287,7 +291,7 @@ class TestProducerBackgroundWorker(unittest.IsolatedAsyncioTestCase):
                 worker2 = runtime2.background_worker
                 assert worker2 is not None
                 self.assertTrue(worker2.is_running)
-                await ledger2.append("s1", {"v": 1}, actor="alice", notes="ctx")
+                await ledger2.append({"v": 1}, actor="alice", notes="ctx", stream_key="s1")
             self.assertIsNone(runtime2.background_worker)
 
         asyncio.run(_run_ctx())
@@ -302,7 +306,9 @@ class TestProducerBackgroundWorker(unittest.IsolatedAsyncioTestCase):
             background_worker=False,
         )
         self.assertIsNone(rt_disabled.background_worker)
-        await rt_disabled.get_ledger("orders").append("s1", {"v": 1}, actor="a", notes="n1")
+        await rt_disabled.get_ledger("orders", stream_key="stream_key").append(
+            {"v": 1}, actor="a", notes="n1", stream_key="s1"
+        )
         self.assertIsNone(rt_disabled.background_worker)
         await rt_disabled.close()
 
@@ -316,7 +322,9 @@ class TestProducerBackgroundWorker(unittest.IsolatedAsyncioTestCase):
             attest_interval=None,
         )
         self.assertIsNone(rt_no_loops.background_worker)
-        await rt_no_loops.get_ledger("orders").append("s1", {"v": 1}, actor="a", notes="n1")
+        await rt_no_loops.get_ledger("orders", stream_key="stream_key").append(
+            {"v": 1}, actor="a", notes="n1", stream_key="s1"
+        )
         self.assertIsNone(rt_no_loops.background_worker)
         await rt_no_loops.close()
 
@@ -331,7 +339,7 @@ class TestProducerBackgroundWorker(unittest.IsolatedAsyncioTestCase):
             attest_interval=0.05,
             run_on_start=False,
         )
-        rt_delayed.get_ledger("orders")
+        rt_delayed.get_ledger("orders", stream_key="stream_key")
         await asyncio.sleep(0.015)
         w_delayed = rt_delayed.background_worker
         assert w_delayed is not None

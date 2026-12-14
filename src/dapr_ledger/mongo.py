@@ -206,24 +206,30 @@ class MongoLedgerStorage:
         outbox = self._collection(self.outbox_collection)
         results: list[StoredEntry] = []
         seen: set[tuple[str, int]] = set()
+        offset = 0
         while True:
             cursor = outbox.find({"ledger_id": ledger_id}, sort=[("stream_key", 1), ("version", 1)])
+            if offset > 0:
+                cursor = cursor.skip(offset)
             if limit is not None:
                 cursor = cursor.limit(limit)
             queue_docs = await cursor.to_list(length=limit)
             if not queue_docs:
                 break
-            reaped = 0
+            kept = 0
             now = self._clock()
             for ptr in queue_docs:
                 sk, ver, eh = ptr.get("stream_key"), ptr.get("version"), ptr.get("entry_hash")
                 if not isinstance(sk, str) or not isinstance(ver, int) or isinstance(ver, bool):
+                    await outbox.delete_one({"_id": ptr["_id"]} if "_id" in ptr else dict(ptr))
                     continue
                 doc = await col.find_one({"stream_key": sk, "version": ver})
                 if doc is None:
                     created = ptr.get("created_at")
-                    age = (now - created) if isinstance(created, (int, float)) else -1.0
-                    if age >= self._orphan_grace_seconds:
+                    valid_created = isinstance(created, (int, float)) and not isinstance(
+                        created, bool
+                    )
+                    if not valid_created or (now - created) >= self._orphan_grace_seconds:
                         await outbox.delete_one(
                             {
                                 "ledger_id": ledger_id,
@@ -232,7 +238,8 @@ class MongoLedgerStorage:
                                 "entry_hash": eh,
                             }
                         )
-                        reaped += 1
+                    else:
+                        kept += 1
                     continue
                 if doc.get("entry_hash") != eh:
                     await outbox.delete_one(
@@ -243,15 +250,16 @@ class MongoLedgerStorage:
                             "entry_hash": eh,
                         }
                     )
-                    reaped += 1
                     continue
+                kept += 1
                 if (sk, ver) in seen:
                     continue
                 seen.add((sk, ver))
                 results.append(deserialize_stored_entry(doc))
                 if limit is not None and len(results) >= limit:
                     return results
-            if limit is None or reaped == 0 or len(queue_docs) < limit:
+            offset += kept
+            if limit is None or len(queue_docs) < limit:
                 break
         return results
 

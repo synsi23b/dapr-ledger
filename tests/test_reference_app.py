@@ -67,8 +67,8 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 publisher=pub,
             )
             asyncio.run(
-                runtime.get_ledger("app_config_ledger").append(
-                    "rate-limits", {"rps": 100}, actor="alice@example.com", notes="init"
+                runtime.get_ledger("app_config_ledger", stream_key="stream_key").append(
+                    {"rps": 100}, actor="alice@example.com", notes="init", stream_key="rate-limits"
                 )
             )
             ev1 = pub.events[0].model_dump(mode="json")
@@ -147,8 +147,8 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 publisher=pub,
             )
             asyncio.run(
-                runtime.get_ledger("app_config_ledger").append(
-                    "rate-limits", {"rps": 100}, actor="alice@example.com", notes="init"
+                runtime.get_ledger("app_config_ledger", stream_key="stream_key").append(
+                    {"rps": 100}, actor="alice@example.com", notes="init", stream_key="rate-limits"
                 )
             )
             ev1 = pub.events[0].model_dump(mode="json")
@@ -353,8 +353,8 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 publisher=pub,
             )
             asyncio.run(
-                runtime.get_ledger("app_config_ledger").append(
-                    "rate-limits", {"rps": 100}, actor="alice@example.com", notes="init"
+                runtime.get_ledger("app_config_ledger", stream_key="stream_key").append(
+                    {"rps": 100}, actor="alice@example.com", notes="init", stream_key="rate-limits"
                 )
             )
             ev1 = pub.events[0].model_dump(mode="json")
@@ -628,9 +628,9 @@ class TestReferenceFastApiApp(unittest.TestCase):
                             publisher=pub,
                         )
                         try:
-                            ledger = rt.get_ledger("orders_ledger")
+                            ledger = rt.get_ledger("orders_ledger", stream_key="stream_key")
                             await ledger.append(
-                                "ord-1", {"amount": amount}, actor="alice", notes="init"
+                                {"amount": amount}, actor="alice", notes="init", stream_key="ord-1"
                             )
                             return pub.events[0].model_dump(mode="json")
                         finally:
@@ -1020,7 +1020,9 @@ class TestReferenceFastApiApp(unittest.TestCase):
                     publisher=pub,
                 )
                 asyncio.run(
-                    rt.get_ledger(ledger_id).append(stream_key, {"ok": 1}, actor="a", notes="n1")
+                    rt.get_ledger(ledger_id, stream_key="stream_key").append(
+                        {"ok": 1}, actor="a", notes="n1", stream_key=stream_key
+                    )
                 )
 
             # Fork app-a/l1/s2
@@ -1031,7 +1033,11 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 signer=signer,
                 publisher=fork_pub,
             )
-            asyncio.run(fork_rt.get_ledger("l1").append("s2", {"ok": 999}, actor="m", notes="fork"))
+            asyncio.run(
+                fork_rt.get_ledger("l1", stream_key="stream_key").append(
+                    {"ok": 999}, actor="m", notes="fork", stream_key="s2"
+                )
+            )
 
             cp_store = InMemoryCheckpointStorage()
             policy = AllowlistPolicy(

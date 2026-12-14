@@ -117,13 +117,16 @@ async def _make_checkpoints(
     ledger = Ledger(
         app_id=app_id,
         ledger_id=ledger_id,
+        stream_key="stream_key",
         storage=ledger_store,
         signer=signer,
         publisher=pub,
     )
     for stream_key, count in counts.items():
         for i in range(1, count + 1):
-            await ledger.append(stream_key, {"seq": i}, actor="tester", notes=f"step {i}")
+            await ledger.append(
+                {"seq": i}, actor="tester", notes=f"step {i}", stream_key=stream_key
+            )
 
     resolver = LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
     policy = AllowlistPolicy(
@@ -189,12 +192,13 @@ class TestOfflineWormVerifier(unittest.IsolatedAsyncioTestCase):
         ledger = Ledger(
             app_id="app1",
             ledger_id="orders",
+            stream_key="stream_key",
             storage=InMemoryLedgerStorage(),
             signer=self.signer,
             publisher=pub,
         )
         for i in range(1, 7):
-            await ledger.append("pinned", {"seq": i}, actor="tester", notes=f"n{i}")
+            await ledger.append({"seq": i}, actor="tester", notes=f"n{i}", stream_key="pinned")
         pinned_policy = AllowlistPolicy(
             AllowlistConfig(
                 apps={"app1": AppAllowlistEntry(ledgers=["orders"], key_ids=[self.signer.key_id])},
@@ -312,12 +316,13 @@ class TestOfflineWormVerifier(unittest.IsolatedAsyncioTestCase):
         ledger = Ledger(
             app_id="app1",
             ledger_id="orders",
+            stream_key="stream_key",
             storage=InMemoryLedgerStorage(),
             signer=self.signer,
             publisher=pub,
         )
         for i in range(1, 4):
-            await ledger.append("s1", {"n": i}, actor="alice", notes=f"v{i}")
+            await ledger.append({"n": i}, actor="alice", notes=f"v{i}", stream_key="s1")
         for ev in pub.events:
             self.assertEqual(
                 (await receiver.handle_event(ev.model_dump(mode="json"))).action, "SUCCESS"

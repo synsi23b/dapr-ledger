@@ -232,11 +232,12 @@ class TestHotReloadPolicyAndKeys(unittest.IsolatedAsyncioTestCase):
             l2 = Ledger(
                 app_id="app2",
                 ledger_id="orders",
+                stream_key="stream_key",
                 storage=InMemoryLedgerStorage(),
                 signer=s2,
                 publisher=pub2,
             )
-            await l2.append("stream-2", {"x": 1}, actor="bob", notes="init")
+            await l2.append({"x": 1}, actor="bob", notes="init", stream_key="stream-2")
             ev2 = pub2.events[0].model_dump(mode="json")
 
             # Rejected before onboarding

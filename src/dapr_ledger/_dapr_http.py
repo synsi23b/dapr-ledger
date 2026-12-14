@@ -17,8 +17,10 @@ _CONFLICT_MARKERS = ("etag mismatch", "no item was updated", "could not serializ
 
 
 def _validate_dapr_url(url: str) -> str:
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in url):
+        raise ValueError(f"Invalid Dapr HTTP URL: {url!r}")
     clean = url.strip().rstrip("/")
-    if not clean or any(c in clean for c in "?#@\\"):
+    if not clean or any(c.isspace() or c in "?#@\\" for c in clean):
         raise ValueError(f"Invalid Dapr HTTP URL: {url!r}")
     parsed = urlparse(clean)
     try:
@@ -37,6 +39,18 @@ def _validate_dapr_url(url: str) -> str:
     ):
         raise ValueError(f"Invalid Dapr HTTP URL: {url!r}")
     return clean
+
+
+def _validate_path_segment(value: str, name: str) -> str:
+    if (
+        not isinstance(value, str)
+        or not value
+        or value in (".", "..")
+        or "\\" in value
+        or any(ord(c) < 0x20 or ord(c) == 0x7F for c in value)
+    ):
+        raise ValueError(f"Invalid Dapr {name}: {value!r}")
+    return value
 
 
 def resolve_dapr_http_url(dapr_http_url: str | None = None) -> str:
@@ -139,9 +153,11 @@ class DaprHttpClient:
         metadata: Mapping[str, str] | None = None,
     ) -> None:
         """Publish a JSON payload to a Dapr Pub/Sub topic."""
+        pubsub_clean = _validate_path_segment(pubsub_name, "pubsub_name")
+        topic_clean = _validate_path_segment(topic, "topic")
         url = (
             f"{self.dapr_http_url}/v1.0/publish/"
-            f"{quote(pubsub_name, safe='')}/{quote(topic, safe='')}"
+            f"{quote(pubsub_clean, safe='')}/{quote(topic_clean, safe='')}"
         )
         params = {f"metadata.{k}": v for k, v in (metadata or {}).items()}
         client = self.get_client()
@@ -191,7 +207,8 @@ class DaprHttpClient:
         return params or None
 
     def _state_base(self, store_name: str) -> str:
-        return f"{self.dapr_http_url}/v1.0/state/{quote(store_name, safe='')}"
+        store_clean = _validate_path_segment(store_name, "store_name")
+        return f"{self.dapr_http_url}/v1.0/state/{quote(store_clean, safe='')}"
 
     async def state_get(
         self,
@@ -201,9 +218,10 @@ class DaprHttpClient:
         consistency: str | None = "strong",
         metadata: Mapping[str, str] | None = None,
     ) -> tuple[Any | None, str | None]:
+        key_clean = _validate_path_segment(key, "key")
         resp = await self._state_request(
             "GET",
-            f"{self._state_base(store_name)}/{quote(key, safe='')}",
+            f"{self._state_base(store_name)}/{quote(key_clean, safe='')}",
             action="get",
             params=self._state_params(metadata, consistency),
         )
@@ -276,7 +294,12 @@ class DaprHttpClient:
             if isinstance(key, str) and "data" in item and item["data"] is not None:
                 data = item["data"]
                 if isinstance(data, (bytes, bytearray)):
-                    data = json.loads(data.decode("utf-8"))
+                    try:
+                        data = json.loads(data.decode("utf-8"))
+                    except (UnicodeDecodeError, ValueError) as exc:
+                        raise StorageUnavailableError(
+                            f"Invalid UTF-8/JSON in Dapr state bulk_get for key {key!r}: {exc}"
+                        ) from exc
                 out[key] = data
         return out
 

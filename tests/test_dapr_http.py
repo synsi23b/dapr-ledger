@@ -47,8 +47,8 @@ class TestDaprHttpFeatures(unittest.IsolatedAsyncioTestCase):
             signer=signer,
             publisher=pub,
         )
-        ledger = runtime.get_ledger("orders")
-        await ledger.append("ord-1", {"total": 12}, actor="alice", notes="init")
+        ledger = runtime.get_ledger("orders", stream_key="stream_key")
+        await ledger.append({"total": 12}, actor="alice", notes="init", stream_key="ord-1")
         return pub.events[0], pub_path
 
     async def test_publisher_token_precedence_and_errors(self) -> None:
@@ -145,8 +145,8 @@ class TestDaprHttpFeatures(unittest.IsolatedAsyncioTestCase):
                     publisher=NullPublisher(),
                     background_worker=False,
                 )
-                ledger = dapr_ledger.get_ledger("orders")
-                await ledger.append("ord-1", {"x": 1}, actor="alice", notes="v1")
+                ledger = dapr_ledger.get_ledger("orders", stream_key="stream_key")
+                await ledger.append({"x": 1}, actor="alice", notes="v1", stream_key="ord-1")
                 await ledger.get_history("ord-1")
                 self.assertEqual(sidecar.aclose_count, 0)
 
@@ -238,8 +238,8 @@ class TestDaprHttpFeatures(unittest.IsolatedAsyncioTestCase):
                 publisher=pub,
                 background_worker=False,
             )
-            ledger = dapr_ledger.get_ledger("cfg")
-            entry = await ledger.append("s1", {"k": 1}, actor="alice", notes="v1")
+            ledger = dapr_ledger.get_ledger("cfg", stream_key="stream_key")
+            entry = await ledger.append({"k": 1}, actor="alice", notes="v1", stream_key="s1")
             self.assertEqual(entry.version, 1)
             self.assertEqual(len(sidecar.published), 1)
             self.assertEqual(sidecar.requests[0][2]["dapr-api-token"], "reg-token")
@@ -252,7 +252,7 @@ class TestDaprHttpFeatures(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(sidecar.aclose_count, 1)
 
             with self.assertRaises(dapr_ledger.LedgerNotConfiguredError):
-                dapr_ledger.get_ledger("cfg")
+                dapr_ledger.get_ledger("cfg", stream_key="stream_key")
 
     async def test_state_http_500_conflict_mapping(self) -> None:
         responses: list[httpx2.Response] = [

@@ -8,6 +8,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validat
 
 TPayload = TypeVar("TPayload")
 
+_MAX_SAFE_INT = (1 << 53) - 1
 _IDENTIFIER_RE = re.compile(r"\A[A-Za-z0-9._-]{1,128}\Z")
 
 
@@ -130,7 +131,7 @@ class StoredLedgerEntry(BaseModel):
     ledger_id: str
     ledger_module_version: str
     stream_key: str
-    version: int
+    version: int = Field(..., strict=True, ge=1, le=_MAX_SAFE_INT)
     actor: str
     notes: str
     timestamp: str
@@ -147,7 +148,7 @@ class LedgerEntry(BaseModel, Generic[TPayload]):
     ledger_id: str
     ledger_module_version: str
     stream_key: str
-    version: int
+    version: int = Field(..., strict=True, ge=1, le=_MAX_SAFE_INT)
     payload: TPayload
     notes: str = Field(..., min_length=1, max_length=500)
     actor: str
@@ -178,12 +179,12 @@ class StreamSummary(BaseModel, Generic[TPayload]):
 
 
 class CheckpointRecord(BaseModel):
-    format_version: int = 1
+    format_version: int = Field(default=1, strict=True)
     entry: LedgerEntryData
     entry_hash: str
     checkpoint_hash: str
     prev_checkpoint_hash: str | None
-    start_version: int
+    start_version: int = Field(..., strict=True, ge=1, le=_MAX_SAFE_INT)
     key_id: str
     algorithm: str
     signature: str
@@ -194,8 +195,8 @@ class StreamCursor(BaseModel):
     app_id: str
     ledger_id: str
     stream_key: str
-    start_version: int
-    last_version: int
+    start_version: int = Field(..., strict=True, ge=1, le=_MAX_SAFE_INT)
+    last_version: int = Field(..., strict=True, ge=0, le=_MAX_SAFE_INT)
     last_entry_hash: str
     last_checkpoint_hash: str
     status: Literal["active", "halted"] = "active"

@@ -135,7 +135,9 @@ class BackgroundWorker:
     def _target_ledgers(self) -> list[Ledger[Any]]:
         if self._ledger_ids is None:
             return list(self._runtime._ledgers.values())
-        return [self._runtime.get_ledger(lid) for lid in self._ledger_ids]
+        return [
+            self._runtime._ledgers[lid] for lid in self._ledger_ids if lid in self._runtime._ledgers
+        ]
 
     async def _handle_error(self, op: str, ledger_id: str, exc: Exception) -> None:
         self._stats.errors += 1
@@ -414,6 +416,7 @@ class LedgerRuntime:
         ledger_id: str,
         schema: None = None,
         *,
+        stream_key: str | None = None,
         topic: str | None = None,
     ) -> Ledger[dict[str, Any]]: ...
 
@@ -423,6 +426,7 @@ class LedgerRuntime:
         ledger_id: str,
         schema: type[TModel],
         *,
+        stream_key: str | None = None,
         topic: str | None = None,
     ) -> Ledger[TModel]: ...
 
@@ -431,41 +435,44 @@ class LedgerRuntime:
         ledger_id: str,
         schema: type[BaseModel] | None = None,
         *,
+        stream_key: str | None = None,
         topic: str | None = None,
     ) -> Ledger[Any]:
         """Return a configured Ledger instance by ledger_id."""
         if self._config is None:
-            raise LedgerNotConfiguredError(
-                "dapr_ledger is not configured; call dapr_ledger.configure() first."
-            )
-        clean_id = ledger_id.strip()
-        if not clean_id:
-            raise ValueError("ledger_id is required")
-        clean_id = validate_identifier(clean_id, field_name="ledger_id", is_ledger_id=True)
+            raise LedgerNotConfiguredError("dapr_ledger is not configured; call configure() first.")
+        clean_id = validate_identifier(ledger_id.strip(), field_name="ledger_id", is_ledger_id=True)
         existing = self._ledgers.get(clean_id)
         if existing is not None:
             if topic is not None and topic != existing.topic_name:
-                raise ValueError(
-                    f"Ledger {clean_id!r} is already configured with topic "
-                    f"{existing.topic_name!r}, got {topic!r}"
-                )
+                raise ValueError(f"Ledger {clean_id!r} topic conflict: {existing.topic_name!r}")
             if (
                 schema is not None
                 and existing._schema is not None
                 and schema is not existing._schema
             ):
                 raise ValueError(
-                    f"Ledger {clean_id!r} is already configured with schema "
-                    f"{existing._schema.__name__}, got {schema.__name__}"
+                    f"Ledger {clean_id!r} schema conflict: {existing._schema.__name__}"
+                )
+            if stream_key is not None and (
+                Ledger._validate_stream_key_field(stream_key, schema or existing._schema)
+                != existing.stream_key
+            ):
+                raise ValueError(
+                    f"Ledger {clean_id!r} stream_key conflict: {existing.stream_key!r}"
                 )
             if existing._schema is None and schema is not None:
+                Ledger._validate_stream_key_field(existing.stream_key, schema)
                 existing._schema = schema
             return existing
 
+        if stream_key is None:
+            raise ValueError(f"stream_key is required when registering ledger {clean_id!r}")
         resolved_topic = topic or self._config.topic
         ledger: Ledger[Any] = Ledger(
             app_id=self._config.app_id,
             ledger_id=clean_id,
+            stream_key=stream_key,
             storage=self._config.storage,
             signer=self._config.signer,
             publisher=self._config.publisher,
@@ -478,8 +485,7 @@ class LedgerRuntime:
             _on_async_activity=self._ensure_background_worker,
         )
         self._ledgers[clean_id] = ledger
-        worker = self._ensure_background_worker()
-        if worker is not None:
+        if worker := self._ensure_background_worker():
             worker.notify_ledger_registered(ledger)
         return ledger
 
@@ -494,9 +500,7 @@ class LedgerRuntime:
     ) -> BackgroundWorker:
         """Start background outbox-retry and head-attestation loops on this runtime."""
         if self._config is None:
-            raise LedgerNotConfiguredError(
-                "dapr_ledger is not configured; call dapr_ledger.configure() first."
-            )
+            raise LedgerNotConfiguredError("dapr_ledger is not configured; call configure() first.")
         if self._worker is not None and self._worker.is_running:
             raise RuntimeError("Background worker is already running")
         if outbox_interval is None and attest_interval is None:
@@ -619,6 +623,7 @@ def get_ledger(
     ledger_id: str,
     schema: None = None,
     *,
+    stream_key: str | None = None,
     topic: str | None = None,
 ) -> Ledger[dict[str, Any]]: ...
 
@@ -628,6 +633,7 @@ def get_ledger(
     ledger_id: str,
     schema: type[TModel],
     *,
+    stream_key: str | None = None,
     topic: str | None = None,
 ) -> Ledger[TModel]: ...
 
@@ -636,10 +642,11 @@ def get_ledger(
     ledger_id: str,
     schema: type[BaseModel] | None = None,
     *,
+    stream_key: str | None = None,
     topic: str | None = None,
 ) -> Ledger[Any]:
     """Return a configured Ledger instance by ledger_id (analogous to logging.getLogger)."""
-    return _default_runtime.get_ledger(ledger_id, schema, topic=topic)
+    return _default_runtime.get_ledger(ledger_id, schema, stream_key=stream_key, topic=topic)
 
 
 def reset() -> None:

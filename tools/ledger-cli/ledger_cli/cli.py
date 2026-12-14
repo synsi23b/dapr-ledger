@@ -6,7 +6,6 @@ import json
 import signal
 import sys
 from collections.abc import Sequence
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -355,7 +354,6 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _resolve_config(args: argparse.Namespace) -> CliConfig:
-    cfg = CliConfig.from_env()
     overrides: dict[str, Any] = {}
     if args.dapr_url is not None:
         overrides["dapr_http_url"] = args.dapr_url.rstrip("/")
@@ -381,7 +379,7 @@ def _resolve_config(args: argparse.Namespace) -> CliConfig:
         overrides["receiver_actor"] = args.receiver_actor
     if args.timeout is not None:
         overrides["timeout_seconds"] = args.timeout
-    return replace(cfg, **overrides) if overrides else cfg
+    return CliConfig.from_env(overrides=overrides)
 
 
 def _emit(data: Any, *, as_json: bool) -> None:
@@ -447,6 +445,11 @@ async def _run_loop(args: argparse.Namespace, cfg: CliConfig) -> dict[str, Any]:
 
 
 async def _run_verify_worm(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    policy = (
+        AllowlistPolicy.from_env({"ALLOWLIST_PATH": str(args.allowlist_path)})
+        if args.allowlist_path is not None
+        else None
+    )
     resolver: KeyResolver
     owns_close = False
     if args.key_vault_allowed_hosts:
@@ -458,11 +461,6 @@ async def _run_verify_worm(args: argparse.Namespace) -> tuple[int, dict[str, Any
     else:
         raise ValueError("--public-key or --key-vault-allowed-hosts is required for verify-worm")
 
-    policy = (
-        AllowlistPolicy.from_env({"ALLOWLIST_PATH": str(args.allowlist_path)})
-        if args.allowlist_path is not None
-        else None
-    )
     try:
         if args.jsonl is not None:
             report = await verify_worm_jsonl(
@@ -642,8 +640,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        cfg = _resolve_config(args)
-        exit_code, output = asyncio.run(_dispatch(args, cfg))
+        if args.command == "verify-worm":
+            exit_code, output = asyncio.run(_run_verify_worm(args))
+        else:
+            cfg = _resolve_config(args)
+            exit_code, output = asyncio.run(_dispatch(args, cfg))
     except (LedgerTamperedError, LedgerRollbackError) as exc:
         err = {"error": type(exc).__name__, "detail": str(exc), "reasons": exc.reasons}
         print(json.dumps(err, indent=2), file=sys.stderr)

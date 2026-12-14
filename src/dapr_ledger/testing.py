@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import uuid
 from typing import Any
 
@@ -29,7 +30,10 @@ from dapr_ledger.storage import (
     deserialize_stored_entry,
     halt_blob_name,
     incident_blob_name,
+    parse_cursor_payload,
 )
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "InMemoryCheckpointStorage",
@@ -237,11 +241,13 @@ class InMemoryCheckpointStorage:
     async def get_cursor(
         self, app_id: str, ledger_id: str, stream_key: str
     ) -> tuple[StreamCursor | None, str | None]:
-        item = self.cursors.get(cursor_blob_name(app_id, ledger_id, stream_key))
+        name = cursor_blob_name(app_id, ledger_id, stream_key)
+        item = self.cursors.get(name)
         if item is None:
             return None, None
         raw, etag = item
-        return StreamCursor.model_validate_json(raw), etag
+        cursor = parse_cursor_payload(raw, app_id, ledger_id, stream_key, log=logger, label=name)
+        return cursor, etag
 
     async def put_cursor(self, cursor: StreamCursor, etag: str | None) -> None:
         name = cursor_blob_name(cursor.app_id, cursor.ledger_id, cursor.stream_key)
@@ -257,11 +263,14 @@ class InMemoryCheckpointStorage:
 
     async def list_cursors(self) -> list[StreamCursor]:
         out: list[StreamCursor] = []
-        for raw, _ in self.cursors.values():
+        for name, (raw, _) in self.cursors.items():
             try:
-                out.append(StreamCursor.model_validate_json(raw))
+                cur = StreamCursor.model_validate_json(raw)
             except ValidationError:
                 continue
+            if cursor_blob_name(cur.app_id, cur.ledger_id, cur.stream_key) != name:
+                continue
+            out.append(cur)
         out.sort(key=lambda c: (c.app_id, c.ledger_id, c.stream_key))
         return out
 

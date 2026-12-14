@@ -63,7 +63,7 @@ pip install "dapr-ledger[all]"            # Everything
 
 ## Producer usage
 
-Call `dapr_ledger.configure(...)` once when your application starts. Then call `dapr_ledger.get_ledger(...)` to get a typed Pydantic ledger or an untyped dictionary ledger (omit `schema=`). Call `await ledger.append(...)` to sign and store an entry. Call `await ledger.get_latest(...)` for a safe read, or call `await ledger.get_latest_unverified(...)` for a fast read without chain replay.
+Call `dapr_ledger.configure(...)` once when your application starts. Next, call `dapr_ledger.get_ledger(ledger_id, schema=..., stream_key=...)` to set the payload field used as the stream key. Call `await ledger.append(payload, actor=..., notes=...)` to sign and store an entry. Call `await ledger.get_latest(...)` for a safe read, or call `await ledger.get_latest_unverified(...)` for a fast read without chain replay.
 
 ```python
 import dapr_ledger
@@ -102,13 +102,12 @@ dapr_ledger.configure(
     topic="ledger-entries",
 )
 
-# Typed Pydantic ledgers or untyped dict ledger (omit schema=)
-work_types = dapr_ledger.get_ledger("work_types", schema=WorkType)
-verified_days = dapr_ledger.get_ledger("verified_days", schema=VerifiedDay)
+# Register each ledger with its Pydantic schema (or omit schema=) and payload stream_key field
+work_types = dapr_ledger.get_ledger("work_types", schema=WorkType, stream_key="type")
+verified_days = dapr_ledger.get_ledger("verified_days", schema=VerifiedDay, stream_key="user")
 
 dev = WorkType(type="dev", label="Development", color="#3b82f6")
 await work_types.append(
-    dev.type,
     dev,
     actor="admin@example.com",
     notes="add dev work type",
@@ -124,7 +123,6 @@ day = VerifiedDay(
     ],
 )
 await verified_days.append(
-    day.user,
     day,
     actor="alice@example.com",
     notes="verify monday hours",
@@ -182,7 +180,7 @@ A snapshot is a signed anchor at one stream version. Pass `snapshot_interval=100
 
 ```python
 dapr_ledger.configure(..., snapshot_interval=100)
-verified_days = dapr_ledger.get_ledger("verified_days")
+verified_days = dapr_ledger.get_ledger("verified_days")  # reuses registered stream_key="user"
 
 await verified_days.create_snapshot("alice")
 async for entry in verified_days.iter_history("alice", min_version=1, page_size=500):
@@ -205,7 +203,7 @@ sequenceDiagram
     participant Recv as CheckpointReceiver
     participant WORM as WORM Storage
 
-    Caller->>Ledger: append(stream_key, payload, actor, notes)
+    Caller->>Ledger: append(payload, actor, notes)
     Ledger->>Store: get_latest(ledger_id, stream_key)
     Ledger->>Ledger: Check high-water mark & JCS SHA-256 hash
     Ledger->>Signer: ES256 sign(entry_hash)

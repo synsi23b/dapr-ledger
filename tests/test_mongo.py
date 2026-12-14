@@ -37,17 +37,23 @@ class _FailingPublisher(InMemoryEventPublisher):
 class _FakeAsyncCursor:
     def __init__(self, docs: list[dict[str, Any]]) -> None:
         self._docs = docs
+        self._skip = 0
         self._limit: int | None = None
+
+    def skip(self, n: int) -> _FakeAsyncCursor:
+        self._skip = n
+        return self
 
     def limit(self, n: int) -> _FakeAsyncCursor:
         self._limit = n
         return self
 
     async def to_list(self, length: int | None = None) -> list[dict[str, Any]]:
+        sliced = self._docs[self._skip :] if self._skip > 0 else self._docs
         effective = self._limit if length is None else length
         if effective is None:
-            return [copy.deepcopy(d) for d in self._docs]
-        return [copy.deepcopy(d) for d in self._docs[:effective]]
+            return [copy.deepcopy(d) for d in sliced]
+        return [copy.deepcopy(d) for d in sliced[:effective]]
 
 
 class _FakeAsyncCollection:
@@ -230,10 +236,14 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
                 signer=signer,
                 publisher=NullPublisher(),
             )
-            ledger = runtime.get_ledger("orders")
+            ledger = runtime.get_ledger("orders", stream_key="stream_key")
 
-            v1 = await ledger.append("ord-1", {"total": 10}, actor="alice", notes="created")
-            v2 = await ledger.append("ord-1", {"total": 25}, actor="bob", notes="updated")
+            v1 = await ledger.append(
+                {"total": 10}, actor="alice", notes="created", stream_key="ord-1"
+            )
+            v2 = await ledger.append(
+                {"total": 25}, actor="bob", notes="updated", stream_key="ord-1"
+            )
             self.assertEqual((v1.version, v2.version), (1, 2))
 
             # Indexes lazily created once per ledger_id + outbox (no session/transaction required)
@@ -268,7 +278,7 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
             # DuplicateKeyError on insert_one -> ConcurrentWriteError and cleans up own outbox doc
             col.inject_duplicate_on_next_insert = True
             with self.assertRaises(ConcurrentWriteError):
-                await ledger.append("ord-1", {"total": 30}, actor="bob", notes="race")
+                await ledger.append({"total": 30}, actor="bob", notes="race", stream_key="ord-1")
             self.assertEqual(outbox.docs, [])
 
             # Stale version passed directly -> ConcurrentWriteError
@@ -306,8 +316,10 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
                 signer=signer,
                 publisher=_FailingPublisher(),
             )
-            ledger = rt.get_ledger("orders")
-            winner = await ledger.append("ord-1", {"total": 10}, actor="alice", notes="v1")
+            ledger = rt.get_ledger("orders", stream_key="stream_key")
+            winner = await ledger.append(
+                {"total": 10}, actor="alice", notes="v1", stream_key="ord-1"
+            )
             self.assertEqual(len(await storage.list_unpublished("orders")), 1)
 
             # Simulate a losing writer racing on v1 (has a different entry_hash)
@@ -398,8 +410,8 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
                 signer=signer,
                 publisher=_FailingPublisher(),
             )
-            fail_ledger = fail_rt.get_ledger("orders")
-            await fail_ledger.append("s1", {"step": 1}, actor="alice", notes="one")
+            fail_ledger = fail_rt.get_ledger("orders", stream_key="stream_key")
+            await fail_ledger.append({"step": 1}, actor="alice", notes="one", stream_key="s1")
             self.assertEqual(len(await runtime_storage.list_unpublished("orders")), 1)
 
             ok_rt = LedgerRuntime.create(
@@ -408,9 +420,9 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
                 signer=signer,
                 publisher=NullPublisher(),
             )
-            ok_ledger = ok_rt.get_ledger("orders")
+            ok_ledger = ok_rt.get_ledger("orders", stream_key="stream_key")
             self.assertEqual(await ok_ledger.retry_unpublished(), 1)
-            await ok_ledger.append("s1", {"step": 2}, actor="alice", notes="two")
+            await ok_ledger.append({"step": 2}, actor="alice", notes="two", stream_key="s1")
             self.assertEqual(await runtime_storage.list_unpublished("orders"), [])
             snap = await ok_ledger.create_snapshot("s1")
             self.assertIsNotNone(snap)

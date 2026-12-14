@@ -134,7 +134,7 @@ class Authenticator:
                     jwks_url,
                     refresh_cooldown_seconds=jwks_refresh_cooldown_seconds,
                     clock=clock,
-                    cache_keys=True,
+                    cache_keys=False,
                     cache_jwk_set=True,
                     lifespan=300,
                     timeout=10,

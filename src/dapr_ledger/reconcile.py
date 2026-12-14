@@ -7,11 +7,10 @@ from pydantic import BaseModel, Field
 
 from dapr_ledger.checkpoint import (
     AllowlistPolicy,
-    _compute_checkpoint_hash,
-    _normalized_entry_dict,
+    _records_equivalent,
+    _safe_compute_checkpoint_hash,
 )
 from dapr_ledger.errors import LedgerTamperedError
-from dapr_ledger.jcs import canonicalize
 from dapr_ledger.ledger import Ledger
 from dapr_ledger.models import (
     CheckpointRecord,
@@ -115,57 +114,60 @@ async def load_worm_checkpoints_for_stream(
     cursor, _ = await checkpoint_storage.get_cursor(app_clean, ledger_clean, stream_clean)
     halt_incident = await checkpoint_storage.get_halt(app_clean, ledger_clean, stream_clean)
 
-    records: list[CheckpointRecord] = []
-    start_ver = cursor.start_version if cursor is not None and cursor.start_version >= 1 else 1
-    end_ver = cursor.last_version if cursor is not None else 0
+    fetched: dict[int, CheckpointRecord] = {}
+    start_ver: int | None = None
+    end_ver = 0
+
+    async def _probe(ver: int) -> CheckpointRecord | None:
+        if ver < 1:
+            return None
+        if ver in fetched:
+            return fetched[ver]
+        rec = await checkpoint_storage.get_checkpoint(app_clean, ledger_clean, stream_clean, ver)
+        if rec is not None:
+            fetched[ver] = rec
+        return rec
+
+    def _adopt_bounds(rec: CheckpointRecord, ver_hint: int = 0) -> None:
+        nonlocal start_ver, end_ver
+        rec_start = max(1, rec.start_version)
+        start_ver = rec_start if start_ver is None else min(start_ver, rec_start)
+        end_ver = max(end_ver, rec.entry.version, ver_hint)
 
     latest = await checkpoint_storage.get_latest_checkpoint(app_clean, ledger_clean, stream_clean)
     if latest is not None:
-        start_ver = (
-            min(start_ver, latest.start_version) if cursor is not None else latest.start_version
-        )
-        end_ver = max(end_ver, latest.entry.version)
-    if cursor is not None and start_ver > 1:
-        v1 = await checkpoint_storage.get_checkpoint(app_clean, ledger_clean, stream_clean, 1)
-        if v1 is not None:
-            start_ver = 1
-            end_ver = max(end_ver, 1)
+        fetched[latest.entry.version] = latest
+        _adopt_bounds(latest)
 
-    for ver in range(start_ver, end_ver + 1):
-        rec = await checkpoint_storage.get_checkpoint(app_clean, ledger_clean, stream_clean, ver)
+    candidates = [1]
+    if cursor is not None:
+        candidates.extend([cursor.start_version, cursor.last_version])
+    if halt_incident is not None and halt_incident.version is not None:
+        candidates.append(halt_incident.version)
+
+    for cand in candidates:
+        if cand < 1:
+            continue
+        if start_ver is not None and start_ver <= cand <= end_ver:
+            continue
+        rec = await _probe(cand)
         if rec is not None:
-            records.append(rec)
+            _adopt_bounds(rec, cand)
 
-    if records and records[0].start_version < start_ver:
-        for ver in range(records[0].start_version, start_ver):
-            rec = await checkpoint_storage.get_checkpoint(
-                app_clean, ledger_clean, stream_clean, ver
-            )
-            if rec is not None:
-                records.append(rec)
+    if start_ver is not None:
+        while await _probe(end_ver + 1) is not None:
+            end_ver += 1
 
-    probe_ver = max(start_ver, end_ver + 1)
-    while True:
-        extra = await checkpoint_storage.get_checkpoint(
-            app_clean, ledger_clean, stream_clean, probe_ver
-        )
-        if extra is None:
-            break
-        records.append(extra)
-        probe_ver += 1
+        for ver in range(start_ver, end_ver + 1):
+            await _probe(ver)
 
-    records.sort(key=lambda r: r.entry.version)
+        min_rec_start = min(max(1, r.start_version) for r in fetched.values())
+        if min_rec_start < start_ver and await _probe(min_rec_start) is not None:
+            for ver in range(min_rec_start, start_ver):
+                await _probe(ver)
+
+    records = sorted(fetched.values(), key=lambda r: r.entry.version)
     return records, cursor, halt_incident
-
-
-def _records_equivalent(a: CheckpointRecord, b: CheckpointRecord) -> bool:
-    return (
-        a.entry_hash == b.entry_hash
-        and a.key_id == b.key_id
-        and a.algorithm == b.algorithm
-        and canonicalize(_normalized_entry_dict(a.entry))
-        == canonicalize(_normalized_entry_dict(b.entry))
-    )
 
 
 async def _verify_worm_records(
@@ -247,7 +249,7 @@ async def _verify_worm_records(
             if rec.prev_checkpoint_hash != prev_cp_hash:
                 reasons.append("prev_checkpoint_hash_mismatch")
 
-        exp_cp_hash = _compute_checkpoint_hash(
+        exp_cp_hash = _safe_compute_checkpoint_hash(
             entry_hash=rec.entry_hash,
             prev_checkpoint_hash=rec.prev_checkpoint_hash,
             start_version=rec.start_version,
@@ -255,7 +257,7 @@ async def _verify_worm_records(
             algorithm=rec.algorithm,
             signature=rec.signature,
         )
-        if rec.checkpoint_hash != exp_cp_hash:
+        if exp_cp_hash is None or rec.checkpoint_hash != exp_cp_hash:
             reasons.append("checkpoint_hash_mismatch")
 
         if not entry.actor.strip():
@@ -518,6 +520,25 @@ async def reconcile_stream(
         "cutover_new_epoch",
         "manual_investigation",
     ]
+    has_missing_prefix = (
+        worm_start_ver is not None
+        and worm_start_ver > 1
+        and (worm_start_ver - 1) not in prod_by_ver
+    )
+    is_halted = halt_incident is not None or (
+        cursor is not None and cursor.status == "halted"
+    )
+    cursor_status = (
+        "halted"
+        if halt_incident is not None
+        else (cursor.status if cursor is not None else None)
+    )
+    halted_reason = (
+        halt_incident.reason
+        if halt_incident is not None
+        else (cursor.halted_reason if cursor is not None else None)
+    )
+
     if worm_all_reasons or prod_all_reasons:
         classification = "tampered"
         action = "manual_investigation"
@@ -526,24 +547,28 @@ async def reconcile_stream(
         action = "cutover_new_epoch"
     elif missing_in_prod:
         classification = "rollback_detected"
-        action = "cutover_new_epoch" if missing_in_worm else "restore_from_worm"
+        action = (
+            "cutover_new_epoch"
+            if missing_in_worm or is_halted or has_missing_prefix
+            else "restore_from_worm"
+        )
     elif missing_in_worm:
         classification = "producer_ahead"
-        action = "retry_unpublished"
+        action = "cutover_new_epoch" if is_halted else "retry_unpublished"
     elif not diffs:
         classification = "empty"
         action = "none"
     else:
         classification = "in_sync"
-        action = "none"
+        action = "cutover_new_epoch" if is_halted else "none"
 
     return ReconcileReport(
         app_id=app_clean,
         ledger_id=ledger_clean,
         stream_key=stream_clean,
         classification=classification,
-        cursor_status=cursor.status if cursor is not None else None,
-        halted_reason=cursor.halted_reason if cursor is not None else None,
+        cursor_status=cursor_status,
+        halted_reason=halted_reason,
         halt_incident_id=halt_incident.incident_id if halt_incident is not None else None,
         producer_head_version=max(prod_by_ver) if prod_by_ver else None,
         worm_head_version=max(worm_by_ver) if worm_by_ver else None,
@@ -735,7 +760,19 @@ async def cutover_stream_epoch(
         "halt_incident_id": halt_incident.incident_id if halt_incident is not None else None,
         "halted_reason": halt_incident.reason if halt_incident is not None else None,
     }
-    genesis = await ledger.append(new_clean, payload, actor=actor, notes=notes)
+    _, validated_dict = ledger._validate_payload(payload)
+    if validated_dict.get("epoch_cutover") != payload["epoch_cutover"]:
+        raise ValueError(
+            "Ledger schema must retain 'epoch_cutover' metadata on epoch cutover genesis entries"
+        )
+    ledger._notify_async_activity()
+    genesis = await ledger._append_internal(
+        payload,
+        actor=actor,
+        notes=notes,
+        stream_key=new_clean,
+        _require_empty=True,
+    )
     return EpochCutoverResult(
         old_stream_key=old_clean,
         new_stream_key=new_clean,

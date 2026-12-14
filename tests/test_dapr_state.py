@@ -46,10 +46,14 @@ class TestDaprStateBackends(unittest.IsolatedAsyncioTestCase):
                     publisher=pub,
                     background_worker=False,
                 )
-                ledger = dapr_ledger.get_ledger("orders")
+                ledger = dapr_ledger.get_ledger("orders", stream_key="stream_key")
 
-                v1 = await ledger.append("ord-1", {"total": 10.0}, actor="svc", notes="created")
-                v2 = await ledger.append("ord-1", {"total": 25.5}, actor="svc", notes="updated")
+                v1 = await ledger.append(
+                    {"total": 10.0}, actor="svc", notes="created", stream_key="ord-1"
+                )
+                v2 = await ledger.append(
+                    {"total": 25.5}, actor="svc", notes="updated", stream_key="ord-1"
+                )
                 self.assertEqual((v1.version, v2.version), (1, 2))
                 self.assertEqual(await storage.list_unpublished("orders"), [])
                 self.assertEqual(len(pub.events), 2)
@@ -72,7 +76,9 @@ class TestDaprStateBackends(unittest.IsolatedAsyncioTestCase):
 
                 store.on_before_transaction = _advance_same_stream_head
                 with self.assertRaises(ConcurrentWriteError):
-                    await ledger.append("ord-1", {"total": 30}, actor="svc", notes="conflict")
+                    await ledger.append(
+                        {"total": 30}, actor="svc", notes="conflict", stream_key="ord-1"
+                    )
                 store.items[head_key] = saved_head
 
                 # Cross-stream index ETag contention retries cleanly without losing entries
@@ -89,7 +95,9 @@ class TestDaprStateBackends(unittest.IsolatedAsyncioTestCase):
                     )
 
                 store.on_before_transaction = _race_other_stream_indexes
-                v_new = await ledger.append("ord-2", {"total": 50}, actor="svc", notes="parallel")
+                v_new = await ledger.append(
+                    {"total": 50}, actor="svc", notes="parallel", stream_key="ord-2"
+                )
                 self.assertEqual(v_new.version, 1)
                 self.assertEqual(
                     await storage.list_stream_keys("orders"),
@@ -142,9 +150,9 @@ class TestDaprStateBackends(unittest.IsolatedAsyncioTestCase):
                 publisher=pub,
                 background_worker=False,
             )
-            ledger = runtime.get_ledger("app_config_ledger")
-            await ledger.append("s1", {"rps": 100}, actor="alice", notes="v1")
-            await ledger.append("s1", {"rps": 200}, actor="alice", notes="v2")
+            ledger = runtime.get_ledger("app_config_ledger", stream_key="stream_key")
+            await ledger.append({"rps": 100}, actor="alice", notes="v1", stream_key="s1")
+            await ledger.append({"rps": 200}, actor="alice", notes="v2", stream_key="s1")
 
             store = FakeDaprSidecar()
             async with store.client() as client:

@@ -48,6 +48,7 @@ class TestReconcileAndHaltRecovery(unittest.IsolatedAsyncioTestCase):
         self.ledger = Ledger(
             app_id="app1",
             ledger_id="orders",
+            stream_key="stream_key",
             storage=self.prod_storage,
             signer=self.signer,
             publisher=self.pub,
@@ -81,12 +82,12 @@ class TestReconcileAndHaltRecovery(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(empty_report.classification, "empty")
         self.assertEqual(empty_report.recommended_action, "none")
 
-        await self.ledger.append("s1", {"step": 1}, actor="a", notes="v1")
-        await self.ledger.append("s1", {"step": 2}, actor="a", notes="v2")
+        await self.ledger.append({"step": 1}, actor="a", notes="v1", stream_key="s1")
+        await self.ledger.append({"step": 2}, actor="a", notes="v2", stream_key="s1")
         await self._flush_to_receiver()
 
         # Append v3 only on producer (not yet delivered to receiver)
-        await self.ledger.append("s1", {"step": 3}, actor="a", notes="v3")
+        await self.ledger.append({"step": 3}, actor="a", notes="v3", stream_key="s1")
 
         worm, cursor, halt = await load_worm_checkpoints_for_stream(
             checkpoint_storage=self.cp_storage,
@@ -129,9 +130,9 @@ class TestReconcileAndHaltRecovery(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(synced.common_prefix_version, 3)
 
     async def test_rollback_partial_and_full_wipe_restore_from_worm(self) -> None:
-        e1 = await self.ledger.append("rb", {"v": 1}, actor="alice", notes="one")
-        e2 = await self.ledger.append("rb", {"v": 2}, actor="alice", notes="two")
-        e3 = await self.ledger.append("rb", {"v": 3}, actor="alice", notes="three")
+        e1 = await self.ledger.append({"v": 1}, actor="alice", notes="one", stream_key="rb")
+        e2 = await self.ledger.append({"v": 2}, actor="alice", notes="two", stream_key="rb")
+        e3 = await self.ledger.append({"v": 3}, actor="alice", notes="three", stream_key="rb")
         await self._flush_to_receiver()
 
         # Partial rollback: delete v2 and v3 from producer storage
@@ -187,6 +188,7 @@ class TestReconcileAndHaltRecovery(unittest.IsolatedAsyncioTestCase):
         fresh_ledger = Ledger(
             app_id="app1",
             ledger_id="orders",
+            stream_key="stream_key",
             storage=self.prod_storage,
             signer=self.signer,
             publisher=InMemoryEventPublisher(),
@@ -211,8 +213,8 @@ class TestReconcileAndHaltRecovery(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await fresh_ledger.get_latest("rb")).entry_hash, e3.entry_hash)  # type: ignore[union-attr]
 
     async def test_fork_detection_refuses_restore_and_supports_epoch_cutover(self) -> None:
-        await self.ledger.append("fk", {"v": 1}, actor="alice", notes="v1")
-        await self.ledger.append("fk", {"v": 2}, actor="alice", notes="v2")
+        await self.ledger.append({"v": 1}, actor="alice", notes="v1", stream_key="fk")
+        await self.ledger.append({"v": 2}, actor="alice", notes="v2", stream_key="fk")
         await self._flush_to_receiver()
 
         # Roll back producer to v1, then append conflicting v2 and deliver it to halt receiver
@@ -222,12 +224,13 @@ class TestReconcileAndHaltRecovery(unittest.IsolatedAsyncioTestCase):
         fork_ledger = Ledger(
             app_id="app1",
             ledger_id="orders",
+            stream_key="stream_key",
             storage=self.prod_storage,
             signer=self.signer,
             publisher=self.pub,
             key_resolver=self.resolver,
         )
-        await fork_ledger.append("fk", {"v": 999}, actor="mallory", notes="forked")
+        await fork_ledger.append({"v": 999}, actor="mallory", notes="forked", stream_key="fk")
         fork_ev = self.pub.events[-1].model_dump(mode="json")
         halt_res = await self.receiver.handle_event(fork_ev)
         self.assertEqual(halt_res.action, "DROP")
@@ -272,6 +275,7 @@ class TestReconcileAndHaltRecovery(unittest.IsolatedAsyncioTestCase):
         cut_ledger = Ledger(
             app_id="app1",
             ledger_id="orders",
+            stream_key="stream_key",
             storage=self.prod_storage,
             signer=self.signer,
             publisher=cut_pub,
@@ -314,7 +318,7 @@ class TestReconcileAndHaltRecovery(unittest.IsolatedAsyncioTestCase):
             )
 
     async def test_tampered_producer_or_worm_reports_tampered(self) -> None:
-        await self.ledger.append("tm", {"v": 1}, actor="alice", notes="v1")
+        await self.ledger.append({"v": 1}, actor="alice", notes="v1", stream_key="tm")
         await self._flush_to_receiver()
 
         # Mutate producer payload in place without re-signing

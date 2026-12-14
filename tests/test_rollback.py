@@ -62,6 +62,7 @@ class _Base(unittest.IsolatedAsyncioTestCase):
         return Ledger(
             app_id=APP,
             ledger_id=LEDGER,
+            stream_key="stream_key",
             storage=storage or self.storage,
             signer=self.signer,
             publisher=pub or self.pub,
@@ -94,8 +95,8 @@ class _Base(unittest.IsolatedAsyncioTestCase):
 class TestInMemoryRollbackGuard(_Base):
     async def test_truncation_detected_on_read_and_append_blocked(self) -> None:
         led = self.ledger()
-        await led.append(STREAM, {"admin": True}, actor="a", notes="v1")
-        await led.append(STREAM, {"admin": False}, actor="a", notes="v2")
+        await led.append({"admin": True}, actor="a", notes="v1", stream_key=STREAM)
+        await led.append({"admin": False}, actor="a", notes="v2", stream_key=STREAM)
         _delete_newest(self.storage)
 
         with self.assertRaises(LedgerRollbackError) as ctx:
@@ -105,12 +106,12 @@ class TestInMemoryRollbackGuard(_Base):
         with self.assertRaises(LedgerRollbackError):
             await led.get_history(STREAM)
         with self.assertRaises(LedgerRollbackError):
-            await led.append(STREAM, {"admin": True}, actor="a", notes="would fork")
+            await led.append({"admin": True}, actor="a", notes="would fork", stream_key=STREAM)
         self.assertEqual(len(self.storage._docs[LEDGER]), 1)
 
     async def test_deleted_stream_detected(self) -> None:
         led = self.ledger()
-        await led.append(STREAM, {"admin": True}, actor="a", notes="v1")
+        await led.append({"admin": True}, actor="a", notes="v1", stream_key=STREAM)
         self.storage._docs[LEDGER].clear()
         with self.assertRaises(LedgerRollbackError) as ctx:
             await led.get_latest(STREAM)
@@ -118,20 +119,20 @@ class TestInMemoryRollbackGuard(_Base):
 
     async def test_advance_by_other_node_is_accepted(self) -> None:
         node_a, node_b = self.ledger(), self.ledger()
-        await node_a.append(STREAM, {"n": 1}, actor="a", notes="v1")
-        await node_b.append(STREAM, {"n": 2}, actor="b", notes="v2")
+        await node_a.append({"n": 1}, actor="a", notes="v1", stream_key=STREAM)
+        await node_b.append({"n": 2}, actor="b", notes="v2", stream_key=STREAM)
         latest = await node_a.get_latest(STREAM)
         self.assertEqual(latest.version, 2)
-        await node_a.append(STREAM, {"n": 3}, actor="a", notes="v3")
+        await node_a.append({"n": 3}, actor="a", notes="v3", stream_key=STREAM)
 
     async def test_rollback_then_reappend_by_fresh_node_is_fork(self) -> None:
         warm = self.ledger()
-        await warm.append(STREAM, {"n": 1}, actor="a", notes="v1")
-        await warm.append(STREAM, {"n": 2}, actor="a", notes="v2")
+        await warm.append({"n": 1}, actor="a", notes="v1", stream_key=STREAM)
+        await warm.append({"n": 2}, actor="a", notes="v2", stream_key=STREAM)
         _delete_newest(self.storage)
         fresh = self.ledger()  # e.g. a newly started pod with no memory
-        await fresh.append(STREAM, {"n": 20}, actor="b", notes="v2'")
-        await fresh.append(STREAM, {"n": 30}, actor="b", notes="v3'")
+        await fresh.append({"n": 20}, actor="b", notes="v2'", stream_key=STREAM)
+        await fresh.append({"n": 30}, actor="b", notes="v3'", stream_key=STREAM)
 
         with self.assertRaises(LedgerRollbackError) as ctx:
             await warm.get_latest(STREAM)
@@ -140,8 +141,8 @@ class TestInMemoryRollbackGuard(_Base):
     async def test_stale_read_race_is_not_reported(self) -> None:
         storage = _StaleOnceStorage()
         led = self.ledger(storage=storage)
-        await led.append(STREAM, {"n": 1}, actor="a", notes="v1")
-        await led.append(STREAM, {"n": 2}, actor="a", notes="v2")
+        await led.append({"n": 1}, actor="a", notes="v1", stream_key=STREAM)
+        await led.append({"n": 2}, actor="a", notes="v2", stream_key=STREAM)
         storage.stale_next = True
         latest = await led.get_latest(STREAM)  # stale v1 read, re-read verifies and returns v2
         assert latest is not None
@@ -152,8 +153,8 @@ class TestHeadAttestation(_Base):
     async def test_rollback_on_idle_stream_detected_by_receiver(self) -> None:
         rcv = self.receiver(skew=0)
         led = self.ledger()
-        await led.append(STREAM, {"admin": True}, actor="a", notes="v1")
-        await led.append(STREAM, {"admin": False}, actor="a", notes="v2 revoke")
+        await led.append({"admin": True}, actor="a", notes="v1", stream_key=STREAM)
+        await led.append({"admin": False}, actor="a", notes="v2 revoke", stream_key=STREAM)
         self.assertEqual(await self.deliver(rcv), ["checkpoint_created"] * 2)
 
         _delete_newest(self.storage)
@@ -169,10 +170,10 @@ class TestHeadAttestation(_Base):
     async def test_replayed_old_attestation_is_stale_not_rollback(self) -> None:
         rcv = self.receiver(skew=60)
         led = self.ledger()
-        await led.append(STREAM, {"n": 1}, actor="a", notes="v1")
+        await led.append({"n": 1}, actor="a", notes="v1", stream_key=STREAM)
         await led.publish_head_attestation()
         old_attestation = self.pub.attestations[0].model_dump(mode="json")
-        await led.append(STREAM, {"n": 2}, actor="a", notes="v2")
+        await led.append({"n": 2}, actor="a", notes="v2", stream_key=STREAM)
         await self.deliver(rcv)
 
         result = await rcv.handle_event(old_attestation)
@@ -183,11 +184,11 @@ class TestHeadAttestation(_Base):
     async def test_in_sync_ahead_and_unknown_streams(self) -> None:
         rcv = self.receiver()
         led = self.ledger()
-        await led.append("synced", {"n": 1}, actor="a", notes="v1")
-        await led.append("ahead", {"n": 1}, actor="a", notes="v1")
+        await led.append({"n": 1}, actor="a", notes="v1", stream_key="synced")
+        await led.append({"n": 1}, actor="a", notes="v1", stream_key="ahead")
         await self.deliver(rcv)
-        await led.append("ahead", {"n": 2}, actor="a", notes="v2 not delivered yet")
-        await led.append("unknown", {"n": 1}, actor="a", notes="never delivered")
+        await led.append({"n": 2}, actor="a", notes="v2 not delivered yet", stream_key="ahead")
+        await led.append({"n": 1}, actor="a", notes="never delivered", stream_key="unknown")
         self.pub.records.clear()
 
         await led.publish_head_attestation()
@@ -199,12 +200,12 @@ class TestHeadAttestation(_Base):
 
     async def test_fork_detected_from_attestation(self) -> None:
         rcv = self.receiver()
-        await self.ledger().append(STREAM, {"n": 1}, actor="a", notes="v1")
+        await self.ledger().append({"n": 1}, actor="a", notes="v1", stream_key=STREAM)
         await self.deliver(rcv)
 
         other_storage, other_pub = InMemoryLedgerStorage(), InMemoryEventPublisher()
         other = self.ledger(storage=other_storage, pub=other_pub)
-        await other.append(STREAM, {"n": 999}, actor="x", notes="different v1")
+        await other.append({"n": 999}, actor="x", notes="different v1", stream_key=STREAM)
         await other.publish_head_attestation()
         result = await rcv.handle_event(other_pub.attestations[0].model_dump(mode="json"))
         self.assertEqual(result.incident.reason, "fork_detected:attested_v1_hash_differs")
@@ -212,7 +213,7 @@ class TestHeadAttestation(_Base):
     async def test_invalid_attestation_recorded_but_never_halts(self) -> None:
         rcv = self.receiver()
         led = self.ledger()
-        await led.append(STREAM, {"n": 1}, actor="a", notes="v1")
+        await led.append({"n": 1}, actor="a", notes="v1", stream_key=STREAM)
         await self.deliver(rcv)
         await led.publish_head_attestation()
         forged = self.pub.attestations[0].model_dump(mode="json")
@@ -227,8 +228,8 @@ class TestHeadAttestation(_Base):
 
     async def test_local_guard_raises_after_publishing(self) -> None:
         led = self.ledger()
-        await led.append(STREAM, {"n": 1}, actor="a", notes="v1")
-        await led.append(STREAM, {"n": 2}, actor="a", notes="v2")
+        await led.append({"n": 1}, actor="a", notes="v1", stream_key=STREAM)
+        await led.append({"n": 2}, actor="a", notes="v2", stream_key=STREAM)
         _delete_newest(self.storage)
         with self.assertRaises(LedgerRollbackError) as ctx:
             await led.publish_head_attestation()
@@ -238,7 +239,7 @@ class TestHeadAttestation(_Base):
     async def test_attestation_chunking(self) -> None:
         led = self.ledger()
         for i in range(5):
-            await led.append(f"s{i}", {"n": i}, actor="a", notes="v1")
+            await led.append({"n": i}, actor="a", notes="v1", stream_key=f"s{i}")
         self.assertEqual(await led.publish_head_attestation(max_streams_per_event=2), 3)
         self.assertEqual([len(a.attestation.heads) for a in self.pub.attestations], [2, 2, 1])
 
@@ -246,7 +247,7 @@ class TestHeadAttestation(_Base):
 class TestForkVersusDuplicate(_Base):
     async def test_malleated_signature_is_a_duplicate_not_a_halt(self) -> None:
         rcv = self.receiver()
-        await self.ledger().append(STREAM, {"n": 1}, actor="a", notes="v1")
+        await self.ledger().append({"n": 1}, actor="a", notes="v1", stream_key=STREAM)
         event = self.pub.events[0].model_dump(mode="json")
         await self.deliver(rcv)
 
@@ -261,11 +262,11 @@ class TestForkVersusDuplicate(_Base):
 
     async def test_append_after_rollback_reports_fork(self) -> None:
         rcv = self.receiver()
-        await self.ledger().append(STREAM, {"n": 1}, actor="a", notes="v1")
-        await self.ledger().append(STREAM, {"n": 2}, actor="a", notes="v2")
+        await self.ledger().append({"n": 1}, actor="a", notes="v1", stream_key=STREAM)
+        await self.ledger().append({"n": 2}, actor="a", notes="v2", stream_key=STREAM)
         await self.deliver(rcv)
         _delete_newest(self.storage)
-        await self.ledger().append(STREAM, {"n": 20}, actor="b", notes="v2'")
+        await self.ledger().append({"n": 20}, actor="b", notes="v2'", stream_key=STREAM)
         self.assertEqual(await self.deliver(rcv), ["fork_detected:v2"])
 
 

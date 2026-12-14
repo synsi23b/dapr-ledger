@@ -58,6 +58,7 @@ async def _verify_dapr_state_ledger(
         ledger_a = Ledger(
             app_id="it-app",
             ledger_id="orders",
+            stream_key="stream_key",
             storage=storage_a,
             signer=signer,
             publisher=pub,
@@ -66,14 +67,15 @@ async def _verify_dapr_state_ledger(
         ledger_b = Ledger(
             app_id="it-app",
             ledger_id="orders",
+            stream_key="stream_key",
             storage=storage_b,
             signer=signer,
             publisher=NullPublisher(),
             key_resolver=resolver,
         )
 
-        v1 = await ledger_a.append("stream-1", {"step": 1}, actor="it", notes="v1")
-        v2 = await ledger_a.append("stream-1", {"step": 2}, actor="it", notes="v2")
+        v1 = await ledger_a.append({"step": 1}, actor="it", notes="v1", stream_key="stream-1")
+        v2 = await ledger_a.append({"step": 2}, actor="it", notes="v2", stream_key="stream-1")
         _expect(v1.version == 1 and v2.version == 2, "expected v1 and v2")
         _expect(len(pub.events) == 2, f"expected 2 published events, got {len(pub.events)}")
         _expect(
@@ -83,8 +85,8 @@ async def _verify_dapr_state_ledger(
 
         # Concurrent appends across distinct streams and same-stream contention
         res_other_a, res_other_b = await asyncio.gather(
-            ledger_a.append("stream-a", {"k": "a"}, actor="it", notes="a1"),
-            ledger_b.append("stream-b", {"k": "b"}, actor="it", notes="b1"),
+            ledger_a.append({"k": "a"}, actor="it", notes="a1", stream_key="stream-a"),
+            ledger_b.append({"k": "b"}, actor="it", notes="b1", stream_key="stream-b"),
         )
         _expect(
             res_other_a.version == 1 and res_other_b.version == 1,
@@ -94,8 +96,8 @@ async def _verify_dapr_state_ledger(
         # Same-stream concurrency from two separate storages: either both succeed sequentially or
         # one hits ConcurrentWriteError; either way, stored history must remain valid and intact.
         race_results = await asyncio.gather(
-            ledger_a.append("stream-race", {"w": 1}, actor="it", notes="r1"),
-            ledger_b.append("stream-race", {"w": 2}, actor="it", notes="r2"),
+            ledger_a.append({"w": 1}, actor="it", notes="r1", stream_key="stream-race"),
+            ledger_b.append({"w": 2}, actor="it", notes="r2", stream_key="stream-race"),
             return_exceptions=True,
         )
         ok_count = 0
@@ -113,12 +115,13 @@ async def _verify_dapr_state_ledger(
         offline_ledger = Ledger(
             app_id="it-app",
             ledger_id="outbox_ledger",
+            stream_key="stream_key",
             storage=storage_a,
             signer=signer,
             publisher=_FailingPublisher(),
             key_resolver=resolver,
         )
-        await offline_ledger.append("ob-1", {"n": 1}, actor="it", notes="queued")
+        await offline_ledger.append({"n": 1}, actor="it", notes="queued", stream_key="ob-1")
         unpub = await storage_a.list_unpublished("outbox_ledger")
         _expect(len(unpub) == 1, f"expected 1 unpublished entry, got {len(unpub)}")
         await storage_a.mark_published("outbox_ledger", "ob-1", 1)
@@ -130,6 +133,7 @@ async def _verify_dapr_state_ledger(
         cold_ledger = Ledger(
             app_id="it-app",
             ledger_id="orders",
+            stream_key="stream_key",
             storage=storage_b,
             signer=signer,
             publisher=NullPublisher(),
@@ -138,7 +142,7 @@ async def _verify_dapr_state_ledger(
         latest = await cold_ledger.get_latest("stream-1")
         _expect(latest is not None and latest.version == 2, "cold get_latest should return v2")
 
-        v3 = await ledger_a.append("stream-1", {"step": 3}, actor="it", notes="v3")
+        v3 = await ledger_a.append({"step": 3}, actor="it", notes="v3", stream_key="stream-1")
         _expect(v3.version == 3, "expected v3")
         warm_latest = await cold_ledger.get_latest("stream-1")
         _expect(
@@ -202,13 +206,14 @@ async def _verify_dapr_state_checkpoint(
         ledger = Ledger(
             app_id="it-cp-app",
             ledger_id="cp_ledger",
+            stream_key="stream_key",
             storage=ledger_storage,
             signer=signer,
             publisher=pub,
             key_resolver=resolver,
         )
-        await ledger.append("cp-stream", {"seq": 1}, actor="it", notes="v1")
-        await ledger.append("cp-stream", {"seq": 2}, actor="it", notes="v2")
+        await ledger.append({"seq": 1}, actor="it", notes="v1", stream_key="cp-stream")
+        await ledger.append({"seq": 2}, actor="it", notes="v2", stream_key="cp-stream")
         await ledger.publish_head_attestation()
 
         receiver = CheckpointReceiver(
@@ -241,6 +246,7 @@ async def _verify_dapr_state_checkpoint(
         fork_ledger = Ledger(
             app_id="it-cp-app",
             ledger_id="cp_ledger",
+            stream_key="stream_key",
             storage=DaprStateLedgerStorage(
                 store_name="statestore",
                 dapr_http_url=dapr_http_url,
@@ -252,8 +258,10 @@ async def _verify_dapr_state_checkpoint(
             key_resolver=resolver,
         )
         try:
-            await fork_ledger.append("cp-stream", {"seq": 1}, actor="it", notes="v1")
-            await fork_ledger.append("cp-stream", {"seq": 999}, actor="it", notes="forked-v2")
+            await fork_ledger.append({"seq": 1}, actor="it", notes="v1", stream_key="cp-stream")
+            await fork_ledger.append(
+                {"seq": 999}, actor="it", notes="forked-v2", stream_key="cp-stream"
+            )
             fork_ev = fork_ledger._publisher.events[1].model_dump(mode="json")  # type: ignore[attr-defined]
         finally:
             await fork_ledger._storage.close()  # type: ignore[attr-defined]
@@ -289,14 +297,15 @@ async def _verify_mongo_ledger(
         ledger = Ledger(
             app_id="it-mongo-app",
             ledger_id="mongo_orders",
+            stream_key="stream_key",
             storage=storage,
             signer=signer,
             publisher=pub,
             key_resolver=resolver,
         )
-        await ledger.append("m-1", {"v": 1}, actor="it", notes="one")
-        await ledger.append("m-1", {"v": 2}, actor="it", notes="two")
-        await ledger.append("m-1", {"v": 3}, actor="it", notes="three")
+        await ledger.append({"v": 1}, actor="it", notes="one", stream_key="m-1")
+        await ledger.append({"v": 2}, actor="it", notes="two", stream_key="m-1")
+        await ledger.append({"v": 3}, actor="it", notes="three", stream_key="m-1")
 
         latest = await ledger.get_latest("m-1")
         _expect(latest is not None and latest.version == 3, "expected mongo latest v3")
@@ -307,12 +316,13 @@ async def _verify_mongo_ledger(
         offline_ledger = Ledger(
             app_id="it-mongo-app",
             ledger_id="mongo_outbox",
+            stream_key="stream_key",
             storage=storage,
             signer=signer,
             publisher=_FailingPublisher(),
             key_resolver=resolver,
         )
-        await offline_ledger.append("mo-1", {"v": 1}, actor="it", notes="queued")
+        await offline_ledger.append({"v": 1}, actor="it", notes="queued", stream_key="mo-1")
         _expect(len(await storage.list_unpublished("mongo_outbox")) == 1, "expected 1 unpub")
         await storage.mark_published("mongo_outbox", "mo-1", 1)
         _expect(len(await storage.list_unpublished("mongo_outbox")) == 0, "expected 0 unpub")
@@ -325,6 +335,7 @@ async def _verify_mongo_ledger(
         cold_ledger = Ledger(
             app_id="it-mongo-app",
             ledger_id="mongo_orders",
+            stream_key="stream_key",
             storage=storage,
             signer=signer,
             publisher=NullPublisher(),
@@ -392,13 +403,14 @@ async def _verify_postgres_ledger(
         ledger = Ledger(
             app_id="it-pg-app",
             ledger_id="pg_orders",
+            stream_key="stream_key",
             storage=storage,
             signer=signer,
             publisher=pub,
             key_resolver=resolver,
         )
-        await ledger.append("p-1", {"v": 1}, actor="it", notes="one")
-        await ledger.append("p-1", {"v": 2}, actor="it", notes="two")
+        await ledger.append({"v": 1}, actor="it", notes="one", stream_key="p-1")
+        await ledger.append({"v": 2}, actor="it", notes="two", stream_key="p-1")
         latest = await ledger.get_latest("p-1")
         _expect(latest is not None and latest.version == 2, "expected postgres latest v2")
         tail = await storage.get_history("pg_orders", "p-1", min_version=2)
@@ -407,12 +419,13 @@ async def _verify_postgres_ledger(
         offline = Ledger(
             app_id="it-pg-app",
             ledger_id="pg_outbox",
+            stream_key="stream_key",
             storage=storage,
             signer=signer,
             publisher=_FailingPublisher(),
             key_resolver=resolver,
         )
-        await offline.append("po-1", {"v": 1}, actor="it", notes="queued")
+        await offline.append({"v": 1}, actor="it", notes="queued", stream_key="po-1")
         _expect(len(await storage.list_unpublished("pg_outbox")) == 1, "expected 1 pg unpub")
         await storage.mark_published("pg_outbox", "po-1", 1)
         _expect(len(await storage.list_unpublished("pg_outbox")) == 0, "expected 0 pg unpub")

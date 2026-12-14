@@ -6,7 +6,7 @@ import inspect
 import json
 import logging
 import logging.config
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any, Literal
 
@@ -212,48 +212,48 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        resolved_storage = storage or cfg.build_storage()
-        for attempt in range(cfg.startup_retry_attempts):
-            try:
-                await resolved_storage.ensure_containers()
-                break
-            except Exception as exc:
-                if attempt == cfg.startup_retry_attempts - 1:
-                    raise
-                logger.warning(
-                    "Checkpoint storage startup check failed (attempt %s/%s): %s",
-                    attempt + 1,
-                    cfg.startup_retry_attempts,
-                    exc,
-                )
-                await asyncio.sleep(cfg.startup_retry_delay_seconds)
+        async def _close_obj(obj: Any) -> None:
+            close_fn = getattr(obj, "close", None)
+            if callable(close_fn):
+                res = close_fn()
+                if inspect.isawaitable(res):
+                    await res
 
-        resolved_key = key_resolver or cfg.build_key_resolver()
-        resolved_policy = policy or cfg.build_policy()
-        receiver = CheckpointReceiver(
-            storage=resolved_storage,
-            key_resolver=resolved_key,
-            policy=resolved_policy,
-            attestation_clock_skew_seconds=cfg.attestation_clock_skew_seconds,
-            gap_timeout_seconds=cfg.gap_timeout_seconds,
-        )
-        app.state.pubsub_name = pubsub_name or cfg.pubsub_name
-        app.state.ledger_topic = ledger_topic or cfg.ledger_topic
-        app.state.receiver = receiver
-        app.state.authenticator = authenticator or cfg.build_authenticator()
-        try:
+        async with AsyncExitStack() as stack:
+            resolved_storage = storage or cfg.build_storage()
+            if owns_storage:
+                stack.push_async_callback(_close_obj, resolved_storage)
+            for attempt in range(cfg.startup_retry_attempts):
+                try:
+                    await resolved_storage.ensure_containers()
+                    break
+                except Exception as exc:
+                    if attempt == cfg.startup_retry_attempts - 1:
+                        raise
+                    logger.warning(
+                        "Checkpoint storage startup check failed (attempt %s/%s): %s",
+                        attempt + 1,
+                        cfg.startup_retry_attempts,
+                        exc,
+                    )
+                    await asyncio.sleep(cfg.startup_retry_delay_seconds)
+
+            resolved_key = key_resolver or cfg.build_key_resolver()
+            if owns_key_resolver:
+                stack.push_async_callback(_close_obj, resolved_key)
+            resolved_policy = policy or cfg.build_policy()
+            receiver = CheckpointReceiver(
+                storage=resolved_storage,
+                key_resolver=resolved_key,
+                policy=resolved_policy,
+                attestation_clock_skew_seconds=cfg.attestation_clock_skew_seconds,
+                gap_timeout_seconds=cfg.gap_timeout_seconds,
+            )
+            app.state.pubsub_name = pubsub_name or cfg.pubsub_name
+            app.state.ledger_topic = ledger_topic or cfg.ledger_topic
+            app.state.receiver = receiver
+            app.state.authenticator = authenticator or cfg.build_authenticator()
             yield
-        finally:
-            for owned, obj in (
-                (owns_storage, resolved_storage),
-                (owns_key_resolver, resolved_key),
-            ):
-                if owned:
-                    close_fn = getattr(obj, "close", None)
-                    if callable(close_fn):
-                        res = close_fn()
-                        if inspect.isawaitable(res):
-                            await res
 
     app = FastAPI(
         title="dapr-ledger-checkpoint",
@@ -325,7 +325,12 @@ def create_app(
     @app.post("/events/ledger-entries", dependencies=[Depends(_verify_dapr_app_token)])
     async def on_ledger_entry(request: Request):
         declared = request.headers.get("content-length")
-        if declared is not None and declared.isdigit() and int(declared) > MAX_EVENT_BYTES:
+        if (
+            declared is not None
+            and declared.isascii()
+            and declared.isdigit()
+            and int(declared) > MAX_EVENT_BYTES
+        ):
             raise HTTPException(status_code=413)
         chunks: list[bytes] = []
         total = 0

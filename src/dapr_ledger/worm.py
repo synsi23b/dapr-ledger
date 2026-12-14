@@ -9,10 +9,9 @@ from pydantic import BaseModel, Field, ValidationError
 
 from dapr_ledger.checkpoint import (
     AllowlistPolicy,
-    _compute_checkpoint_hash,
-    _normalized_entry_dict,
+    _records_equivalent,
+    _safe_compute_checkpoint_hash,
 )
-from dapr_ledger.jcs import canonicalize
 from dapr_ledger.models import CheckpointRecord, validate_identifier
 from dapr_ledger.signing import KeyResolver
 from dapr_ledger.storage import _encode_seg, checkpoint_blob_name
@@ -56,16 +55,6 @@ class WormVerificationReport(BaseModel):
     corrupted_records: int
     streams: list[WormStreamReport]
     global_issues: list[WormRecordIssue] = Field(default_factory=list)
-
-
-def _records_equivalent(a: CheckpointRecord, b: CheckpointRecord) -> bool:
-    return (
-        a.entry_hash == b.entry_hash
-        and a.key_id == b.key_id
-        and a.algorithm == b.algorithm
-        and canonicalize(_normalized_entry_dict(a.entry))
-        == canonicalize(_normalized_entry_dict(b.entry))
-    )
 
 
 async def _verify_single_stream(
@@ -161,7 +150,7 @@ async def _verify_single_stream(
             if rec.prev_checkpoint_hash != prev_checkpoint_hash:
                 reasons.append("prev_checkpoint_hash_mismatch")
 
-        expected_cp_hash = _compute_checkpoint_hash(
+        expected_cp_hash = _safe_compute_checkpoint_hash(
             entry_hash=rec.entry_hash,
             prev_checkpoint_hash=rec.prev_checkpoint_hash,
             start_version=rec.start_version,
@@ -169,7 +158,7 @@ async def _verify_single_stream(
             algorithm=rec.algorithm,
             signature=rec.signature,
         )
-        if rec.checkpoint_hash != expected_cp_hash:
+        if expected_cp_hash is None or rec.checkpoint_hash != expected_cp_hash:
             reasons.append("checkpoint_hash_mismatch")
 
         if not entry.actor.strip():

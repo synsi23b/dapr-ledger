@@ -22,7 +22,12 @@ from dapr_ledger.models import (
     StreamCursor,
     StreamSnapshot,
 )
-from dapr_ledger.storage import StoredEntry, _encode_seg, deserialize_stored_entry
+from dapr_ledger.storage import (
+    StoredEntry,
+    _encode_seg,
+    deserialize_stored_entry,
+    parse_cursor_payload,
+)
 
 logger = logging.getLogger(__name__)
 _BULK_GET_CHUNK_SIZE = 500
@@ -201,9 +206,10 @@ class DaprStateLedgerStorage(_DaprClientMixin):
                 streams.sort()
 
             unpub_raw, unpub_etag = await self._http.state_get(self.store_name, ukey, metadata=meta)
-            unpub: list[dict[str, Any]] = list(unpub_raw) if isinstance(unpub_raw, list) else []
+            unpub: list[Any] = list(unpub_raw) if isinstance(unpub_raw, list) else []
             if not any(
-                item.get("stream_key") == record.stream_key
+                isinstance(item, dict)
+                and item.get("stream_key") == record.stream_key
                 and item.get("version") == record.version
                 for item in unpub
             ):
@@ -264,7 +270,11 @@ class DaprStateLedgerStorage(_DaprClientMixin):
             filtered = [
                 x
                 for x in unpub
-                if not (x.get("stream_key") == stream_key and x.get("version") == version)
+                if not (
+                    isinstance(x, dict)
+                    and x.get("stream_key") == stream_key
+                    and x.get("version") == version
+                )
             ]
             return filtered if len(filtered) != len(unpub) else None
 
@@ -548,27 +558,36 @@ class DaprStateCheckpointStorage(_DaprClientMixin):
             raise BlobAlreadyExistsError(f"Checkpoint already exists: {key}") from exc
 
         akey = self._cp_anchor_key(e.app_id, e.ledger_id, e.stream_key)
-        anchor_val, _ = await self._http.state_get(self.store_name, akey)
-        if anchor_val is None:
+        for _ in range(5):
+            anchor_val, anchor_etag = await self._http.state_get(self.store_name, akey)
+            if (
+                isinstance(anchor_val, int)
+                and not isinstance(anchor_val, bool)
+                and anchor_val >= e.version
+            ):
+                break
             try:
                 await self._http.state_save(
-                    self.store_name, [_first_write_item(akey, e.version, None)]
+                    self.store_name,
+                    [
+                        _first_write_item(
+                            akey, e.version, anchor_etag if anchor_val is not None else None
+                        )
+                    ],
                 )
+                break
             except PreconditionFailedError:
-                pass
+                continue
 
     async def get_cursor(
         self, app_id: str, ledger_id: str, stream_key: str
     ) -> tuple[StreamCursor | None, str | None]:
-        data, etag = await self._http.state_get(
-            self.store_name, self._cursor_key(app_id, ledger_id, stream_key)
-        )
+        key = self._cursor_key(app_id, ledger_id, stream_key)
+        data, etag = await self._http.state_get(self.store_name, key)
         if data is None:
             return None, None
-        try:
-            return StreamCursor.model_validate(data), etag
-        except ValidationError as exc:
-            raise StorageUnavailableError(f"Corrupted cursor record: {exc}") from exc
+        cursor = parse_cursor_payload(data, app_id, ledger_id, stream_key, log=logger, label=key)
+        return cursor, etag
 
     async def put_cursor(self, cursor: StreamCursor, etag: str | None) -> None:
         key = self._cursor_key(cursor.app_id, cursor.ledger_id, cursor.stream_key)

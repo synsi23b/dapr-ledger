@@ -65,6 +65,7 @@ class Ledger(Generic[TPayload]):
         *,
         app_id: str,
         ledger_id: str,
+        stream_key: str,
         storage: LedgerStorage,
         signer: Signer,
         publisher: EventPublisher,
@@ -78,6 +79,7 @@ class Ledger(Generic[TPayload]):
     ) -> None:
         self.app_id = validate_identifier(app_id, field_name="app_id")
         self.ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
+        self.stream_key = self._validate_stream_key_field(stream_key, schema)
         self._storage = storage
         self._signer = signer
         self._key_resolver = key_resolver or SignerKeyResolver(signer)
@@ -261,52 +263,61 @@ class Ledger(Generic[TPayload]):
 
     async def append(
         self,
-        stream_key: str,
         payload: TPayload | dict[str, Any],
         *,
         actor: str,
         notes: str,
+        stream_key: str | None = None,
     ) -> LedgerEntry[TPayload]:
         """Append a signed entry to transactional storage."""
         self._notify_async_activity()
-        return await self._append_internal(stream_key, payload, actor=actor, notes=notes)
+        return await self._append_internal(payload, actor=actor, notes=notes, stream_key=stream_key)
+
+    @staticmethod
+    def _validate_stream_key_field(stream_key: str, schema: type[BaseModel] | None) -> str:
+        if not isinstance(stream_key, str) or not (clean := stream_key.strip()):
+            raise ValueError("stream_key field name is required")
+        if schema is not None and clean not in schema.model_fields:
+            raise ValueError(f"stream_key {clean!r} is not a field on schema {schema.__name__}")
+        return clean
+
+    @staticmethod
+    def _clean_text(value: str, name: str, max_len: int | None = None) -> str:
+        if not isinstance(value, str):
+            raise ValueError(f"{name} must be a string")
+        clean = value.strip()
+        if not clean:
+            raise ValueError(f"{name} is required")
+        if max_len is not None and len(clean) > max_len:
+            raise ValueError(f"{name} must be <= {max_len} characters")
+        return clean
 
     @staticmethod
     def _clean_stream_key(stream_key: str) -> str:
-        if not isinstance(stream_key, str):
-            raise ValueError("stream_key must be a string")
-        clean = stream_key.strip()
-        if not clean:
-            raise ValueError("stream_key is required")
+        clean = Ledger._clean_text(stream_key, "stream_key")
         return validate_identifier(clean, field_name="stream_key")
 
     async def _append_internal(
         self,
-        stream_key: str,
         payload: Any,
         *,
         actor: str,
         notes: str,
+        stream_key: str | None = None,
+        _require_empty: bool = False,
     ) -> LedgerEntry[TPayload]:
-        stream_clean = self._clean_stream_key(stream_key)
-        if not isinstance(actor, str):
-            raise ValueError("actor must be a string")
-        actor_clean = actor.strip()
-        if not actor_clean:
-            raise ValueError("actor is required")
-        if len(actor_clean) > 512:
-            raise ValueError("actor must be <= 512 characters")
-        if not isinstance(notes, str):
-            raise ValueError("notes must be a string")
-        notes_clean = notes.strip()
-        if not notes_clean:
-            raise ValueError("notes is required")
-        if len(notes_clean) > 500:
-            raise ValueError("notes must be <= 500 characters")
+        actor_clean = self._clean_text(actor, "actor", 512)
+        notes_clean = self._clean_text(notes, "notes", 500)
 
         validated_payload, payload_dict = self._validate_payload(payload)
+        if stream_key is None and self.stream_key not in payload_dict:
+            raise ValueError(f"payload is missing stream_key field {self.stream_key!r}")
+        raw_key = payload_dict[self.stream_key] if stream_key is None else stream_key
+        stream_clean = self._clean_stream_key(raw_key)
         async with self._acquire_stream_lock(stream_clean):
             latest = await self._storage.get_latest(self.ledger_id, stream_clean)
+            if _require_empty and latest is not None:
+                raise ValueError(f"Target epoch stream {stream_clean!r} already exists")
             version, prev_hash, tail_verified = await self._verify_append_base(stream_clean, latest)
 
             timestamp_iso = utc_now_iso()
@@ -951,35 +962,77 @@ class Ledger(Generic[TPayload]):
         cursor_ver = min_version
         expected_prev_hash: str | None = None
         seen_any = False
+        known = self._known_heads.get(stream_clean)
+        if known is not None and min_version > known[0]:
+            tail_anchor = await self._fetch_from_known(stream_clean, known[0])
+            if not tail_anchor:
+                raise LedgerRollbackError(stream_clean, [f"rollback:known_v{known[0]}_got_empty"])
+            try:
+                if self._head_of(tail_anchor[0]) != known:
+                    raise LedgerRollbackError(
+                        stream_clean, [f"fork:known_v{known[0]}_hash_changed"]
+                    )
+                prefix_docs = [
+                    d
+                    for d in tail_anchor
+                    if (h := self._head_of(d)) is not None and h[0] < min_version
+                ]
+            except (KeyError, TypeError, ValueError) as exc:
+                raise LedgerTamperedError(stream_clean, ["corrupted_head"]) from exc
+            if prefix_docs:
+                verified_pre = self._collect_verified_entries(
+                    stream_clean,
+                    self._wrap_verified_docs(
+                        await self._verify_docs(
+                            stream_clean, prefix_docs, expected_start_version=known[0]
+                        )
+                    ),
+                )
+                expected_prev_hash = verified_pre[-1].entry_hash
 
         while True:
             page_docs = await self._get_history_page(
                 stream_clean, start_ver=cursor_ver, page_size=page_size
             )
-            if not page_docs:
-                break
-            verified = self._wrap_verified_docs(
-                await self._verify_docs(stream_clean, page_docs, expected_start_version=cursor_ver)
-            )
-            entries = self._collect_verified_entries(stream_clean, verified)
-            first = entries[0]
-            if seen_any and first.prev_hash != expected_prev_hash:
-                raise LedgerTamperedError(stream_clean, [f"v{first.version}:prev_hash_mismatch"])
-            if not seen_any and min_version > 1 and not first.prev_hash:
-                raise LedgerTamperedError(stream_clean, [f"v{first.version}:prev_hash_mismatch"])
-            known = self._known_heads.get(stream_clean)
-            if known is not None:
+            if page_docs:
+                verified = self._wrap_verified_docs(
+                    await self._verify_docs(
+                        stream_clean, page_docs, expected_start_version=cursor_ver
+                    )
+                )
+                entries = self._collect_verified_entries(stream_clean, verified)
+                first = entries[0]
+                if expected_prev_hash is not None and first.prev_hash != expected_prev_hash:
+                    raise LedgerTamperedError(
+                        stream_clean, [f"v{first.version}:prev_hash_mismatch"]
+                    )
+                if not seen_any and min_version > 1 and not first.prev_hash:
+                    raise LedgerTamperedError(
+                        stream_clean, [f"v{first.version}:prev_hash_mismatch"]
+                    )
+                if known is not None:
+                    for entry in entries:
+                        if entry.version == known[0] and entry.entry_hash != known[1]:
+                            raise LedgerRollbackError(
+                                stream_clean, [f"fork:known_v{known[0]}_hash_changed"]
+                            )
                 for entry in entries:
-                    if entry.version == known[0] and entry.entry_hash != known[1]:
-                        raise LedgerRollbackError(
-                            stream_clean, [f"fork:known_v{known[0]}_hash_changed"]
-                        )
-            for entry in entries:
-                yield entry
-            seen_any = True
-            expected_prev_hash = entries[-1].entry_hash
-            cursor_ver = entries[-1].version + 1
+                    yield entry
+                seen_any = True
+                expected_prev_hash = entries[-1].entry_hash
+                cursor_ver = entries[-1].version + 1
             if len(page_docs) < page_size:
+                latest_raw = await self._storage.get_latest(self.ledger_id, stream_clean)
+                if latest_raw is not None:
+                    try:
+                        tip = self._head_of(latest_raw)
+                    except (KeyError, TypeError, ValueError) as exc:
+                        raise LedgerTamperedError(stream_clean, ["corrupted_head"]) from exc
+                    if tip is not None and tip[0] >= cursor_ver:
+                        raise LedgerTamperedError(
+                            stream_clean,
+                            [f"v{tip[0]}:version_gap:expected_{cursor_ver}_got_{tip[0]}"],
+                        )
                 break
 
         if not seen_any:

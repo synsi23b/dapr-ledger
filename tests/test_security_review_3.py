@@ -145,12 +145,13 @@ class TestSecurityReview3(unittest.IsolatedAsyncioTestCase):
         led = Ledger(
             app_id=APP,
             ledger_id=LEDGER,
+            stream_key="stream_key",
             storage=self.storage,
             signer=self.signer,
             publisher=self.pub,
         )
         for i in range(1, count + 1):
-            await led.append(STREAM, {"n": i}, actor="alice", notes=f"v{i}")
+            await led.append({"n": i}, actor="alice", notes=f"v{i}", stream_key=STREAM)
         return [e.model_dump(mode="json") for e in self.pub.events]
 
     async def test_f1_worm_halt_persistence_and_mid_history_v1_recovery(self) -> None:
@@ -161,11 +162,12 @@ class TestSecurityReview3(unittest.IsolatedAsyncioTestCase):
         fork_led = Ledger(
             app_id=APP,
             ledger_id=LEDGER,
+            stream_key="stream_key",
             storage=fork_storage,
             signer=self.signer,
             publisher=fork_pub,
         )
-        await fork_led.append(STREAM, {"n": 99}, actor="alice", notes="evil-v1")
+        await fork_led.append({"n": 99}, actor="alice", notes="evil-v1", stream_key=STREAM)
         fork_v1 = fork_pub.events[0].model_dump(mode="json")
 
         fake_svc = _FakeBlobSvc()
@@ -290,19 +292,20 @@ class TestSecurityReview3(unittest.IsolatedAsyncioTestCase):
         led = Ledger(
             app_id=APP,
             ledger_id=LEDGER,
+            stream_key="stream_key",
             storage=self.storage,
             signer=self.signer,
             publisher=self.pub,
             key_resolver=_SlowReadResolver(),
         )
-        await led.append(STREAM, {"n": 1}, actor="alice", notes="v1")
+        await led.append({"n": 1}, actor="alice", notes="v1", stream_key=STREAM)
         warm = await led.get_latest(STREAM)
         assert warm is not None and warm.version == 1
 
         # Concurrent append during warm get_latest and get_history must not raise rollback
         async def _writer() -> None:
             await gate.wait()
-            await led.append(STREAM, {"n": 2}, actor="alice", notes="v2")
+            await led.append({"n": 2}, actor="alice", notes="v2", stream_key=STREAM)
 
         pause_reads = True
         gate.clear()
@@ -428,12 +431,13 @@ class TestSecurityReview3(unittest.IsolatedAsyncioTestCase):
         led = Ledger(
             app_id=APP,
             ledger_id=LEDGER,
+            stream_key="stream_key",
             storage=self.storage,
             signer=self.signer,
             publisher=self.pub,
         )
         with self.assertRaises(ValueError):
-            await led.append(STREAM, {"x": 1}, actor="a" * 513, notes="ok")
+            await led.append({"x": 1}, actor="a" * 513, notes="ok", stream_key=STREAM)
         vc = await verify_chain(
             [{**self.storage._docs[LEDGER][0], "actor": "a" * 513}],
             key_resolver=LocalPemKeyResolver(
@@ -515,6 +519,7 @@ class TestSecurityReview3(unittest.IsolatedAsyncioTestCase):
             Ledger(
                 app_id=APP,
                 ledger_id=LEDGER,
+                stream_key="stream_key",
                 storage=self.storage,
                 signer=self.signer,
                 publisher=self.pub,
@@ -524,12 +529,13 @@ class TestSecurityReview3(unittest.IsolatedAsyncioTestCase):
         led_r = Ledger(
             app_id=APP,
             ledger_id=LEDGER,
+            stream_key="stream_key",
             storage=self.storage,
             signer=rogue,
             publisher=self.pub,
             allowed_key_ids=[self.signer.key_id],
         )
-        await led_r.append(STREAM, {"n": 1}, actor="mallory", notes="v1")
+        await led_r.append({"n": 1}, actor="mallory", notes="v1", stream_key=STREAM)
         self.assertEqual(led_r._verified_heads, {})
 
         # Reject URL/path/whitespace in allowed_vault_hosts
@@ -594,12 +600,13 @@ class TestSecurityReview3(unittest.IsolatedAsyncioTestCase):
         led = Ledger(
             app_id=APP,
             ledger_id=LEDGER,
+            stream_key="stream_key",
             storage=self.storage,
             signer=self.signer,
             publisher=self.pub,
         )
-        await led.append(STREAM, {"n": 1}, actor="a", notes="v1")
-        await led.append(STREAM, {"n": 2}, actor="a", notes="v2")
+        await led.append({"n": 1}, actor="a", notes="v1", stream_key=STREAM)
+        await led.append({"n": 2}, actor="a", notes="v2", stream_key=STREAM)
         self.storage._docs[LEDGER].append({**self.storage._docs[LEDGER][1], "version": "bad"})
         hist = await self.storage.get_history(LEDGER, STREAM, min_version=2)
         self.assertTrue(any(isinstance(d, dict) and d.get("version") == "bad" for d in hist))

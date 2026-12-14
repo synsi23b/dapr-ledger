@@ -196,10 +196,12 @@ class PostgresLedgerStorage:
 
     async def close(self) -> None:
         """Close the internally owned connection pool, leaving any injected pool open."""
-        if self._owns_pool and self._pool is not None:
-            await self._pool.close()
-            self._pool = None
-            self._pool_opened = False
+        async with self._pool_lock:
+            if self._owns_pool and self._pool is not None:
+                pool = self._pool
+                self._pool = None
+                self._pool_opened = False
+                await pool.close()
 
     async def __aenter__(self) -> Self:
         await self._get_pool()

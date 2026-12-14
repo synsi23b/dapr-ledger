@@ -12,7 +12,6 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
   verify:
@@ -22,9 +21,30 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.14"
-      - name: Run lint, format, and unit tests
+      - name: Verify tag matches package version
+        run: |
+          python - <<'EOF'
+          import os, re, tomllib
+          from pathlib import Path
+
+          tag_version = os.environ["GITHUB_REF_NAME"].removeprefix("v")
+          pyproject_version = tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"]
+          module_text = Path("src/dapr_ledger/version.py").read_text()
+          match = re.search(r'^__version__\s*=\s*"([^"]+)"', module_text, re.MULTILINE)
+          module_version = match.group(1) if match else None
+
+          if not (tag_version == pyproject_version == module_version):
+              raise SystemExit(
+                  f"Version mismatch: tag={tag_version!r}, "
+                  f"pyproject.toml={pyproject_version!r}, "
+                  f"version.py={module_version!r}"
+              )
+          print(f"Verified release version: {tag_version}")
+          EOF
+      - name: Run lint, format, security audit, and unit tests
         run: |
           pip install -e ".[all,dev]" -e ./tools/ledger-cli
+          pip-audit --skip-editable --progress-spinner off
           ruff check src tests tools/ledger-cli playground scripts
           ruff format --check src tests tools/ledger-cli playground scripts
           python -m unittest discover -s tests -v
@@ -36,15 +56,88 @@ jobs:
             echo "ERROR: shell must not exist in distroless runtime image" >&2
             exit 1
           fi
-          docker run --rm --entrypoint /app/.venv/bin/python dapr-ledger-checkpoint:verify -c "import os; assert os.getuid() == 65532"
+          docker run --rm --entrypoint /app/.venv/bin/python dapr-ledger-checkpoint:verify -c "
+          import importlib.metadata, os, pathlib, shutil, ssl
+          assert os.getuid() == 65532 and os.getgid() == 65532, (os.getuid(), os.getgid())
+          assert shutil.which('pip') is None and shutil.which('uv') is None and shutil.which('sh') is None
+          dists = {d.metadata['Name'].lower() for d in importlib.metadata.distributions()}
+          for forbidden in ('pip', 'setuptools', 'wheel', 'hatchling', 'pymongo', 'psycopg', 'psycopg-pool', 'ruff', 'uvloop', 'pyyaml', 'websockets', 'watchfiles', 'python-dotenv', 'httptools', 'httpx'):
+              assert forbidden not in dists, f'unexpected dist: {forbidden}'
+          assert 'httpx2' in dists
+          assert ssl.create_default_context().cert_store_stats()['x509_ca'] > 50
+          for p in ('/app/.venv/.write_probe', '/python/.write_probe'):
+              try:
+                  pathlib.Path(p).write_text('x')
+                  raise AssertionError(f'should not be writable: {p}')
+              except PermissionError:
+                  pass
+          print('Container hardening invariants OK')
+          "
           if docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true dapr-ledger-checkpoint:verify 2>/dev/null; then
             echo "ERROR: container must fail closed without production config" >&2
             exit 1
           fi
+          cid=""
+          trap '[ -n "$cid" ] && docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+          cid=$(docker run -d \
+            --read-only \
+            --cap-drop=ALL \
+            --security-opt=no-new-privileges:true \
+            --tmpfs /data/checkpoint-store:rw,mode=0777 \
+            -e CHECKPOINT_STORAGE_BACKEND=file \
+            -e AUTH_MODE=easyauth \
+            -e APP_API_TOKEN=ghcr-verify-token \
+            -e LOG_FORMAT=json \
+            -e 'ALLOWLIST_JSON={"apps":{"app1":{"key_ids":["kid-1"]}}}' \
+            dapr-ledger-checkpoint:verify)
+          docker exec "$cid" /app/.venv/bin/python -c "
+          import json, time, urllib.error, urllib.request
+          for _ in range(20):
+              try:
+                  with urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2) as r:
+                      assert r.status == 200 and json.loads(r.read())['status'] == 'ok'
+                      break
+              except Exception:
+                  time.sleep(0.5)
+          else:
+              raise SystemExit('server did not become healthy')
+          try:
+              urllib.request.urlopen('http://127.0.0.1:8000/dapr/subscribe', timeout=2)
+              raise AssertionError('expected 401 without token')
+          except urllib.error.HTTPError as e:
+              assert e.code == 401
+          req = urllib.request.Request('http://127.0.0.1:8000/dapr/subscribe', headers={'dapr-api-token': 'ghcr-verify-token'})
+          with urllib.request.urlopen(req, timeout=2) as r:
+              assert r.status == 200
+          print('Live hardened smoke test OK')
+          "
+      - name: Trivy misconfiguration scan (Dockerfile & Dapr configs)
+        run: |
+          docker run --rm \
+            -v "$PWD:/repo:ro" \
+            ghcr.io/aquasecurity/trivy:0.77.0 config \
+            --severity HIGH,CRITICAL \
+            --exit-code 1 \
+            /repo
+      - name: Trivy vulnerability scan (reference container image)
+        run: |
+          mkdir -p "$HOME/.cache/dapr-ledger-check"
+          docker save -o "$HOME/.cache/dapr-ledger-check/ghcr-image.tar" dapr-ledger-checkpoint:verify
+          docker run --rm \
+            -v "$HOME/.cache/dapr-ledger-check/ghcr-image.tar:/image.tar:ro" \
+            ghcr.io/aquasecurity/trivy:0.77.0 image \
+            --input /image.tar \
+            --severity HIGH,CRITICAL \
+            --ignore-unfixed \
+            --exit-code 1
+          rm -f "$HOME/.cache/dapr-ledger-check/ghcr-image.tar"
 
   docker:
     needs: verify
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v6
       - uses: docker/setup-qemu-action@v4

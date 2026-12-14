@@ -297,9 +297,13 @@ class TestPostgresLedgerStorage(unittest.IsolatedAsyncioTestCase):
                 signer=signer,
                 publisher=NullPublisher(),
             )
-            ledger = runtime.get_ledger("orders")
-            e1 = await ledger.append("ord-1", {"amount": 10}, actor="alice", notes="init")
-            e2 = await ledger.append("ord-1", {"amount": 20}, actor="alice", notes="second")
+            ledger = runtime.get_ledger("orders", stream_key="stream_key")
+            e1 = await ledger.append(
+                {"amount": 10}, actor="alice", notes="init", stream_key="ord-1"
+            )
+            e2 = await ledger.append(
+                {"amount": 20}, actor="alice", notes="second", stream_key="ord-1"
+            )
             self.assertEqual(e1.version, 1)
             self.assertEqual(e2.version, 2)
             self.assertEqual(await storage.list_unpublished("orders"), [])
@@ -316,6 +320,7 @@ class TestPostgresLedgerStorage(unittest.IsolatedAsyncioTestCase):
             cold = Ledger(
                 app_id="pg-app",
                 ledger_id="orders",
+                stream_key="stream_key",
                 storage=storage,
                 signer=signer,
                 publisher=NullPublisher(),
@@ -333,11 +338,12 @@ class TestPostgresLedgerStorage(unittest.IsolatedAsyncioTestCase):
             offline = Ledger(
                 app_id="pg-app",
                 ledger_id="orders",
+                stream_key="stream_key",
                 storage=storage,
                 signer=signer,
                 publisher=_FailingPublisher(),
             )
-            e3 = await offline.append("ord-2", {"x": 1}, actor="bob", notes="queued")
+            e3 = await offline.append({"x": 1}, actor="bob", notes="queued", stream_key="ord-2")
             self.assertEqual(e3.version, 1)
             unpub = await storage.list_unpublished("orders")
             self.assertEqual(len(unpub), 1)
@@ -401,9 +407,9 @@ class TestPostgresLedgerStorage(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
                 snapshot_interval=2,
             )
-            writer = runtime.get_ledger("orders")
+            writer = runtime.get_ledger("orders", stream_key="stream_key")
             for i in range(1, 6):
-                await writer.append("s1", {"step": i}, actor="alice", notes=f"n{i}")
+                await writer.append({"step": i}, actor="alice", notes=f"n{i}", stream_key="s1")
 
             # Auto-snapshots at v2 and v4 -> latest is v4
             latest_snap = await storage.get_latest_snapshot("orders", "s1")
@@ -417,11 +423,12 @@ class TestPostgresLedgerStorage(unittest.IsolatedAsyncioTestCase):
             await storage.put_snapshot("orders", manual_snap)  # type: ignore[arg-type]
 
             # Append v6 (triggers auto-snap v6) and v7; cold read on fresh Ledger skips v1..v5
-            await writer.append("s1", {"step": 6}, actor="alice", notes="n6")
-            await writer.append("s1", {"step": 7}, actor="alice", notes="n7")
+            await writer.append({"step": 6}, actor="alice", notes="n6", stream_key="s1")
+            await writer.append({"step": 7}, actor="alice", notes="n7", stream_key="s1")
             cold = Ledger(
                 app_id="pg-app",
                 ledger_id="orders",
+                stream_key="stream_key",
                 storage=storage,
                 signer=signer,
                 publisher=NullPublisher(),

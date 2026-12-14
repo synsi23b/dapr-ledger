@@ -179,9 +179,9 @@ class TestSnapshotsAndPagination(unittest.IsolatedAsyncioTestCase):
             key_resolver=self.resolver,
             snapshot_interval=3,
         )
-        writer = runtime.get_ledger("orders")
+        writer = runtime.get_ledger("orders", stream_key="stream_key")
         for i in range(1, 6):
-            await writer.append("s1", {"step": i}, actor="alice", notes=f"n{i}")
+            await writer.append({"step": i}, actor="alice", notes=f"n{i}", stream_key="s1")
 
         # Auto-snapshot at v3 persisted
         snap = await storage.get_latest_snapshot("orders", "s1")
@@ -192,6 +192,7 @@ class TestSnapshotsAndPagination(unittest.IsolatedAsyncioTestCase):
         cold = Ledger(
             app_id="snap-app",
             ledger_id="orders",
+            stream_key="stream_key",
             storage=storage,
             signer=self.signer,
             publisher=NullPublisher(),
@@ -208,6 +209,7 @@ class TestSnapshotsAndPagination(unittest.IsolatedAsyncioTestCase):
         cold_tamper = Ledger(
             app_id="snap-app",
             ledger_id="orders",
+            stream_key="stream_key",
             storage=storage,
             signer=self.signer,
             publisher=NullPublisher(),
@@ -231,6 +233,7 @@ class TestSnapshotsAndPagination(unittest.IsolatedAsyncioTestCase):
         cold_bad_snap = Ledger(
             app_id="snap-app",
             ledger_id="orders",
+            stream_key="stream_key",
             storage=storage,
             signer=self.signer,
             publisher=NullPublisher(),
@@ -245,6 +248,7 @@ class TestSnapshotsAndPagination(unittest.IsolatedAsyncioTestCase):
         cold_rb = Ledger(
             app_id="snap-app",
             ledger_id="orders",
+            stream_key="stream_key",
             storage=storage,
             signer=self.signer,
             publisher=NullPublisher(),
@@ -275,13 +279,14 @@ class TestSnapshotsAndPagination(unittest.IsolatedAsyncioTestCase):
         ledger = Ledger(
             app_id="pg-app",
             ledger_id="events",
+            stream_key="stream_key",
             storage=storage,
             signer=self.signer,
             publisher=pub,
             key_resolver=self.resolver,
         )
         for i in range(1, 6):
-            await ledger.append("s1", {"idx": i}, actor="alice", notes=f"m{i}")
+            await ledger.append({"idx": i}, actor="alice", notes=f"m{i}", stream_key="s1")
 
         # Bounded retry_unpublished: v1 permanently fails, v2..v5 recover across batches of 2
         pub.fail_versions = {1}
@@ -326,6 +331,7 @@ class TestSnapshotsAndPagination(unittest.IsolatedAsyncioTestCase):
             dapr_ledger = Ledger(
                 app_id="d-app",
                 ledger_id="orders",
+                stream_key="stream_key",
                 storage=dapr_st,
                 signer=self.signer,
                 publisher=_AlwaysFailPub(),
@@ -333,7 +339,7 @@ class TestSnapshotsAndPagination(unittest.IsolatedAsyncioTestCase):
                 snapshot_interval=2,
             )
             for i in range(1, 5):
-                await dapr_ledger.append("ds", {"n": i}, actor="a", notes=f"n{i}")
+                await dapr_ledger.append({"n": i}, actor="a", notes=f"n{i}", stream_key="ds")
 
             bounded_hist = await dapr_st.get_history("orders", "ds", min_version=2, max_version=3)
             self.assertEqual([e.version for e in bounded_hist], [2, 3])
@@ -349,6 +355,7 @@ class TestSnapshotsAndPagination(unittest.IsolatedAsyncioTestCase):
             cold = Ledger(
                 app_id="d-app",
                 ledger_id="orders",
+                stream_key="stream_key",
                 storage=dapr_st,
                 signer=self.signer,
                 publisher=NullPublisher(),
@@ -365,13 +372,14 @@ class TestSnapshotsAndPagination(unittest.IsolatedAsyncioTestCase):
             mongo_ledger = Ledger(
                 app_id="m-app",
                 ledger_id="orders",
+                stream_key="stream_key",
                 storage=mongo_st,
                 signer=self.signer,
                 publisher=_AlwaysFailPub(),
                 key_resolver=self.resolver,
             )
             for i in range(1, 5):
-                await mongo_ledger.append("ms", {"n": i}, actor="a", notes=f"n{i}")
+                await mongo_ledger.append({"n": i}, actor="a", notes=f"n{i}", stream_key="ms")
             created = await mongo_ledger.create_snapshot("ms")
             self.assertIsNotNone(created)
             self.assertEqual(created.snapshot.version, 4)  # type: ignore[union-attr]
@@ -386,6 +394,7 @@ class TestSnapshotsAndPagination(unittest.IsolatedAsyncioTestCase):
             cold_mongo = Ledger(
                 app_id="m-app",
                 ledger_id="orders",
+                stream_key="stream_key",
                 storage=mongo_st,
                 signer=self.signer,
                 publisher=NullPublisher(),

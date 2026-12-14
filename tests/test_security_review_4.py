@@ -142,24 +142,26 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
             l1 = Ledger(
                 app_id="app1",
                 ledger_id="orders",
+                stream_key="stream_key",
                 storage=InMemoryLedgerStorage(),
                 signer=signer,
                 publisher=pub_ok,
                 key_resolver=resolver,
             )
-            await l1.append("s1", {"n": 1}, actor="alice", notes="v1")
+            await l1.append({"n": 1}, actor="alice", notes="v1", stream_key="s1")
             ev1 = pub_ok.events[0].model_dump(mode="json")
 
             pub_fork = InMemoryEventPublisher()
             l2 = Ledger(
                 app_id="app1",
                 ledger_id="orders",
+                stream_key="stream_key",
                 storage=InMemoryLedgerStorage(),
                 signer=signer,
                 publisher=pub_fork,
                 key_resolver=resolver,
             )
-            await l2.append("s1", {"n": 999}, actor="mallory", notes="fork")
+            await l2.append({"n": 999}, actor="mallory", notes="fork", stream_key="s1")
             ev_fork = pub_fork.events[0].model_dump(mode="json")
 
             # 1. InMemoryCheckpointStorage: reset cursor -> active, then delete cursor
@@ -278,13 +280,14 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
             l1 = Ledger(
                 app_id="app1",
                 ledger_id="orders",
+                stream_key="stream_key",
                 storage=prod1,
                 signer=s_good,
                 publisher=pub1,
                 key_resolver=shared_resolver,
             )
             for i in range(1, 5):
-                await l1.append("s1", {"v": i}, actor="alice", notes=f"v{i}")
+                await l1.append({"v": i}, actor="alice", notes=f"v{i}", stream_key="s1")
             cp_store = InMemoryCheckpointStorage()
             rec = CheckpointReceiver(storage=cp_store, key_resolver=shared_resolver, policy=policy)
             for ev in pub1.events:
@@ -312,12 +315,13 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
             l_other = Ledger(
                 app_id="app1",
                 ledger_id="orders",
+                stream_key="stream_key",
                 storage=prod_other,
                 signer=s_other,
                 publisher=pub_other,
                 key_resolver=shared_resolver,
             )
-            await l_other.append("rogue", {"v": 1}, actor="bob", notes="v1")
+            await l_other.append({"v": 1}, actor="bob", notes="v1", stream_key="rogue")
             cp_rogue = InMemoryCheckpointStorage()
             rec_permissive = CheckpointReceiver(
                 storage=cp_rogue,
@@ -377,13 +381,14 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
             l_mid = Ledger(
                 app_id="app1",
                 ledger_id="orders",
+                stream_key="stream_key",
                 storage=prod_mid,
                 signer=s_good,
                 publisher=pub_mid,
                 key_resolver=shared_resolver,
             )
             for i in range(1, 5):
-                await l_mid.append("mid", {"step": i}, actor="alice", notes=f"m{i}")
+                await l_mid.append({"step": i}, actor="alice", notes=f"m{i}", stream_key="mid")
             for ev in pub_mid.events[2:]:  # only v3..v4 sent to WORM (start_version=3)
                 self.assertEqual(
                     (await rec.handle_event(ev.model_dump(mode="json"))).action, "SUCCESS"
@@ -447,13 +452,14 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
             ledger = Ledger(
                 app_id="app1",
                 ledger_id="orders",
+                stream_key="stream_key",
                 storage=storage,
                 signer=signer,
                 publisher=NullPublisher(),
                 key_resolver=resolver,
             )
             for i in range(1, 5):
-                await ledger.append("s1", {"step": i}, actor="alice", notes=f"v{i}")
+                await ledger.append({"step": i}, actor="alice", notes=f"v{i}", stream_key="s1")
             await ledger.get_latest("s1")  # _known_heads["s1"] == v4
 
             saved_docs = list(storage._docs["orders"])
@@ -466,6 +472,7 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
             fork_ledger = Ledger(
                 app_id="app1",
                 ledger_id="orders",
+                stream_key="stream_key",
                 storage=fork_storage,
                 signer=signer,
                 publisher=NullPublisher(),
@@ -473,7 +480,9 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
             )
             for i in range(1, 7):
                 val = 999 if i == 4 else i
-                await fork_ledger.append("s1", {"step": val}, actor="mallory", notes=f"f{i}")
+                await fork_ledger.append(
+                    {"step": val}, actor="mallory", notes=f"f{i}", stream_key="s1"
+                )
             storage._docs["orders"] = list(fork_storage._docs["orders"])
             with self.assertRaises(LedgerRollbackError):
                 _ = [e async for e in ledger.iter_history("s1", page_size=3)]
@@ -483,17 +492,19 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
             writer = Ledger(
                 app_id="app1",
                 ledger_id="orders",
+                stream_key="stream_key",
                 storage=snap_storage,
                 signer=signer,
                 publisher=NullPublisher(),
                 key_resolver=resolver,
             )
             for i in range(1, 5):
-                await writer.append("s1", {"step": i}, actor="alice", notes=f"v{i}")
+                await writer.append({"step": i}, actor="alice", notes=f"v{i}", stream_key="s1")
             # Simulate warm _known_heads at v3 without _verified_heads (e.g. cold append at v3)
             snap_ledger = Ledger(
                 app_id="app1",
                 ledger_id="orders",
+                stream_key="stream_key",
                 storage=snap_storage,
                 signer=signer,
                 publisher=NullPublisher(),
@@ -514,12 +525,13 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
                 d_ledger = Ledger(
                     app_id="app1",
                     ledger_id="orders",
+                    stream_key="stream_key",
                     storage=dapr_st,
                     signer=signer,
                     publisher=NullPublisher(),
                     key_resolver=resolver,
                 )
-                await d_ledger.append("ds", {"x": 1}, actor="a", notes="v1")
+                await d_ledger.append({"x": 1}, actor="a", notes="v1", stream_key="ds")
                 snap_ds = await d_ledger.create_snapshot("ds")
                 assert snap_ds is not None
                 # Plant valid snapshot from orders/ds into another stream key's snapshot slot
@@ -567,15 +579,16 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
             ledger = Ledger(
                 app_id="app1",
                 ledger_id="orders",
+                stream_key="stream_key",
                 storage=st,
                 signer=signer,
                 publisher=pub,
             )
-            await ledger.append("a-bad", {"x": 1}, actor="a", notes="n1")
-            await ledger.append("b-bad", {"x": 2}, actor="a", notes="n2")
+            await ledger.append({"x": 1}, actor="a", notes="n1", stream_key="a-bad")
+            await ledger.append({"x": 2}, actor="a", notes="n2", stream_key="b-bad")
             pub.fail_streams = {"a-bad", "b-bad", "c-good"}
-            await ledger.append("c-good", {"x": 3}, actor="a", notes="n3")
-            await ledger.append("c-good", {"x": 4}, actor="a", notes="n4")
+            await ledger.append({"x": 3}, actor="a", notes="n3", stream_key="c-good")
+            await ledger.append({"x": 4}, actor="a", notes="n4", stream_key="c-good")
             pub.fail_streams = {"a-bad", "b-bad"}
 
             # Also inject a corrupted unpublished doc with non-numeric version
@@ -612,13 +625,14 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
                 dl = Ledger(
                     app_id="app1",
                     ledger_id="orders",
+                    stream_key="stream_key",
                     storage=dapr_st,
                     signer=signer,
                     publisher=pub_off,
                 )
-                await dl.append("s-b", {"v": 1}, actor="a", notes="b1")
-                await dl.append("s-a", {"v": 1}, actor="a", notes="a1")
-                await dl.append("s-c", {"v": 1}, actor="a", notes="c1")
+                await dl.append({"v": 1}, actor="a", notes="b1", stream_key="s-b")
+                await dl.append({"v": 1}, actor="a", notes="a1", stream_key="s-a")
+                await dl.append({"v": 1}, actor="a", notes="c1", stream_key="s-c")
 
                 # Simulate stale published item still lingering at head of unpublished index
                 b_ekey = dapr_st._entry_key("orders", "s-b", 1)
@@ -653,11 +667,12 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
             l1 = Ledger(
                 app_id="app1",
                 ledger_id="orders",
+                stream_key="stream_key",
                 storage=InMemoryLedgerStorage(),
                 signer=signer,
                 publisher=pub,
             )
-            await l1.append("s1", {"n": 1}, actor="a", notes="v1")
+            await l1.append({"n": 1}, actor="a", notes="v1", stream_key="s1")
             base_ev = pub.events[0].model_dump(mode="json")
 
             meter = _Meter()
@@ -714,22 +729,24 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
             l1 = Ledger(
                 app_id="app1",
                 ledger_id="orders",
+                stream_key="stream_key",
                 storage=InMemoryLedgerStorage(),
                 signer=signer,
                 publisher=p1,
             )
-            await l1.append("s1", {"n": 1}, actor="alice", notes="v1")
+            await l1.append({"n": 1}, actor="alice", notes="v1", stream_key="s1")
             await rec_az.handle_event(p1.events[0].model_dump(mode="json"))
 
             p2 = InMemoryEventPublisher()
             l2 = Ledger(
                 app_id="app2",
                 ledger_id="orders",
+                stream_key="stream_key",
                 storage=InMemoryLedgerStorage(),
                 signer=signer,
                 publisher=p2,
             )
-            await l2.append("s2", {"n": 1}, actor="bob", notes="v1")
+            await l2.append({"n": 1}, actor="bob", notes="v1", stream_key="s2")
             await rec_az.handle_event(p2.events[0].model_dump(mode="json"))
             foreign_blob = blob_svc.containers["checkpoints"]["app2/orders/s2/0000000001.json"]
             blob_svc.containers["checkpoints"]["app1/orders/s1/0000000002.json"] = foreign_blob
@@ -756,24 +773,26 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
             lm = Ledger(
                 app_id="app1",
                 ledger_id="orders",
+                stream_key="stream_key",
                 storage=InMemoryLedgerStorage(),
                 signer=signer,
                 publisher=p_multi,
             )
             for i in range(1, 10):
-                await lm.append("other", {"n": i}, actor="alice", notes=f"n{i}")
+                await lm.append({"n": i}, actor="alice", notes=f"n{i}", stream_key="other")
             await lm.append(
-                "target", {"n": 1}, actor="alice", notes="t1"
+                {"n": 1}, actor="alice", notes="t1", stream_key="target"
             )  # line 10 overall -> wait:
             p_fork = InMemoryEventPublisher()
             lf = Ledger(
                 app_id="app1",
                 ledger_id="orders",
+                stream_key="stream_key",
                 storage=InMemoryLedgerStorage(),
                 signer=signer,
                 publisher=p_fork,
             )
-            await lf.append("target", {"n": 999}, actor="mallory", notes="fork")
+            await lf.append({"n": 999}, actor="mallory", notes="fork", stream_key="target")
 
             file_cp = FileCheckpointStorage(root / "file-cp")
             await file_cp.ensure_containers()
