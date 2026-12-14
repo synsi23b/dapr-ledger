@@ -625,6 +625,66 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
                 got = await dapr_st.list_unpublished("orders", limit=2)
                 self.assertEqual([e.stream_key for e in got], ["s-a", "s-c"])  # type: ignore[union-attr]
 
+    async def test_f5_otel_incident_reason_attribute_cardinality_bounded(self) -> None:
+        class _Counter:
+            def __init__(self) -> None:
+                self.records: list[tuple[int, dict[str, Any] | None]] = []
+
+            def add(self, amount: int, *, attributes: dict[str, Any] | None = None) -> None:
+                self.records.append((amount, attributes))
+
+        class _Meter:
+            def __init__(self) -> None:
+                self.counters: dict[str, _Counter] = {}
+
+            def create_counter(self, name: str) -> _Counter:
+                c = _Counter()
+                self.counters[name] = c
+                return c
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pub_path = Path(tmp) / "pub.pem"
+            signer = LocalSigner(Path(tmp) / "k.pem", public_key_export_path=pub_path)
+            pub = InMemoryEventPublisher()
+            l1 = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                storage=InMemoryLedgerStorage(),
+                signer=signer,
+                publisher=pub,
+            )
+            await l1.append("s1", {"n": 1}, actor="a", notes="v1")
+            base_ev = pub.events[0].model_dump(mode="json")
+
+            meter = _Meter()
+            receiver = CheckpointReceiver(
+                storage=InMemoryCheckpointStorage(),
+                key_resolver=LocalPemKeyResolver(key_path=pub_path),
+                policy=AllowlistPolicy(
+                    AllowlistConfig(
+                        apps={
+                            "app1": AppAllowlistEntry(ledgers=["orders"], key_ids=[signer.key_id])
+                        }
+                    )
+                ),
+                meter=meter,
+            )
+            for i in range(5):
+                ev_bad_kid = {**base_ev, "key_id": f"attacker-kid-{i}-" + "x" * 30}
+                ev_bad_app = {
+                    **base_ev,
+                    "entry": {**base_ev["entry"], "app_id": f"evil-app-{i}"},
+                }
+                await receiver.handle_event(ev_bad_kid)
+                await receiver.handle_event(ev_bad_app)
+
+            reasons_seen = {
+                attrs["reason"]
+                for _, attrs in meter.counters["dapr_ledger.incidents_recorded"].records
+                if attrs
+            }
+            self.assertEqual(reasons_seen, {"unauthorized_key_id", "unauthorized_app_id"})
+
 
 if __name__ == "__main__":
     unittest.main()

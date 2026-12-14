@@ -364,6 +364,10 @@ class _GapState:
     incident_recorded: bool = False
 
 
+def _incident_metric_reason(reason: str) -> str:
+    return reason.split(":", 1)[0] or "unknown"
+
+
 def _resolve_otel_meter(meter: Any) -> Any:
     if meter is not None:
         return meter
@@ -545,7 +549,7 @@ class CheckpointReceiver:
         self._incidents_recorded += 1
         self._emit_counter(
             "dapr_ledger.incidents_recorded",
-            attributes={"reason": safe_reason, "halted": halted},
+            attributes={"reason": _incident_metric_reason(safe_reason), "halted": halted},
         )
         logger.error(
             "Security incident recorded (%s): %s",
