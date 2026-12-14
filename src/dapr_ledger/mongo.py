@@ -7,11 +7,14 @@ import time
 from collections.abc import Callable, Iterable
 from typing import Any
 
-from pydantic import ValidationError
-
-from dapr_ledger.errors import ConcurrentWriteError, LedgerTamperedError
+from dapr_ledger.errors import ConcurrentWriteError
 from dapr_ledger.models import StoredLedgerEntry, StreamSnapshot, validate_identifier
-from dapr_ledger.storage import StoredEntry, deserialize_stored_entry
+from dapr_ledger.storage import (
+    StoredEntry,
+    deserialize_stored_entry,
+    deserialize_stream_snapshot,
+    validate_append_continuity,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -144,26 +147,8 @@ class MongoLedgerStorage:
             projection={"version": 1, "entry_hash": 1},
             sort=[("version", -1)],
         )
-        if latest is None:
-            expected_version = 1
-            expected_prev_hash: str | None = None
-        else:
-            ver, eh = latest.get("version"), latest.get("entry_hash")
-            if (
-                not isinstance(ver, int)
-                or isinstance(ver, bool)
-                or ver < 1
-                or not isinstance(eh, str)
-                or not eh
-            ):
-                raise LedgerTamperedError(stream_key, ["corrupted_head"])
-            expected_version = ver + 1
-            expected_prev_hash = eh
-
-        if record.version != expected_version or record.prev_hash != expected_prev_hash:
-            raise ConcurrentWriteError(
-                f"Concurrent update detected for stream {stream_key!r}; retry."
-            )
+        current_head = None if latest is None else (latest.get("version"), latest.get("entry_hash"))
+        validate_append_continuity(stream_key, record, current_head)
 
         outbox = self._collection(self.outbox_collection)
         outbox_filter = {
@@ -321,15 +306,7 @@ class MongoLedgerStorage:
         )
         if doc is None:
             return None
-        clean = dict(doc)
-        clean.pop("_id", None)
-        try:
-            snap = StreamSnapshot.model_validate(clean)
-        except ValidationError as exc:
-            raise LedgerTamperedError(stream_key, ["corrupted_snapshot"]) from exc
-        if snap.snapshot.ledger_id != ledger_id or snap.snapshot.stream_key != stream_key:
-            raise LedgerTamperedError(stream_key, ["corrupted_snapshot"])
-        return snap
+        return deserialize_stream_snapshot(doc, ledger_id=ledger_id, stream_key=stream_key)
 
     async def list_stream_keys(self, ledger_id: str) -> list[str]:
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)

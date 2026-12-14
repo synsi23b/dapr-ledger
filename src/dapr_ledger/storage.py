@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Mapping
 from datetime import datetime
@@ -8,11 +9,13 @@ from urllib.parse import quote
 
 from pydantic import ValidationError
 
+from dapr_ledger.errors import ConcurrentWriteError, LedgerTamperedError
 from dapr_ledger.models import (
     CheckpointRecord,
     SecurityIncident,
     StoredLedgerEntry,
     StreamCursor,
+    StreamSnapshot,
 )
 from dapr_ledger.verification import normalize_timestamp
 
@@ -32,6 +35,61 @@ def deserialize_stored_entry(raw: Mapping[str, Any]) -> StoredEntry:
         return StoredLedgerEntry.model_validate(data)
     except ValidationError:
         return data
+
+
+def validate_append_continuity(
+    stream_key: str,
+    record: StoredLedgerEntry,
+    current_head: tuple[Any, Any] | None,
+) -> None:
+    """Verify storage head integrity and optimistic append continuity for one stream."""
+    if current_head is None:
+        expected_version = 1
+        expected_prev_hash: str | None = None
+    else:
+        ver, eh = current_head
+        if (
+            not isinstance(ver, int)
+            or isinstance(ver, bool)
+            or ver < 1
+            or not isinstance(eh, str)
+            or not eh
+        ):
+            raise LedgerTamperedError(stream_key, ["corrupted_head"])
+        expected_version = ver + 1
+        expected_prev_hash = eh
+    if record.version != expected_version or record.prev_hash != expected_prev_hash:
+        raise ConcurrentWriteError(f"Concurrent update detected for stream {stream_key!r}; retry.")
+
+
+def deserialize_stream_snapshot(
+    raw: Any,
+    *,
+    ledger_id: str,
+    stream_key: str,
+    expected_version: int | None = None,
+) -> StreamSnapshot:
+    """Validate raw storage snapshot payload and enforce stream/version identity."""
+    data: Any = raw
+    if isinstance(raw, str):
+        try:
+            data = json.loads(raw)
+        except ValueError as exc:
+            raise LedgerTamperedError(stream_key, ["corrupted_snapshot"]) from exc
+    if isinstance(data, Mapping):
+        data = dict(data)
+        data.pop("_id", None)
+    try:
+        snap = StreamSnapshot.model_validate(data)
+    except ValidationError as exc:
+        raise LedgerTamperedError(stream_key, ["corrupted_snapshot"]) from exc
+    if (
+        snap.snapshot.ledger_id != ledger_id
+        or snap.snapshot.stream_key != stream_key
+        or (expected_version is not None and snap.snapshot.version != expected_version)
+    ):
+        raise LedgerTamperedError(stream_key, ["corrupted_snapshot"])
+    return snap
 
 
 class LedgerStorage(Protocol):
@@ -60,6 +118,12 @@ class LedgerStorage(Protocol):
         max_version: int | None = None,
         limit: int | None = None,
     ) -> list[StoredEntry]: ...
+
+    async def put_snapshot(self, ledger_id: str, snapshot: StreamSnapshot) -> None: ...
+
+    async def get_latest_snapshot(
+        self, ledger_id: str, stream_key: str
+    ) -> StreamSnapshot | None: ...
 
     async def list_stream_keys(self, ledger_id: str) -> list[str]: ...
 

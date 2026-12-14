@@ -109,7 +109,7 @@ class TestProducerBackgroundWorker(unittest.IsolatedAsyncioTestCase):
         await orders.append({"v": 2}, actor="alice", notes="v2", stream_key="s1")
         # Warm known head to v2, then wipe storage to trigger LedgerRollbackError on attestation
         await orders.get_latest("s1")
-        storage._docs["orders"] = [d for d in storage._docs["orders"] if d["version"] == 1]
+        storage.docs["orders"] = [d for d in storage.docs["orders"] if d["version"] == 1]
 
         seen_errors: list[tuple[str, str, type[Exception]]] = []
 

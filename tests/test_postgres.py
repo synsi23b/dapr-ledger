@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 import tempfile
@@ -563,12 +564,32 @@ class TestPostgresLedgerStorage(unittest.IsolatedAsyncioTestCase):
             async def close(self) -> None:
                 events.append("close")
 
+        open_started = asyncio.Event()
+        allow_open_finish = asyncio.Event()
+
+        class _ConcurrentFakeAsyncPool(_FakeAsyncPool):
+            async def open(self, *, wait: bool = True) -> None:
+                open_started.set()
+                await allow_open_finish.wait()
+                await super().open(wait=wait)
+
         with patch(
             "dapr_ledger.postgres._require_psycopg",
-            return_value=(object(), object(), _FakeAsyncPool),
+            return_value=(object(), object(), _ConcurrentFakeAsyncPool),
         ):
-            async with PostgresLedgerStorage("postgresql://user:pass@localhost/db") as st:
-                self.assertIsNotNone(st._pool)
+            st = PostgresLedgerStorage("postgresql://user:pass@localhost/db")
+            try:
+                t1 = asyncio.create_task(st.__aenter__())
+                await open_started.wait()
+                t2 = asyncio.create_task(st._get_pool())
+                await asyncio.sleep(0)
+                allow_open_finish.set()
+                entered, p2 = await asyncio.gather(t1, t2)
+                self.assertIs(entered, st)
+                self.assertIs(st._pool, p2)
+                self.assertIs(await st._get_pool(), p2)
+            finally:
+                await st.__aexit__(None, None, None)
         self.assertEqual(
             events, ["init:postgresql://user:pass@localhost/db:1:10:False", "open:True", "close"]
         )

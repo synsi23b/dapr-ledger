@@ -47,3 +47,11 @@ _Avoid_: Sync, diff.
 **Allowlist**:
 The authorization policy declaring which applications, **Ledgers**, and signing keys the receiver trusts.
 _Avoid_: ACL, whitelist, config.
+
+**Stream Snapshot**:
+A signed summary of a verified **Stream** head at one version, used to skip replaying older **Entries** on cold reads.
+_Avoid_: Checkpoint, bookmark, cache.
+
+**Epoch Cutover**:
+Starting a fresh **Stream** at version 1 whose genesis **Entry** cryptographically anchors to the last verified **Checkpoint** of a halted **Stream**.
+_Avoid_: Migration, reset, stream fork.

@@ -322,25 +322,25 @@ class TestSecurityReview3(unittest.IsolatedAsyncioTestCase):
         pause_reads = False
 
         # Tampered fork at anchor raises LedgerRollbackError before LedgerTamperedError
-        saved = copy.deepcopy(self.storage._docs[LEDGER][-1])
-        self.storage._docs[LEDGER][-1]["entry_hash"] = "f" * 64
-        self.storage._docs[LEDGER][-1]["payload"] = {"n": 999}
+        saved = copy.deepcopy(self.storage.docs[LEDGER][-1])
+        self.storage.docs[LEDGER][-1]["entry_hash"] = "f" * 64
+        self.storage.docs[LEDGER][-1]["payload"] = {"n": 999}
         with self.assertRaises(LedgerRollbackError) as rb_ctx:
             await led.get_latest(STREAM)
         self.assertTrue(any(r.startswith("fork:") for r in rb_ctx.exception.reasons))
 
         # verify_stream checks _known_heads and _wrap_verified_docs marks bad envelope
-        self.storage._docs[LEDGER][-1] = saved
-        popped = self.storage._docs[LEDGER].pop()
+        self.storage.docs[LEDGER][-1] = saved
+        popped = self.storage.docs[LEDGER].pop()
         vs_rb = await led.verify_stream(STREAM)
         self.assertEqual(vs_rb[-1].status, "tampered")
         self.assertTrue(any(r.startswith("rollback:") for r in vs_rb[-1].tamper_reasons))
 
-        self.storage._docs[LEDGER].append(popped)
+        self.storage.docs[LEDGER].append(popped)
         bad_env = led._wrap_verified_docs(
             await led._verify_docs(
                 STREAM,
-                [{**self.storage._docs[LEDGER][0], "notes": "n" * 501}],
+                [{**self.storage.docs[LEDGER][0], "notes": "n" * 501}],
             )
         )
         self.assertEqual(bad_env[0].status, "tampered")
@@ -439,7 +439,7 @@ class TestSecurityReview3(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             await led.append({"x": 1}, actor="a" * 513, notes="ok", stream_key=STREAM)
         vc = await verify_chain(
-            [{**self.storage._docs[LEDGER][0], "actor": "a" * 513}],
+            [{**self.storage.docs[LEDGER][0], "actor": "a" * 513}],
             key_resolver=LocalPemKeyResolver(
                 inline_pems={self.signer.key_id: self.signer.public_pem}
             ),
@@ -607,7 +607,7 @@ class TestSecurityReview3(unittest.IsolatedAsyncioTestCase):
         )
         await led.append({"n": 1}, actor="a", notes="v1", stream_key=STREAM)
         await led.append({"n": 2}, actor="a", notes="v2", stream_key=STREAM)
-        self.storage._docs[LEDGER].append({**self.storage._docs[LEDGER][1], "version": "bad"})
+        self.storage.docs[LEDGER].append({**self.storage.docs[LEDGER][1], "version": "bad"})
         hist = await self.storage.get_history(LEDGER, STREAM, min_version=2)
         self.assertTrue(any(isinstance(d, dict) and d.get("version") == "bad" for d in hist))
 

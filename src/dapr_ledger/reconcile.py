@@ -653,7 +653,7 @@ async def cutover_stream_epoch(
     if existing is not None:
         raise ValueError(f"Target epoch stream {new_clean!r} already exists")
 
-    eff_allowed = allowed_key_ids if allowed_key_ids is not None else ledger._allowed_key_ids
+    eff_allowed = allowed_key_ids if allowed_key_ids is not None else ledger.allowed_key_ids
     worm_check = await verify_stream_checkpoints(
         worm_checkpoints,
         app_id=ledger.app_id,
@@ -677,18 +677,17 @@ async def cutover_stream_epoch(
         "halt_incident_id": halt_incident.incident_id if halt_incident is not None else None,
         "halted_reason": halt_incident.reason if halt_incident is not None else None,
     }
-    _, validated_dict = ledger._validate_payload(payload)
+    _, validated_dict = ledger.validate_payload(payload)
     if validated_dict.get("epoch_cutover") != payload["epoch_cutover"]:
         raise ValueError(
             "Ledger schema must retain 'epoch_cutover' metadata on epoch cutover genesis entries"
         )
-    ledger._notify_async_activity()
-    genesis = await ledger._append_internal(
+    genesis = await ledger.append(
         payload,
         actor=actor,
         notes=notes,
         stream_key=new_clean,
-        _require_empty=True,
+        require_empty=True,
     )
     return EpochCutoverResult(
         old_stream_key=old_clean,

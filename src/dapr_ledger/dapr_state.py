@@ -11,7 +11,6 @@ from dapr_ledger._dapr_http import DaprHttpClient, _DaprClientMixin
 from dapr_ledger.errors import (
     BlobAlreadyExistsError,
     ConcurrentWriteError,
-    LedgerTamperedError,
     PreconditionFailedError,
     StorageUnavailableError,
 )
@@ -26,7 +25,9 @@ from dapr_ledger.storage import (
     StoredEntry,
     _encode_seg,
     deserialize_stored_entry,
+    deserialize_stream_snapshot,
     parse_cursor_payload,
+    validate_append_continuity,
 )
 
 logger = logging.getLogger(__name__)
@@ -163,19 +164,15 @@ class DaprStateLedgerStorage(_DaprClientMixin):
         return None
 
     def _check_head_continuity(self, head: Any, record: StoredLedgerEntry) -> None:
-        if head is None:
-            expected_version = 1
-            expected_prev_hash: str | None = None
-        else:
-            head_ver = _parse_head_version(head)
-            if head_ver is None or not isinstance(head.get("entry_hash"), str):
-                raise LedgerTamperedError(record.stream_key, ["corrupted_head"])
-            expected_version = head_ver + 1
-            expected_prev_hash = head["entry_hash"]
-        if record.version != expected_version or record.prev_hash != expected_prev_hash:
-            raise ConcurrentWriteError(
-                f"Concurrent update detected for stream {record.stream_key!r}; retry."
+        current_head = (
+            None
+            if head is None
+            else (
+                _parse_head_version(head),
+                head.get("entry_hash") if isinstance(head, dict) else None,
             )
+        )
+        validate_append_continuity(record.stream_key, record, current_head)
 
     async def append_entry(self, ledger_id: str, record: StoredLedgerEntry) -> StoredLedgerEntry:
         max_retries = 5
@@ -427,13 +424,7 @@ class DaprStateLedgerStorage(_DaprClientMixin):
         )
         if raw is None:
             return None
-        try:
-            snap = StreamSnapshot.model_validate(raw)
-        except ValidationError as exc:
-            raise LedgerTamperedError(stream_key, ["corrupted_snapshot"]) from exc
-        if snap.snapshot.ledger_id != ledger_id or snap.snapshot.stream_key != stream_key:
-            raise LedgerTamperedError(stream_key, ["corrupted_snapshot"])
-        return snap
+        return deserialize_stream_snapshot(raw, ledger_id=ledger_id, stream_key=stream_key)
 
     async def list_stream_keys(self, ledger_id: str) -> list[str]:
         streams_raw, _ = await self._http.state_get(

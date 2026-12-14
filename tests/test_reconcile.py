@@ -142,8 +142,8 @@ class TestReconcileAndHaltRecovery(unittest.IsolatedAsyncioTestCase):
         await self._flush_to_receiver()
 
         # Partial rollback: delete v2 and v3 from producer storage
-        self.prod_storage._docs["orders"] = [
-            d for d in self.prod_storage._docs["orders"] if d["version"] == 1
+        self.prod_storage.docs["orders"] = [
+            d for d in self.prod_storage.docs["orders"] if d["version"] == 1
         ]
         loaded_rb = await load_worm_checkpoints_for_stream(
             reader=self.cp_storage,
@@ -208,7 +208,7 @@ class TestReconcileAndHaltRecovery(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.prod_storage.list_unpublished("orders"), [])
 
         # Full wipe restore
-        self.prod_storage._docs["orders"] = []
+        self.prod_storage.docs["orders"] = []
         full_res = await restore_stream_from_worm(
             ledger_id="orders",
             stream_key="rb",
@@ -225,8 +225,8 @@ class TestReconcileAndHaltRecovery(unittest.IsolatedAsyncioTestCase):
         await self._flush_to_receiver()
 
         # Roll back producer to v1, then append conflicting v2 and deliver it to halt receiver
-        self.prod_storage._docs["orders"] = [
-            d for d in self.prod_storage._docs["orders"] if d["version"] == 1
+        self.prod_storage.docs["orders"] = [
+            d for d in self.prod_storage.docs["orders"] if d["version"] == 1
         ]
         fork_ledger = Ledger(
             app_id="app1",
@@ -330,7 +330,7 @@ class TestReconcileAndHaltRecovery(unittest.IsolatedAsyncioTestCase):
         await self._flush_to_receiver()
 
         # Mutate producer payload in place without re-signing
-        self.prod_storage._docs["orders"][0]["payload"]["v"] = 999
+        self.prod_storage.docs["orders"][0]["payload"]["v"] = 999
         loaded_tm = await load_worm_checkpoints_for_stream(
             reader=self.cp_storage,
             app_id="app1",
@@ -462,11 +462,11 @@ class TestReconcileAndHaltRecovery(unittest.IsolatedAsyncioTestCase):
 
         # Producer invalid version + duplicate version in _index_producer_docs
         dup_store = InMemoryLedgerStorage()
-        for doc in self.prod_storage._docs["orders"]:
+        for doc in self.prod_storage.docs["orders"]:
             if doc["stream_key"] == "ed":
-                dup_store._docs.setdefault("orders", []).append(dict(doc))
-        dup_store._docs["orders"].append(dict(dup_store._docs["orders"][0]))
-        dup_store._docs["orders"].append({"stream_key": "ed", "version": "bad"})
+                dup_store.docs.setdefault("orders", []).append(dict(doc))
+        dup_store.docs["orders"].append(dict(dup_store.docs["orders"][0]))
+        dup_store.docs["orders"].append({"stream_key": "ed", "version": "bad"})
         rep_dup_prod = await reconcile_stream(
             app_id="app1",
             ledger_id="orders",
@@ -612,12 +612,12 @@ class TestReconcileAndHaltRecovery(unittest.IsolatedAsyncioTestCase):
 
         # 2) tampered producer -> LedgerTamperedError
         tampered_prod = InMemoryLedgerStorage()
-        for doc in self.prod_storage._docs["orders"]:
+        for doc in self.prod_storage.docs["orders"]:
             if doc["stream_key"] == "ed":
                 d = dict(doc)
                 if d["version"] == 1:
                     d["payload"] = {"v": 999}
-                tampered_prod._docs.setdefault("orders", []).append(d)
+                tampered_prod.docs.setdefault("orders", []).append(d)
         with self.assertRaises(LedgerTamperedError):
             await restore_stream_from_worm(
                 ledger_id="orders",
@@ -639,9 +639,9 @@ class TestReconcileAndHaltRecovery(unittest.IsolatedAsyncioTestCase):
 
         # 4) worm_start_ver > 1 with forked pre-worm prefix -> fork_detected:v1
         forked_prefix_store = InMemoryLedgerStorage()
-        for doc in self.prod_storage._docs["orders"]:
+        for doc in self.prod_storage.docs["orders"]:
             if doc["stream_key"] == "ed" and doc["version"] == 1:
-                forked_prefix_store._docs.setdefault("orders", []).append(dict(doc))
+                forked_prefix_store.docs.setdefault("orders", []).append(dict(doc))
         # Build a validly pinned stream starting at v2 to test pinned prefix mismatch
         p_store = InMemoryLedgerStorage()
         p_pub = InMemoryEventPublisher()

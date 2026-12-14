@@ -563,6 +563,21 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(LedgerTamperedError, "corrupted_snapshot"):
                 await auto_idx_storage.get_latest_snapshot("orders", "s1")
 
+            # Duplicate outbox pointer for same (stream_key, version) is deduplicated
+            outbox_col.docs.append(
+                {
+                    "ledger_id": "orders",
+                    "stream_key": rec1.stream_key,
+                    "version": rec1.version,
+                    "entry_hash": rec1.entry_hash,
+                }
+            )
+            unpub = await storage.list_unpublished("orders")
+            self.assertEqual(
+                sum(1 for e in unpub if e.stream_key == "s1" and e.version == 1),
+                1,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,8 +9,6 @@ from pydantic import ValidationError
 
 from dapr_ledger.errors import (
     BlobAlreadyExistsError,
-    ConcurrentWriteError,
-    LedgerTamperedError,
     PreconditionFailedError,
 )
 from dapr_ledger.models import (
@@ -31,6 +29,7 @@ from dapr_ledger.storage import (
     halt_blob_name,
     incident_blob_name,
     parse_cursor_payload,
+    validate_append_continuity,
 )
 
 logger = logging.getLogger(__name__)
@@ -70,9 +69,9 @@ class InMemoryLedgerStorage:
     """Transactional in-memory LedgerStorage adapter for testing and ephemeral ledgers."""
 
     def __init__(self) -> None:
-        self._docs: dict[str, list[dict[str, Any]]] = {}
+        self.docs: dict[str, list[dict[str, Any]]] = {}
         self._locks: dict[tuple[str, str], asyncio.Lock] = {}
-        self._snapshots: dict[tuple[str, str], StreamSnapshot] = {}
+        self.snapshots: dict[tuple[str, str], StreamSnapshot] = {}
 
     def _get_lock(self, ledger_id: str, stream_key: str) -> asyncio.Lock:
         key = (ledger_id, stream_key)
@@ -81,37 +80,32 @@ class InMemoryLedgerStorage:
         return self._locks[key]
 
     async def ensure_indexes(self, ledger_id: str) -> None:
-        self._docs.setdefault(ledger_id, [])
+        self.docs.setdefault(ledger_id, [])
 
     async def append_entry(self, ledger_id: str, record: StoredLedgerEntry) -> StoredLedgerEntry:
         async with self._get_lock(ledger_id, record.stream_key):
-            docs = self._docs.setdefault(ledger_id, [])
+            docs = self.docs.setdefault(ledger_id, [])
             stream_docs = [d for d in docs if d.get("stream_key") == record.stream_key]
             if not stream_docs:
-                expected_version = 1
-                expected_prev_hash: str | None = None
+                current_head: tuple[Any, Any] | None = None
+            elif any(
+                not isinstance(d.get("version"), int)
+                or isinstance(d.get("version"), bool)
+                or d["version"] < 1
+                or not isinstance(d.get("entry_hash"), str)
+                or not d["entry_hash"]
+                for d in stream_docs
+            ):
+                current_head = (None, None)
             else:
-                if any(
-                    not isinstance(d.get("version"), int)
-                    or isinstance(d.get("version"), bool)
-                    or d["version"] < 1
-                    or not isinstance(d.get("entry_hash"), str)
-                    or not d["entry_hash"]
-                    for d in stream_docs
-                ):
-                    raise LedgerTamperedError(record.stream_key, ["corrupted_head"])
                 latest = max(stream_docs, key=lambda d: d["version"])
-                expected_version = latest["version"] + 1
-                expected_prev_hash = latest["entry_hash"]
-            if record.version != expected_version or record.prev_hash != expected_prev_hash:
-                raise ConcurrentWriteError(
-                    f"Concurrent update detected for stream {record.stream_key!r}; retry."
-                )
+                current_head = (latest["version"], latest["entry_hash"])
+            validate_append_continuity(record.stream_key, record, current_head)
             docs.append({**record.model_dump(mode="json"), "published": False})
             return record
 
     async def mark_published(self, ledger_id: str, stream_key: str, version: int) -> None:
-        for doc in self._docs.get(ledger_id, []):
+        for doc in self.docs.get(ledger_id, []):
             if doc.get("stream_key") == stream_key and doc.get("version") == version:
                 doc["published"] = True
                 return
@@ -130,7 +124,7 @@ class InMemoryLedgerStorage:
             raise ValueError("limit must be >= 1")
         matches = [
             deserialize_stored_entry(d)
-            for d in self._docs.get(ledger_id, [])
+            for d in self.docs.get(ledger_id, [])
             if d.get("published") is False
         ]
         matches.sort(
@@ -142,9 +136,7 @@ class InMemoryLedgerStorage:
         return matches[:limit] if limit is not None else matches
 
     async def get_latest(self, ledger_id: str, stream_key: str) -> StoredEntry | None:
-        stream_docs = [
-            d for d in self._docs.get(ledger_id, []) if d.get("stream_key") == stream_key
-        ]
+        stream_docs = [d for d in self.docs.get(ledger_id, []) if d.get("stream_key") == stream_key]
         if not stream_docs:
             return None
         latest = max(stream_docs, key=self._version_sort_key)
@@ -161,9 +153,7 @@ class InMemoryLedgerStorage:
     ) -> list[StoredEntry]:
         if limit is not None and limit < 1:
             raise ValueError("limit must be >= 1")
-        stream_docs = [
-            d for d in self._docs.get(ledger_id, []) if d.get("stream_key") == stream_key
-        ]
+        stream_docs = [d for d in self.docs.get(ledger_id, []) if d.get("stream_key") == stream_key]
         if min_version > 1 or max_version is not None:
             stream_docs = [
                 d
@@ -182,15 +172,15 @@ class InMemoryLedgerStorage:
         if snapshot.snapshot.ledger_id != ledger_id:
             raise ValueError(f"Snapshot ledger_id {snapshot.snapshot.ledger_id!r} != {ledger_id!r}")
         key = (ledger_id, snapshot.snapshot.stream_key)
-        existing = self._snapshots.get(key)
+        existing = self.snapshots.get(key)
         if existing is None or snapshot.snapshot.version > existing.snapshot.version:
-            self._snapshots[key] = snapshot
+            self.snapshots[key] = snapshot
 
     async def get_latest_snapshot(self, ledger_id: str, stream_key: str) -> StreamSnapshot | None:
-        return self._snapshots.get((ledger_id, stream_key))
+        return self.snapshots.get((ledger_id, stream_key))
 
     async def list_stream_keys(self, ledger_id: str) -> list[str]:
-        return sorted({str(d["stream_key"]) for d in self._docs.get(ledger_id, [])})
+        return sorted({str(d["stream_key"]) for d in self.docs.get(ledger_id, [])})
 
 
 class InMemoryCheckpointStorage:

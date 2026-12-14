@@ -345,15 +345,15 @@ class TestSecurityReview5(unittest.IsolatedAsyncioTestCase):
                 await ledger.append({"sk": STREAM, "n": i}, actor="a", notes=f"v{i}")
 
             # 1. Coerced bool/str/float version on stored entry cannot pass verify_chain
-            storage._docs[LEDGER][0]["version"] = True
+            storage.docs[LEDGER][0]["version"] = True
             self.assertEqual((await ledger.verify_stream(STREAM))[0].status, "tampered")
             with self.assertRaises(LedgerTamperedError):
                 await ledger.get_history(STREAM)
-            storage._docs[LEDGER][0]["version"] = "1"
+            storage.docs[LEDGER][0]["version"] = "1"
             self.assertEqual((await ledger.verify_stream(STREAM))[0].status, "tampered")
             with self.assertRaises(LedgerTamperedError):
                 await ledger.get_history(STREAM)
-            storage._docs[LEDGER][0]["version"] = 1
+            storage.docs[LEDGER][0]["version"] = 1
 
             # 2. Cold iter_history detects deleted v5 at page boundary (page_size=5)
             cold = Ledger(
@@ -365,12 +365,12 @@ class TestSecurityReview5(unittest.IsolatedAsyncioTestCase):
                 publisher=pub,
                 key_resolver=resolver,
             )
-            saved_v5 = storage._docs[LEDGER].pop(4)
+            saved_v5 = storage.docs[LEDGER].pop(4)
             with self.assertRaises(LedgerTamperedError) as gap_ctx:
                 async for _ in cold.iter_history(STREAM, page_size=5):
                     pass
             self.assertIn("version_gap", " ".join(gap_ctx.exception.reasons))
-            storage._docs[LEDGER].insert(4, saved_v5)
+            storage.docs[LEDGER].insert(4, saved_v5)
 
             # 3. Warm iter_history(min_version=4) catches forked tail when known_heads holds v3
             warm = Ledger(
@@ -386,7 +386,7 @@ class TestSecurityReview5(unittest.IsolatedAsyncioTestCase):
                 if entry.version == 3:
                     break
             # Simulate reading v1..v3 first so _known_heads has v3
-            storage._docs[LEDGER][3:] = []
+            storage.docs[LEDGER][3:] = []
             async for _ in warm.iter_history(STREAM):
                 pass
             # Now replace entire stream with forked entries at same length
@@ -401,7 +401,7 @@ class TestSecurityReview5(unittest.IsolatedAsyncioTestCase):
             )
             for i in range(1, 6):
                 await fork_led.append({"sk": STREAM, "fork": i}, actor="b", notes=f"f{i}")
-            storage._docs[LEDGER] = list(fork_st._docs[LEDGER])
+            storage.docs[LEDGER] = list(fork_st.docs[LEDGER])
             with self.assertRaises(LedgerRollbackError):
                 async for _ in warm.iter_history(STREAM, min_version=4):
                     pass
@@ -636,7 +636,7 @@ class TestSecurityReview5ReconcileAndWorm(unittest.IsolatedAsyncioTestCase):
                 await led_mid.append({"sk": "mid", "i": idx}, actor="a", notes=f"n{idx}")
             for ev in pub_mid.events[2:]:
                 await mid_rec.handle_event(ev.model_dump(mode="json"))
-            prod_mid._docs[LEDGER].clear()
+            prod_mid.docs[LEDGER].clear()
             mid_loaded = await load_worm_checkpoints_for_stream(
                 reader=cp_store,
                 app_id=APP,
@@ -753,7 +753,7 @@ class TestSecurityReview5Medium(unittest.IsolatedAsyncioTestCase):
             e2 = await led.append({"sk": "z-valid-2", "v": 2}, actor="a", notes="v2")
 
             db = _FakeAsyncDatabase()
-            for raw in mem._docs[LEDGER]:
+            for raw in mem.docs[LEDGER]:
                 db[LEDGER].docs.append(dict(raw))
 
             outbox = db["dapr_ledger_outbox"]

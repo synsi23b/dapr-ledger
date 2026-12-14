@@ -205,7 +205,7 @@ class TestSnapshotsAndPagination(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(storage.history_calls, [("orders", "s1", 3, None, None)])
 
         # Post-snapshot tampering (v5) is still caught by cold get_latest
-        storage._docs["orders"][4]["payload"]["step"] = 999
+        storage.docs["orders"][4]["payload"]["step"] = 999
         cold_tamper = Ledger(
             app_id="snap-app",
             ledger_id="orders",
@@ -218,18 +218,18 @@ class TestSnapshotsAndPagination(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(LedgerTamperedError):
             await cold_tamper.get_latest("s1")
         # Restore v5 and tamper v2 (pre-snapshot): verify_stream still replays from v1 and catches!
-        storage._docs["orders"][4]["payload"]["step"] = 5
-        storage._docs["orders"][1]["payload"]["step"] = 888
+        storage.docs["orders"][4]["payload"]["step"] = 5
+        storage.docs["orders"][1]["payload"]["step"] = 888
         verified = await cold_tamper.verify_stream("s1")
         self.assertEqual(verified[1].status, "tampered")
         self.assertIn("entry_hash_mismatch", verified[1].tamper_reasons)
-        storage._docs["orders"][1]["payload"]["step"] = 2
+        storage.docs["orders"][1]["payload"]["step"] = 2
 
         # Tampered snapshot signature fails closed on cold read
         bad_snap = StreamSnapshot.model_validate(
             {**snap.model_dump(mode="json"), "signature": "A" * 86 + "=="}  # type: ignore[union-attr]
         )
-        storage._snapshots[("orders", "s1")] = bad_snap
+        storage.snapshots[("orders", "s1")] = bad_snap
         cold_bad_snap = Ledger(
             app_id="snap-app",
             ledger_id="orders",
@@ -243,8 +243,8 @@ class TestSnapshotsAndPagination(unittest.IsolatedAsyncioTestCase):
             await cold_bad_snap.get_latest("s1")
 
         # Valid snapshot at v3 + storage wiped to v2 -> cold read detects rollback!
-        storage._snapshots[("orders", "s1")] = snap  # type: ignore[assignment]
-        storage._docs["orders"] = [d for d in storage._docs["orders"] if d["version"] <= 2]
+        storage.snapshots[("orders", "s1")] = snap  # type: ignore[assignment]
+        storage.docs["orders"] = [d for d in storage.docs["orders"] if d["version"] <= 2]
         cold_rb = Ledger(
             app_id="snap-app",
             ledger_id="orders",
@@ -316,7 +316,7 @@ class TestSnapshotsAndPagination(unittest.IsolatedAsyncioTestCase):
 
         # Cross-page prev_hash mismatch (v3 forged by tampering v3 prev_hash and re-signing)
         # Mutate v3 prev_hash directly -> verify_entry catches hash mismatch; also test unverified
-        storage._docs["events"][2]["prev_hash"] = "0" * 64
+        storage.docs["events"][2]["prev_hash"] = "0" * 64
         with self.assertRaises(LedgerTamperedError):
             _ = [e async for e in ledger.iter_history("s1", page_size=2)]
 

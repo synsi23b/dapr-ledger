@@ -419,7 +419,7 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(rep_mid.missing_in_worm_versions, [])
 
             # Roll back v4 from producer -> restore_stream_from_worm succeeds keeping v1..v3 prefix
-            prod_mid._docs["orders"] = [d for d in prod_mid._docs["orders"] if d["version"] <= 3]
+            prod_mid.docs["orders"] = [d for d in prod_mid.docs["orders"] if d["version"] <= 3]
             res_mid = await restore_stream_from_worm(
                 app_id="app1",
                 ledger_id="orders",
@@ -433,7 +433,7 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(res_mid.restored_versions, [4])
 
             # Wipe v1..v4 completely on mid-history stream -> fails loudly (missing_pre_worm_prefix)
-            prod_mid._docs["orders"] = []
+            prod_mid.docs["orders"] = []
             with self.assertRaises(LedgerTamperedError):
                 await restore_stream_from_worm(
                     app_id="app1",
@@ -467,8 +467,8 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
                 await ledger.append({"step": i}, actor="alice", notes=f"v{i}", stream_key="s1")
             await ledger.get_latest("s1")  # _known_heads["s1"] == v4
 
-            saved_docs = list(storage._docs["orders"])
-            storage._docs["orders"] = saved_docs[:2]  # roll back to v2
+            saved_docs = list(storage.docs["orders"])
+            storage.docs["orders"] = saved_docs[:2]  # roll back to v2
             with self.assertRaises(LedgerRollbackError):
                 _ = [e async for e in ledger.iter_history("s1", page_size=2)]
 
@@ -488,7 +488,7 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
                 await fork_ledger.append(
                     {"step": val}, actor="mallory", notes=f"f{i}", stream_key="s1"
                 )
-            storage._docs["orders"] = list(fork_storage._docs["orders"])
+            storage.docs["orders"] = list(fork_storage.docs["orders"])
             with self.assertRaises(LedgerRollbackError):
                 _ = [e async for e in ledger.iter_history("s1", page_size=3)]
 
@@ -597,7 +597,7 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
             pub.fail_streams = {"a-bad", "b-bad"}
 
             # Also inject a corrupted unpublished doc with non-numeric version
-            st._docs["orders"].append(
+            st.docs["orders"].append(
                 {
                     "app_id": "app1",
                     "ledger_id": "orders",
