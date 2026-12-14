@@ -143,6 +143,7 @@ class TestDaprHttpFeatures(unittest.IsolatedAsyncioTestCase):
                     storage=ledger_storage,
                     signer=signer,
                     publisher=NullPublisher(),
+                    background_worker=False,
                 )
                 ledger = dapr_ledger.get_ledger("orders")
                 await ledger.append("ord-1", {"x": 1}, actor="alice", notes="v1")
@@ -211,6 +212,7 @@ class TestDaprHttpFeatures(unittest.IsolatedAsyncioTestCase):
                 signer=signer,
                 dapr_http_url="http://dapr:3500",
                 dapr_api_token="reg-token",
+                background_worker=False,
             )
             cfg = registry._default_runtime._config
             assert cfg is not None
@@ -234,6 +236,7 @@ class TestDaprHttpFeatures(unittest.IsolatedAsyncioTestCase):
                 storage=_CloseableStorage(),
                 signer=signer,
                 publisher=pub,
+                background_worker=False,
             )
             ledger = dapr_ledger.get_ledger("cfg")
             entry = await ledger.append("s1", {"k": 1}, actor="alice", notes="v1")

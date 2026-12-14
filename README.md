@@ -228,18 +228,24 @@ The high-water mark lives in memory per process and is lost on restart. Another 
 
 ### Head attestation and background worker
 
-A head attestation is a signed summary of the newest entry per stream. Producers publish it on a timer and read nothing back from the receiver. After `dapr_ledger.configure(...)`, use the opt-in `BackgroundWorker` (or the matching methods on `LedgerRuntime`) to drain the outbox and publish attestations automatically:
+A head attestation is a signed summary of the newest entry per stream. Producers publish it on a timer and read nothing back from the receiver. `dapr_ledger.configure(...)` and `LedgerRuntime.create(...)` run `BackgroundWorker` automatically by default. On startup or the first async ledger call, the worker drains `retry_unpublished()` and sends an initial `publish_head_attestation()` per ledger. Periodic ticks then run on schedule:
 
 ```python
-worker = dapr_ledger.start_background_worker(
+dapr_ledger.configure(
+    app_id="config-ledger",
+    storage=storage,
+    signer=signer,
     outbox_interval=5.0,    # drains retry_unpublished() (or None to disable)
     attest_interval=300.0,  # calls publish_head_attestation() (or None to disable)
-    ledger_ids=None,        # optional subset of ledger IDs; default is all registered ledgers
-    on_error=None,          # optional sync or async callback(op, ledger_id, exc)
+    run_on_start=True,      # immediate startup drain + attestation pass per ledger
 )
-# Inspect worker.stats (outbox_ticks, retried_published, attest_ticks, attestations_published, errors)
-await dapr_ledger.stop_background_worker()  # or await dapr_ledger.close()
+
+# Inspect worker.stats or stop cleanly on shutdown
+worker = dapr_ledger.get_background_worker()
+await dapr_ledger.close()
 ```
+
+To manage the worker manually instead, pass `background_worker=False` (or pass `None` intervals) and call `dapr_ledger.start_background_worker(...)`.
 
 The receiver compares each attested head with its stored checkpoints and takes one of four actions:
 
@@ -254,7 +260,7 @@ Clock skew is a time difference between two system clocks. Set `attestation_cloc
 
 Follow these steps when you start producer services and rotate keys in production:
 
-1. At startup, call `await ledger.verify_all()` (or `get_latest()` on critical streams). This warms the high-water mark in process memory. Also run `await ledger.retry_unpublished()` at startup and start `dapr_ledger.start_background_worker(...)` (or run `retry_unpublished()` and `publish_head_attestation()` on your own timer). That delivers entries that failed to publish before a crash.
+1. At startup, call `await ledger.verify_all()` (or `get_latest()` on critical streams) to warm the high-water mark in process memory. By default, `dapr_ledger.configure(...)` runs `retry_unpublished()` and `publish_head_attestation()` on startup and on a timer automatically. Pass `background_worker=False` if you run your own timer instead, and call `await dapr_ledger.close()` on shutdown.
 2. Pass `key_resolver=AzureKeyVaultKeyResolver(...)` (or `LocalPemKeyResolver`) to `dapr_ledger.configure(...)`. If you omit `key_resolver`, `Ledger` defaults to `SignerKeyResolver(signer)`. That default only knows the active key version and fails safe reads (`unknown_signing_key`) after rotation and pod restart.
 3. Add the new versioned Key Vault `key_id` URL to `AllowlistConfig.apps[app_id].key_ids` before you roll producer pods. Keep historical version URLs in the allowlist. Keeping them keeps `retry_unpublished()` and historical inspections authorized. On the receiver, `AllowlistPolicy` and `LocalPemKeyResolver` hot-reload file changes without a restart (`ALLOWLIST_RELOAD_INTERVAL_SECONDS` and `LOCAL_PUBLIC_KEY_RELOAD_INTERVAL_SECONDS`, default `5.0`s on the FastAPI server). If a reloaded file is unreadable or invalid, both fall back to the last known-good state.
 4. Do not delete keys in Azure Key Vault. Soft-deleted keys return `404` and cause `unknown_signing_key` errors. Enable Soft Delete and Purge Protection with retention at least equal to your WORM retention period. Deny `Microsoft.KeyVault/vaults/keys/delete` through RBAC or Azure Policy. To retire an old key version, set `enabled=false` instead of deleting it. A disabled key still serves its public JWK on `get_key`.

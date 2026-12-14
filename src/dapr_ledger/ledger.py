@@ -5,7 +5,7 @@ import base64
 import inspect
 import logging
 import uuid
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -74,6 +74,7 @@ class Ledger(Generic[TPayload]):
         key_resolver: KeyResolver | None = None,
         allowed_key_ids: Iterable[str] | None = None,
         snapshot_interval: int | None = None,
+        _on_async_activity: Callable[[], Any] | None = None,
     ) -> None:
         self.app_id = validate_identifier(app_id, field_name="app_id")
         self.ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
@@ -115,6 +116,11 @@ class Ledger(Generic[TPayload]):
             getattr(storage, "get_latest_snapshot", None)
         ) and callable(getattr(storage, "put_snapshot", None))
         self._stream_locks: dict[str, _StreamLock] = {}
+        self._on_async_activity = _on_async_activity
+
+    def _notify_async_activity(self) -> None:
+        if self._on_async_activity is not None:
+            self._on_async_activity()
 
     @asynccontextmanager
     async def _acquire_stream_lock(self, stream_key: str) -> AsyncIterator[None]:
@@ -250,6 +256,7 @@ class Ledger(Generic[TPayload]):
             self._verified_heads[stream_key] = head
 
     async def ensure_indexes(self) -> None:
+        self._notify_async_activity()
         await self._storage.ensure_indexes(self.ledger_id)
 
     async def append(
@@ -261,6 +268,7 @@ class Ledger(Generic[TPayload]):
         notes: str,
     ) -> LedgerEntry[TPayload]:
         """Append a signed entry to transactional storage."""
+        self._notify_async_activity()
         return await self._append_internal(stream_key, payload, actor=actor, notes=notes)
 
     @staticmethod
@@ -533,6 +541,7 @@ class Ledger(Generic[TPayload]):
 
     async def create_snapshot(self, stream_key: str) -> StreamSnapshot | None:
         """Verify stream up to tip and persist a signed tail snapshot for fast cold starts."""
+        self._notify_async_activity()
         if not self._storage_supports_snapshots:
             raise NotImplementedError(
                 f"Storage backend {type(self._storage).__name__} does not support snapshots"
@@ -545,6 +554,7 @@ class Ledger(Generic[TPayload]):
         return snap
 
     async def retry_unpublished(self, *, batch_size: int = 200) -> int:
+        self._notify_async_activity()
         if batch_size < 1:
             raise ValueError("batch_size must be >= 1")
         retried = 0
@@ -603,6 +613,7 @@ class Ledger(Generic[TPayload]):
         """
         if max_streams_per_event < 1:
             raise ValueError("max_streams_per_event must be >= 1")
+        self._notify_async_activity()
         # Taken before reading storage: entries signed earlier than this must be visible.
         attested_at = utc_now_iso()
         batch_id = uuid.uuid4().hex
@@ -703,6 +714,7 @@ class Ledger(Generic[TPayload]):
 
     async def get_latest(self, stream_key: str) -> LedgerEntry[TPayload] | None:
         """Safe read: verifies from v1 once (or signed snapshot anchor), then incrementally."""
+        self._notify_async_activity()
         stream_clean = self._clean_stream_key(stream_key)
         for attempt in range(4):
             known_before = self._known_heads.get(stream_clean)
@@ -850,6 +862,7 @@ class Ledger(Generic[TPayload]):
         self, stream_key: str
     ) -> LedgerEntry[TPayload] | dict[str, Any] | None:
         """Unsafe fast read: returns latest stored entry without verifying chain integrity."""
+        self._notify_async_activity()
         stream_clean = self._clean_stream_key(stream_key)
         raw = await self._storage.get_latest(self.ledger_id, stream_clean)
         if raw is None:
@@ -861,6 +874,7 @@ class Ledger(Generic[TPayload]):
 
     async def get_history(self, stream_key: str) -> list[LedgerEntry[TPayload]]:
         """Safe read: verifies the full stream chain and raises LedgerTamperedError if invalid."""
+        self._notify_async_activity()
         stream_clean = self._clean_stream_key(stream_key)
         for attempt in range(4):
             known_before = self._known_heads.get(stream_clean)
@@ -882,6 +896,7 @@ class Ledger(Generic[TPayload]):
         self, stream_key: str
     ) -> list[LedgerEntry[TPayload] | dict[str, Any]]:
         """Unsafe fast read: returns stored stream history without verifying chain integrity."""
+        self._notify_async_activity()
         stream_clean = self._clean_stream_key(stream_key)
         docs = await self._storage.get_history(self.ledger_id, stream_clean)
         out: list[LedgerEntry[TPayload] | dict[str, Any]] = []
@@ -931,6 +946,7 @@ class Ledger(Generic[TPayload]):
             raise ValueError("min_version must be >= 1")
         if page_size < 1:
             raise ValueError("page_size must be >= 1")
+        self._notify_async_activity()
         stream_clean = self._clean_stream_key(stream_key)
         cursor_ver = min_version
         expected_prev_hash: str | None = None
@@ -987,6 +1003,7 @@ class Ledger(Generic[TPayload]):
             raise ValueError("min_version must be >= 1")
         if page_size < 1:
             raise ValueError("page_size must be >= 1")
+        self._notify_async_activity()
         stream_clean = self._clean_stream_key(stream_key)
         cursor_ver = min_version
         while True:
@@ -1056,6 +1073,7 @@ class Ledger(Generic[TPayload]):
         return self._wrap_verified_docs(await self._verify_docs(stream_clean, docs))
 
     async def verify_stream(self, stream_key: str) -> list[VerifiedLedgerEntry[TPayload]]:
+        self._notify_async_activity()
         stream_clean = self._clean_stream_key(stream_key)
         out = await self._read_verified_stream(stream_clean)
         known = self._known_heads.get(stream_clean)
@@ -1138,6 +1156,7 @@ class Ledger(Generic[TPayload]):
             )
 
     async def list_streams(self) -> list[StreamSummary[TPayload]]:
+        self._notify_async_activity()
         keys = await self._storage.list_stream_keys(self.ledger_id)
         summaries: list[StreamSummary[TPayload]] = []
         for stream_key in keys:
@@ -1150,6 +1169,7 @@ class Ledger(Generic[TPayload]):
         return summaries
 
     async def verify_all(self) -> list[StreamSummary[TPayload]]:
+        self._notify_async_activity()
         keys = await self._storage.list_stream_keys(self.ledger_id)
         summaries: list[StreamSummary[TPayload]] = []
         for stream_key in sorted(set(keys) | set(self._known_heads)):

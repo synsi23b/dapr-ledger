@@ -923,6 +923,7 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
                 app_id="app1",
                 storage=InMemoryLedgerStorage(),
                 signer=signer,
+                background_worker=False,
             )
             old_worker = runtime.start_background_worker(outbox_interval=60.0, attest_interval=None)
             self.assertTrue(old_worker.is_running)
@@ -938,22 +939,34 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
                     signer=signer,
                     snapshot_interval=0,
                 )
+            with self.assertRaises(ValueError):
+                runtime.configure(
+                    app_id="app-bad",
+                    storage=InMemoryLedgerStorage(),
+                    signer=signer,
+                    outbox_interval=0,
+                )
             self.assertTrue(old_worker.is_running)
             self.assertFalse(old_client.is_closed)
 
             # Valid reconfigure must cancel old worker, close old owned publisher client,
-            # and allow starting a fresh background worker on the new configuration.
+            # and auto-start a fresh background worker on the new configuration.
             runtime.configure(
                 app_id="app2",
                 storage=InMemoryLedgerStorage(),
                 signer=signer,
+                outbox_interval=60.0,
+                attest_interval=None,
             )
             await asyncio.sleep(0)
             await asyncio.sleep(0)
             self.assertFalse(old_worker.is_running)
             self.assertTrue(old_client.is_closed)
 
-            new_worker = runtime.start_background_worker(outbox_interval=60.0, attest_interval=None)
+            new_worker = runtime.background_worker
+            self.assertIsNotNone(new_worker)
+            assert new_worker is not None
+            self.assertIsNot(new_worker, old_worker)
             self.assertTrue(new_worker.is_running)
             await runtime.close()
             self.assertFalse(new_worker.is_running)

@@ -44,6 +44,7 @@ class TestDaprStateBackends(unittest.IsolatedAsyncioTestCase):
                     storage=storage,
                     signer=signer,
                     publisher=pub,
+                    background_worker=False,
                 )
                 ledger = dapr_ledger.get_ledger("orders")
 
@@ -139,6 +140,7 @@ class TestDaprStateBackends(unittest.IsolatedAsyncioTestCase):
                 storage=InMemoryLedgerStorage(),
                 signer=signer,
                 publisher=pub,
+                background_worker=False,
             )
             ledger = runtime.get_ledger("app_config_ledger")
             await ledger.append("s1", {"rps": 100}, actor="alice", notes="v1")

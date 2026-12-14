@@ -52,6 +52,7 @@ class TestProducerBackgroundWorker(unittest.IsolatedAsyncioTestCase):
             storage=storage,
             signer=self.signer,
             publisher=pub,
+            background_worker=False,
         )
         orders = runtime.get_ledger("orders")
         entry = await orders.append("s1", {"v": 1}, actor="alice", notes="queued")
@@ -97,6 +98,7 @@ class TestProducerBackgroundWorker(unittest.IsolatedAsyncioTestCase):
             storage=storage,
             signer=self.signer,
             publisher=pub,
+            background_worker=False,
         )
         orders = runtime.get_ledger("orders")
         await orders.append("s1", {"v": 1}, actor="alice", notes="v1")
@@ -140,6 +142,7 @@ class TestProducerBackgroundWorker(unittest.IsolatedAsyncioTestCase):
             storage=InMemoryLedgerStorage(),
             signer=self.signer,
             publisher=pub,
+            background_worker=False,
         )
         with self.assertRaises(ValueError):
             dapr_ledger.start_background_worker(outbox_interval=None, attest_interval=None)
@@ -168,6 +171,197 @@ class TestProducerBackgroundWorker(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(worker.is_running)
         self.assertEqual(sync_errors, [])
         await dapr_ledger.close()
+
+    async def test_opt_out_default_runs_startup_drain_before_attestation(self) -> None:
+        class _RecordingPublisher(InMemoryEventPublisher):
+            def __init__(self) -> None:
+                super().__init__()
+                self.order: list[str] = []
+
+            async def publish(self, topic: str, event: Any) -> None:
+                self.order.append(getattr(event, "event_type", ""))
+                await super().publish(topic, event)
+
+        # Seed an unpublished entry from a simulated prior crash before runtime starts
+        storage = InMemoryLedgerStorage()
+        seed_pub = _FlakyPublisher()
+        seed_pub.fail_entries = True
+        seed_rt = LedgerRuntime.create(
+            app_id="worker-app",
+            storage=storage,
+            signer=self.signer,
+            publisher=seed_pub,
+            background_worker=False,
+        )
+        await seed_rt.get_ledger("orders").append("s1", {"v": 1}, actor="alice", notes="crash")
+        self.assertEqual(len(await storage.list_unpublished("orders")), 1)
+        await seed_rt.close()
+
+        pub = _RecordingPublisher()
+        runtime = LedgerRuntime.create(
+            app_id="worker-app",
+            storage=storage,
+            signer=self.signer,
+            publisher=pub,
+            outbox_interval=60.0,
+            attest_interval=60.0,
+        )
+        worker = runtime.background_worker
+        assert worker is not None
+        self.assertTrue(worker.is_running)
+
+        orders = runtime.get_ledger("orders")
+        self.assertIsNotNone(orders)
+        for _ in range(50):
+            if worker.stats.outbox_ticks >= 1 and worker.stats.attest_ticks >= 1:
+                break
+            await asyncio.sleep(0.01)
+
+        self.assertEqual(worker.stats.retried_published, 1)
+        self.assertEqual(worker.stats.attestations_published, 1)
+        self.assertEqual(len(await storage.list_unpublished("orders")), 0)
+        self.assertEqual(pub.order, ["ledger_entry_appended", "head_attestation"])
+
+        # Dynamically added second ledger also runs immediate startup pass
+        audit = runtime.get_ledger("audit")
+        self.assertIsNotNone(audit)
+        for _ in range(50):
+            if worker.stats.outbox_ticks >= 2 and worker.stats.attest_ticks >= 2:
+                break
+            await asyncio.sleep(0.01)
+        self.assertEqual(worker.stats.attestations_published, 2)
+        await runtime.close()
+        self.assertFalse(worker.is_running)
+        self.assertIsNone(runtime.background_worker)
+
+    def test_lazy_autostart_from_sync_configure_and_no_restart_after_stop(self) -> None:
+        # Step 1: Sync configuration outside any running event loop
+        pub = InMemoryEventPublisher()
+        storage = InMemoryLedgerStorage()
+        runtime = LedgerRuntime.create(
+            app_id="sync-app",
+            storage=storage,
+            signer=self.signer,
+            publisher=pub,
+            outbox_interval=60.0,
+            attest_interval=60.0,
+        )
+        ledger = runtime.get_ledger("orders")
+        self.assertIsNone(runtime.background_worker)
+
+        async def _run_activity() -> None:
+            await ledger.append("s1", {"v": 1}, actor="alice", notes="v1")
+            worker = runtime.background_worker
+            assert worker is not None
+            self.assertTrue(worker.is_running)
+            for _ in range(50):
+                if worker.stats.attest_ticks >= 1:
+                    break
+                await asyncio.sleep(0.01)
+            self.assertEqual(worker.stats.attestations_published, 1)
+
+            # Stopping explicitly must not auto-restart on later Ledger calls
+            await runtime.stop_background_worker()
+            self.assertFalse(worker.is_running)
+            await ledger.append("s1", {"v": 2}, actor="alice", notes="v2")
+            self.assertIsNone(runtime.background_worker)
+            await runtime.close()
+
+        asyncio.run(_run_activity())
+
+        # Step 2: Sync configuration started cleanly via async with runtime:
+        pub2 = InMemoryEventPublisher()
+        runtime2 = LedgerRuntime.create(
+            app_id="sync-ctx-app",
+            storage=InMemoryLedgerStorage(),
+            signer=self.signer,
+            publisher=pub2,
+            outbox_interval=60.0,
+            attest_interval=60.0,
+        )
+        ledger2 = runtime2.get_ledger("orders")
+        self.assertIsNone(runtime2.background_worker)
+
+        async def _run_ctx() -> None:
+            async with runtime2:
+                worker2 = runtime2.background_worker
+                assert worker2 is not None
+                self.assertTrue(worker2.is_running)
+                await ledger2.append("s1", {"v": 1}, actor="alice", notes="ctx")
+            self.assertIsNone(runtime2.background_worker)
+
+        asyncio.run(_run_ctx())
+
+    async def test_opt_out_modes_run_on_start_false_and_get_background_worker(self) -> None:
+        # background_worker=False
+        rt_disabled = LedgerRuntime.create(
+            app_id="off-app",
+            storage=InMemoryLedgerStorage(),
+            signer=self.signer,
+            publisher=InMemoryEventPublisher(),
+            background_worker=False,
+        )
+        self.assertIsNone(rt_disabled.background_worker)
+        await rt_disabled.get_ledger("orders").append("s1", {"v": 1}, actor="a", notes="n1")
+        self.assertIsNone(rt_disabled.background_worker)
+        await rt_disabled.close()
+
+        # outbox_interval=None, attest_interval=None
+        rt_no_loops = LedgerRuntime.create(
+            app_id="noloop-app",
+            storage=InMemoryLedgerStorage(),
+            signer=self.signer,
+            publisher=InMemoryEventPublisher(),
+            outbox_interval=None,
+            attest_interval=None,
+        )
+        self.assertIsNone(rt_no_loops.background_worker)
+        await rt_no_loops.get_ledger("orders").append("s1", {"v": 1}, actor="a", notes="n1")
+        self.assertIsNone(rt_no_loops.background_worker)
+        await rt_no_loops.close()
+
+        # run_on_start=False delays first tick until interval elapses
+        pub_delayed = InMemoryEventPublisher()
+        rt_delayed = LedgerRuntime.create(
+            app_id="delayed-app",
+            storage=InMemoryLedgerStorage(),
+            signer=self.signer,
+            publisher=pub_delayed,
+            outbox_interval=0.05,
+            attest_interval=0.05,
+            run_on_start=False,
+        )
+        rt_delayed.get_ledger("orders")
+        await asyncio.sleep(0.015)
+        w_delayed = rt_delayed.background_worker
+        assert w_delayed is not None
+        self.assertEqual(w_delayed.stats.outbox_ticks, 0)
+        self.assertEqual(w_delayed.stats.attest_ticks, 0)
+        for _ in range(50):
+            if w_delayed.stats.outbox_ticks >= 1 and w_delayed.stats.attest_ticks >= 1:
+                break
+            await asyncio.sleep(0.01)
+        self.assertGreaterEqual(w_delayed.stats.outbox_ticks, 1)
+        self.assertGreaterEqual(w_delayed.stats.attest_ticks, 1)
+        await rt_delayed.close()
+
+        # Module-level dapr_ledger.get_background_worker()
+        dapr_ledger.configure(
+            app_id="mod-default-app",
+            storage=InMemoryLedgerStorage(),
+            signer=self.signer,
+            publisher=InMemoryEventPublisher(),
+            outbox_interval=60.0,
+            attest_interval=60.0,
+        )
+        mod_worker = dapr_ledger.get_background_worker()
+        self.assertIsNotNone(mod_worker)
+        assert mod_worker is not None
+        self.assertTrue(mod_worker.is_running)
+        await dapr_ledger.stop_background_worker()
+        self.assertIsNone(dapr_ledger.get_background_worker())
+        await dapr_ledger.close()
+        self.assertIsNone(dapr_ledger.get_background_worker())
 
 
 if __name__ == "__main__":

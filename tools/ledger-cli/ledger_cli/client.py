@@ -170,6 +170,7 @@ async def open_ledger_context(
         topic=cfg.topic,
         key_resolver=key_resolver,
         allowed_key_ids=allowed_key_ids,
+        background_worker=False,
     )
     try:
         ledger = runtime.get_ledger(cfg.ledger_id)
