@@ -692,6 +692,29 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(ns_rec.allowed_key_ids, [self.signer.key_id])
 
+    async def test_url_port_and_receiver_path_validation(self) -> None:
+        with self.assertRaises(ValueError):
+            CliConfig.from_env({"DAPR_HTTP_PORT": "80@evil.example:8080"})
+        with self.assertRaises(ValueError):
+            CliConfig.from_env({"DAPR_HTTP_PORT": "70000"})
+        with self.assertRaises(ValueError):
+            CliConfig(dapr_http_url="http://user@evil.example:3500")
+        with self.assertRaises(ValueError):
+            CliConfig(receiver_url="http://evil.example:8000?leak=1")
+
+        seen_requests: list[str] = []
+
+        def _spy_handler(request: httpx2.Request) -> httpx2.Response:
+            seen_requests.append(request.url.path)
+            return httpx2.Response(404)
+
+        tr = httpx2.MockTransport(_spy_handler)
+        with self.assertRaises(ValueError):
+            await op_receiver(self.cfg, action="cursor", stream="../../incidents", transport=tr)
+        with self.assertRaises(ValueError):
+            await op_receiver(self.cfg, action="checkpoint", stream="a/b", version=1, transport=tr)
+        self.assertEqual(seen_requests, [])
+
 
 if __name__ == "__main__":
     unittest.main()
