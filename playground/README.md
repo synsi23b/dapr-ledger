@@ -1,21 +1,24 @@
 # dapr-ledger Playground
 
-A self-contained local Compose stack (Docker or Podman) wired with:
+This playground is a local Compose stack for Docker or Podman. It starts a producer, a checkpoint receiver, and a Dapr environment for local tests. A checkpoint is an immutable receipt of one ledger entry. An allowlist is a list of permitted apps, ledgers, and keys. ES256 is an elliptic-curve digital signature algorithm. The Compose stack includes these five components:
 
-- **Redis** (`redis:7.4-alpine`): Dapr state store + Pub/Sub broker
-- **init-keys** ([`init_keys.py`](init_keys.py)): generates the ES256 keypair once and writes `allowlist.json`
-- **Checkpoint Receiver** (built locally from [`../Dockerfile`](../Dockerfile) by default) + **checkpoint-dapr** (`daprio/daprd:1.15.4`)
-- **Simple Producer** ([`producer.py`](producer.py)) + **producer-dapr** (`daprio/daprd:1.15.4`), built from the local `dapr-ledger` checkout by default
-- **CLI** (`dapr-ledger-cli`), pre-configured in the `cli` Compose profile (or attachable from your host to `http://127.0.0.1:3500`)
+- Redis (`redis:7.4-alpine`): runs as the Dapr state store and Pub/Sub broker.
+- The `init-keys` service ([`init_keys.py`](init_keys.py)): generates the ES256 keypair once and writes `allowlist.json`.
+- The Checkpoint Receiver (built locally from [`../Dockerfile`](../Dockerfile) by default) and `checkpoint-dapr` (`daprio/daprd:1.15.4`).
+- The Simple Producer ([`producer.py`](producer.py)) and `producer-dapr` (`daprio/daprd:1.15.4`), built from the local `dapr-ledger` checkout by default.
+- The CLI (`dapr-ledger-cli`): runs in the `cli` Compose profile and connects from your host to `http://127.0.0.1:3500`.
 
-> **Testing a published release instead of local source:** Override `CHECKPOINT_IMAGE` and `DAPR_LEDGER_SPEC` when starting Compose:
-> ```bash
-> CHECKPOINT_IMAGE=ghcr.io/synsi23b/dapr-ledger-checkpoint:0.1.1 DAPR_LEDGER_SPEC=dapr-ledger==0.1.1 docker compose up --build -d
-> ```
+If you test a published release instead of local source, run this command from `playground` with `CHECKPOINT_IMAGE` and `DAPR_LEDGER_SPEC`:
 
-> **Note:** This playground uses `state.redis` and `AUTH_MODE=insecure-headers` (`DAPR_LEDGER_INSECURE_DEV=1`) strictly for local experimentation. Do not use those settings in production.
+```bash
+CHECKPOINT_IMAGE=ghcr.io/synsi23b/dapr-ledger-checkpoint:0.1.1 DAPR_LEDGER_SPEC=dapr-ledger==0.1.1 docker compose up --build -d
+```
+
+Do not use these playground values in production. This stack uses `state.redis`, `AUTH_MODE=insecure-headers`, and `DAPR_LEDGER_INSECURE_DEV=1` only for local tests.
 
 ## Quickstart
+
+Change to the `playground` directory and start the Compose stack with Docker or Podman. After the containers start, wait a few seconds for `init-keys`, Redis, the Dapr sidecars, and `producer` to run. A sidecar is a helper process that runs beside your app. Once they start, `producer` appends heartbeat entries to the `heartbeat` stream (an ordered sequence of entries under one key).
 
 ```bash
 cd playground
@@ -23,15 +26,14 @@ docker compose up --build -d   # or: podman compose up --build -d
 docker compose logs -f producer checkpoint-receiver
 ```
 
-Wait a few seconds for `init-keys`, Redis, Dapr sidecars, and `producer` to start appending heartbeat entries to the `heartbeat` stream.
-
 ## Inspecting the stack with `dapr-ledger-cli`
 
-You can run the CLI directly inside the Compose stack using the shared signing key:
+After the stack is running, run these commands from the `playground` directory. The `cli` container uses the shared signing key that `init-keys` created. These commands query receiver metrics, list stream cursors, read checkpoints, and append new entries. You can also query `GET /readyz` or `GET /metrics/prometheus` (with header `-H "X-Actor: dev"`) on `http://127.0.0.1:8000`:
 
 ```bash
-# Check receiver metrics and heartbeat stream cursor
+# Check receiver metrics, cursors, and heartbeat stream checkpoint
 docker compose run --rm cli receiver metrics
+docker compose run --rm cli receiver checkpoints
 docker compose run --rm cli receiver cursor --stream heartbeat
 docker compose run --rm cli receiver checkpoint --stream heartbeat --version 1
 
@@ -46,7 +48,7 @@ docker compose run --rm cli loop --stream sensor-1 --interval 1 --count 5 --atte
 
 ### Attaching a host-installed CLI to the playground sidecar
 
-Because `producer-dapr` exposes `127.0.0.1:3500` and `checkpoint-receiver` exposes `127.0.0.1:8000`, you can also run `dapr-ledger-cli` directly on your host:
+The `producer-dapr` container exposes `127.0.0.1:3500`, and `checkpoint-receiver` exposes `127.0.0.1:8000`. Because both ports are exposed on your host, you can run `dapr-ledger-cli` directly on your host from the `playground` directory. Copy `producer.pem` from `init-keys` to sign with the allowlisted key. Or let the CLI generate a new key to see untrusted-key behavior on the receiver.
 
 ```bash
 pip install -e ../tools/ledger-cli
@@ -60,9 +62,9 @@ dapr-ledger-cli append --stream host-demo --payload '{"from":"host"}'
 dapr-ledger-cli receiver incidents
 ```
 
-## Trying bad-actor scenarios
+## Running bad-actor scenarios
 
-Run these against a disposable stream (so `heartbeat` stays active):
+After the stack is running, run these commands from the `playground` directory. Always run attacks against a disposable stream so the `heartbeat` stream stays active. A rollback deletes the newest entries from storage. Before you run the rollback command, wait more than 5 seconds because `ATTESTATION_CLOCK_SKEW_SECONDS` is `5` (`GAP_TIMEOUT_SECONDS` is `15`). Step 6 shows `reconcile` restoring a rolled-back stream and cutting over a halted fork stream:
 
 ```bash
 # 1. Seed a valid stream
@@ -94,9 +96,16 @@ docker compose run --rm cli append --stream rollback-demo --payload '{"v":2}'
 sleep 6
 docker compose run --rm cli attack rollback-storage --stream rollback-demo --to-version 1 --attest
 docker compose run --rm cli receiver cursor --stream rollback-demo  # status: "halted"
+
+# 6. Reconcile and recover rolled-back or halted streams
+docker compose run --rm cli reconcile --stream rollback-demo --restore --dry-run
+docker compose run --rm cli reconcile --stream rollback-demo --restore
+docker compose run --rm cli reconcile --stream fork-demo --cutover-to fork-demo-epoch-2
 ```
 
 ## Cleanup
+
+When you finish testing, run this command from the `playground` directory. It stops and removes all playground containers and the Compose network. Passing `-v` deletes the named volumes that store Redis data and generated keys.
 
 ```bash
 docker compose down -v
