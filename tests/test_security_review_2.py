@@ -33,7 +33,6 @@ from dapr_ledger import (  # noqa: E402
     LocalPemKeyResolver,
     LocalSigner,
     NullPublisher,
-    UnsafeDaprStateLedgerStorage,
 )
 from dapr_ledger._dapr_http import DaprHttpClient  # noqa: E402
 from dapr_ledger.azure import (  # noqa: E402
@@ -474,17 +473,6 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
             sidecar.on_before_transaction = _clobber_genesis
             with self.assertRaises(ConcurrentWriteError):
                 await led.append("race-stream", {"n": 1}, actor="a", notes="v1")
-
-        async with UnsafeDaprStateLedgerStorage("statestore", transport=sidecar.transport()) as ust:
-            uled = Ledger(
-                app_id=APP,
-                ledger_id="unsafe_l",
-                storage=ust,
-                signer=self.signer,
-                publisher=NullPublisher(),
-            )
-            await uled.append_unsafe("us", {"n": 1}, actor="a", notes="v1")
-            self.assertEqual((await uled.get_latest("us")).version, 1)
 
         # Finding 15: URL-quoting pubsub_name, topic, store_name
         seen_urls: list[str] = []

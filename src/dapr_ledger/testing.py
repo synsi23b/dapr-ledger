@@ -35,7 +35,6 @@ __all__ = [
     "InMemoryCheckpointStorage",
     "InMemoryEventPublisher",
     "InMemoryLedgerStorage",
-    "UnsafeInMemoryLedgerStorage",
 ]
 
 
@@ -65,8 +64,6 @@ class InMemoryEventPublisher:
 
 class InMemoryLedgerStorage:
     """Transactional in-memory LedgerStorage adapter for testing and ephemeral ledgers."""
-
-    is_transactional: bool = True
 
     def __init__(self) -> None:
         self._docs: dict[str, list[dict[str, Any]]] = {}
@@ -190,12 +187,6 @@ class InMemoryLedgerStorage:
 
     async def list_stream_keys(self, ledger_id: str) -> list[str]:
         return sorted({str(d["stream_key"]) for d in self._docs.get(ledger_id, [])})
-
-
-class UnsafeInMemoryLedgerStorage(InMemoryLedgerStorage):
-    """Non-transactional LedgerStorage variant requiring configure_unsafe() and append_unsafe()."""
-
-    is_transactional: bool = False
 
 
 class InMemoryCheckpointStorage:

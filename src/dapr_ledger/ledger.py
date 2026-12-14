@@ -13,7 +13,7 @@ from typing import Any, Generic, Literal, TypeVar
 
 from pydantic import BaseModel, ValidationError
 
-from dapr_ledger.errors import LedgerRollbackError, LedgerTamperedError, UnsafeStorageError
+from dapr_ledger.errors import LedgerRollbackError, LedgerTamperedError
 from dapr_ledger.models import (
     HeadAttestationData,
     HeadAttestationEvent,
@@ -260,23 +260,7 @@ class Ledger(Generic[TPayload]):
         actor: str,
         notes: str,
     ) -> LedgerEntry[TPayload]:
-        """Append a signed entry using a transactional storage backend."""
-        if not self._storage.is_transactional:
-            raise UnsafeStorageError(
-                f"Storage backend {type(self._storage).__name__} is non-transactional; "
-                "use append_unsafe() to opt in explicitly."
-            )
-        return await self._append_internal(stream_key, payload, actor=actor, notes=notes)
-
-    async def append_unsafe(
-        self,
-        stream_key: str,
-        payload: TPayload | dict[str, Any],
-        *,
-        actor: str,
-        notes: str,
-    ) -> LedgerEntry[TPayload]:
-        """Append a signed entry without requiring transactional storage guarantees."""
+        """Append a signed entry to transactional storage."""
         return await self._append_internal(stream_key, payload, actor=actor, notes=notes)
 
     @staticmethod

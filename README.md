@@ -7,7 +7,7 @@
 - Minimal base dependencies: the base installation requires only `cryptography`, `httpx2`, and `pydantic`, with no FastAPI, PyMongo, psycopg, or Azure SDK packages.
 - Deterministic cross-language hashing: the package includes an RFC 8785 (JCS) canonicalizer (a formatter that turns JSON into one exact byte sequence) and `ES256` (`IEEE P1363`) signing. ES256 is an elliptic-curve digital signature algorithm.
 - Logging-style producer API: you call `dapr_ledger.configure(...)` once at startup, get ledgers with `dapr_ledger.get_ledger(...)`, append entries, and read the newest state.
-- Explicit safe and unsafe boundaries: non-transactional storage adapters require `configure_unsafe()` and `append_unsafe()`. Safe reads (`get_latest()`) replay the full hash chain (entries where each hash includes the previous hash) and raise `LedgerTamperedError` on tampering. For fast reads without chain replay, call `get_latest_unverified()` or `get_history_unverified()`.
+- Safe reads by default: safe reads (`get_latest()`) replay the full hash chain (entries where each hash includes the previous hash) and raise `LedgerTamperedError` on tampering. For fast reads without chain replay, call `get_latest_unverified()`, `get_history_unverified()`, or `iter_history_unverified()`.
 - Embedded or standalone checkpoint receiver: you can run `CheckpointReceiver` inside any async worker, or run the FastAPI server (`dapr-ledger[fastapi,azure]`) and GHCR container image.
 
 ## Architecture
@@ -16,16 +16,6 @@ A producer microservice appends signed entries to its local storage and writes a
 
 ```mermaid
 flowchart LR
-    subgraph ProducerZone["Producer Microservice"]
-        App["Service Code"] --> Ledger["dapr-ledger Producer"]
-        Ledger -->|"JCS + SHA-256 + ES256"| Signer["Signer (Azure Key Vault / Local PEM)"]
-        Ledger -->|"Transactional append + outbox"| ProdStore["Producer Storage (MongoDB / PostgreSQL / Dapr State)"]
-    end
-
-    subgraph Messaging["Dapr Pub/Sub"]
-        Topic["Topic: ledger-entries"]
-    end
-
     subgraph ReceiverZone["Independent Checkpoint Receiver"]
         Receiver["CheckpointReceiver / dapr-ledger-checkpoint"]
         Policy["AllowlistPolicy (app_id -> ledgers & key_ids)"]
@@ -39,6 +29,16 @@ flowchart LR
         Receiver -->|"First-write immutable"| WORM
         Receiver -->|"CAS / ETag"| Cursor
         ReadAPI -->|"Entra ID / Easy Auth"| Receiver
+    end
+
+    subgraph Messaging["Dapr Pub/Sub"]
+        Topic["Topic: ledger-entries"]
+    end
+
+    subgraph ProducerZone["Producer Microservice"]
+        App["Service Code"] --> Ledger["dapr-ledger Producer"]
+        Ledger -->|"JCS + SHA-256 + ES256"| Signer["Signer (Azure Key Vault / Local PEM)"]
+        Ledger -->|"Transactional append + outbox"| ProdStore["Producer Storage (MongoDB / PostgreSQL / Dapr State)"]
     end
 
     Ledger -->|"LedgerEntryAppendedEvent & HeadAttestationEvent"| Topic
@@ -113,10 +113,10 @@ latest = await ledger.get_latest("rate-limits")
 fast_latest = await ledger.get_latest_unverified("rate-limits")
 ```
 
-If you do not want extra database packages, use the Dapr State Store adapters from the base installation:
+If you do not want extra database packages, use the Dapr State Store adapter from the base installation:
 
 ```python
-from dapr_ledger import DaprStateLedgerStorage, UnsafeDaprStateLedgerStorage
+from dapr_ledger import DaprStateLedgerStorage
 ```
 
 ### Append-only PostgreSQL storage
@@ -188,16 +188,16 @@ sequenceDiagram
 The Dapr HTTP clients handle authentication, connection pooling, and W3C trace propagation across outbound requests. A sidecar is a helper process that runs beside your app. These rules govern client behavior:
 
 - Sidecar authentication: set `DAPR_API_TOKEN`, `dapr_api_token=...`, or `api_token=...`. The client then sends `dapr-api-token` on all outbound Dapr requests. Set `APP_API_TOKEN` (or `app_api_token=...` on `create_app()`) on the FastAPI server. That requires `dapr-api-token` on `/dapr/subscribe` and `/events/ledger-entries`, while `/health` and `/readyz` stay open.
-- Connection pooling: `DaprEventPublisher`, `DaprStateLedgerStorage`, and `DaprStateCheckpointStorage` reuse one pooled `httpx2.AsyncClient` per event loop. Call `await dapr_ledger.close()` (or `await runtime.close()`) to stop any running background worker and close runtime-owned publishers. Calling `configure()` again also cancels the previous background worker and closes the previous owned publisher. Close injected adapters directly with `await storage.close()` or `async with storage:`. For isolated non-global instances, use `LedgerRuntime.create(...)` or `LedgerRuntime.create_unsafe(...)`.
+- Connection pooling: `DaprEventPublisher`, `DaprStateLedgerStorage`, and `DaprStateCheckpointStorage` reuse one pooled `httpx2.AsyncClient` per event loop. Call `await dapr_ledger.close()` (or `await runtime.close()`) to stop any running background worker and close runtime-owned publishers. Calling `configure()` again also cancels the previous background worker and closes the previous owned publisher. Close injected adapters directly with `await storage.close()` or `async with storage:`. For isolated non-global instances, use `LedgerRuntime.create(...)`.
 - W3C trace propagation: when `opentelemetry` is loaded in the process, outbound Dapr HTTP requests inject `traceparent` and `tracestate` headers automatically with no extra dependencies.
 
-### Safe and unsafe storage and reads
+### Storage backends and read guarantees
 
-`dapr-ledger` separates transactional storage (storage that commits writes atomically without race conditions) from unsafe storage, and it separates full-chain reads from reads without chain replay. A stream is one ordered sequence of entries under a key. These rules control storage safety and read guarantees:
+`dapr-ledger` requires transactional storage (storage that commits writes atomically without race conditions), and it separates full-chain reads from reads without chain replay. A stream is one ordered sequence of entries under a key. These rules control storage and read guarantees:
 
-- Transactional backend requirement: `configure(...)` and `ledger.append(...)` require a transactional storage backend (`storage.is_transactional == True`), such as `MongoLedgerStorage`, `PostgresLedgerStorage`, `DaprStateLedgerStorage`, or `InMemoryLedgerStorage` (from `dapr_ledger.testing`). For `DaprStateLedgerStorage`, use a transaction-capable store that enforces `first-write` on new keys, such as Postgres or Cosmos DB. Do not use `state.redis` in production. It ignores `first-write` without an ETag inside `/transaction`, so use it only for single-writer local development. Passing a non-transactional backend (`UnsafeDaprStateLedgerStorage` or `UnsafeInMemoryLedgerStorage`) raises `UnsafeStorageError`.
-- Explicit unsafe opt-in: to use a non-transactional backend for local tests or a non-transactional Dapr state store, call `configure_unsafe(...)` and `ledger.append_unsafe(...)`.
-- Safe and fast reads: `get_latest()` replays from `v1` (or the newest signed `StreamSnapshot`) on first read and incrementally from the trusted head afterward. `get_history()`, `iter_history()`, `verify_stream()`, and `verify_all()` replay and test full signatures and hashes. Use `get_latest_unverified()`, `get_history_unverified()`, and `iter_history_unverified()` when you want fast reads without chain replay.
+- Production transactional storage: `MongoLedgerStorage`, `PostgresLedgerStorage`, and `DaprStateLedgerStorage` commit writes atomically. For `DaprStateLedgerStorage`, use a transaction-capable store that enforces `first-write` on new keys, such as Postgres or Cosmos DB. Do not use `state.redis`. It ignores `first-write` without an ETag inside `/transaction`.
+- In-memory testing storage: use `InMemoryLedgerStorage` from `dapr_ledger.testing` for fast local tests without running a database or Redis.
+- Safe and fast reads: `get_latest()` replays from `v1` (or the newest signed `StreamSnapshot`) on first read and incrementally from the trusted head afterward. `get_history()`, `iter_history()`, `verify_stream()`, and `verify_all()` replay full signatures and hashes. Use `get_latest_unverified()`, `get_history_unverified()`, and `iter_history_unverified()` when you want fast reads without chain replay.
 
 ### What safe reads guarantee
 

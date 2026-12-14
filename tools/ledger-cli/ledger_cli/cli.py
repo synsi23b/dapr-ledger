@@ -67,11 +67,6 @@ def _add_global_options(parser: argparse.ArgumentParser) -> None:
         type=Path,
         help="Optional path to export the public PEM on key initialization",
     )
-    parser.add_argument(
-        "--storage-mode",
-        choices=("safe", "unsafe"),
-        help="Use transactional DaprStateLedgerStorage ('safe') or UnsafeDaprStateLedgerStorage",
-    )
     parser.add_argument("--receiver-url", help="Checkpoint Receiver URL (default: localhost:8000)")
     parser.add_argument("--receiver-actor", help="Actor header for receiver read API")
     parser.add_argument("--timeout", type=float, help="HTTP timeout in seconds")
@@ -380,8 +375,6 @@ def _resolve_config(args: argparse.Namespace) -> CliConfig:
         overrides["key_path"] = args.key_path
     if args.public_key_export is not None:
         overrides["public_key_export_path"] = args.public_key_export
-    if args.storage_mode is not None:
-        overrides["storage_mode"] = args.storage_mode
     if args.receiver_url is not None:
         overrides["receiver_url"] = args.receiver_url.rstrip("/")
     if args.receiver_actor is not None:

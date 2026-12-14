@@ -115,8 +115,6 @@ async def _update_index_list(
 class DaprStateLedgerStorage(_DaprClientMixin):
     """Transactional LedgerStorage backed by Dapr State Management (/transaction + ETag)."""
 
-    is_transactional: bool = True
-
     def __init__(
         self,
         store_name: str = "statestore",
@@ -434,50 +432,6 @@ class DaprStateLedgerStorage(_DaprClientMixin):
         if not isinstance(streams_raw, list):
             return []
         return sorted({str(s) for s in streams_raw})
-
-
-class UnsafeDaprStateLedgerStorage(DaprStateLedgerStorage):
-    """Non-transactional Dapr State Store adapter (uses plain upserts instead of /transaction)."""
-
-    is_transactional: bool = False
-
-    async def append_entry(self, ledger_id: str, record: StoredLedgerEntry) -> StoredLedgerEntry:
-        meta = _ledger_meta(ledger_id)
-        streams_raw, _ = await self._http.state_get(
-            self.store_name, self._streams_key(ledger_id), metadata=meta
-        )
-        streams: list[str] = list(streams_raw) if isinstance(streams_raw, list) else []
-        if record.stream_key not in streams:
-            streams.append(record.stream_key)
-            streams.sort()
-
-        unpub_raw, _ = await self._http.state_get(
-            self.store_name, self._unpublished_key(ledger_id), metadata=meta
-        )
-        unpub: list[dict[str, Any]] = list(unpub_raw) if isinstance(unpub_raw, list) else []
-        if not any(
-            item.get("stream_key") == record.stream_key and item.get("version") == record.version
-            for item in unpub
-        ):
-            unpub.append({"stream_key": record.stream_key, "version": record.version})
-
-        await self._http.state_save(
-            self.store_name,
-            [
-                {
-                    "key": self._entry_key(ledger_id, record.stream_key, record.version),
-                    "value": record.model_dump(mode="json"),
-                },
-                {
-                    "key": self._head_key(ledger_id, record.stream_key),
-                    "value": {"version": record.version, "entry_hash": record.entry_hash},
-                },
-                {"key": self._streams_key(ledger_id), "value": streams},
-                {"key": self._unpublished_key(ledger_id), "value": unpub},
-            ],
-            metadata=meta,
-        )
-        return record
 
 
 class DaprStateCheckpointStorage(_DaprClientMixin):

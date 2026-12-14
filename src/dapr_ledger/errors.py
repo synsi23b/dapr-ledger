@@ -6,11 +6,7 @@ class LedgerError(Exception):
 
 
 class LedgerNotConfiguredError(LedgerError):
-    """Raised when get_ledger() is called before configure() or configure_unsafe()."""
-
-
-class UnsafeStorageError(LedgerError):
-    """Raised when safe configure() or append() is used with a non-transactional backend."""
+    """Raised when get_ledger() is called before configure()."""
 
 
 class ConcurrentWriteError(LedgerError):

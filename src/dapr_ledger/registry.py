@@ -15,7 +15,6 @@ from pydantic import BaseModel
 from dapr_ledger.errors import (
     LedgerNotConfiguredError,
     LedgerRollbackError,
-    UnsafeStorageError,
 )
 from dapr_ledger.ledger import Ledger
 from dapr_ledger.models import validate_identifier
@@ -219,41 +218,6 @@ class LedgerRuntime:
         )
         return runtime
 
-    @classmethod
-    def create_unsafe(
-        cls,
-        *,
-        storage: LedgerStorage,
-        signer: Signer,
-        app_id: str | None = None,
-        publisher: EventPublisher | None = None,
-        pubsub: str = "pubsub",
-        topic: str = "ledger-entries",
-        dapr_http_url: str | None = None,
-        dapr_api_token: str | None = None,
-        ledger_module_version: str = __version__,
-        key_resolver: KeyResolver | None = None,
-        allowed_key_ids: Iterable[str] | None = None,
-        snapshot_interval: int | None = None,
-    ) -> LedgerRuntime:
-        """Create and configure an isolated LedgerRuntime allowing non-transactional storage."""
-        runtime = cls()
-        runtime.configure_unsafe(
-            storage=storage,
-            signer=signer,
-            app_id=app_id,
-            publisher=publisher,
-            pubsub=pubsub,
-            topic=topic,
-            dapr_http_url=dapr_http_url,
-            dapr_api_token=dapr_api_token,
-            ledger_module_version=ledger_module_version,
-            key_resolver=key_resolver,
-            allowed_key_ids=allowed_key_ids,
-            snapshot_interval=snapshot_interval,
-        )
-        return runtime
-
     def _track_task(self, task: asyncio.Task[Any]) -> None:
         if not task.done():
             self._closing_tasks.add(task)
@@ -353,44 +317,7 @@ class LedgerRuntime:
         allowed_key_ids: Iterable[str] | None = None,
         snapshot_interval: int | None = None,
     ) -> None:
-        """Configure this runtime (requires a transactional storage backend)."""
-        if not storage.is_transactional:
-            raise UnsafeStorageError(
-                f"Storage backend {type(storage).__name__} is non-transactional; "
-                "call configure_unsafe() if you intentionally accept non-transactional writes."
-            )
-        self._apply_config(
-            app_id=app_id,
-            storage=storage,
-            signer=signer,
-            publisher=publisher,
-            pubsub=pubsub,
-            topic=topic,
-            dapr_http_url=dapr_http_url,
-            dapr_api_token=dapr_api_token,
-            ledger_module_version=ledger_module_version,
-            key_resolver=key_resolver,
-            allowed_key_ids=allowed_key_ids,
-            snapshot_interval=snapshot_interval,
-        )
-
-    def configure_unsafe(
-        self,
-        *,
-        storage: LedgerStorage,
-        signer: Signer,
-        app_id: str | None = None,
-        publisher: EventPublisher | None = None,
-        pubsub: str = "pubsub",
-        topic: str = "ledger-entries",
-        dapr_http_url: str | None = None,
-        dapr_api_token: str | None = None,
-        ledger_module_version: str = __version__,
-        key_resolver: KeyResolver | None = None,
-        allowed_key_ids: Iterable[str] | None = None,
-        snapshot_interval: int | None = None,
-    ) -> None:
-        """Configure this runtime allowing a non-transactional storage backend."""
+        """Configure this runtime."""
         self._apply_config(
             app_id=app_id,
             storage=storage,
@@ -579,40 +506,8 @@ def configure(
     allowed_key_ids: Iterable[str] | None = None,
     snapshot_interval: int | None = None,
 ) -> None:
-    """Configure dapr-ledger once at startup (requires a transactional storage backend)."""
+    """Configure dapr-ledger once at startup."""
     _default_runtime.configure(
-        storage=storage,
-        signer=signer,
-        app_id=app_id,
-        publisher=publisher,
-        pubsub=pubsub,
-        topic=topic,
-        dapr_http_url=dapr_http_url,
-        dapr_api_token=dapr_api_token,
-        ledger_module_version=ledger_module_version,
-        key_resolver=key_resolver,
-        allowed_key_ids=allowed_key_ids,
-        snapshot_interval=snapshot_interval,
-    )
-
-
-def configure_unsafe(
-    *,
-    storage: LedgerStorage,
-    signer: Signer,
-    app_id: str | None = None,
-    publisher: EventPublisher | None = None,
-    pubsub: str = "pubsub",
-    topic: str = "ledger-entries",
-    dapr_http_url: str | None = None,
-    dapr_api_token: str | None = None,
-    ledger_module_version: str = __version__,
-    key_resolver: KeyResolver | None = None,
-    allowed_key_ids: Iterable[str] | None = None,
-    snapshot_interval: int | None = None,
-) -> None:
-    """Configure dapr-ledger allowing a non-transactional storage backend."""
-    _default_runtime.configure_unsafe(
         storage=storage,
         signer=signer,
         app_id=app_id,

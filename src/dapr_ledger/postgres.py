@@ -74,8 +74,6 @@ class PostgresLedgerStorage:
     to hold only `SELECT` and `INSERT` privileges.
     """
 
-    is_transactional: bool = True
-
     def __init__(
         self,
         conninfo: str | None = None,

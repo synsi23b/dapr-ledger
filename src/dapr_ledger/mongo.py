@@ -17,8 +17,6 @@ class MongoLedgerStorage:
     standalone MongoDB instances and replica sets without holding open transactions across signing.
     """
 
-    is_transactional: bool = True
-
     def __init__(self, database: Any) -> None:
         self._db = database
         self._indexed_ledgers: set[str] = set()

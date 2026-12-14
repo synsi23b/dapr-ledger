@@ -21,8 +21,6 @@ from dapr_ledger import (  # noqa: E402
     LedgerTamperedError,
     LocalPemKeyResolver,
     LocalSigner,
-    UnsafeDaprStateLedgerStorage,
-    UnsafeStorageError,
 )
 from dapr_ledger.errors import BlobAlreadyExistsError  # noqa: E402
 from dapr_ledger.models import AllowlistConfig  # noqa: E402
@@ -129,33 +127,6 @@ class TestDaprStateBackends(unittest.IsolatedAsyncioTestCase):
                 unverified = await ledger.get_latest_unverified("ord-1")
                 assert unverified is not None
                 self.assertEqual(unverified.version, 2)
-
-    async def test_unsafe_dapr_state_ledger_storage_requires_unsafe_calls(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            store = FakeDaprSidecar()
-            async with store.client() as client:
-                unsafe = UnsafeDaprStateLedgerStorage("statestore", client=client)
-                signer = LocalSigner(Path(tmp) / "k.pem")
-                pub = InMemoryEventPublisher()
-
-                with self.assertRaises(UnsafeStorageError):
-                    dapr_ledger.configure(
-                        app_id="svc", storage=unsafe, signer=signer, publisher=pub
-                    )
-
-                dapr_ledger.configure_unsafe(
-                    app_id="svc", storage=unsafe, signer=signer, publisher=pub
-                )
-                ledger = dapr_ledger.get_ledger("audit")
-
-                with self.assertRaises(UnsafeStorageError):
-                    await ledger.append("s1", {"k": 1}, actor="svc", notes="nope")
-
-                e1 = await ledger.append_unsafe("s1", {"k": 1}, actor="svc", notes="ok")
-                self.assertEqual(e1.version, 1)
-                latest = await ledger.get_latest("s1")
-                assert latest is not None
-                self.assertEqual(latest.payload["k"], 1)
 
     async def test_dapr_state_checkpoint_storage_with_receiver(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -33,8 +33,6 @@ def deserialize_stored_entry(raw: Mapping[str, Any]) -> StoredEntry:
 class LedgerStorage(Protocol):
     """Persistence seam for Ledger Streams."""
 
-    is_transactional: bool
-
     async def ensure_indexes(self, ledger_id: str) -> None: ...
 
     async def append_entry(

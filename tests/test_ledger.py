@@ -18,14 +18,12 @@ from dapr_ledger import (  # noqa: E402
     LedgerTamperedError,
     LocalPemKeyResolver,
     LocalSigner,
-    UnsafeStorageError,
 )
 from dapr_ledger.errors import KeyResolutionTransientError  # noqa: E402
 from dapr_ledger.models import LedgerEntryAppendedEvent, StoredLedgerEntry  # noqa: E402
 from dapr_ledger.testing import (  # noqa: E402
     InMemoryEventPublisher,
     InMemoryLedgerStorage,
-    UnsafeInMemoryLedgerStorage,
 )
 
 
@@ -62,35 +60,6 @@ class TestLoggingStyleLedger(unittest.IsolatedAsyncioTestCase):
         dapr_ledger.reset()
         with self.assertRaises(LedgerNotConfiguredError):
             dapr_ledger.get_ledger("app_config_ledger")
-
-    async def test_safe_vs_unsafe_storage_configure_and_append(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            signer = LocalSigner(Path(tmp) / "k.pem")
-            unsafe_storage = UnsafeInMemoryLedgerStorage()
-            pub = InMemoryEventPublisher()
-
-            with self.assertRaises(UnsafeStorageError):
-                dapr_ledger.configure(
-                    app_id="billing-svc",
-                    storage=unsafe_storage,
-                    signer=signer,
-                    publisher=pub,
-                )
-
-            dapr_ledger.configure_unsafe(
-                app_id="billing-svc",
-                storage=unsafe_storage,
-                signer=signer,
-                publisher=pub,
-            )
-            ledger = dapr_ledger.get_ledger("invoices")
-
-            with self.assertRaises(UnsafeStorageError):
-                await ledger.append("inv-1", {"amount": 42}, actor="svc", notes="create")
-
-            entry = await ledger.append_unsafe("inv-1", {"amount": 42}, actor="svc", notes="create")
-            self.assertEqual(entry.version, 1)
-            self.assertEqual(entry.ledger_module_version, dapr_ledger.__version__)
 
     async def test_typed_and_untyped_ledgers_and_safe_vs_unverified_reads(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -283,13 +252,13 @@ class TestLoggingStyleLedger(unittest.IsolatedAsyncioTestCase):
 
             st_a = _TrackedStorage()
             pub_a = _TrackedPublisher()
-            st_b = UnsafeInMemoryLedgerStorage()
+            st_b = InMemoryLedgerStorage()
             pub_b = _TrackedPublisher()
 
             async with LedgerRuntime.create(
                 app_id="svc-a", storage=st_a, signer=s_a, publisher=pub_a
             ) as rt_a:
-                rt_b = LedgerRuntime.create_unsafe(
+                rt_b = LedgerRuntime.create(
                     app_id="svc-b", storage=st_b, signer=s_b, publisher=pub_b
                 )
                 l_a = rt_a.get_ledger("cfg", schema=SampleConfig)
@@ -298,7 +267,7 @@ class TestLoggingStyleLedger(unittest.IsolatedAsyncioTestCase):
                 e_a = await l_a.append(
                     "k1", SampleConfig(rate_limit_rps=50.0), actor="alice", notes="a"
                 )
-                e_b = await l_b.append_unsafe("k1", {"other": True}, actor="bob", notes="b")
+                e_b = await l_b.append("k1", {"other": True}, actor="bob", notes="b")
                 self.assertEqual(e_a.app_id, "svc-a")
                 self.assertEqual(e_b.app_id, "svc-b")
                 await rt_b.close()

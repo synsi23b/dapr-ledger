@@ -20,7 +20,6 @@ from dapr_ledger import (
     LedgerTamperedError,
     LocalPemKeyResolver,
     LocalSigner,
-    UnsafeDaprStateLedgerStorage,
     cutover_stream_epoch,
     reconcile_stream,
     restore_stream_from_worm,
@@ -35,8 +34,6 @@ from dapr_ledger.models import (
 from dapr_ledger.signing import KeyResolver
 from dapr_ledger.storage import _encode_seg
 from dapr_ledger.verification import utc_now_iso
-
-StorageMode = Literal["safe", "unsafe"]
 
 
 def _default_dapr_url(env: Mapping[str, str]) -> str:
@@ -72,7 +69,6 @@ class CliConfig:
     topic: str = "ledger-entries"
     key_path: Path = Path(".dapr-ledger-cli/producer.pem")
     public_key_export_path: Path | None = None
-    storage_mode: StorageMode = "safe"
     receiver_url: str = "http://localhost:8000"
     receiver_actor: str = "ledger-cli"
     timeout_seconds: float = 5.0
@@ -84,9 +80,6 @@ class CliConfig:
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> CliConfig:
         env = os.environ if environ is None else environ
-        storage_mode_raw = env.get("STORAGE_MODE", "safe").strip().lower() or "safe"
-        if storage_mode_raw not in ("safe", "unsafe"):
-            raise ValueError(f"STORAGE_MODE must be 'safe' or 'unsafe', got {storage_mode_raw!r}")
         pub_export_raw = env.get("PUBLIC_KEY_EXPORT_PATH", "").strip()
         return cls(
             dapr_http_url=_default_dapr_url(env),
@@ -104,7 +97,6 @@ class CliConfig:
                 env.get("SIGNING_KEY_PATH", "").strip() or ".dapr-ledger-cli/producer.pem"
             ),
             public_key_export_path=Path(pub_export_raw) if pub_export_raw else None,
-            storage_mode=storage_mode_raw,  # type: ignore[arg-type]
             receiver_url=(env.get("RECEIVER_URL", "").strip() or "http://localhost:8000").rstrip(
                 "/"
             ),
@@ -119,7 +111,7 @@ class LedgerContext:
 
     config: CliConfig
     signer: LocalSigner
-    storage: DaprStateLedgerStorage | UnsafeDaprStateLedgerStorage
+    storage: DaprStateLedgerStorage
     publisher: DaprEventPublisher
     runtime: LedgerRuntime
     ledger: Ledger[Any]
@@ -156,10 +148,7 @@ async def open_ledger_context(
 ) -> AsyncIterator[LedgerContext]:
     """Build and cleanly tear down a Dapr-backed LedgerRuntime context."""
     signer = LocalSigner(cfg.key_path, public_key_export_path=cfg.public_key_export_path)
-    storage_cls = (
-        UnsafeDaprStateLedgerStorage if cfg.storage_mode == "unsafe" else DaprStateLedgerStorage
-    )
-    storage = storage_cls(
+    storage = DaprStateLedgerStorage(
         store_name=cfg.statestore,
         dapr_http_url=cfg.dapr_http_url,
         api_token=cfg.dapr_api_token,
@@ -173,8 +162,7 @@ async def open_ledger_context(
         timeout_seconds=cfg.timeout_seconds,
         transport=transport,
     )
-    factory = LedgerRuntime.create_unsafe if cfg.storage_mode == "unsafe" else LedgerRuntime.create
-    runtime = factory(
+    runtime = LedgerRuntime.create(
         app_id=cfg.app_id,
         storage=storage,
         signer=signer,
@@ -208,9 +196,7 @@ async def append_entry(
     actor: str,
     notes: str,
 ) -> LedgerEntry[Any]:
-    """Append an entry using safe or unsafe semantics based on CliConfig.storage_mode."""
-    if cfg.storage_mode == "unsafe":
-        return await ledger.append_unsafe(stream, payload, actor=actor, notes=notes)
+    """Append an entry via transactional DaprStateLedgerStorage."""
     return await ledger.append(stream, payload, actor=actor, notes=notes)
 
 

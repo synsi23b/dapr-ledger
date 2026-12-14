@@ -4,7 +4,6 @@ from dapr_ledger.checkpoint import AllowlistPolicy, CheckpointReceiver, ProcessR
 from dapr_ledger.dapr_state import (
     DaprStateCheckpointStorage,
     DaprStateLedgerStorage,
-    UnsafeDaprStateLedgerStorage,
 )
 from dapr_ledger.errors import (
     ConcurrentWriteError,
@@ -12,7 +11,6 @@ from dapr_ledger.errors import (
     LedgerNotConfiguredError,
     LedgerRollbackError,
     LedgerTamperedError,
-    UnsafeStorageError,
 )
 from dapr_ledger.file_storage import FileCheckpointStorage
 from dapr_ledger.jcs import canonicalize
@@ -35,7 +33,6 @@ from dapr_ledger.registry import (
     LedgerRuntime,
     close,
     configure,
-    configure_unsafe,
     get_ledger,
     reset,
     start_background_worker,
@@ -79,8 +76,6 @@ __all__ = [
     "RestoreResult",
     "StreamSnapshot",
     "StreamSnapshotData",
-    "UnsafeDaprStateLedgerStorage",
-    "UnsafeStorageError",
     "VersionDiff",
     "WormRecordIssue",
     "WormStreamReport",
@@ -88,7 +83,6 @@ __all__ = [
     "canonicalize",
     "close",
     "configure",
-    "configure_unsafe",
     "cutover_stream_epoch",
     "get_ledger",
     "load_worm_checkpoints_for_stream",
