@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import sys
 import tempfile
@@ -912,6 +913,50 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
             policy.config = cfg_b
             self.assertEqual(spy.enters, 2)
             self.assertEqual(policy.config, cfg_b)
+
+    async def test_f8_runtime_reconfigure_stops_worker_and_closes_owned_publisher(self) -> None:
+        from dapr_ledger import LedgerRuntime
+
+        with tempfile.TemporaryDirectory() as tmp:
+            signer = LocalSigner(Path(tmp) / "producer.pem")
+            runtime = LedgerRuntime.create(
+                app_id="app1",
+                storage=InMemoryLedgerStorage(),
+                signer=signer,
+            )
+            old_worker = runtime.start_background_worker(outbox_interval=60.0, attest_interval=None)
+            self.assertTrue(old_worker.is_running)
+            assert runtime._config is not None
+            old_client = runtime._config.publisher._http.get_client()  # type: ignore[attr-defined]
+            self.assertFalse(old_client.is_closed)
+
+            # Invalid reconfigure must leave existing worker and owned HTTP client intact
+            with self.assertRaises(ValueError):
+                runtime.configure(
+                    app_id="app-bad",
+                    storage=InMemoryLedgerStorage(),
+                    signer=signer,
+                    snapshot_interval=0,
+                )
+            self.assertTrue(old_worker.is_running)
+            self.assertFalse(old_client.is_closed)
+
+            # Valid reconfigure must cancel old worker, close old owned publisher client,
+            # and allow starting a fresh background worker on the new configuration.
+            runtime.configure(
+                app_id="app2",
+                storage=InMemoryLedgerStorage(),
+                signer=signer,
+            )
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            self.assertFalse(old_worker.is_running)
+            self.assertTrue(old_client.is_closed)
+
+            new_worker = runtime.start_background_worker(outbox_interval=60.0, attest_interval=None)
+            self.assertTrue(new_worker.is_running)
+            await runtime.close()
+            self.assertFalse(new_worker.is_running)
 
 
 if __name__ == "__main__":
