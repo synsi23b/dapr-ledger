@@ -146,19 +146,21 @@ jobs:
           deps = tomllib.loads(Path("pyproject.toml").read_text())["project"]["dependencies"]
           subprocess.run(["/tmp/smoke-venv/bin/pip", "install", *deps], check=True)
           EOF
-          for attempt in 1 2 3 4 5 6; do
+          max_attempts=18
+          for attempt in $(seq 1 "$max_attempts"); do
             if /tmp/smoke-venv/bin/pip install \
+              --no-cache-dir \
               --index-url https://test.pypi.org/simple/ \
               --no-deps \
               --only-binary=:all: \
               "${PACKAGE_NAME}==${PACKAGE_VERSION}"; then
               break
             fi
-            if [ "$attempt" -eq 6 ]; then
-              echo "Failed to install ${PACKAGE_NAME}==${PACKAGE_VERSION} from TestPyPI after 6 attempts"
+            if [ "$attempt" -eq "$max_attempts" ]; then
+              echo "Failed to install ${PACKAGE_NAME}==${PACKAGE_VERSION} from TestPyPI after ${max_attempts} attempts"
               exit 1
             fi
-            echo "Waiting for TestPyPI index propagation (attempt ${attempt}/6)..."
+            echo "Waiting for TestPyPI index propagation (attempt ${attempt}/${max_attempts})..."
             sleep 10
           done
           cd /tmp
