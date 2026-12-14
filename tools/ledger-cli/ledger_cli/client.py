@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Collection, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,11 +11,13 @@ from typing import Any, Literal
 
 import httpx2
 from dapr_ledger import (
+    AllowlistPolicy,
     DaprEventPublisher,
     DaprStateLedgerStorage,
     Ledger,
     LedgerEntry,
     LedgerRuntime,
+    LedgerTamperedError,
     LocalPemKeyResolver,
     LocalSigner,
     UnsafeDaprStateLedgerStorage,
@@ -24,6 +26,7 @@ from dapr_ledger import (
     restore_stream_from_worm,
 )
 from dapr_ledger.models import CheckpointRecord, SecurityIncident, StreamCursor
+from dapr_ledger.signing import KeyResolver
 from dapr_ledger.verification import utc_now_iso
 
 StorageMode = Literal["safe", "unsafe"]
@@ -124,6 +127,8 @@ def entry_to_dict(entry: LedgerEntry[Any] | dict[str, Any]) -> dict[str, Any]:
 async def open_ledger_context(
     cfg: CliConfig,
     *,
+    key_resolver: KeyResolver | None = None,
+    allowed_key_ids: Collection[str] | None = None,
     transport: httpx2.AsyncBaseTransport | None = None,
 ) -> AsyncIterator[LedgerContext]:
     """Build and cleanly tear down a Dapr-backed LedgerRuntime context."""
@@ -152,6 +157,8 @@ async def open_ledger_context(
         signer=signer,
         publisher=publisher,
         topic=cfg.topic,
+        key_resolver=key_resolver,
+        allowed_key_ids=allowed_key_ids,
     )
     try:
         ledger = runtime.get_ledger(cfg.ledger_id)
@@ -495,7 +502,7 @@ async def _fetch_worm_from_receiver(
                     headers=headers,
                 )
                 if cp_resp.status_code == 404:
-                    break
+                    raise LedgerTamperedError(stream, [f"missing_worm_checkpoint:v{ver}"])
                 cp_resp.raise_for_status()
                 records.append(CheckpointRecord.model_validate(cp_resp.json()))
 
@@ -546,16 +553,24 @@ async def op_reconcile(
     cutover_to: str | None = None,
     actor: str = "cli-operator@example.com",
     notes: str = "epoch cutover",
+    allowed_key_ids: Collection[str] | None = None,
+    policy: AllowlistPolicy | None = None,
     transport: httpx2.AsyncBaseTransport | None = None,
     receiver_transport: httpx2.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
     """Diff producer storage against WORM checkpoints and optionally restore or cut over."""
-    async with open_ledger_context(cfg, transport=transport) as ctx:
-        resolver = (
-            LocalPemKeyResolver(key_path=public_key)
-            if public_key is not None
-            else LocalPemKeyResolver(inline_pems={ctx.signer.key_id: ctx.signer.public_pem})
-        )
+    signer_probe = LocalSigner(cfg.key_path, public_key_export_path=cfg.public_key_export_path)
+    resolver = (
+        LocalPemKeyResolver(key_path=public_key)
+        if public_key is not None
+        else LocalPemKeyResolver(inline_pems={signer_probe.key_id: signer_probe.public_pem})
+    )
+    async with open_ledger_context(
+        cfg,
+        key_resolver=resolver,
+        allowed_key_ids=allowed_key_ids,
+        transport=transport,
+    ) as ctx:
         cursor: StreamCursor | None = None
         halt_incident: SecurityIncident | None = None
         if worm_jsonl is not None:
@@ -576,6 +591,8 @@ async def op_reconcile(
             key_resolver=resolver,
             cursor=cursor,
             halt_incident=halt_incident,
+            allowed_key_ids=allowed_key_ids,
+            policy=policy,
         )
         out: dict[str, Any] = {"report": report.model_dump(mode="json")}
 
@@ -587,6 +604,9 @@ async def op_reconcile(
                 worm_checkpoints=worm_records,
                 key_resolver=resolver,
                 dry_run=dry_run,
+                app_id=cfg.app_id,
+                allowed_key_ids=allowed_key_ids,
+                policy=policy,
             )
             out["restore"] = res.model_dump(mode="json")
         elif cutover_to is not None:
@@ -599,6 +619,8 @@ async def op_reconcile(
                 actor=actor,
                 notes=notes,
                 halt_incident=halt_incident,
+                allowed_key_ids=allowed_key_ids,
+                policy=policy,
             )
             out["cutover"] = cut.model_dump(mode="json")
         return out

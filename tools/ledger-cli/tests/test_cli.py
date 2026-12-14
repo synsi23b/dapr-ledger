@@ -664,6 +664,34 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(cut_res["cutover"]["new_stream_key"], "rec-s1-epoch2")
             self.assertEqual(cut_res["cutover"]["anchored_from_version"], 2)
 
+            # Missing checkpoint in receiver range fails loudly rather than truncating silently
+            async def _missing_v2_http(request: httpx2.Request) -> httpx2.Response:
+                if request.url.path.endswith("/rec-s1/2"):
+                    return httpx2.Response(404)
+                return await _recv_http(request)
+
+            with self.assertRaises(LedgerTamperedError):
+                await op_reconcile(
+                    self.cfg,
+                    stream="rec-s1",
+                    transport=tr,
+                    receiver_transport=httpx2.MockTransport(_missing_v2_http),
+                )
+
+            # Parser accepts --allowlist-path and --allowed-key-id on reconcile
+            ns_rec = cli.build_parser().parse_args(
+                [
+                    "reconcile",
+                    "--stream",
+                    "rec-s1",
+                    "--allowlist-path",
+                    str(Path(tmp) / "allow.json"),
+                    "--allowed-key-id",
+                    self.signer.key_id,
+                ]
+            )
+            self.assertEqual(ns_rec.allowed_key_ids, [self.signer.key_id])
+
 
 if __name__ == "__main__":
     unittest.main()

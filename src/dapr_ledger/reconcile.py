@@ -1,11 +1,15 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from dapr_ledger.checkpoint import _compute_checkpoint_hash, _normalized_entry_dict
+from dapr_ledger.checkpoint import (
+    AllowlistPolicy,
+    _compute_checkpoint_hash,
+    _normalized_entry_dict,
+)
 from dapr_ledger.errors import LedgerTamperedError
 from dapr_ledger.jcs import canonicalize
 from dapr_ledger.ledger import Ledger
@@ -116,18 +120,30 @@ async def load_worm_checkpoints_for_stream(
     start_ver = cursor.start_version if cursor is not None and cursor.start_version >= 1 else 1
     end_ver = cursor.last_version if cursor is not None else 0
 
-    if cursor is None:
-        latest = await checkpoint_storage.get_latest_checkpoint(
-            app_clean, ledger_clean, stream_clean
+    latest = await checkpoint_storage.get_latest_checkpoint(app_clean, ledger_clean, stream_clean)
+    if latest is not None:
+        start_ver = (
+            min(start_ver, latest.start_version) if cursor is not None else latest.start_version
         )
-        if latest is not None:
-            start_ver = latest.start_version
-            end_ver = latest.entry.version
+        end_ver = max(end_ver, latest.entry.version)
+    if cursor is not None and start_ver > 1:
+        v1 = await checkpoint_storage.get_checkpoint(app_clean, ledger_clean, stream_clean, 1)
+        if v1 is not None:
+            start_ver = 1
+            end_ver = max(end_ver, 1)
 
     for ver in range(start_ver, end_ver + 1):
         rec = await checkpoint_storage.get_checkpoint(app_clean, ledger_clean, stream_clean, ver)
         if rec is not None:
             records.append(rec)
+
+    if records and records[0].start_version < start_ver:
+        for ver in range(records[0].start_version, start_ver):
+            rec = await checkpoint_storage.get_checkpoint(
+                app_clean, ledger_clean, stream_clean, ver
+            )
+            if rec is not None:
+                records.append(rec)
 
     probe_ver = max(start_ver, end_ver + 1)
     while True:
@@ -160,8 +176,11 @@ async def _verify_worm_records(
     ledger_id: str,
     stream_key: str,
     key_resolver: KeyResolver,
+    allowed_key_ids: Collection[str] | None = None,
+    policy: AllowlistPolicy | None = None,
 ) -> tuple[dict[int, CheckpointRecord], list[str], dict[int, list[str]]]:
     sorted_recs = sorted(records, key=lambda r: r.entry.version)
+    allowed_set = frozenset(allowed_key_ids) if allowed_key_ids is not None else None
     by_ver: dict[int, CheckpointRecord] = {}
     all_reasons: list[str] = []
     reasons_by_ver: dict[int, list[str]] = {}
@@ -210,6 +229,12 @@ async def _verify_worm_records(
                 reasons.append("invalid_genesis_prev_hash")
             elif ver > 1 and not entry.prev_hash:
                 reasons.append("invalid_non_genesis_prev_hash")
+            if policy is not None:
+                pinned = policy.expected_start_version(app_id, ledger_id, stream_key)
+                if pinned is not None and rec.start_version != pinned:
+                    reasons.append(
+                        f"start_version_below_pin:expected_{pinned}_got_{rec.start_version}"
+                    )
         else:
             if rec.start_version != stream_start:
                 reasons.append(
@@ -244,6 +269,11 @@ async def _verify_worm_records(
             except (TypeError, ValueError):
                 reasons.append(f"{label}_missing_or_invalid")
 
+        if policy is not None:
+            authorized, auth_reason = policy.is_authorized(app_id, ledger_id, rec.key_id)
+            if not authorized:
+                reasons.append(auth_reason or "unauthorized_producer")
+
         check = await verify_entry(
             entry,
             entry_hash=rec.entry_hash,
@@ -251,6 +281,7 @@ async def _verify_worm_records(
             algorithm=rec.algorithm,
             signature=rec.signature,
             key_resolver=key_resolver,
+            allowed_key_ids=allowed_set,
         )
         reasons.extend(check.tamper_reasons)
 
@@ -291,6 +322,27 @@ def _index_producer_docs(
     return by_ver, reasons_by_ver, all_reasons
 
 
+def _apply_producer_policy(
+    policy: AllowlistPolicy | None,
+    *,
+    app_id: str,
+    ledger_id: str,
+    prod_by_ver: dict[int, dict[str, Any]],
+    prod_reasons_by_ver: dict[int, list[str]],
+    prod_all_reasons: list[str],
+) -> None:
+    if policy is None:
+        return
+    for ver, p_doc in sorted(prod_by_ver.items()):
+        authorized, auth_reason = policy.is_authorized(
+            app_id, ledger_id, str(p_doc.get("key_id", ""))
+        )
+        if not authorized:
+            reason = auth_reason or "unauthorized_producer"
+            prod_reasons_by_ver.setdefault(ver, []).append(reason)
+            prod_all_reasons.append(f"v{ver}:{reason}")
+
+
 async def reconcile_stream(
     *,
     app_id: str,
@@ -301,6 +353,8 @@ async def reconcile_stream(
     key_resolver: KeyResolver,
     cursor: StreamCursor | None = None,
     halt_incident: SecurityIncident | None = None,
+    allowed_key_ids: Collection[str] | None = None,
+    policy: AllowlistPolicy | None = None,
 ) -> ReconcileReport:
     """Diff producer storage against WORM checkpoints and emit a forensic report."""
     app_clean = validate_identifier(app_id, field_name="app_id")
@@ -314,9 +368,18 @@ async def reconcile_stream(
         expected_app_id=app_clean,
         expected_ledger_id=ledger_clean,
         expected_stream_key=stream_clean,
+        allowed_key_ids=allowed_key_ids,
     )
     prod_by_ver, prod_reasons_by_ver, prod_all_reasons = _index_producer_docs(
         producer_docs, chain_results
+    )
+    _apply_producer_policy(
+        policy,
+        app_id=app_clean,
+        ledger_id=ledger_clean,
+        prod_by_ver=prod_by_ver,
+        prod_reasons_by_ver=prod_reasons_by_ver,
+        prod_all_reasons=prod_all_reasons,
     )
     worm_by_ver, worm_all_reasons, worm_reasons_by_ver = await _verify_worm_records(
         worm_checkpoints,
@@ -324,6 +387,17 @@ async def reconcile_stream(
         ledger_id=ledger_clean,
         stream_key=stream_clean,
         key_resolver=key_resolver,
+        allowed_key_ids=allowed_key_ids,
+        policy=policy,
+    )
+
+    worm_start_ver = min(worm_by_ver) if worm_by_ver else None
+    expected_prefix_hash = (
+        worm_by_ver[worm_start_ver].entry.prev_hash
+        if worm_start_ver is not None
+        and worm_start_ver > 1
+        and not worm_reasons_by_ver.get(worm_start_ver)
+        else None
     )
 
     all_versions = sorted(set(prod_by_ver) | set(worm_by_ver))
@@ -391,6 +465,31 @@ async def reconcile_stream(
                     detail="present in WORM, missing in producer storage",
                 )
             )
+        elif worm_start_ver is not None and ver < worm_start_ver:
+            if (
+                ver == worm_start_ver - 1
+                and expected_prefix_hash is not None
+                and p_hash != expected_prefix_hash
+            ):
+                forked.append(ver)
+                diffs.append(
+                    VersionDiff(
+                        version=ver,
+                        status="hash_mismatch",
+                        producer_entry_hash=p_hash,
+                        worm_entry_hash=expected_prefix_hash,
+                        detail="producer prefix entry_hash differs from WORM prev_hash",
+                    )
+                )
+            else:
+                diffs.append(
+                    VersionDiff(
+                        version=ver,
+                        status="match",
+                        producer_entry_hash=p_hash,
+                        detail="pre_worm_start_version",
+                    )
+                )
         else:
             missing_in_worm.append(ver)
             diffs.append(
@@ -469,10 +568,14 @@ async def restore_stream_from_worm(
     worm_checkpoints: Sequence[CheckpointRecord],
     key_resolver: KeyResolver,
     dry_run: bool = False,
+    app_id: str | None = None,
+    allowed_key_ids: Collection[str] | None = None,
+    policy: AllowlistPolicy | None = None,
 ) -> RestoreResult:
     """Restore missing rolled-back entries into producer storage from verified WORM checkpoints."""
     ledger_clean = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
     stream_clean = validate_identifier(stream_key, field_name="stream_key")
+    expected_app = validate_identifier(app_id, field_name="app_id") if app_id is not None else None
 
     if not worm_checkpoints:
         return RestoreResult(
@@ -483,35 +586,71 @@ async def restore_stream_from_worm(
             dry_run=dry_run,
         )
 
-    app_id = worm_checkpoints[0].entry.app_id
+    producer_docs = await producer_storage.get_history(ledger_clean, stream_clean)
+    if expected_app is None and producer_docs:
+        first_raw = producer_docs[0]
+        first_doc = (
+            first_raw.model_dump(mode="json")
+            if isinstance(first_raw, StoredLedgerEntry)
+            else first_raw
+        )
+        raw_app = first_doc.get("app_id")
+        if isinstance(raw_app, str):
+            expected_app = validate_identifier(raw_app, field_name="app_id")
+    if expected_app is None:
+        expected_app = validate_identifier(worm_checkpoints[0].entry.app_id, field_name="app_id")
+
     worm_by_ver, worm_reasons, _ = await _verify_worm_records(
         worm_checkpoints,
-        app_id=app_id,
+        app_id=expected_app,
         ledger_id=ledger_clean,
         stream_key=stream_clean,
         key_resolver=key_resolver,
+        allowed_key_ids=allowed_key_ids,
+        policy=policy,
     )
     if worm_reasons:
         raise LedgerTamperedError(stream_clean, worm_reasons)
 
-    producer_docs = await producer_storage.get_history(ledger_clean, stream_clean)
     chain_results = await verify_chain(
         producer_docs,
         key_resolver=key_resolver,
-        expected_app_id=app_id,
+        expected_app_id=expected_app,
         expected_ledger_id=ledger_clean,
         expected_stream_key=stream_clean,
+        allowed_key_ids=allowed_key_ids,
     )
-    prod_by_ver, _, prod_reasons = _index_producer_docs(producer_docs, chain_results)
+    prod_by_ver, prod_reasons_by_ver, prod_reasons = _index_producer_docs(
+        producer_docs, chain_results
+    )
+    _apply_producer_policy(
+        policy,
+        app_id=expected_app,
+        ledger_id=ledger_clean,
+        prod_by_ver=prod_by_ver,
+        prod_reasons_by_ver=prod_reasons_by_ver,
+        prod_all_reasons=prod_reasons,
+    )
     if prod_reasons:
         raise LedgerTamperedError(stream_clean, prod_reasons)
 
+    worm_start_ver = min(worm_by_ver)
     for ver, p_doc in prod_by_ver.items():
+        if ver < worm_start_ver:
+            continue
         w_rec = worm_by_ver.get(ver)
         if w_rec is None:
             raise LedgerTamperedError(stream_clean, [f"producer_extra_version:v{ver}"])
         if p_doc.get("entry_hash") != w_rec.entry_hash:
             raise LedgerTamperedError(stream_clean, [f"fork_detected:v{ver}"])
+    if worm_start_ver > 1:
+        anchor_prev = prod_by_ver.get(worm_start_ver - 1)
+        if anchor_prev is None:
+            raise LedgerTamperedError(
+                stream_clean, [f"missing_pre_worm_prefix:expected_v{worm_start_ver - 1}"]
+            )
+        if anchor_prev.get("entry_hash") != worm_by_ver[worm_start_ver].entry.prev_hash:
+            raise LedgerTamperedError(stream_clean, [f"fork_detected:v{worm_start_ver - 1}"])
 
     already_present = sorted(prod_by_ver)
     to_restore = [ver for ver in sorted(worm_by_ver) if ver not in prod_by_ver]
@@ -560,6 +699,8 @@ async def cutover_stream_epoch(
     notes: str,
     halt_incident: SecurityIncident | None = None,
     extra_payload: dict[str, Any] | None = None,
+    allowed_key_ids: Collection[str] | None = None,
+    policy: AllowlistPolicy | None = None,
 ) -> EpochCutoverResult:
     """Cut over from a halted stream to a fresh epoch stream anchored to WORM checkpoints."""
     old_clean = validate_identifier(old_stream_key, field_name="stream_key")
@@ -573,12 +714,15 @@ async def cutover_stream_epoch(
     if existing is not None:
         raise ValueError(f"Target epoch stream {new_clean!r} already exists")
 
+    eff_allowed = allowed_key_ids if allowed_key_ids is not None else ledger._allowed_key_ids
     worm_by_ver, worm_reasons, _ = await _verify_worm_records(
         worm_checkpoints,
         app_id=ledger.app_id,
         ledger_id=ledger.ledger_id,
         stream_key=old_clean,
         key_resolver=key_resolver,
+        allowed_key_ids=eff_allowed,
+        policy=policy,
     )
     if worm_reasons:
         raise LedgerTamperedError(old_clean, worm_reasons)

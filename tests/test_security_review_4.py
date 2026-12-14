@@ -20,8 +20,13 @@ from dapr_ledger import (  # noqa: E402
     DaprStateCheckpointStorage,
     FileCheckpointStorage,
     Ledger,
+    LedgerTamperedError,
     LocalPemKeyResolver,
     LocalSigner,
+    cutover_stream_epoch,
+    load_worm_checkpoints_for_stream,
+    reconcile_stream,
+    restore_stream_from_worm,
 )
 from dapr_ledger.azure import AzureBlobCheckpointStorage  # noqa: E402
 from dapr_ledger.models import (  # noqa: E402
@@ -238,6 +243,191 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
                     "halted",
                 )
                 self.assertEqual((await rec_dapr.get_metrics()).halted_streams, 1)
+
+    async def test_f2_reconcile_auth_cursor_start_version_and_mid_history(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            s_good = LocalSigner(root / "good.pem", public_key_export_path=root / "good.pub.pem")
+            s_other = LocalSigner(root / "other.pem", public_key_export_path=root / "other.pub.pem")
+            shared_resolver = LocalPemKeyResolver(
+                inline_pems={
+                    s_good.key_id: s_good.public_pem,
+                    s_other.key_id: s_other.public_pem,
+                }
+            )
+            policy = AllowlistPolicy(
+                AllowlistConfig(
+                    apps={
+                        "app1": AppAllowlistEntry(ledgers=["orders"], key_ids=[s_good.key_id]),
+                        "app2": AppAllowlistEntry(ledgers=["orders"], key_ids=[s_other.key_id]),
+                    },
+                    expected_start_versions={"app1/orders/mid": 3},
+                )
+            )
+
+            # 1. Tampered mutable cursor.start_version (1 -> 3) must not drop WORM v1..v2
+            pub1 = InMemoryEventPublisher()
+            prod1 = InMemoryLedgerStorage()
+            l1 = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                storage=prod1,
+                signer=s_good,
+                publisher=pub1,
+                key_resolver=shared_resolver,
+            )
+            for i in range(1, 5):
+                await l1.append("s1", {"v": i}, actor="alice", notes=f"v{i}")
+            cp_store = InMemoryCheckpointStorage()
+            rec = CheckpointReceiver(storage=cp_store, key_resolver=shared_resolver, policy=policy)
+            for ev in pub1.events:
+                self.assertEqual(
+                    (await rec.handle_event(ev.model_dump(mode="json"))).action, "SUCCESS"
+                )
+
+            cur_key = cursor_blob_name("app1", "orders", "s1")
+            cur_obj = StreamCursor.model_validate_json(cp_store.cursors[cur_key][0])
+            cp_store.cursors[cur_key] = (
+                cur_obj.model_copy(update={"start_version": 3}).model_dump_json(),
+                '"tampered-start"',
+            )
+            worm, _, _ = await load_worm_checkpoints_for_stream(
+                checkpoint_storage=cp_store,
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="s1",
+            )
+            self.assertEqual([w.entry.version for w in worm], [1, 2, 3, 4])
+
+            # 2. Unauthorized key_id / policy / wrong app_id rejected by reconcile/restore/cutover
+            pub_other = InMemoryEventPublisher()
+            prod_other = InMemoryLedgerStorage()
+            l_other = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                storage=prod_other,
+                signer=s_other,
+                publisher=pub_other,
+                key_resolver=shared_resolver,
+            )
+            await l_other.append("rogue", {"v": 1}, actor="bob", notes="v1")
+            cp_rogue = InMemoryCheckpointStorage()
+            rec_permissive = CheckpointReceiver(
+                storage=cp_rogue,
+                key_resolver=shared_resolver,
+                policy=AllowlistPolicy(AllowlistConfig(allow_all_local=True)),
+            )
+            self.assertEqual(
+                (
+                    await rec_permissive.handle_event(pub_other.events[0].model_dump(mode="json"))
+                ).action,
+                "SUCCESS",
+            )
+            rogue_worm, _, _ = await load_worm_checkpoints_for_stream(
+                checkpoint_storage=cp_rogue,
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="rogue",
+            )
+            rep_unauth = await reconcile_stream(
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="rogue",
+                producer_storage=prod_other,
+                worm_checkpoints=rogue_worm,
+                key_resolver=shared_resolver,
+                allowed_key_ids=[s_good.key_id],
+                policy=policy,
+            )
+            self.assertEqual(rep_unauth.classification, "tampered")
+            with self.assertRaises(LedgerTamperedError):
+                await restore_stream_from_worm(
+                    app_id="app2",
+                    ledger_id="orders",
+                    stream_key="s1",
+                    producer_storage=InMemoryLedgerStorage(),
+                    worm_checkpoints=worm,
+                    key_resolver=shared_resolver,
+                    allowed_key_ids=[s_good.key_id],
+                    policy=policy,
+                )
+            with self.assertRaises(LedgerTamperedError):
+                await cutover_stream_epoch(
+                    ledger=l1,
+                    old_stream_key="rogue",
+                    new_stream_key="rogue-epoch2",
+                    worm_checkpoints=rogue_worm,
+                    key_resolver=shared_resolver,
+                    actor="sre@example.com",
+                    notes="cutover",
+                    allowed_key_ids=[s_good.key_id],
+                    policy=policy,
+                )
+
+            # 3. Mid-history stream (start_version=3): v1..v2 valid prefix + restore v4 only
+            pub_mid = InMemoryEventPublisher()
+            prod_mid = InMemoryLedgerStorage()
+            l_mid = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                storage=prod_mid,
+                signer=s_good,
+                publisher=pub_mid,
+                key_resolver=shared_resolver,
+            )
+            for i in range(1, 5):
+                await l_mid.append("mid", {"step": i}, actor="alice", notes=f"m{i}")
+            for ev in pub_mid.events[2:]:  # only v3..v4 sent to WORM (start_version=3)
+                self.assertEqual(
+                    (await rec.handle_event(ev.model_dump(mode="json"))).action, "SUCCESS"
+                )
+            mid_worm, mid_cur, _ = await load_worm_checkpoints_for_stream(
+                checkpoint_storage=cp_store,
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="mid",
+            )
+            rep_mid = await reconcile_stream(
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="mid",
+                producer_storage=prod_mid,
+                worm_checkpoints=mid_worm,
+                key_resolver=shared_resolver,
+                cursor=mid_cur,
+                allowed_key_ids=[s_good.key_id],
+                policy=policy,
+            )
+            self.assertEqual(rep_mid.classification, "in_sync")
+            self.assertEqual(rep_mid.missing_in_worm_versions, [])
+
+            # Roll back v4 from producer -> restore_stream_from_worm succeeds keeping v1..v3 prefix
+            prod_mid._docs["orders"] = [d for d in prod_mid._docs["orders"] if d["version"] <= 3]
+            res_mid = await restore_stream_from_worm(
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="mid",
+                producer_storage=prod_mid,
+                worm_checkpoints=mid_worm,
+                key_resolver=shared_resolver,
+                allowed_key_ids=[s_good.key_id],
+                policy=policy,
+            )
+            self.assertEqual(res_mid.restored_versions, [4])
+
+            # Wipe v1..v4 completely on mid-history stream -> fails loudly (missing_pre_worm_prefix)
+            prod_mid._docs["orders"] = []
+            with self.assertRaises(LedgerTamperedError):
+                await restore_stream_from_worm(
+                    app_id="app1",
+                    ledger_id="orders",
+                    stream_key="mid",
+                    producer_storage=prod_mid,
+                    worm_checkpoints=mid_worm,
+                    key_resolver=shared_resolver,
+                    allowed_key_ids=[s_good.key_id],
+                    policy=policy,
+                )
 
 
 if __name__ == "__main__":
