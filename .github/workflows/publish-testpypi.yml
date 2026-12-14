@@ -90,9 +90,12 @@ jobs:
       - name: Run lint, format, and full test suite
         run: |
           pip install -e ".[all,dev]"
-          ruff check src tests
-          ruff format --check src tests
+          pip install --no-deps -e ./tools/ledger-cli
+          pip-audit --skip-editable --progress-spinner off
+          ruff check src tests tools/ledger-cli playground scripts
+          ruff format --check src tests tools/ledger-cli playground scripts
           python -m unittest discover -s tests -v
+          python -m unittest discover -s tools/ledger-cli/tests -v
       - name: Build and validate sdist and wheel
         run: |
           rm -rf dist/ build/

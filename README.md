@@ -1,34 +1,28 @@
 # dapr-ledger
 
-Dapr-first tamper-evident audit ledger and independent WORM checkpoint receiver for Python microservices.
+> Note: `dapr-ledger` is beta software. Interfaces can change between releases.
 
-- **Minimal base dependencies**: `cryptography`, `httpx2`, and `pydantic` only (no FastAPI, PyMongo, or Azure SDKs required in the base install).
-- **Deterministic cross-language hashing**: Built-in RFC 8785 (JCS) canonicalizer (`dapr_ledger.jcs.canonicalize`) and `ES256` (`IEEE P1363`) signing.
-- **Logging-style producer ergonomics**: Configure once at startup (`dapr_ledger.configure(...)`), retrieve ledgers with `dapr_ledger.get_ledger(...)`, append entries, and read the latest verified state.
-- **Explicit safe vs unsafe seams**: Non-transactional storage adapters require `configure_unsafe()` and `append_unsafe()`; reads are safe by default (`get_latest()` replays the full chain and raises `LedgerTamperedError` on tampering), with explicit `get_latest_unverified()` / `get_history_unverified()` for fast unverified reads.
-- **Checkpoint receiver in the same package**: Embed `CheckpointReceiver` directly in any async worker or run the reference FastAPI server (`dapr-ledger[fastapi,azure]`) and GHCR container image.
+`dapr-ledger` is a tamper-evident audit ledger and checkpoint receiver for Dapr Python microservices. Tamper-evident means the ledger shows any change after a write. A checkpoint is an immutable receipt of one ledger entry, and WORM means storage that prevents edits or deletes after a write. The library provides these five core capabilities:
+
+- Minimal base dependencies: the base installation requires only `cryptography`, `httpx2`, and `pydantic`, with no FastAPI, PyMongo, psycopg, or Azure SDK packages.
+- Deterministic cross-language hashing: the package includes an RFC 8785 (JCS) canonicalizer (a formatter that turns JSON into one exact byte sequence) and `ES256` (`IEEE P1363`) signing. ES256 is an elliptic-curve digital signature algorithm.
+- Logging-style producer API: you call `dapr_ledger.configure(...)` once at startup, get ledgers with `dapr_ledger.get_ledger(...)`, append entries, and read the newest state.
+- Safe reads by default: safe reads (`get_latest()`) replay the full hash chain (entries where each hash includes the previous hash) and raise `LedgerTamperedError` on tampering. For fast reads without chain replay, call `get_latest_unverified()`, `get_history_unverified()`, or `iter_history_unverified()`.
+- Embedded or standalone checkpoint receiver: you can run `CheckpointReceiver` inside any async worker, or run the FastAPI server (`dapr-ledger[fastapi,azure]`) and GHCR container image.
 
 ## Architecture
 
+A producer microservice appends signed entries to its local storage and writes an outbox (a local record of entries waiting to publish) entry. It publishes events over Dapr Pub/Sub to the `ledger-entries` topic. An independent `CheckpointReceiver` authorizes each event against an allowlist (a list of permitted apps, ledgers, and keys) and writes immutable checkpoints to WORM storage.
+
 ```mermaid
 flowchart LR
-    subgraph ProducerZone["Producer Microservice"]
-        App["Service Code"] --> Ledger["dapr-ledger Producer"]
-        Ledger -->|"JCS + SHA-256 + ES256"| Signer["Signer (Azure Key Vault / Local PEM)"]
-        Ledger -->|"Transactional append + outbox"| ProdStore["Producer Storage (MongoDB / Dapr State)"]
-    end
-
-    subgraph Messaging["Dapr Pub/Sub"]
-        Topic["Topic: ledger-entries"]
-    end
-
     subgraph ReceiverZone["Independent Checkpoint Receiver"]
         Receiver["CheckpointReceiver / dapr-ledger-checkpoint"]
         Policy["AllowlistPolicy (app_id -> ledgers & key_ids)"]
         Resolver["KeyResolver (Public Keys Only)"]
         WORM["WORM Checkpoints & Incidents (Azure Blob / chattr +a File / Dapr State)"]
         Cursor["Stream Cursors"]
-        ReadAPI["Read API (/checkpoints, /incidents, /metrics)"]
+        ReadAPI["Read API (/checkpoints, /incidents, /metrics, /metrics/prometheus)"]
 
         Receiver --> Policy
         Receiver --> Resolver
@@ -37,11 +31,23 @@ flowchart LR
         ReadAPI -->|"Entra ID / Easy Auth"| Receiver
     end
 
+    subgraph Messaging["Dapr Pub/Sub"]
+        Topic["Topic: ledger-entries"]
+    end
+
+    subgraph ProducerZone["Producer Microservice"]
+        App["Service Code"] --> Ledger["dapr-ledger Producer"]
+        Ledger -->|"JCS + SHA-256 + ES256"| Signer["Signer (Azure Key Vault / Local PEM)"]
+        Ledger -->|"Transactional append + outbox"| ProdStore["Producer Storage (MongoDB / PostgreSQL / Dapr State)"]
+    end
+
     Ledger -->|"LedgerEntryAppendedEvent & HeadAttestationEvent"| Topic
     Topic -->|"dapr-api-token (APP_API_TOKEN)"| Receiver
 ```
 
 ## Installation
+
+Install the base `dapr-ledger` package in your Python environment. It includes JCS canonicalization, ES256 signing, Dapr HTTP publishing, in-memory adapters, and `CheckpointReceiver`. Add optional extras when you need MongoDB, PostgreSQL, Azure Key Vault and Blob Storage, or the reference FastAPI receiver server. Run one of these commands from your project directory:
 
 ```bash
 # Base library (JCS + ES256 + Dapr HTTP publisher + in-memory adapters + CheckpointReceiver)
@@ -49,12 +55,15 @@ pip install dapr-ledger
 
 # Optional integrations
 pip install "dapr-ledger[mongo]"          # MongoLedgerStorage (PyMongo AsyncMongoClient)
+pip install "dapr-ledger[postgres]"       # PostgresLedgerStorage (psycopg + psycopg-pool)
 pip install "dapr-ledger[azure]"          # Azure Key Vault + Azure Blob WORM storage
 pip install "dapr-ledger[fastapi]"        # Reference FastAPI Checkpoint Receiver + JWT auth
 pip install "dapr-ledger[all]"            # Everything
 ```
 
-## Producer usage (logging style)
+## Producer usage
+
+Call `dapr_ledger.configure(...)` once when your application starts. Next, call `dapr_ledger.get_ledger(ledger_id, schema=..., stream_key=...)` to set the payload field used as the stream key. Call `await ledger.append(payload, actor=..., notes=...)` to sign and store an entry. Call `await ledger.get_latest(...)` for a safe read, or call `await ledger.get_latest_unverified(...)` for a fast read without chain replay.
 
 ```python
 import dapr_ledger
@@ -64,52 +73,124 @@ from dapr_ledger.azure import AzureKeyVaultKeyResolver, AzureKeyVaultSigner
 from pydantic import BaseModel
 
 
-class AppConfig(BaseModel):
-    enabled: bool = True
-    rate_limit_rps: float = 100.0
+class WorkType(BaseModel):
+    type: str
+    label: str
+    color: str
+
+
+class VerifiedDay(BaseModel):
+    user: str
+    entries: list[tuple[str, int, int, int]]  # (work_type, version, start_hour, end_hour)
 
 
 client = AsyncMongoClient("mongodb://localhost:27017")
-db = client["app_db"]
+db = client["time_tracker_db"]
 
 dapr_ledger.configure(
-    app_id="config-ledger",  # optional if DAPR_APP_ID / APP_ID is set
+    app_id="time-tracker",  # optional if DAPR_APP_ID / APP_ID is set
     storage=MongoLedgerStorage(db),
     signer=AzureKeyVaultSigner(
         vault_url="https://my-vault.vault.azure.net/",
-        key_name="config-ledger-signing",
+        key_name="time-tracker-signing",
     ),
     key_resolver=AzureKeyVaultKeyResolver(
         allowed_vault_hosts=["my-vault.vault.azure.net"],
-        allowed_key_names=["config-ledger-signing"],
+        allowed_key_names=["time-tracker-signing"],
     ),
     pubsub="pubsub",
     topic="ledger-entries",
 )
 
-# Typed Pydantic ledger or untyped dict ledger (omit schema=)
-ledger = dapr_ledger.get_ledger("app_config_ledger", schema=AppConfig)
+# Register each ledger with its Pydantic schema (or omit schema=) and payload stream_key field
+work_types = dapr_ledger.get_ledger("work_types", schema=WorkType, stream_key="type")
+verified_days = dapr_ledger.get_ledger("verified_days", schema=VerifiedDay, stream_key="user")
 
-await ledger.append(
-    "rate-limits",
-    AppConfig(rate_limit_rps=250.0),
+dev = WorkType(type="dev", label="Development", color="#3b82f6")
+await work_types.append(
+    dev,
+    actor="admin@example.com",
+    notes="add dev work type",
+)
+
+dev_entry = await work_types.get_latest("dev")
+assert dev_entry is not None
+day = VerifiedDay(
+    user="alice",
+    entries=[
+        (dev_entry.stream_key, dev_entry.version, 8, 12),
+        (dev_entry.stream_key, dev_entry.version, 13, 17),
+    ],
+)
+await verified_days.append(
+    day,
     actor="alice@example.com",
-    notes="raise limit for peak traffic",
+    notes="verify monday hours",
 )
 
 # Safe read (verifies full chain once, then incrementally from this process's verified head)
-latest = await ledger.get_latest("rate-limits")
+latest_day = await verified_days.get_latest("alice")
 
 # Fast unverified read (returns latest stored entry without replaying chain)
-fast_latest = await ledger.get_latest_unverified("rate-limits")
+fast_day = await verified_days.get_latest_unverified("alice")
 ```
 
-# Or run with zero extra DB packages using Dapr State Store (base install)
+If you do not want extra database packages, use the Dapr State Store adapter from the base installation:
+
 ```python
-from dapr_ledger import DaprStateLedgerStorage, UnsafeDaprStateLedgerStorage
+from dapr_ledger import DaprStateLedgerStorage
+```
+
+### Append-only PostgreSQL storage
+
+Install `dapr-ledger[postgres]` to use `PostgresLedgerStorage` from `dapr_ledger.postgres`. It writes to `{table_prefix}_entries`, `{table_prefix}_published`, and `{table_prefix}_snapshots` using `INSERT` statements only and never runs `UPDATE` or `DELETE`. Because it never updates or deletes rows, the runtime database role needs only `SELECT` and `INSERT`. Run `PostgresLedgerStorage.schema_ddl(...)` and `PostgresLedgerStorage.grant_append_only_role_sql(...)` as a database admin, then set `auto_create_tables=False` for the runtime role. Pass `pool=...` to reuse an existing pool, or use `async with PostgresLedgerStorage(...) as storage:` to manage its internal pool:
+
+```python
+from dapr_ledger.postgres import PostgresLedgerStorage
+
+admin_ddl = PostgresLedgerStorage.schema_ddl()
+role_sql = PostgresLedgerStorage.grant_append_only_role_sql("ledger_app")
+
+async with PostgresLedgerStorage(
+    "postgresql://ledger_app@db.example.com:5432/time_tracker_db",
+    auto_create_tables=False,
+) as storage:
+    ...
+```
+
+### Append-only MongoDB storage
+
+`MongoLedgerStorage` writes immutable entries to `{ledger_id}` and snapshots to `{ledger_id}__snapshots` using `insert_one` only. It tracks unpublished entries in a separate `outbox_collection` (default `dapr_ledger_outbox`) keyed by `(ledger_id, stream_key, version, entry_hash)`. Because each pointer includes `entry_hash`, concurrent writes stay race-safe without multi-document transactions. Call `MongoLedgerStorage.grant_append_only_role_js(...)` to generate a custom `mongosh` role. That role grants `find` and `insert` on ledger and snapshot collections, and `find`, `insert`, and `remove` on the outbox collection. Create indexes with an admin user via `await storage.ensure_indexes(...)`, then pass `auto_create_indexes=False` for the runtime role:
+
+```python
+from dapr_ledger.mongo import MongoLedgerStorage
+
+await MongoLedgerStorage(admin_db).ensure_indexes("work_types")
+await MongoLedgerStorage(admin_db).ensure_indexes("verified_days")
+role_js = MongoLedgerStorage.grant_append_only_role_js(
+    "ledger_app", database="time_tracker_db", ledger_ids=["work_types", "verified_days"]
+)
+
+storage = MongoLedgerStorage(time_tracker_db, auto_create_indexes=False)
+```
+
+### Snapshots and bounded history
+
+A snapshot is a signed anchor at one stream version. Pass `snapshot_interval=100` to `dapr_ledger.configure(...)`, `LedgerRuntime.create(...)`, or `Ledger(...)` to save `StreamSnapshot` records automatically, or call `await ledger.create_snapshot(stream_key)`. `MongoLedgerStorage`, `PostgresLedgerStorage`, `DaprStateLedgerStorage`, and `InMemoryLedgerStorage` support snapshots. On cold start, `get_latest()` replays from the newest signed snapshot instead of `v1` while enforcing the high-water mark in process memory. For large streams, use `iter_history()` or `iter_history_unverified()` for bounded page reads, and call `retry_unpublished(batch_size=200)` to drain batches without head-of-line blocking:
+
+```python
+dapr_ledger.configure(..., snapshot_interval=100)
+verified_days = dapr_ledger.get_ledger("verified_days")  # reuses registered stream_key="user"
+
+await verified_days.create_snapshot("alice")
+async for entry in verified_days.iter_history("alice", min_version=1, page_size=500):
+    ...
+drained = await verified_days.retry_unpublished(batch_size=200)
 ```
 
 ### Append, outbox, and checkpoint flow
+
+When service code calls `append`, the producer hashes the entry with JCS SHA-256, signs it with ES256, and queues it in its outbox. If publishing to Dapr Pub/Sub succeeds, the producer calls `mark_published` to clear the outbox item. If publishing fails, `retry_unpublished()` delivers the entry later. The `CheckpointReceiver` inspects the signature and allowlist, writes the WORM checkpoint, and updates its stream cursor (the receiver record of the newest accepted version).
 
 ```mermaid
 sequenceDiagram
@@ -122,17 +203,17 @@ sequenceDiagram
     participant Recv as CheckpointReceiver
     participant WORM as WORM Storage
 
-    Caller->>Ledger: append(stream_key, payload, actor, notes)
+    Caller->>Ledger: append(payload, actor, notes)
     Ledger->>Store: get_latest(ledger_id, stream_key)
     Ledger->>Ledger: Check high-water mark & JCS SHA-256 hash
     Ledger->>Signer: ES256 sign(entry_hash)
     Signer-->>Ledger: IEEE P1363 signature
-    Ledger->>Store: append_entry(published=false)
+    Ledger->>Store: append_entry (queued in outbox)
     Ledger->>PubSub: publish(LedgerEntryAppendedEvent)
     alt Publish succeeds
         Ledger->>Store: mark_published(stream_key, version)
     else Publish fails
-        Note over Ledger,Store: Stays published=false; drained via retry_unpublished()
+        Note over Ledger,Store: Stays in outbox, drained via retry_unpublished()
     end
     PubSub->>Recv: POST /events/ledger-entries
     Recv->>Recv: Verify allowlist, JCS hash & ES256 signature
@@ -140,65 +221,76 @@ sequenceDiagram
     Recv-->>PubSub: SUCCESS / RETRY (gap) / DROP (incident)
 ```
 
-### Dapr HTTP client behavior (tokens, pooling, tracing)
+### Dapr HTTP client behavior
 
-- **Sidecar authentication**: Set `DAPR_API_TOKEN` (or pass `dapr_api_token=...` / `api_token=...`) to attach `dapr-api-token` to all outbound Dapr Pub/Sub and State Store requests. Set `APP_API_TOKEN` (or `app_api_token=...` on `create_app()`) on the reference FastAPI server to require `dapr-api-token` on `/dapr/subscribe` and `/events/ledger-entries` (`/health` stays open for probes).
-- **Connection pooling**: `DaprEventPublisher`, `DaprStateLedgerStorage`, and `DaprStateCheckpointStorage` reuse a pooled `httpx2.AsyncClient` per event loop. `await dapr_ledger.close()` (or `await runtime.close()`) closes runtime-owned publishers, while callers close injected storage/publisher adapters directly (`await storage.close()` or `async with storage:`). For isolated non-global instances, use `LedgerRuntime.create(...)` / `LedgerRuntime.create_unsafe(...)`.
-- **W3C trace propagation**: When `opentelemetry` is loaded in the process, `traceparent` / `tracestate` headers are automatically injected into outbound Dapr HTTP requests with no extra package dependencies.
+The Dapr HTTP clients handle authentication, connection pooling, and W3C trace propagation across outbound requests. A sidecar is a helper process that runs beside your app. These rules govern client behavior:
 
-### Safe vs unsafe storage and reads
+- Sidecar authentication: set `DAPR_API_TOKEN`, `dapr_api_token=...`, or `api_token=...`. The client then sends `dapr-api-token` on all outbound Dapr requests. Set `APP_API_TOKEN` (or `app_api_token=...` on `create_app()`) on the FastAPI server. That requires `dapr-api-token` on `/dapr/subscribe` and `/events/ledger-entries`, while `/health` and `/readyz` stay open.
+- Connection pooling: `DaprEventPublisher`, `DaprStateLedgerStorage`, and `DaprStateCheckpointStorage` reuse one pooled `httpx2.AsyncClient` per event loop. Call `await dapr_ledger.close()` (or `await runtime.close()`) to stop any running background worker and close runtime-owned publishers. Calling `configure()` again also cancels the previous background worker and closes the previous owned publisher. Close injected adapters directly with `await storage.close()` or `async with storage:`. For isolated non-global instances, use `LedgerRuntime.create(...)`.
+- W3C trace propagation: when `opentelemetry` is loaded in the process, outbound Dapr HTTP requests inject `traceparent` and `tracestate` headers automatically with no extra dependencies.
 
-- `configure(...)` and `ledger.append(...)` require a transactional storage backend (`storage.is_transactional == True`), such as `MongoLedgerStorage`, `DaprStateLedgerStorage`, or `InMemoryLedgerStorage` (from `dapr_ledger.testing`). For `DaprStateLedgerStorage`, use a transaction-capable store that enforces `first-write` on new keys (such as Postgres or Cosmos DB). Use `state.redis` only for single-writer local development, because it ignores `first-write` without an ETag inside `/transaction`. Passing a non-transactional backend (`UnsafeDaprStateLedgerStorage` or `UnsafeInMemoryLedgerStorage`) raises `UnsafeStorageError`.
-- To opt in explicitly for a non-transactional backend (for example local tests or a non-transactional Dapr state store), use `configure_unsafe(...)` and `ledger.append_unsafe(...)`.
-- `get_latest()` verifies the full stream chain from `v1` on first read and verifies incrementally (`O(1)` / `O(delta)`) from this process's verified head anchor thereafter; `get_history()`, `verify_stream()`, and `verify_all()` always replay the full chain from `v1`. Use `get_latest_unverified()` and `get_history_unverified()` when you explicitly want unverified speed.
+### Storage backends and read guarantees
 
-### What safe reads guarantee (and what they don't)
+`dapr-ledger` requires transactional storage (storage that commits writes atomically without race conditions), and it separates full-chain reads from reads without chain replay. A stream is one ordered sequence of entries under a key. These rules control storage and read guarantees:
 
-`get_latest()` / `get_history()` guarantee **integrity**: every returned entry is signed, hash-chained and unmodified. They do **not** guarantee **freshness**. Someone with write access to producer storage cannot forge entries, but they can delete the newest ones (rollback). The library detects a rollback in three places:
+- Production transactional storage: `MongoLedgerStorage`, `PostgresLedgerStorage`, and `DaprStateLedgerStorage` commit writes atomically. For `DaprStateLedgerStorage`, use a transaction-capable store that enforces `first-write` on new keys, such as Postgres or Cosmos DB. Do not use `state.redis`. It ignores `first-write` without an ETag inside `/transaction`.
+- In-memory testing storage: use `InMemoryLedgerStorage` from `dapr_ledger.testing` for fast local tests without running a database or Redis.
+- Safe and fast reads: `get_latest()` replays from `v1` (or the newest signed `StreamSnapshot`) on first read and incrementally from the trusted head afterward. `get_history()`, `iter_history()`, `verify_stream()`, and `verify_all()` replay full signatures and hashes. Use `get_latest_unverified()`, `get_history_unverified()`, and `iter_history_unverified()` when you want fast reads without chain replay.
+
+### What safe reads guarantee
+
+`get_latest()` and `get_history()` guarantee integrity: every returned entry is signed, hash-chained, and unmodified. They do not guarantee freshness. Someone with write access to producer storage cannot forge entries, but they can delete the newest entries (a rollback). A high-water mark is the newest version and hash a process remembers. A fork is two different entries that share one version. The library detects a rollback in three places:
 
 | Where | When | Signal |
 |---|---|---|
-| In-process high-water mark | Immediately, on any process that already saw the newer head (reads and appends) | `LedgerRollbackError` (a `LedgerTamperedError`); `append()` refuses to write on top of a rolled-back head |
-| Checkpoint Receiver, next append | When any node appends to the rolled-back stream again | `fork_detected:vN` incident, stream halted |
-| Checkpoint Receiver, Head Attestation | On the next periodic attestation, even if the stream is never written again | `rollback_detected:...` incident, stream halted |
+| High-water mark in process memory | Immediately, on any process that already saw the newer head during reads or appends | `LedgerRollbackError` (a `LedgerTamperedError`), and `append()` refuses to write on top of a rolled-back head |
+| Checkpoint Receiver, next append | When any node appends to the rolled-back stream again | `fork_detected:vN` incident, and the stream halts |
+| Checkpoint Receiver, Head Attestation | On the next periodic attestation, even if no node writes to the stream again | `rollback_detected:...` incident, and the stream halts |
 
-The high-water mark lives in memory: it is per process and is lost on restart. Another node advancing the stream is accepted, as long as the entry at the remembered version still has the remembered hash. Read from the primary (for example Mongo `readPreference=primary`, Dapr `consistency=strong`) so replica lag is not reported as a rollback.
+The high-water mark lives in memory per process and is lost on restart. Another node advancing the stream is accepted if the entry at the remembered version still has the remembered hash. Read from the primary node, such as Mongo `readPreference=primary` or Dapr `consistency=strong`. Otherwise, replica lag looks like a rollback.
 
-### Head Attestation (periodic, fire-and-forget)
+### Head attestation and background worker
 
-Publish a signed statement of every stream head on a timer. Nothing is read back from the receiver:
+A head attestation is a signed summary of the newest entry per stream. Producers publish it on a timer and read nothing back from the receiver. `dapr_ledger.configure(...)` and `LedgerRuntime.create(...)` run `BackgroundWorker` automatically by default. On startup or the first async ledger call, the worker drains `retry_unpublished()` and sends an initial `publish_head_attestation()` per ledger. Periodic ticks then run on schedule:
 
 ```python
-async def attest_forever(ledger, interval_seconds: float = 300.0) -> None:
-    while True:
-        try:
-            await ledger.publish_head_attestation()
-        except dapr_ledger.LedgerRollbackError:
-            logger.exception("Ledger storage rolled back")  # also reported to the receiver
-        except Exception:
-            logger.exception("Head attestation failed")
-        await asyncio.sleep(interval_seconds)
+dapr_ledger.configure(
+    app_id="time-tracker",
+    storage=storage,
+    signer=signer,
+    outbox_interval=5.0,    # drains retry_unpublished() (or None to disable)
+    attest_interval=300.0,  # calls publish_head_attestation() (or None to disable)
+    run_on_start=True,      # immediate startup drain + attestation pass per ledger
+)
+
+# Inspect worker.stats or stop cleanly on shutdown
+worker = dapr_ledger.get_background_worker()
+await dapr_ledger.close()
 ```
 
-The receiver compares each attested head with its checkpoints:
+To manage the worker manually instead, pass `background_worker=False` (or pass `None` intervals) and call `dapr_ledger.start_background_worker(...)`.
 
-- Same version and hash as the newest checkpoint: in sync.
-- Producer ahead (entries not yet delivered) or stream unknown: counted, no incident.
-- Different hash at a checkpointed version: `fork_detected`, stream halted.
-- Older version than checkpointed: `rollback_detected`, stream halted, but only if the first missing entry was signed more than `attestation_clock_skew_seconds` (default 60) before `attested_at`. Otherwise the attestation is stale or replayed and is ignored. Set the skew larger than producer clock skew plus your worst append latency (including Key Vault signing).
+The receiver compares each attested head with its stored checkpoints and takes one of four actions:
 
-Attestations with a bad signature, an unknown key or an unauthorized producer are recorded as incidents but never halt a stream. Every node can attest; no leader is needed. Use `max_streams_per_event` (default 500) to split large ledgers.
+- Same version and hash as the newest checkpoint: the stream is in sync.
+- Producer ahead (entries not yet delivered) or stream unknown: the receiver counts the attestation without raising an incident.
+- Different hash at a checkpointed version: the receiver records `fork_detected` and halts the stream.
+- Older version than checkpointed: if the first missing entry was signed over `attestation_clock_skew_seconds` (default 60) before `attested_at`, the receiver records `rollback_detected` and halts the stream. Otherwise, the receiver ignores the stale or replayed attestation.
 
-### Production startup & key-rotation checklist
+Clock skew is a time difference between two system clocks. Set `attestation_clock_skew_seconds` larger than your producer clock skew plus your worst append latency (including Key Vault signing). Attestations with a bad signature, an unknown key, or an unauthorized producer are recorded as incidents, and they never halt a stream. Every node can attest without a leader, and `max_streams_per_event` (default 500) splits large ledgers.
 
-1. **Verify chains and drain the outbox on startup.** Call `await ledger.verify_all()` (or `get_latest()` on critical streams) at startup to verify persisted entries and warm the in-process rollback high-water mark. Run `await ledger.retry_unpublished()` on startup and periodically alongside `publish_head_attestation()` so entries whose publish failed before a crash still reach the receiver.
-2. **Configure a multi-version `key_resolver` on producers.** Always pass `key_resolver=AzureKeyVaultKeyResolver(...)` (or `LocalPemKeyResolver`) to `dapr_ledger.configure(...)`. If omitted, `Ledger` defaults to `SignerKeyResolver(signer)`, which only knows the currently active key version and fails safe reads (`unknown_signing_key`) on pre-rotation entries after a rotation and pod restart.
-3. **Two-step allowlist rotation.** `AllowlistConfig.apps[app_id].key_ids` pins exact versioned Key Vault `key_id` URLs. Add the new key version URL alongside existing version URLs in the receiver allowlist *before* rolling producer pods, and retain historical version URLs so outbox retries (`retry_unpublished()`) and historical checks stay authorized.
-4. **Prevent key deletion in Azure Key Vault.** Enable Soft Delete + Purge Protection with retention at least as long as your WORM retention period, and deny `Microsoft.KeyVault/vaults/keys/delete` via RBAC / Azure Policy. Retire old key versions by disabling signing (`enabled=false`, which still serves the public JWK on `get_key`) rather than soft-deleting them (`404` -> `unknown_signing_key`).
+### Production startup and key-rotation steps
 
-## Checkpoint receiver usage (same library)
+Follow these steps when you start producer services and rotate keys in production:
 
-Use `CheckpointReceiver` directly without FastAPI (with `AzureBlobCheckpointStorage` for cloud WORM retention, `FileCheckpointStorage` for append-only local JSONL files, or `DaprStateCheckpointStorage` for Dapr-backed state stores):
+1. At startup, call `await ledger.verify_all()` (or `get_latest()` on critical streams) to warm the high-water mark in process memory. By default, `dapr_ledger.configure(...)` runs `retry_unpublished()` and `publish_head_attestation()` on startup and on a timer automatically. Pass `background_worker=False` if you run your own timer instead, and call `await dapr_ledger.close()` on shutdown.
+2. Pass `key_resolver=AzureKeyVaultKeyResolver(...)` (or `LocalPemKeyResolver`) to `dapr_ledger.configure(...)`. If you omit `key_resolver`, `Ledger` defaults to `SignerKeyResolver(signer)`. That default only knows the active key version and fails safe reads (`unknown_signing_key`) after rotation and pod restart.
+3. Add the new versioned Key Vault `key_id` URL to `AllowlistConfig.apps[app_id].key_ids` before you roll producer pods. Keep historical version URLs in the allowlist. Keeping them keeps `retry_unpublished()` and historical inspections authorized. On the receiver, `AllowlistPolicy` and `LocalPemKeyResolver` hot-reload file changes without a restart (`ALLOWLIST_RELOAD_INTERVAL_SECONDS` and `LOCAL_PUBLIC_KEY_RELOAD_INTERVAL_SECONDS`, default `5.0`s on the FastAPI server). If a reloaded file is unreadable or invalid, both fall back to the last known-good state.
+4. Do not delete keys in Azure Key Vault. Soft-deleted keys return `404` and cause `unknown_signing_key` errors. Enable Soft Delete and Purge Protection with retention at least equal to your WORM retention period. Deny `Microsoft.KeyVault/vaults/keys/delete` through RBAC or Azure Policy. To retire an old key version, set `enabled=false` instead of deleting it. A disabled key still serves its public JWK on `get_key`.
+
+## Checkpoint receiver usage
+
+You can embed `CheckpointReceiver` directly in Python without FastAPI. Use `AzureBlobCheckpointStorage` for cloud WORM retention, `FileCheckpointStorage` for append-only local JSONL files, or `DaprStateCheckpointStorage` for Dapr state stores. Before you run this code, create the target storage directory and set `ALLOWLIST_JSON` or `ALLOWLIST_PATH`:
 
 ```python
 from dapr_ledger import (
@@ -225,73 +317,104 @@ result = await receiver.handle_event(cloudevent_body)
 
 ### Receiver security model
 
-- **Producers are authenticated by their signing key.** Give every app its own key and list it under that app in the allowlist (`apps.<app_id>.key_ids`). An event is accepted only if it is signed by a key allowlisted for its own `app_id`. A compromised pod can then only write to its own app's streams. A shared key, or `from_env_insecure_dev()`, lets any producer impersonate any app.
-- **Only validly signed conflicts halt a stream.** These are a fork, a `prev_hash` mismatch, a version before the start or below the pin, and a bad genesis. Anything not validly signed by a key allowlisted for its `app_id` is recorded as an incident and dropped, but never halts a stream. Examples: bad schema, unknown or unauthorized key, invalid signature. Untrusted events are stored in incidents capped at 4 KB (with size and SHA-256).
-- **The allowlist fails closed.** `AllowlistPolicy.from_env()` raises if no allowlist is configured, or if `allow_all_local` is set without apps. `AllowlistPolicy.from_env_insecure_dev()` accepts any producer and is meant for local development only.
-- **Key Vault host allowlist.** `AzureKeyVaultKeyResolver(allowed_vault_hosts=...)` requires at least one host and never contacts other hosts. Set `allowed_key_names` to restrict signing keys inside a shared vault, and pass `allowed_key_ids` to `dapr_ledger.configure(...)` or `Ledger(...)` to restrict producer reads.
-- **Delivery ordering and gap timeouts.** Unpinned streams require `v1` by default so out-of-order delivery (`v2` before `v1`) returns `RETRY` instead of starting mid-stream. Use `expected_start_versions` with a positive integer or `"any"` to onboard an existing stream mid-history (entries with `version > 1` starting a stream must still carry a non-null `prev_hash`). When a version gap or head-attestation lag stays stuck at the same expected version for `gap_timeout_seconds` (default 60s), the receiver records a non-halting `version_gap_timeout` incident once while continuing to return `RETRY` so late delivery can still recover. For broker-level ordering, pass `ordering_metadata_key="SessionId"` (session-enabled Azure Service Bus) or `ordering_metadata_key="partitionKey"` (Kafka) to `DaprEventPublisher`. Multi-replica receivers require this ordering so all attestation chunks for one ledger reach the same replica.
-- **Identifier rules.** `app_id`, `ledger_id`, and `stream_key` must match `^[A-Za-z0-9._-]{1,128}$` (cannot be `.` or `..`; `ledger_id` cannot start with `system.`).
-- **Trust boundaries (`actor` and checkpoints).** `actor` is asserted by the calling service and authenticated under that service's signing key, not end-user non-repudiation. `CheckpointRecord` blobs are not re-signed by the receiver and rely on locked WORM storage for post-acceptance immutability.
-- **Ingress isolation with Easy Auth.** Setting `AUTH_MODE=easyauth` or `TRUST_EASY_AUTH=true` in `entra` mode requires network/ingress isolation so external callers cannot reach the app directly and spoof `X-MS-CLIENT-PRINCIPAL`.
+The receiver enforces authentication, stream integrity, and trust boundaries for every incoming event. A genesis entry is the first entry in a stream (`v1`). These eight rules define the security model:
+
+- Producer authentication: give every app its own signing key and list it under `apps.<app_id>.key_ids` in the allowlist. The receiver accepts an event only if a key allowlisted for its own `app_id` signed it. A compromised pod can then write only to its own streams. Do not share keys across apps or use `from_env_insecure_dev()` in production. Any producer can impersonate any app when keys are shared.
+- Stream-halting conflicts: only validly signed conflicts halt a stream. These conflicts are a fork, a `prev_hash` mismatch, a version before the start or below the pin, and a bad genesis entry. Events without a valid signature from an allowlisted key for that `app_id` are recorded as incidents and dropped, and they never halt a stream. Examples include a bad schema, an unknown or unauthorized key, and an invalid signature. The receiver caps stored untrusted events at 4 KB with their byte size and SHA-256 hash. WORM halt incidents apply across `get_cursor`, `list_cursors`, and `get_metrics()`, so editing mutable cursor state cannot clear a halted stream.
+- Fail-closed allowlist: `AllowlistPolicy.from_env()` raises an error if no allowlist is configured or if `allow_all_local` is set without apps. Use `AllowlistPolicy.from_env_insecure_dev()` only for local development because it accepts any producer.
+- Key Vault host allowlist: `AzureKeyVaultKeyResolver(allowed_vault_hosts=...)` requires at least one host and never contacts other hosts. Set `allowed_key_names` to restrict signing keys inside a shared vault. Pass `allowed_key_ids` to `dapr_ledger.configure(...)` or `Ledger(...)` to restrict producer reads.
+- Delivery ordering and gap timeouts: unpinned streams require `v1` by default, so out-of-order delivery (`v2` before `v1`) returns `RETRY` instead of starting mid-stream. Use `expected_start_versions` with a positive integer or `"any"` to onboard an existing stream mid-history, with a non-null `prev_hash` when `version > 1`. If a gap or attestation lag stays stuck for `gap_timeout_seconds` (default 60s), the receiver records `version_gap_timeout` once and keeps returning `RETRY` without halting. For broker-level ordering, pass `ordering_metadata_key="SessionId"` (session-enabled Azure Service Bus) or `ordering_metadata_key="partitionKey"` (Kafka) to `DaprEventPublisher`. Multi-replica receivers require this ordering so all attestation chunks for one ledger reach the same replica.
+- Identifier rules: `app_id`, `ledger_id`, and `stream_key` must match `^[A-Za-z0-9._-]{1,128}$`. They cannot be `.` or `..`, and `ledger_id` cannot start with `system.`.
+- Trust boundaries for `actor` and checkpoints: the calling service asserts `actor` under its own signing key. It does not prove which end user sent the request. The receiver does not re-sign `CheckpointRecord` blobs and relies on locked WORM storage to keep accepted records immutable.
+- Ingress isolation with Easy Auth: if `AUTH_MODE=easyauth` or `TRUST_EASY_AUTH=true` in `entra` mode is set, block direct external traffic. Direct callers can spoof `X-MS-CLIENT-PRINCIPAL` without network or ingress isolation.
 
 ### Receiver event state machine
 
+The receiver routes each incoming event by `event_type` to either entry handling or head-attestation handling. In Phase 1, it inspects the schema, allowlist, and ES256 signature. Validly signed entries then enter Phase 2, where the receiver acquires a per-stream lock and compares the entry version against the cursor.
+
+Entry events (`ledger_entry_appended`):
+
 ```mermaid
 flowchart TD
-    In["Incoming Event (CloudEvent or JSON)"] --> Route{"event_type?"}
-    Route -->|"head_attestation"| Attest["Verify Attestation Signature & Allowlist"]
-    Route -->|"ledger_entry_appended"| Auth["Phase 1: Schema, Allowlist & ES256 Check"]
+    EAuth["Phase 1: Schema, Allowlist & ES256 Check"]
+    ENonHalt["Record 4 KB Incident, No Halt - Return DROP"]
+    ERetry1["Return RETRY"]
+    EHalted{"Phase 2 Lock, Cursor Halted?"}
+    EDropHalted["Record stream_halted - Return DROP"]
+    EVer{"Compare entry.version vs cursor"}
+    EWrite["Write WORM & Advance Cursor - Return SUCCESS"]
+    EDup["Accept Duplicate - Return SUCCESS"]
+    EFork["Record fork_detected & HALT - Return DROP"]
+    EGap["Defer Gap (Timeout After gap_timeout_seconds) - Return RETRY"]
+    EConflict["Record Conflict & HALT - Return DROP"]
 
-    Auth -->|"Invalid / Unauthorized"| NonHalt["Record 4 KB-Capped Incident (Stream NOT Halted)"] --> Drop1["Return DROP"]
-    Auth -->|"Transient Key/Storage Error"| Retry1["Return RETRY"]
-    Auth -->|"Validly Signed"| Lock["Phase 2: Per-Stream Lock & Cursor Check"]
-
-    Lock --> Halted{"Cursor Halted?"}
-    Halted -->|"Yes"| DropHalted["Record stream_halted Incident & Return DROP"]
-    Halted -->|"No"| Ver{"Compare entry.version vs cursor"}
-
-    Ver -->|"== last_version + 1 & prev_hash OK"| Write["Write WORM Checkpoint & Advance Cursor"] --> Ok["Return SUCCESS"]
-    Ver -->|"<= last_version & Same Content"| Dup["Duplicate Accepted"] --> Ok
-    Ver -->|"<= last_version & Different Hash"| Fork["Record fork_detected & HALT Stream"] --> Drop2["Return DROP"]
-    Ver -->|"> last_version + 1 (or missing v1)"| Gap["Defer Version Gap (Non-Halting Timeout After gap_timeout_seconds)"] --> Retry2["Return RETRY"]
-    Ver -->|"Bad prev_hash / Bad Genesis / < start"| Conflict["Record Conflict Incident & HALT Stream"] --> Drop2
-
-    Attest -->|"Invalid / Unauthorized"| NonHalt
-    Attest -->|"Transient Key/Storage Error"| Retry1
-    Attest -->|"Validly Signed"| Cmp{"Compare Attested Head vs Checkpoint"}
-    Cmp -->|"In Sync / Producer Ahead / Unknown"| Ok
-    Cmp -->|"Hash Differs"| Fork
-    Cmp -->|"Older or Missing Stream (Past Clock Skew)"| Rollback["Record rollback_detected & HALT Stream"] --> Drop2
-    Cmp -->|"Older But Within Clock Skew"| Stale["Ignore Stale Attestation"] --> Ok
+    EAuth -->|"Invalid / Unauthorized"| ENonHalt
+    EAuth -->|"Transient Key/Storage Error"| ERetry1
+    EAuth -->|"Validly Signed"| EHalted
+    EHalted -->|"Yes"| EDropHalted
+    EHalted -->|"No"| EVer
+    EVer -->|"== last_version + 1 & prev_hash OK"| EWrite
+    EVer -->|"<= last_version & Same Content"| EDup
+    EVer -->|"<= last_version & Different Hash"| EFork
+    EVer -->|"> last_version + 1 (or missing v1)"| EGap
+    EVer -->|"Bad prev_hash / Bad Genesis / < start"| EConflict
 ```
 
-> Note: `DaprStateCheckpointStorage` uses application-level `first-write` / ETag checks rather than WORM retention. `FileCheckpointStorage` opens existing `.jsonl` logs with `O_WRONLY | O_APPEND` + `fsync`, so on Linux you can lock them kernel-side against tampering even if the non-root receiver process is compromised:
-> ```bash
-> sudo mkdir -p /var/lib/dapr-ledger/worm /var/lib/dapr-ledger/state && sudo touch /var/lib/dapr-ledger/worm/{checkpoints,incidents}.jsonl
-> sudo chown root:ledger-cp /var/lib/dapr-ledger/worm && sudo chmod 0750 /var/lib/dapr-ledger/worm
-> sudo chown ledger-cp:ledger-cp /var/lib/dapr-ledger/state /var/lib/dapr-ledger/worm/*.jsonl && sudo chmod 0640 /var/lib/dapr-ledger/worm/*.jsonl
-> sudo chattr +a /var/lib/dapr-ledger/worm/checkpoints.jsonl /var/lib/dapr-ledger/worm/incidents.jsonl
-> ```
-> Then run with `CHECKPOINT_STORAGE_BACKEND=file`, `CHECKPOINT_DIR=/var/lib/dapr-ledger/state`, `CHECKPOINT_WORM_FILE=/var/lib/dapr-ledger/worm/checkpoints.jsonl`, and `CHECKPOINT_INCIDENTS_FILE=/var/lib/dapr-ledger/worm/incidents.jsonl`.
+Head attestations (`head_attestation`):
 
-Or run the reference FastAPI server / container image. It refuses to start with insecure settings unless `DAPR_LEDGER_INSECURE_DEV=1` is set:
+```mermaid
+flowchart TD
+    AAttest["Verify Signature & Allowlist"]
+    ANonHalt["Record 4 KB Incident, No Halt - Return DROP"]
+    ARetry["Return RETRY"]
+    ACmp{"Compare Attested Head vs Checkpoint"}
+    AOk["Return SUCCESS"]
+    AStale["Ignore Stale Attestation - Return SUCCESS"]
+    AFork["Record fork_detected & HALT - Return DROP"]
+    ARollback["Record rollback_detected & HALT - Return DROP"]
 
-| Setting | Production requirement |
+    AAttest -->|"Invalid / Unauthorized"| ANonHalt
+    AAttest -->|"Transient Key/Storage Error"| ARetry
+    AAttest -->|"Validly Signed"| ACmp
+    ACmp -->|"In Sync / Producer Ahead / Unknown"| AOk
+    ACmp -->|"Older Within Clock Skew"| AStale
+    ACmp -->|"Hash Differs"| AFork
+    ACmp -->|"Older or Missing Stream (Past Clock Skew)"| ARollback
+```
+
+`DaprStateCheckpointStorage` uses application-level `first-write` and ETag comparisons instead of WORM retention. `FileCheckpointStorage` opens existing `.jsonl` logs with `O_WRONLY | O_APPEND` and `fsync`. On a Linux host, run these commands as root to lock the log files. Kernel rules then block tampering even if the receiver process is compromised:
+
+```bash
+sudo mkdir -p /var/lib/dapr-ledger/worm /var/lib/dapr-ledger/state && sudo touch /var/lib/dapr-ledger/worm/{checkpoints,incidents}.jsonl
+sudo chown root:ledger-cp /var/lib/dapr-ledger/worm && sudo chmod 0750 /var/lib/dapr-ledger/worm
+sudo chown ledger-cp:ledger-cp /var/lib/dapr-ledger/state /var/lib/dapr-ledger/worm/*.jsonl && sudo chmod 0640 /var/lib/dapr-ledger/worm/*.jsonl
+sudo chattr +a /var/lib/dapr-ledger/worm/checkpoints.jsonl /var/lib/dapr-ledger/worm/incidents.jsonl
+```
+
+After locking the files, start the receiver with `CHECKPOINT_STORAGE_BACKEND=file`, `CHECKPOINT_DIR=/var/lib/dapr-ledger/state`, `CHECKPOINT_WORM_FILE=/var/lib/dapr-ledger/worm/checkpoints.jsonl`, and `CHECKPOINT_INCIDENTS_FILE=/var/lib/dapr-ledger/worm/incidents.jsonl`.
+
+You can also run the reference FastAPI server or container image. It refuses to start with insecure configuration unless `DAPR_LEDGER_INSECURE_DEV=1` is set. These environment variables control the server:
+
+| Variable | Production requirement |
 |---|---|
 | `CHECKPOINT_STORAGE_BACKEND` | `azure`, `file`, or `dapr` (`memory` loses all state on restart) |
-| `CHECKPOINT_DIR` | Directory for `FileCheckpointStorage` state/logs (default `/data/checkpoint-store`) |
-| `CHECKPOINT_WORM_FILE` / `CHECKPOINT_INCIDENTS_FILE` | Optional separate append-only `.jsonl` paths (e.g. a `chattr +a` mount) |
-| `AUTH_MODE` | `entra` or `easyauth` (`local` = HS256 with `DEV_JWT_SECRET` of at least 32 bytes; `insecure-headers` = trusts `X-Actor`; both are dev only) |
+| `CHECKPOINT_DIR` | Directory for `FileCheckpointStorage` state and logs (default `/data/checkpoint-store`) |
+| `CHECKPOINT_WORM_FILE` / `CHECKPOINT_INCIDENTS_FILE` | Separate append-only `.jsonl` paths, such as a `chattr +a` mount |
+| `AUTH_MODE` | `entra` or `easyauth` (`local` uses HS256 with a 32-byte `DEV_JWT_SECRET`, and `insecure-headers` trusts `X-Actor` for development only) |
 | `APP_API_TOKEN` | Required. Dapr must send it as `dapr-api-token` on the event route |
 | `ALLOWLIST_JSON` / `ALLOWLIST_PATH` | Required |
-| `READ_ROLE` | Optional. If set, the read API (`/metrics`, `/checkpoints`, `/incidents`) requires this role |
-| `INCIDENTS_CONTAINER` | Optional, default `incidents`. Dedicated WORM container for `AzureBlobCheckpointStorage` security incidents |
+| `READ_ROLE` | If set, the read API (`/metrics`, `/metrics/prometheus`, `/checkpoints`, `/incidents`) requires this role |
+| `INCIDENTS_CONTAINER` | Dedicated WORM container for `AzureBlobCheckpointStorage` security incidents (default `incidents`) |
 | `KEY_VAULT_ALLOWED_HOSTS` | Required when `KEY_RESOLVER_BACKEND=azure`, comma-separated. Limits the Key Vault hosts the resolver contacts |
-| `ATTESTATION_CLOCK_SKEW_SECONDS` | Optional, default `60.0` (`>= 0`). Allowed clock skew + commit latency before missing/older attested heads trigger `rollback_detected` |
-| `GAP_TIMEOUT_SECONDS` | Optional, default `60.0` (`none` disables). Seconds before a stuck gap or attestation lag raises a `version_gap_timeout` incident |
-| `LOG_FORMAT` | Optional, default `text`. Set to `json` for structured single-line JSON logs on `stderr` (emitting `event="security_incident"`, `halt_stream`, `severity`, `reason`, and stream metadata for Azure Log Analytics / SIEM alerting) |
+| `KEY_VAULT_ALLOWED_KEY_NAMES` | Comma-separated list of permitted Key Vault key names inside a shared vault |
+| `ATTESTATION_CLOCK_SKEW_SECONDS` | Allowed clock skew plus commit latency before missing or older attested heads trigger `rollback_detected` (default `60.0`, `>= 0`) |
+| `GAP_TIMEOUT_SECONDS` | Seconds before a stuck gap or attestation lag raises a `version_gap_timeout` incident (default `60.0`, or `none` to disable) |
+| `ALLOWLIST_RELOAD_INTERVAL_SECONDS` | Seconds between `ALLOWLIST_PATH` reload polls (default `5.0`, `>= 0`, or `none`, `off`, or `disabled` to turn off) |
+| `LOCAL_PUBLIC_KEY_RELOAD_INTERVAL_SECONDS` | Seconds between `LOCAL_PUBLIC_KEY_PATH` reload polls (default `5.0`, `>= 0`, or `none`, `off`, or `disabled` to turn off) |
+| `READYZ_FAIL_ON_HALTED` | Set to `1`, `true`, or `yes` so `/readyz` returns HTTP 503 when any stream is halted or has a gap timeout (default false) |
+| `LOG_FORMAT` | Set to `json` for single-line JSON logs on `stderr` with `event="security_incident"`, `halt_stream`, `severity`, `reason`, and stream metadata for SIEM alerting (default `text`) |
 
-The event route rejects bodies over 1 MiB. The container uses a two-stage distroless image running as a non-root user (`nonroot`, uid 65532) with read-only application files.
+The event route rejects request bodies over 1 MiB. The container uses a two-stage distroless image (a minimal container image without a shell). It runs as `nonroot` (uid 65532) with read-only application files. Run the FastAPI server from Python or build and run the container from the repository root:
 
 ```bash
 pip install "dapr-ledger[azure,fastapi]"
@@ -307,6 +430,82 @@ docker run -p 8000:8000 --read-only --cap-drop=ALL --security-opt=no-new-privile
 docker run -p 8000:8000 -e DAPR_LEDGER_INSECURE_DEV=1 -e AUTH_MODE=insecure-headers dapr-ledger-checkpoint
 ```
 
+### Hot-reload for allowlist and local keys
+
+`AllowlistPolicy.from_env(..., reload_interval_seconds=5.0)` (or `ALLOWLIST_RELOAD_INTERVAL_SECONDS`) and `LocalPemKeyResolver(key_path=..., reload_interval_seconds=5.0)` reload changed files automatically. Both classes also expose `reload(force=False)` for manual reloads. If a file fails to parse or breaks strict rules, both fail closed. They keep the last known-good policy or keys.
+
+### Listing cursors, observability, and readiness probes
+
+`CheckpointReceiver.list_cursors(app_id=..., ledger_id=..., status=..., limit=100, offset=0)` and `GET /checkpoints` return a paginated `StreamCursorPage` with `items`, `total`, `limit`, `offset`, and `has_more`. Callers can filter by `app_id`, `ledger_id`, and `status` (`active` or `halted`), with `limit` from `1` to `1000` and `offset >= 0`.
+
+`CheckpointReceiver` accepts `meter=...` or uses `opentelemetry.metrics.get_meter("dapr_ledger.checkpoint", __version__)` when `opentelemetry` is loaded. It emits six counters: `dapr_ledger.checkpoints_written`, `dapr_ledger.duplicates_accepted`, `dapr_ledger.gaps_deferred`, `dapr_ledger.gap_timeouts`, `dapr_ledger.incidents_recorded` (with low-cardinality `reason` prefix and `halted` flag), and `dapr_ledger.attestations_verified`.
+
+On the FastAPI server, `GET /metrics/prometheus` returns Prometheus text format `0.0.4` under the same authentication rules as `/metrics`. `GET /readyz` is an unauthenticated readiness probe that returns HTTP 503 `not_ready` if storage fails. It reports `ready`, or `degraded` when `halted_streams > 0` or `gap_timeouts > 0`, and returns HTTP 503 when degraded if `READYZ_FAIL_ON_HALTED=1` or `readyz_fail_on_halted=True`.
+
+### Offline WORM auditing
+
+Use `verify_checkpoint_chain`, `verify_worm_jsonl`, or `verify_worm_azure_blob` to audit WORM checkpoints offline with public keys only. They ignore mutable receiver state and cursors, and they report Azure Blob path mismatches and optional `AllowlistPolicy` violations. Each function returns a `WormVerificationReport` with `valid`, `total_records`, `total_streams`, `corrupted_records`, `streams`, and `global_issues` (or run `dapr-ledger-cli verify-worm`):
+
+```python
+from dapr_ledger import AllowlistPolicy, LocalPemKeyResolver, verify_worm_jsonl
+
+report = await verify_worm_jsonl(
+    "/var/lib/dapr-ledger/worm/checkpoints.jsonl",
+    key_resolver=LocalPemKeyResolver("/etc/dapr-ledger/keys"),
+    policy=AllowlistPolicy.from_env(),
+)
+```
+
+### Reconciliation and halt recovery
+
+Use `load_worm_checkpoints_for_stream` and `reconcile_stream` to compare producer storage against WORM checkpoints. `ReconcileReport` classifies each stream as `in_sync`, `producer_ahead`, `rollback_detected`, `fork_detected`, `tampered`, or `empty` and suggests a `recommended_action`. For a rollback, call `restore_stream_from_worm` (with `dry_run=True` to preview) to restore missing entries, which refuses on forks or tampering. For a halted fork, call `cutover_stream_epoch` to start a new epoch stream `v1`. It anchors to WORM via `epoch_cutover` metadata (or run `dapr-ledger-cli reconcile`):
+
+```python
+from dapr_ledger import (
+    cutover_stream_epoch,
+    load_worm_checkpoints_for_stream,
+    reconcile_stream,
+    restore_stream_from_worm,
+)
+
+records, cursor, halt_incident = await load_worm_checkpoints_for_stream(
+    checkpoint_storage=cp_storage,
+    app_id="time-tracker",
+    ledger_id="verified_days",
+    stream_key="alice",
+)
+report = await reconcile_stream(
+    app_id="time-tracker",
+    ledger_id="verified_days",
+    stream_key="alice",
+    producer_storage=prod_storage,
+    worm_checkpoints=records,
+    key_resolver=resolver,
+    cursor=cursor,
+    halt_incident=halt_incident,
+)
+if report.recommended_action == "restore_from_worm":
+    await restore_stream_from_worm(
+        ledger_id="verified_days",
+        stream_key="alice",
+        producer_storage=prod_storage,
+        worm_checkpoints=records,
+        key_resolver=resolver,
+        app_id="time-tracker",
+    )
+elif report.recommended_action == "cutover_new_epoch":
+    await cutover_stream_epoch(
+        ledger=verified_days,
+        old_stream_key="alice",
+        new_stream_key="alice-v2",
+        worm_checkpoints=records,
+        key_resolver=resolver,
+        actor="ops@example.com",
+        notes="recover halted stream",
+        halt_incident=halt_incident,
+    )
+```
+
 ## Unified plain-JSON event format
 
 ```mermaid
@@ -319,7 +518,7 @@ flowchart LR
     C1 -->|"cp_hash_1"| C2 -->|"cp_hash_2"| C3
 ```
 
-Producers publish `LedgerEntryAppendedEvent` to the unified `ledger-entries` Dapr topic:
+Each entry stores the hash of the previous entry (`prev_hash: null` on `v1`). Each checkpoint in WORM storage also chains to the previous checkpoint hash (`prev_cp_hash: null` on `v1`). Producers publish `LedgerEntryAppendedEvent` as plain JSON to the `ledger-entries` Dapr topic:
 
 ```json
 {
@@ -327,32 +526,36 @@ Producers publish `LedgerEntryAppendedEvent` to the unified `ledger-entries` Dap
   "event_version": 1,
   "event_id": "<entry_hash>",
   "entry": {
-    "app_id": "config-ledger",
-    "ledger_id": "app_config_ledger",
-    "ledger_module_version": "0.1.1",
-    "stream_key": "rate-limits",
+    "app_id": "time-tracker",
+    "ledger_id": "verified_days",
+    "ledger_module_version": "0.2.0",
+    "stream_key": "alice",
     "version": 1,
     "actor": "alice@example.com",
-    "notes": "initial rollout",
+    "notes": "verify monday hours",
     "timestamp": "2026-12-12T15:30:00Z",
     "prev_hash": null,
     "payload": {
-      "enabled": true,
-      "rate_limit_rps": 100
+      "user": "alice",
+      "entries": [
+        ["dev", 1, 8, 12],
+        ["dev", 1, 13, 17]
+      ]
     }
   },
   "entry_hash": "<sha256-of-rfc8785-jcs(entry)>",
-  "key_id": "https://my-vault.vault.azure.net/keys/config-ledger-signing/version",
+  "key_id": "https://my-vault.vault.azure.net/keys/time-tracker-signing/version",
   "algorithm": "ES256",
   "signature": "<base64-ieee-p1363-64-bytes>"
 }
 ```
 
-## Tools & Playground
+## Tools and playground
 
-- [`tools/ledger-cli`](tools/ledger-cli/README.md) (`dapr-ledger-cli`): Dapr-attached CLI client supporting normal append/read/verify/attest operations, timer-based repeated appends, receiver API queries, and bad-actor simulations (bad signatures, payload/hash tampering, untrusted keys, app spoofing, forks, `prev_hash` mismatches, version gaps, direct state tampering, storage rollbacks, and malformed payloads).
-- [`playground`](playground/README.md): Local Compose stack (Docker or Podman) launching Redis, the checkpoint receiver, Dapr sidecars, a simple heartbeat producer, and the `cli` service (built from the local checkout by default, or overridden with `CHECKPOINT_IMAGE` and `DAPR_LEDGER_SPEC`).
+Use [`tools/ledger-cli`](tools/ledger-cli/README.md) (`dapr-ledger-cli`) to run append, read, `verify`, and attest operations against a Dapr sidecar. It also supports timer-based repeated appends, `receiver checkpoints` cursor queries, `verify-worm` offline WORM audits, and `reconcile` (`--restore` and `--cutover-to`). You can simulate attacks including bad signatures, payload tampering, untrusted keys, app spoofing, and forks. You can also simulate `prev_hash` mismatches, version gaps, state tampering, storage rollbacks, and malformed payloads.
+
+Run a local Docker or Podman Compose stack from [`playground`](playground/README.md). It starts Redis, the receiver, Dapr sidecars, a producer, and `cli`. By default it builds from your local checkout, and you can override it with `CHECKPOINT_IMAGE` and `DAPR_LEDGER_SPEC`.
 
 ## License
 
-MIT — Copyright (c) 2026 Johannes Völker.
+This project uses the MIT License. Read [LICENSE](LICENSE) for the full text. Copyright (c) 2026 Johannes Völker.

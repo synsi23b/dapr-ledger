@@ -2,11 +2,16 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import os
+import threading
+import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
+from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, utils
 
@@ -136,6 +141,14 @@ class LocalSigner:
         return r.to_bytes(32, "big") + s.to_bytes(32, "big")
 
 
+def _stat_fp(path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+
 class LocalPemKeyResolver:
     """Resolves ES256 public keys from local PEM file(s) or in-memory PEM bytes."""
 
@@ -144,20 +157,37 @@ class LocalPemKeyResolver:
         key_path: Path | str | None = None,
         keys_by_id: dict[str, Path | str] | None = None,
         inline_pems: dict[str, bytes] | None = None,
+        *,
+        reload_interval_seconds: float | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        if reload_interval_seconds is not None and (
+            not math.isfinite(reload_interval_seconds) or reload_interval_seconds < 0
+        ):
+            raise ValueError("reload_interval_seconds must be finite and >= 0 or None")
         self._key_path = Path(key_path) if key_path is not None else None
         self._keys_by_id = {k: Path(v) for k, v in (keys_by_id or {}).items()}
-        self._cache: dict[str, ec.EllipticCurvePublicKey] = {}
+        self._reload_interval_seconds = reload_interval_seconds
+        self._clock = clock
+        self._lock = threading.RLock()
+        self._inline_keys: dict[str, ec.EllipticCurvePublicKey] = {}
+        self._file_keys: dict[str, ec.EllipticCurvePublicKey] = {}
+        self._loaded_by_id_keys: set[str] = set()
+        self._had_key_path_keys = False
+        self._ignored_bad_files: dict[Path, tuple[int, int, int] | None] = {}
+        self._last_checked: float | None = None
+        self._last_fingerprint: Any = None
+        self._initialized = False
 
         for kid, pem in (inline_pems or {}).items():
             _, pub_key = self._parse_pem_bytes(pem, source=kid)
-            self._cache[kid] = pub_key
+            self._inline_keys[kid] = pub_key
 
     @staticmethod
     def _parse_pem_bytes(pub_bytes: bytes, *, source: str) -> tuple[str, ec.EllipticCurvePublicKey]:
         try:
             key = serialization.load_pem_public_key(pub_bytes)
-        except (ValueError, TypeError) as exc:
+        except (ValueError, TypeError, UnsupportedAlgorithm) as exc:
             raise KeyNotFoundError(f"Invalid public key PEM in {source}: {exc}") from exc
         if not isinstance(key, ec.EllipticCurvePublicKey) or not isinstance(
             key.curve, ec.SECP256R1
@@ -170,32 +200,125 @@ class LocalPemKeyResolver:
     def _load_pem(cls, path: Path) -> tuple[str, ec.EllipticCurvePublicKey]:
         return cls._parse_pem_bytes(path.read_bytes(), source=str(path))
 
-    def _scan_path(self) -> None:
-        if self._key_path is None or not self._key_path.exists():
-            return
-        files = (
-            sorted(self._key_path.glob("*.pem")) if self._key_path.is_dir() else [self._key_path]
-        )
-        for pem_file in files:
+    def _compute_fingerprint(self) -> Any:
+        kp_fp: Any = None
+        if self._key_path is not None:
+            kp_stat = _stat_fp(self._key_path)
+            if kp_stat is None:
+                kp_fp = ("missing",)
+            elif self._key_path.is_dir():
+                entries = tuple((p.name, _stat_fp(p)) for p in sorted(self._key_path.glob("*.pem")))
+                kp_fp = ("dir", kp_stat, entries)
+            else:
+                kp_fp = ("file", kp_stat)
+        by_id_fp = tuple((kid, _stat_fp(p)) for kid, p in sorted(self._keys_by_id.items()))
+        return (kp_fp, by_id_fp)
+
+    def _load_disk_keys(
+        self, *, fail_on_error: bool
+    ) -> tuple[dict[str, ec.EllipticCurvePublicKey], bool, set[str]]:
+        loaded: dict[str, ec.EllipticCurvePublicKey] = {}
+        loaded_by_id: set[str] = set()
+        for kid, path in self._keys_by_id.items():
+            if not path.exists():
+                if fail_on_error and kid in self._loaded_by_id_keys:
+                    raise KeyNotFoundError(f"Public key file missing for {kid}: {path}")
+                continue
+            _, pub_key = self._load_pem(path)
+            loaded[kid] = pub_key
+            loaded_by_id.add(kid)
+
+        kp_loaded = False
+        if self._key_path is not None:
+            if not self._key_path.exists():
+                if fail_on_error and self._had_key_path_keys:
+                    raise KeyNotFoundError(f"Public key path missing: {self._key_path}")
+                return loaded, False, loaded_by_id
+            if self._key_path.is_dir():
+                pem_files = sorted(self._key_path.glob("*.pem"))
+                pem_set = set(pem_files)
+                for stale in set(self._ignored_bad_files) - pem_set:
+                    del self._ignored_bad_files[stale]
+                dir_keys = 0
+                for pem_file in pem_files:
+                    fp = _stat_fp(pem_file)
+                    try:
+                        key_id, pub_key = self._load_pem(pem_file)
+                        loaded[key_id] = pub_key
+                        dir_keys += 1
+                    except (KeyNotFoundError, OSError) as exc:
+                        if fail_on_error and self._ignored_bad_files.get(pem_file, object()) != fp:
+                            raise KeyNotFoundError(
+                                f"Invalid public key PEM during reload {pem_file}: {exc}"
+                            ) from exc
+                        if not fail_on_error:
+                            self._ignored_bad_files[pem_file] = fp
+                        logger.warning("Skipping invalid public key PEM %s: %s", pem_file, exc)
+                if fail_on_error and self._had_key_path_keys and dir_keys == 0:
+                    raise KeyNotFoundError(f"No valid public keys found in {self._key_path}")
+                kp_loaded = dir_keys > 0
+            else:
+                key_id, pub_key = self._load_pem(self._key_path)
+                loaded[key_id] = pub_key
+                kp_loaded = True
+        return loaded, kp_loaded, loaded_by_id
+
+    def reload(self, *, force: bool = False) -> bool:
+        """Reload public keys from disk if changed, failing closed to last known-good."""
+        if self._key_path is None and not self._keys_by_id:
+            return False
+        with self._lock:
+            now = self._clock()
+            if (
+                not force
+                and self._reload_interval_seconds is not None
+                and self._last_checked is not None
+                and (now - self._last_checked) < self._reload_interval_seconds
+            ):
+                return False
+            self._last_checked = now
+            fp = self._compute_fingerprint()
+            if not force and self._initialized and fp == self._last_fingerprint:
+                return False
             try:
-                key_id, pub_key = self._load_pem(pem_file)
-                self._cache[key_id] = pub_key
-            except (KeyNotFoundError, OSError) as exc:
-                if not self._key_path.is_dir():
-                    raise
-                logger.warning("Skipping invalid public key PEM %s: %s", pem_file, exc)
+                new_keys, kp_loaded, loaded_by_id = self._load_disk_keys(
+                    fail_on_error=self._initialized
+                )
+            except (KeyNotFoundError, OSError, ValueError) as exc:
+                logger.warning(
+                    "Failed reloading public keys; keeping last known-good keys: %s", exc
+                )
+                return False
+            self._file_keys = new_keys
+            self._loaded_by_id_keys |= loaded_by_id
+            self._had_key_path_keys = kp_loaded
+            self._last_fingerprint = fp
+            self._initialized = True
+            return True
+
+    def _ensure_loaded_or_reload(self) -> None:
+        with self._lock:
+            if not self._initialized:
+                fp = self._compute_fingerprint()
+                new_keys, kp_loaded, loaded_by_id = self._load_disk_keys(fail_on_error=False)
+                self._file_keys = new_keys
+                self._loaded_by_id_keys |= loaded_by_id
+                self._had_key_path_keys = kp_loaded
+                self._last_fingerprint = fp
+                self._last_checked = self._clock()
+                self._initialized = True
+            elif self._reload_interval_seconds is not None:
+                self.reload(force=False)
 
     async def get_public_key(self, key_id: str) -> ec.EllipticCurvePublicKey:
-        if key_id in self._cache:
-            return self._cache[key_id]
-        if key_id in self._keys_by_id:
-            path = self._keys_by_id[key_id]
-            if not path.exists():
-                raise KeyNotFoundError(f"Public key file missing for {key_id}: {path}")
-            _, pub_key = self._load_pem(path)
-            self._cache[key_id] = pub_key
-            return pub_key
-        self._scan_path()
-        if key_id in self._cache:
-            return self._cache[key_id]
+        if key_id in self._inline_keys:
+            return self._inline_keys[key_id]
+        self._ensure_loaded_or_reload()
+        with self._lock:
+            if key_id in self._file_keys:
+                return self._file_keys[key_id]
+        if key_id in self._keys_by_id and not self._keys_by_id[key_id].exists():
+            raise KeyNotFoundError(
+                f"Public key file missing for {key_id}: {self._keys_by_id[key_id]}"
+            )
         raise KeyNotFoundError(f"Local public key not found for {key_id}")

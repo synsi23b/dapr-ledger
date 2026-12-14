@@ -84,6 +84,9 @@ class ReferenceConfig:
     allowed_key_names: tuple[str, ...] = ()
     attestation_clock_skew_seconds: float = 60.0
     gap_timeout_seconds: float | None = 60.0
+    allowlist_reload_interval_seconds: float | None = 5.0
+    local_public_key_reload_interval_seconds: float | None = 5.0
+    readyz_fail_on_halted: bool = False
     log_format: str = "text"
     insecure_dev: bool = False
     _environ: dict[str, str] = field(default_factory=dict, repr=False)
@@ -142,6 +145,20 @@ class ReferenceConfig:
             if not math.isfinite(gap_timeout_seconds) or gap_timeout_seconds <= 0:
                 raise ValueError("GAP_TIMEOUT_SECONDS must be > 0 or 'none'")
 
+        def _optional_reload(env_name: str, default: float = 5.0) -> float | None:
+            raw = env.get(env_name, "").strip()
+            if not raw:
+                return default
+            if raw.lower() in ("none", "off", "disabled"):
+                return None
+            val = float(raw)
+            if not math.isfinite(val) or val < 0:
+                raise ValueError(f"{env_name} must be >= 0 or 'none'")
+            return val
+
+        allowlist_reload = _optional_reload("ALLOWLIST_RELOAD_INTERVAL_SECONDS")
+        local_key_reload = _optional_reload("LOCAL_PUBLIC_KEY_RELOAD_INTERVAL_SECONDS")
+
         raw_dapr_url = env.get("DAPR_HTTP_URL", "").strip()
         if raw_dapr_url:
             dapr_http_url: str | None = resolve_dapr_http_url(raw_dapr_url)
@@ -198,6 +215,10 @@ class ReferenceConfig:
             ),
             attestation_clock_skew_seconds=attestation_clock_skew_seconds,
             gap_timeout_seconds=gap_timeout_seconds,
+            allowlist_reload_interval_seconds=allowlist_reload,
+            local_public_key_reload_interval_seconds=local_key_reload,
+            readyz_fail_on_halted=env.get("READYZ_FAIL_ON_HALTED", "").strip().lower()
+            in ("1", "true", "yes"),
             log_format=log_format,
             insecure_dev=env.get(INSECURE_DEV_ENV, "").strip().lower() in ("1", "true", "yes"),
             _environ=env,
@@ -239,12 +260,21 @@ class ReferenceConfig:
                 allowed_vault_hosts=self.allowed_vault_hosts,
                 allowed_key_names=key_names,
             )
-        return LocalPemKeyResolver(key_path=self.local_public_key_path)
+        return LocalPemKeyResolver(
+            key_path=self.local_public_key_path,
+            reload_interval_seconds=self.local_public_key_reload_interval_seconds,
+        )
 
     def build_policy(self) -> AllowlistPolicy:
         if self.insecure_dev:
-            return AllowlistPolicy.from_env_insecure_dev(self._environ)
-        return AllowlistPolicy.from_env(self._environ)
+            return AllowlistPolicy.from_env_insecure_dev(
+                self._environ,
+                reload_interval_seconds=self.allowlist_reload_interval_seconds,
+            )
+        return AllowlistPolicy.from_env(
+            self._environ,
+            reload_interval_seconds=self.allowlist_reload_interval_seconds,
+        )
 
     def build_authenticator(self) -> Authenticator:
         return Authenticator.from_env(self._environ)

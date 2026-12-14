@@ -42,12 +42,13 @@ class TestReceiverHaltsOnlyOnSignedConflicts(unittest.IsolatedAsyncioTestCase):
         ledger = Ledger(
             app_id=APP,
             ledger_id=LEDGER,
+            stream_key="stream_key",
             storage=InMemoryLedgerStorage(),
             signer=self.signer,
             publisher=self.pub,
         )
-        await ledger.append(STREAM, {"n": 1}, actor="a", notes="v1")
-        await ledger.append(STREAM, {"n": 2}, actor="a", notes="v2")
+        await ledger.append({"n": 1}, actor="a", notes="v1", stream_key=STREAM)
+        await ledger.append({"n": 2}, actor="a", notes="v2", stream_key=STREAM)
         self.ev1, self.ev2 = [e.model_dump(mode="json") for e in self.pub.events]
 
     def tearDown(self) -> None:
@@ -92,11 +93,12 @@ class TestReceiverHaltsOnlyOnSignedConflicts(unittest.IsolatedAsyncioTestCase):
         other = Ledger(
             app_id=APP,
             ledger_id=LEDGER,
+            stream_key="stream_key",
             storage=InMemoryLedgerStorage(),
             signer=self.signer,
             publisher=other_pub,
         )
-        await other.append(STREAM, {"n": 99}, actor="x", notes="forked v1")
+        await other.append({"n": 99}, actor="x", notes="forked v1", stream_key=STREAM)
         result = await rcv.handle_event(other_pub.events[0].model_dump(mode="json"))
         self.assertEqual(result.detail, "fork_detected:v1")
         self.assertEqual((await rcv.get_cursor(APP, LEDGER, STREAM)).status, "halted")
@@ -126,15 +128,16 @@ class TestChainContextBinding(unittest.IsolatedAsyncioTestCase):
                 return Ledger(
                     app_id=APP,
                     ledger_id=ledger_id,
+                    stream_key="stream_key",
                     storage=storage,
                     signer=signer,
                     publisher=InMemoryEventPublisher(),
                 )
 
             prod, staging = ledger("prod"), ledger("staging")
-            await prod.append("a", {"admin": False}, actor="x", notes="prod")
-            await staging.append("a", {"admin": True}, actor="x", notes="staging")
-            await staging.append("b", {"admin": True}, actor="x", notes="staging b")
+            await prod.append({"admin": False}, actor="x", notes="prod", stream_key="a")
+            await staging.append({"admin": True}, actor="x", notes="staging", stream_key="a")
+            await staging.append({"admin": True}, actor="x", notes="staging b", stream_key="b")
 
             # Mongo-style: copy staging's documents into prod's collection
             storage._docs["prod"] = copy.deepcopy(storage._docs["staging"])
@@ -142,6 +145,7 @@ class TestChainContextBinding(unittest.IsolatedAsyncioTestCase):
                 await Ledger(
                     app_id=APP,
                     ledger_id="prod",
+                    stream_key="stream_key",
                     storage=storage,
                     signer=signer,
                     publisher=InMemoryEventPublisher(),
@@ -164,10 +168,12 @@ class TestChainContextBinding(unittest.IsolatedAsyncioTestCase):
 class TestRawPayloadHashing(unittest.IsolatedAsyncioTestCase):
     async def test_extra_or_coerced_fields_detected_and_schema_evolution_works(self) -> None:
         class _V1(BaseModel):
+            stream_key: str = "s"
             admin: bool
             rps: int = 100
 
         class _V2(BaseModel):
+            stream_key: str = "s"
             admin: bool
             rps: int = 100
             burst: int = 50
@@ -179,17 +185,19 @@ class TestRawPayloadHashing(unittest.IsolatedAsyncioTestCase):
             led_v1 = Ledger(
                 app_id=APP,
                 ledger_id=LEDGER,
+                stream_key="stream_key",
                 storage=storage,
                 signer=signer,
                 publisher=pub,
                 schema=_V1,
             )
-            await led_v1.append("s", _V1(admin=False, rps=200), actor="a", notes="v1")
+            await led_v1.append(_V1(admin=False, rps=200), actor="a", notes="v1", stream_key="s")
 
             # Schema evolution (adding a field with a default) must still verify old entries
             led_v2 = Ledger(
                 app_id=APP,
                 ledger_id=LEDGER,
+                stream_key="stream_key",
                 storage=storage,
                 signer=signer,
                 publisher=pub,
@@ -218,6 +226,7 @@ class TestWormCursorReconciliation(unittest.IsolatedAsyncioTestCase):
         self.ledger = Ledger(
             app_id=APP,
             ledger_id=LEDGER,
+            stream_key="stream_key",
             storage=self.storage,
             signer=self.signer,
             publisher=self.pub,
@@ -246,7 +255,7 @@ class TestWormCursorReconciliation(unittest.IsolatedAsyncioTestCase):
 
     async def test_deleted_cursor_rebuilt_from_worm_on_next_append(self) -> None:
         for i in range(1, 4):
-            await self.ledger.append(STREAM, {"n": i}, actor="a", notes=f"v{i}")
+            await self.ledger.append({"n": i}, actor="a", notes=f"v{i}", stream_key=STREAM)
         ev1, ev2, ev3 = [e.model_dump(mode="json") for e in self.pub.events]
 
         rcv = self._receiver()
@@ -266,7 +275,7 @@ class TestWormCursorReconciliation(unittest.IsolatedAsyncioTestCase):
 
     async def test_deleted_cursor_with_any_pin_blocks_silent_regenesis_on_gap(self) -> None:
         for i in range(1, 6):
-            await self.ledger.append(STREAM, {"n": i}, actor="a", notes=f"v{i}")
+            await self.ledger.append({"n": i}, actor="a", notes=f"v{i}", stream_key=STREAM)
         evs = [e.model_dump(mode="json") for e in self.pub.events]
 
         rcv = self._receiver(expected_start_versions={f"{APP}/*/*": "any"})
@@ -283,7 +292,7 @@ class TestWormCursorReconciliation(unittest.IsolatedAsyncioTestCase):
 
     async def test_deleted_cursor_replay_restores_tip_and_fork_halts_at_tip(self) -> None:
         for i in range(1, 4):
-            await self.ledger.append(STREAM, {"n": i}, actor="a", notes=f"v{i}")
+            await self.ledger.append({"n": i}, actor="a", notes=f"v{i}", stream_key=STREAM)
         evs = [e.model_dump(mode="json") for e in self.pub.events]
 
         rcv = self._receiver()
@@ -306,11 +315,12 @@ class TestWormCursorReconciliation(unittest.IsolatedAsyncioTestCase):
         fork_led = Ledger(
             app_id=APP,
             ledger_id=LEDGER,
+            stream_key="stream_key",
             storage=InMemoryLedgerStorage(),
             signer=self.signer,
             publisher=fork_pub,
         )
-        await fork_led.append(STREAM, {"n": 999}, actor="x", notes="fork v1")
+        await fork_led.append({"n": 999}, actor="x", notes="fork v1", stream_key=STREAM)
         res_fork = await rcv.handle_event(fork_pub.events[0].model_dump(mode="json"))
         self.assertEqual((res_fork.action, res_fork.detail), ("DROP", "fork_detected:v1"))
         halted = await rcv.get_cursor(APP, LEDGER, STREAM)
@@ -319,7 +329,7 @@ class TestWormCursorReconciliation(unittest.IsolatedAsyncioTestCase):
 
     async def test_deleted_cursor_still_catches_rollback_via_attestation(self) -> None:
         for i in range(1, 4):
-            await self.ledger.append(STREAM, {"n": i}, actor="a", notes=f"v{i}")
+            await self.ledger.append({"n": i}, actor="a", notes=f"v{i}", stream_key=STREAM)
         evs = [e.model_dump(mode="json") for e in self.pub.events]
 
         rcv = self._receiver()
@@ -334,6 +344,7 @@ class TestWormCursorReconciliation(unittest.IsolatedAsyncioTestCase):
         fresh = Ledger(
             app_id=APP,
             ledger_id=LEDGER,
+            stream_key="stream_key",
             storage=self.storage,
             signer=self.signer,
             publisher=self.pub,
@@ -349,7 +360,7 @@ class TestWormCursorReconciliation(unittest.IsolatedAsyncioTestCase):
 
     async def test_stale_rewound_cursor_fast_forwarded_on_next_append_and_fork(self) -> None:
         for i in range(1, 5):
-            await self.ledger.append(STREAM, {"n": i}, actor="a", notes=f"v{i}")
+            await self.ledger.append({"n": i}, actor="a", notes=f"v{i}", stream_key=STREAM)
         evs = [e.model_dump(mode="json") for e in self.pub.events]
 
         rcv = self._receiver()
@@ -390,12 +401,13 @@ class TestWormCursorReconciliation(unittest.IsolatedAsyncioTestCase):
         fork_led = Ledger(
             app_id=APP,
             ledger_id=LEDGER,
+            stream_key="stream_key",
             storage=InMemoryLedgerStorage(),
             signer=self.signer,
             publisher=fork_pub,
         )
-        await fork_led.append(STREAM, {"n": 1}, actor="a", notes="v1")
-        await fork_led.append(STREAM, {"n": 222}, actor="x", notes="fork v2")
+        await fork_led.append({"n": 1}, actor="a", notes="v1", stream_key=STREAM)
+        await fork_led.append({"n": 222}, actor="x", notes="fork v2", stream_key=STREAM)
         res_fork = await rcv.handle_event(fork_pub.events[1].model_dump(mode="json"))
         self.assertEqual((res_fork.action, res_fork.detail), ("DROP", "fork_detected:v2"))
         halted = await rcv.get_cursor(APP, LEDGER, STREAM)
@@ -404,7 +416,7 @@ class TestWormCursorReconciliation(unittest.IsolatedAsyncioTestCase):
 
     async def test_rewound_cursor_plus_producer_rollback_still_caught_by_attestation(self) -> None:
         for i in range(1, 4):
-            await self.ledger.append(STREAM, {"n": i}, actor="a", notes=f"v{i}")
+            await self.ledger.append({"n": i}, actor="a", notes=f"v{i}", stream_key=STREAM)
         evs = [e.model_dump(mode="json") for e in self.pub.events]
 
         rcv = self._receiver()
@@ -430,6 +442,7 @@ class TestWormCursorReconciliation(unittest.IsolatedAsyncioTestCase):
         fresh = Ledger(
             app_id=APP,
             ledger_id=LEDGER,
+            stream_key="stream_key",
             storage=self.storage,
             signer=self.signer,
             publisher=self.pub,
@@ -468,11 +481,12 @@ class TestJcsAndIdentifierAndKeyHardening(unittest.IsolatedAsyncioTestCase):
             led = Ledger(
                 app_id=APP,
                 ledger_id=LEDGER,
+                stream_key="stream_key",
                 storage=InMemoryLedgerStorage(),
                 signer=signer,
                 publisher=pub,
             )
-            await led.append(STREAM, {"n": 1}, actor="a", notes="v1")
+            await led.append({"n": 1}, actor="a", notes="v1", stream_key=STREAM)
             ev = copy.deepcopy(pub.events[0].model_dump(mode="json"))
             ev["entry"]["payload"] = {"big": 1 << 60}
 
@@ -511,18 +525,35 @@ class TestJcsAndIdentifierAndKeyHardening(unittest.IsolatedAsyncioTestCase):
             for bad_app in (".", "..", "a/b", "bad$app", "x" * 129, "app\n"):
                 with self.assertRaises(ValueError):
                     Ledger(
-                        app_id=bad_app, ledger_id=LEDGER, storage=st, signer=signer, publisher=pub
+                        app_id=bad_app,
+                        ledger_id=LEDGER,
+                        stream_key="stream_key",
+                        storage=st,
+                        signer=signer,
+                        publisher=pub,
                     )
             for bad_ledger in (".", "..", "a/b", "system.users", "bad$ldg"):
                 with self.assertRaises(ValueError):
                     Ledger(
-                        app_id=APP, ledger_id=bad_ledger, storage=st, signer=signer, publisher=pub
+                        app_id=APP,
+                        ledger_id=bad_ledger,
+                        stream_key="stream_key",
+                        storage=st,
+                        signer=signer,
+                        publisher=pub,
                     )
 
-            led = Ledger(app_id=APP, ledger_id=LEDGER, storage=st, signer=signer, publisher=pub)
+            led = Ledger(
+                app_id=APP,
+                ledger_id=LEDGER,
+                stream_key="stream_key",
+                storage=st,
+                signer=signer,
+                publisher=pub,
+            )
             for bad_stream in (".", "..", "a/b", "bad$stream", "s" * 129):
                 with self.assertRaises(ValueError):
-                    await led.append(bad_stream, {"n": 1}, actor="a", notes="v1")
+                    await led.append({"n": 1}, actor="a", notes="v1", stream_key=bad_stream)
                 with self.assertRaises(ValueError):
                     await led.get_latest(bad_stream)
 

@@ -14,6 +14,20 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${REPO_ROOT}"
 
+CHECK_CID=""
+CHECK_ARCHIVE=""
+cleanup_check_artifacts() {
+  if [ -n "${CHECK_CID}" ]; then
+    "${CONTAINER_RUNTIME:-docker}" rm -f "${CHECK_CID}" >/dev/null 2>&1 || true
+    CHECK_CID=""
+  fi
+  if [ -n "${CHECK_ARCHIVE}" ]; then
+    rm -f "${CHECK_ARCHIVE}"
+    CHECK_ARCHIVE=""
+  fi
+}
+trap cleanup_check_artifacts EXIT
+
 detect_container_runtime() {
   if [ -n "${CONTAINER_RUNTIME:-}" ]; then
     printf '%s\n' "${CONTAINER_RUNTIME}"
@@ -98,7 +112,7 @@ import importlib.metadata, importlib.util, os, pathlib, shutil, ssl, httpx2
 assert os.getuid() == 65532 and os.getgid() == 65532, (os.getuid(), os.getgid())
 assert shutil.which('pip') is None and shutil.which('uv') is None and shutil.which('sh') is None
 dists = {d.metadata['Name'].lower() for d in importlib.metadata.distributions()}
-for forbidden in ('pip', 'setuptools', 'wheel', 'hatchling', 'pymongo', 'ruff', 'uvloop', 'pyyaml', 'websockets', 'watchfiles', 'python-dotenv', 'httptools', 'httpx'):
+for forbidden in ('pip', 'setuptools', 'wheel', 'hatchling', 'pymongo', 'psycopg', 'psycopg-pool', 'ruff', 'uvloop', 'pyyaml', 'websockets', 'watchfiles', 'python-dotenv', 'httptools', 'httpx'):
     assert forbidden not in dists, f'unexpected dist: {forbidden}'
 assert 'httpx2' in dists and importlib.util.find_spec('httpx') is None
 with httpx2.Client() as c:
@@ -119,18 +133,13 @@ print('Container hardening invariants OK')
     exit 1
   fi
 
-  local cid cache_dir archive_path
-  cid=""
+  local cache_dir
+  CHECK_CID=""
   cache_dir="${HOME}/.cache/dapr-ledger-check"
   mkdir -p "${cache_dir}"
-  archive_path="${cache_dir}/app-image-$$.tar"
-  cleanup_container() {
-    [ -n "${cid}" ] && "${CONTAINER_RUNTIME}" rm -f "${cid}" >/dev/null 2>&1 || true
-    rm -f "${archive_path}"
-  }
-  trap cleanup_container RETURN
+  CHECK_ARCHIVE="${cache_dir}/app-image-$$.tar"
 
-  cid="$("${CONTAINER_RUNTIME}" run -d \
+  CHECK_CID="$("${CONTAINER_RUNTIME}" run -d \
     --read-only \
     --cap-drop=ALL \
     --security-opt=no-new-privileges:true \
@@ -142,7 +151,7 @@ print('Container hardening invariants OK')
     -e 'ALLOWLIST_JSON={"apps":{"app1":{"key_ids":["kid-1"]}}}' \
     "${APP_IMAGE}")"
 
-  "${CONTAINER_RUNTIME}" exec "${cid}" /app/.venv/bin/python -c "
+  "${CONTAINER_RUNTIME}" exec "${CHECK_CID}" /app/.venv/bin/python -c "
 import json, time, urllib.error, urllib.request
 for _ in range(20):
     try:
@@ -176,14 +185,15 @@ print('Live hardened smoke test OK')
     /repo
 
   echo "==> Running Trivy image vulnerability scan"
-  "${CONTAINER_RUNTIME}" save -o "${archive_path}" "${APP_IMAGE}"
+  "${CONTAINER_RUNTIME}" save -o "${CHECK_ARCHIVE}" "${APP_IMAGE}"
   "${CONTAINER_RUNTIME}" run --rm \
-    -v "${archive_path}:/image.tar:ro" \
+    -v "${CHECK_ARCHIVE}:/image.tar:ro" \
     "${TRIVY_IMAGE}" image \
     --input /image.tar \
     --severity HIGH,CRITICAL \
     --ignore-unfixed \
     --exit-code 1
+  cleanup_check_artifacts
 }
 
 run_integration() {

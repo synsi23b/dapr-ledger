@@ -51,6 +51,7 @@ class TestDeliverySemantics(unittest.IsolatedAsyncioTestCase):
         self.ledger = Ledger(
             app_id=APP,
             ledger_id=LEDGER,
+            stream_key="stream_key",
             storage=self.storage,
             signer=self.signer,
             publisher=self.pub,
@@ -85,8 +86,8 @@ class TestDeliverySemantics(unittest.IsolatedAsyncioTestCase):
         return CheckpointReceiver(**kwargs)  # type: ignore[arg-type]
 
     async def test_unpinned_out_of_order_v2_before_v1_retries_then_recovers(self) -> None:
-        await self.ledger.append(STREAM, {"n": 1}, actor="a", notes="v1")
-        await self.ledger.append(STREAM, {"n": 2}, actor="a", notes="v2")
+        await self.ledger.append({"n": 1}, actor="a", notes="v1", stream_key=STREAM)
+        await self.ledger.append({"n": 2}, actor="a", notes="v2", stream_key=STREAM)
         ev1, ev2 = [e.model_dump(mode="json") for e in self.pub.events]
 
         rcv = self._receiver()
@@ -107,8 +108,8 @@ class TestDeliverySemantics(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((cursor.start_version, cursor.last_version), (1, 2))
 
     async def test_any_pin_and_numeric_pin_validation(self) -> None:
-        await self.ledger.append(STREAM, {"n": 1}, actor="a", notes="v1")
-        await self.ledger.append(STREAM, {"n": 2}, actor="a", notes="v2")
+        await self.ledger.append({"n": 1}, actor="a", notes="v1", stream_key=STREAM)
+        await self.ledger.append({"n": 2}, actor="a", notes="v2", stream_key=STREAM)
         ev1, ev2 = [e.model_dump(mode="json") for e in self.pub.events]
 
         # Normal mid-stream onboarding with "any"
@@ -170,9 +171,9 @@ class TestDeliverySemantics(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cursor.status, "halted")
 
     async def test_entry_gap_timeout_records_once_keeps_active_and_recovers(self) -> None:
-        await self.ledger.append(STREAM, {"n": 1}, actor="a", notes="v1")
-        await self.ledger.append(STREAM, {"n": 2}, actor="a", notes="v2")
-        await self.ledger.append(STREAM, {"n": 3}, actor="a", notes="v3")
+        await self.ledger.append({"n": 1}, actor="a", notes="v1", stream_key=STREAM)
+        await self.ledger.append({"n": 2}, actor="a", notes="v2", stream_key=STREAM)
+        await self.ledger.append({"n": 3}, actor="a", notes="v3", stream_key=STREAM)
         ev1, ev2, ev3 = [e.model_dump(mode="json") for e in self.pub.events]
 
         clock = _FakeClock()
@@ -214,8 +215,8 @@ class TestDeliverySemantics(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rcv._gap_states, {})
 
     async def test_missing_genesis_gap_timeout_and_recovery(self) -> None:
-        await self.ledger.append(STREAM, {"n": 1}, actor="a", notes="v1")
-        await self.ledger.append(STREAM, {"n": 2}, actor="a", notes="v2")
+        await self.ledger.append({"n": 1}, actor="a", notes="v1", stream_key=STREAM)
+        await self.ledger.append({"n": 2}, actor="a", notes="v2", stream_key=STREAM)
         ev1, ev2 = [e.model_dump(mode="json") for e in self.pub.events]
 
         clock = _FakeClock()
@@ -241,12 +242,12 @@ class TestDeliverySemantics(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await rcv.get_cursor(APP, LEDGER, STREAM)).last_version, 2)
 
     async def test_head_attestation_lag_timeout_for_tail_and_unknown_stream(self) -> None:
-        await self.ledger.append("tail", {"n": 1}, actor="a", notes="v1")
-        await self.ledger.append("tail", {"n": 2}, actor="a", notes="v2 lost")
+        await self.ledger.append({"n": 1}, actor="a", notes="v1", stream_key="tail")
+        await self.ledger.append({"n": 2}, actor="a", notes="v2 lost", stream_key="tail")
         tail_v1, tail_v2 = [e.model_dump(mode="json") for e in self.pub.events]
         self.pub.records.clear()
 
-        await self.ledger.append("genesis-lost", {"n": 1}, actor="a", notes="v1 lost")
+        await self.ledger.append({"n": 1}, actor="a", notes="v1 lost", stream_key="genesis-lost")
         gen_v1 = self.pub.events[0].model_dump(mode="json")
         self.pub.records.clear()
 
@@ -302,11 +303,12 @@ class TestDeliverySemantics(unittest.IsolatedAsyncioTestCase):
             led = Ledger(
                 app_id=APP,
                 ledger_id=LEDGER,
+                stream_key="stream_key",
                 storage=InMemoryLedgerStorage(),
                 signer=self.signer,
                 publisher=pub_ordered,
             )
-            await led.append(STREAM, {"n": 1}, actor="a", notes="v1")
+            await led.append({"n": 1}, actor="a", notes="v1", stream_key=STREAM)
             await led.publish_head_attestation()
 
         self.assertEqual(len(sidecar.requests), 2)
@@ -325,11 +327,12 @@ class TestDeliverySemantics(unittest.IsolatedAsyncioTestCase):
             led_plain = Ledger(
                 app_id=APP,
                 ledger_id=LEDGER,
+                stream_key="stream_key",
                 storage=InMemoryLedgerStorage(),
                 signer=self.signer,
                 publisher=pub_plain,
             )
-            await led_plain.append(STREAM, {"n": 1}, actor="a", notes="v1")
+            await led_plain.append({"n": 1}, actor="a", notes="v1", stream_key=STREAM)
         self.assertEqual(urlparse(sidecar_default.requests[0][1]).query, "")
 
 

@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "dapr-ledger"
-version = "0.1.1"
-description = "Dapr-first tamper-evident audit ledger and WORM checkpoint receiver with RFC 8785 (JCS) canonicalization and ES256 signing."
+version = "0.2.0"
+description = "Tamper-evident audit ledger and WORM checkpoint receiver for Dapr."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
@@ -44,12 +44,16 @@ fastapi = [
   "pyjwt[crypto]>=2.10.1",
   "uvicorn>=0.34.0",
 ]
+postgres = [
+  "psycopg[binary]>=3.2.0",
+  "psycopg-pool>=3.2.0",
+]
 dev = [
   "pip-audit>=2.9.0",
   "ruff>=0.9.0",
 ]
 all = [
-  "dapr-ledger[mongo,azure,fastapi]",
+  "dapr-ledger[mongo,azure,fastapi,postgres]",
 ]
 
 [project.scripts]

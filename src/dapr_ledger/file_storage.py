@@ -19,7 +19,7 @@ from dapr_ledger.errors import (
     StorageUnavailableError,
 )
 from dapr_ledger.models import CheckpointRecord, SecurityIncident, StreamCursor
-from dapr_ledger.storage import _encode_seg
+from dapr_ledger.storage import _encode_seg, parse_cursor_payload
 
 try:
     import fcntl
@@ -160,12 +160,13 @@ class FileCheckpointStorage:
                     break
                 stripped = line.strip()
                 if stripped:
+                    lead = len(line) - len(line.lstrip())
                     try:
                         rec = model_cls.model_validate_json(stripped)
                     except ValidationError:
                         logger.warning("Skipping corrupted/torn line at offset %d in %s", pos, path)
                     else:
-                        on_record(rec, pos, len(stripped))
+                        on_record(rec, pos + lead, len(stripped))
                 pos += len(line)
         return pos, inode, False
 
@@ -380,14 +381,17 @@ class FileCheckpointStorage:
             except FileNotFoundError:
                 return None, None
         etag = hashlib.sha256(raw).hexdigest()
-        return StreamCursor.model_validate_json(raw), etag
+        cursor = parse_cursor_payload(
+            raw, app_id, ledger_id, stream_key, log=logger, label=path.name
+        )
+        return cursor, etag
 
     async def get_cursor(
         self, app_id: str, ledger_id: str, stream_key: str
     ) -> tuple[StreamCursor | None, str | None]:
         try:
             return await asyncio.to_thread(self._get_cursor_sync, app_id, ledger_id, stream_key)
-        except (OSError, ValidationError) as exc:
+        except OSError as exc:
             raise StorageUnavailableError(f"Failed reading cursor: {exc}") from exc
 
     def _put_cursor_sync(self, cursor: StreamCursor, etag: str | None) -> None:
@@ -441,7 +445,11 @@ class FileCheckpointStorage:
         cursors: list[StreamCursor] = []
         for p, raw in items:
             try:
-                cursors.append(StreamCursor.model_validate_json(raw))
+                c = StreamCursor.model_validate_json(raw)
+                if self._cursor_path(c.app_id, c.ledger_id, c.stream_key) != p:
+                    logger.warning("Ignoring mismatched cursor file %s", p)
+                    continue
+                cursors.append(c)
             except ValidationError as exc:
                 logger.warning("Skipping corrupted cursor file %s: %s", p, exc)
         cursors.sort(key=lambda c: (c.app_id, c.ledger_id, c.stream_key))
@@ -525,6 +533,27 @@ class FileCheckpointStorage:
             raise
         except (OSError, ValidationError) as exc:
             raise StorageUnavailableError(f"Failed reading halt marker: {exc}") from exc
+
+    def _list_halts_sync(self) -> list[SecurityIncident]:
+        with self._lock:
+            self._sync_incidents_locked()
+            targets = [self._halt_offsets[k] for k in sorted(self._halt_offsets)]
+            raws = [_read_slice(self.incidents_path, off, length) for off, length in targets]
+        out: list[SecurityIncident] = []
+        for raw in raws:
+            try:
+                out.append(SecurityIncident.model_validate_json(raw))
+            except ValidationError as exc:
+                logger.warning("Skipping corrupted halt record: %s", exc)
+        return out
+
+    async def list_halts(self) -> list[SecurityIncident]:
+        try:
+            return await asyncio.to_thread(self._list_halts_sync)
+        except StorageUnavailableError:
+            raise
+        except (OSError, ValidationError) as exc:
+            raise StorageUnavailableError(f"Failed listing halt markers: {exc}") from exc
 
     async def close(self) -> None:
         return None

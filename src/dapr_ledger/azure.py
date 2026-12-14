@@ -24,6 +24,7 @@ from dapr_ledger.storage import (
     cursor_blob_name,
     halt_blob_name,
     incident_blob_name,
+    parse_cursor_payload,
 )
 
 logger = logging.getLogger(__name__)
@@ -65,6 +66,37 @@ async def _close_resource(obj: Any) -> None:
         res = close_fn()
         if inspect.isawaitable(res):
             await res
+
+
+async def _close_resources(*objs: Any) -> None:
+    first_exc: BaseException | None = None
+    for obj in objs:
+        try:
+            await _close_resource(obj)
+        except BaseException as exc:
+            if first_exc is None:
+                first_exc = exc
+    if first_exc is not None:
+        raise first_exc
+
+
+def _close_on_init_error(*objs: Any) -> None:
+    for obj in objs:
+        if obj is None:
+            continue
+        close_fn = getattr(obj, "close", None)
+        if not callable(close_fn):
+            continue
+        try:
+            res = close_fn()
+            if inspect.isawaitable(res):
+                try:
+                    loop = asyncio.get_running_loop()
+                    loop.create_task(res)
+                except RuntimeError:
+                    asyncio.run(res)
+        except Exception as exc:
+            logger.debug("Ignoring close error during init cleanup: %s", exc)
 
 
 def _if_not_modified_match_condition() -> Any:
@@ -144,15 +176,19 @@ class AzureKeyVaultSigner:
 
         DefaultAzureCredential, KeyClient, CryptographyClient, _ = _require_azure_keyvault()
         self._credential = DefaultAzureCredential()
-        if key_client is None:
-            resolved_key_client = KeyClient(vault_url=vault_url, credential=self._credential)
-            self._owned_key_client = resolved_key_client
-        else:
-            resolved_key_client = key_client
-        key = resolved_key_client.get_key(key_name)
-        self.key_id = str(key.id)
-        self.public_key = _jwk_to_ec_public_key(key, self.key_id)
-        self._crypto = CryptographyClient(key, credential=self._credential)
+        try:
+            if key_client is None:
+                resolved_key_client = KeyClient(vault_url=vault_url, credential=self._credential)
+                self._owned_key_client = resolved_key_client
+            else:
+                resolved_key_client = key_client
+            key = resolved_key_client.get_key(key_name)
+            self.key_id = str(key.id)
+            self.public_key = _jwk_to_ec_public_key(key, self.key_id)
+            self._crypto = CryptographyClient(key, credential=self._credential)
+        except BaseException:
+            _close_on_init_error(self._owned_key_client, self._credential)
+            raise
 
     async def sign(self, digest: bytes) -> bytes:
         try:
@@ -168,10 +204,8 @@ class AzureKeyVaultSigner:
         return sig
 
     async def close(self) -> None:
-        if self._owns_crypto:
-            await _close_resource(self._crypto)
-        await _close_resource(self._owned_key_client)
-        await _close_resource(self._credential)
+        crypto = self._crypto if self._owns_crypto else None
+        await _close_resources(crypto, self._owned_key_client, self._credential)
 
 
 class AzureKeyVaultKeyResolver:
@@ -239,7 +273,11 @@ class AzureKeyVaultKeyResolver:
         )
 
     def _parse_key_id(self, key_id: str) -> tuple[str, str, str]:
-        if not isinstance(key_id, str) or len(key_id) > 512 or any(c in key_id for c in "?#;@\\"):
+        if (
+            not isinstance(key_id, str)
+            or len(key_id) > 512
+            or any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F or c in "?#;@\\" for c in key_id)
+        ):
             raise KeyNotFoundError(f"Invalid versioned Key Vault key_id: {key_id}")
         parsed = urlparse(key_id)
         try:
@@ -310,10 +348,9 @@ class AzureKeyVaultKeyResolver:
         return pub_key
 
     async def close(self) -> None:
-        for client in self._clients.values():
-            await _close_resource(client)
+        clients = list(self._clients.values())
         self._clients.clear()
-        await _close_resource(self._credential)
+        await _close_resources(*clients, self._credential)
 
 
 class AzureBlobCheckpointStorage:
@@ -351,10 +388,14 @@ class AzureBlobCheckpointStorage:
                 from azure.identity.aio import DefaultAzureCredential
 
                 self._credential = DefaultAzureCredential()
-                self._service = BlobServiceClient(
-                    account_url=account_url,
-                    credential=self._credential,
-                )
+                try:
+                    self._service = BlobServiceClient(
+                        account_url=account_url,
+                        credential=self._credential,
+                    )
+                except BaseException:
+                    _close_on_init_error(self._credential)
+                    raise
             else:
                 raise ValueError(
                     "Either connection_string, account_url, or blob_service_client is required"
@@ -411,11 +452,15 @@ class AzureBlobCheckpointStorage:
         best_ver, best_name = 0, ""
         try:
             async for props in container.list_blobs(name_starts_with=prefix):
-                tail = props.name.rsplit("/", 1)[-1]
-                if tail.endswith(".json") and tail[:-5].isdigit():
-                    ver = int(tail[:-5])
-                    if ver > best_ver:
-                        best_ver, best_name = ver, props.name
+                if not props.name.startswith(prefix):
+                    continue
+                rel = props.name[len(prefix) :]
+                if "/" not in rel and rel.endswith(".json"):
+                    stem = rel[:-5]
+                    if stem.isascii() and stem.isdigit():
+                        ver = int(stem)
+                        if ver > best_ver:
+                            best_ver, best_name = ver, props.name
         except Exception as exc:
             raise StorageUnavailableError(f"Failed listing checkpoints: {exc}") from exc
         if not best_name:
@@ -454,10 +499,8 @@ class AzureBlobCheckpointStorage:
     async def get_cursor(
         self, app_id: str, ledger_id: str, stream_key: str
     ) -> tuple[StreamCursor | None, str | None]:
-        blob = self._service.get_blob_client(
-            self._state_container,
-            cursor_blob_name(app_id, ledger_id, stream_key),
-        )
+        name = cursor_blob_name(app_id, ledger_id, stream_key)
+        blob = self._service.get_blob_client(self._state_container, name)
         try:
             stream = await blob.download_blob()
             raw = await stream.readall()
@@ -466,10 +509,8 @@ class AzureBlobCheckpointStorage:
             if _is_azure_error(exc, "ResourceNotFoundError"):
                 return None, None
             raise StorageUnavailableError(f"Failed reading cursor: {exc}") from exc
-        try:
-            return StreamCursor.model_validate_json(raw), etag
-        except ValidationError as exc:
-            raise StorageUnavailableError(f"Corrupted cursor blob: {exc}") from exc
+        cursor = parse_cursor_payload(raw, app_id, ledger_id, stream_key, log=logger, label=name)
+        return cursor, etag
 
     async def put_cursor(self, cursor: StreamCursor, etag: str | None) -> None:
         name = cursor_blob_name(cursor.app_id, cursor.ledger_id, cursor.stream_key)
@@ -515,6 +556,11 @@ class AzureBlobCheckpointStorage:
         limit: int | None = None,
         reverse: bool = False,
     ) -> list[_TModel]:
+        if limit is not None:
+            if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+                raise ValueError("limit must be a non-negative integer")
+            if limit == 0:
+                return []
         container = self._service.get_container_client(container_name)
         names: list[str] = []
         try:
@@ -536,7 +582,13 @@ class AzureBlobCheckpointStorage:
             if raw is None:
                 continue
             try:
-                out.append(model_cls.model_validate_json(raw))
+                parsed = model_cls.model_validate_json(raw)
+                if isinstance(parsed, StreamCursor) and (
+                    cursor_blob_name(parsed.app_id, parsed.ledger_id, parsed.stream_key) != n
+                ):
+                    logger.warning("Ignoring mismatched cursor blob %s", n)
+                    continue
+                out.append(parsed)
             except ValidationError as exc:
                 logger.warning("Skipping corrupted %s blob %s: %s", label, n, exc)
         return out
@@ -592,6 +644,11 @@ class AzureBlobCheckpointStorage:
             return SecurityIncident.model_validate_json(raw)
         except ValidationError as exc:
             raise StorageUnavailableError(f"Corrupted halt blob: {exc}") from exc
+
+    async def list_halts(self) -> list[SecurityIncident]:
+        return await self._list_and_parse(
+            self._incidents_container, "halts/", SecurityIncident, "halts"
+        )
 
     async def list_incidents(self, limit: int = 100) -> list[SecurityIncident]:
         return await self._list_and_parse(

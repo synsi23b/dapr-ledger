@@ -12,17 +12,18 @@ WORKDIR /app
 # then the local ledger-cli tool.
 COPY pyproject.toml README.md LICENSE /tmp/dapr-ledger-src/
 COPY src /tmp/dapr-ledger-src/src
-COPY tools/ledger-cli ./tools/ledger-cli
+COPY tools/ledger-cli /tmp/ledger-cli-src
 RUN pip install --no-cache-dir "${DAPR_LEDGER_SPEC}" \
-    && pip install --no-cache-dir --no-deps ./tools/ledger-cli \
-    && rm -rf /tmp/dapr-ledger-src
+    && pip install --no-cache-dir --no-deps /tmp/ledger-cli-src \
+    && rm -rf /tmp/dapr-ledger-src /tmp/ledger-cli-src
 
 COPY playground/init_keys.py playground/producer.py ./
 
 RUN groupadd --system --gid 65532 nonroot \
     && useradd --system --uid 65532 --gid 65532 --no-create-home nonroot \
     && mkdir -p /data/keys /data/public-keys /data/config /data/checkpoint-store \
-    && chown -R 65532:65532 /app /data
+    && chmod -R a+rX,go-w /app \
+    && chown -R 65532:65532 /data
 
 USER 65532:65532
 

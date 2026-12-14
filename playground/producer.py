@@ -58,6 +58,7 @@ async def run_producer() -> None:
         pubsub=pubsub,
         topic=topic,
         dapr_http_url=dapr_http_url,
+        attest_interval=interval * attest_every if attest_every > 0 else None,
     )
 
     stop_event = asyncio.Event()
@@ -69,10 +70,7 @@ async def run_producer() -> None:
             pass
 
     try:
-        ledger = dapr_ledger.get_ledger(ledger_id)
-        drained = await ledger.retry_unpublished()
-        if drained:
-            logger.info("Drained %d unpublished outbox entries on startup", drained)
+        ledger = dapr_ledger.get_ledger(ledger_id, stream_key="stream")
 
         seq = 0
         while not stop_event.is_set():
@@ -80,23 +78,23 @@ async def run_producer() -> None:
             now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
             try:
                 entry = await ledger.append(
-                    stream_key,
-                    {"seq": seq, "source": "playground-producer", "ts": now_iso},
+                    {
+                        "stream": stream_key,
+                        "seq": seq,
+                        "source": "playground-producer",
+                        "ts": now_iso,
+                    },
                     actor="playground-producer@example.com",
                     notes=f"playground heartbeat #{seq}",
                 )
                 logger.info(
-                    "Appended %s/%s/%s v%d hash=%s published=%s",
+                    "Appended %s/%s/%s v%d hash=%s",
                     app_id,
                     ledger_id,
                     stream_key,
                     entry.version,
                     entry.entry_hash[:12],
-                    entry.published,
                 )
-                if attest_every > 0 and seq % attest_every == 0:
-                    chunks = await ledger.publish_head_attestation()
-                    logger.info("Published head attestation (%d chunk(s))", chunks)
             except Exception:
                 logger.exception("Producer loop error on tick %d", seq)
 

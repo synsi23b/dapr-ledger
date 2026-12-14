@@ -2,34 +2,59 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
-from collections.abc import AsyncIterator, Callable, Mapping
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Callable, Collection, Mapping
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
 import httpx2
 from dapr_ledger import (
+    AllowlistPolicy,
     DaprEventPublisher,
     DaprStateLedgerStorage,
     Ledger,
     LedgerEntry,
     LedgerRuntime,
+    LedgerTamperedError,
+    LocalPemKeyResolver,
     LocalSigner,
-    UnsafeDaprStateLedgerStorage,
+    cutover_stream_epoch,
+    reconcile_stream,
+    restore_stream_from_worm,
 )
+from dapr_ledger._dapr_http import _validate_dapr_url, _validate_path_segment
+from dapr_ledger.models import (
+    CheckpointRecord,
+    SecurityIncident,
+    StreamCursor,
+    validate_identifier,
+)
+from dapr_ledger.signing import KeyResolver
+from dapr_ledger.storage import _encode_seg
 from dapr_ledger.verification import utc_now_iso
-
-StorageMode = Literal["safe", "unsafe"]
 
 
 def _default_dapr_url(env: Mapping[str, str]) -> str:
     raw = env.get("DAPR_HTTP_URL", "").strip()
     if raw:
-        return raw.rstrip("/")
+        return _validate_dapr_url(raw)
     port = env.get("DAPR_HTTP_PORT", "3500").strip() or "3500"
-    return f"http://localhost:{port}"
+    if not (port.isascii() and port.isdigit() and 1 <= int(port) <= 65535):
+        raise ValueError(f"Invalid DAPR_HTTP_PORT: {port!r}")
+    return f"http://localhost:{int(port)}"
+
+
+def _receiver_stream_path(app_id: str, ledger_id: str, stream: str) -> str:
+    clean_app = validate_identifier(app_id, field_name="app_id")
+    clean_ledger = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
+    clean_stream = validate_identifier(stream, field_name="stream_key")
+    return (
+        f"/checkpoints/{_encode_seg(clean_app)}/"
+        f"{_encode_seg(clean_ledger)}/{_encode_seg(clean_stream)}"
+    )
 
 
 @dataclass(frozen=True)
@@ -45,40 +70,103 @@ class CliConfig:
     topic: str = "ledger-entries"
     key_path: Path = Path(".dapr-ledger-cli/producer.pem")
     public_key_export_path: Path | None = None
-    storage_mode: StorageMode = "safe"
     receiver_url: str = "http://localhost:8000"
     receiver_actor: str = "ledger-cli"
     timeout_seconds: float = 5.0
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "dapr_http_url", _validate_dapr_url(self.dapr_http_url))
+        object.__setattr__(self, "receiver_url", _validate_dapr_url(self.receiver_url))
+        object.__setattr__(
+            self, "statestore", _validate_path_segment(self.statestore, "statestore")
+        )
+        object.__setattr__(self, "pubsub", _validate_path_segment(self.pubsub, "pubsub"))
+        object.__setattr__(self, "topic", _validate_path_segment(self.topic, "topic"))
+        if (
+            isinstance(self.timeout_seconds, bool)
+            or not isinstance(self.timeout_seconds, (int, float))
+            or not math.isfinite(self.timeout_seconds)
+            or self.timeout_seconds <= 0
+        ):
+            raise ValueError(
+                f"timeout_seconds must be finite and > 0, got {self.timeout_seconds!r}"
+            )
+
     @classmethod
-    def from_env(cls, environ: Mapping[str, str] | None = None) -> CliConfig:
+    def from_env(
+        cls,
+        environ: Mapping[str, str] | None = None,
+        *,
+        overrides: Mapping[str, Any] | None = None,
+    ) -> CliConfig:
         env = os.environ if environ is None else environ
-        storage_mode_raw = env.get("STORAGE_MODE", "safe").strip().lower() or "safe"
-        if storage_mode_raw not in ("safe", "unsafe"):
-            raise ValueError(f"STORAGE_MODE must be 'safe' or 'unsafe', got {storage_mode_raw!r}")
+        ov = dict(overrides) if overrides else {}
         pub_export_raw = env.get("PUBLIC_KEY_EXPORT_PATH", "").strip()
         return cls(
-            dapr_http_url=_default_dapr_url(env),
-            dapr_api_token=env.get("DAPR_API_TOKEN", "").strip() or None,
+            dapr_http_url=(
+                ov["dapr_http_url"] if "dapr_http_url" in ov else _default_dapr_url(env)
+            ),
+            dapr_api_token=(
+                ov["dapr_api_token"]
+                if "dapr_api_token" in ov
+                else (env.get("DAPR_API_TOKEN", "").strip() or None)
+            ),
             app_id=(
-                env.get("DAPR_APP_ID", "").strip()
-                or env.get("APP_ID", "").strip()
-                or "playground-producer"
+                ov["app_id"]
+                if "app_id" in ov
+                else (
+                    env.get("DAPR_APP_ID", "").strip()
+                    or env.get("APP_ID", "").strip()
+                    or "playground-producer"
+                )
             ),
-            ledger_id=env.get("LEDGER_ID", "").strip() or "demo_ledger",
-            statestore=env.get("DAPR_STATESTORE_NAME", "").strip() or "statestore",
-            pubsub=env.get("DAPR_PUBSUB_NAME", "").strip() or "pubsub",
-            topic=env.get("LEDGER_TOPIC", "").strip() or "ledger-entries",
-            key_path=Path(
-                env.get("SIGNING_KEY_PATH", "").strip() or ".dapr-ledger-cli/producer.pem"
+            ledger_id=(
+                ov["ledger_id"]
+                if "ledger_id" in ov
+                else (env.get("LEDGER_ID", "").strip() or "demo_ledger")
             ),
-            public_key_export_path=Path(pub_export_raw) if pub_export_raw else None,
-            storage_mode=storage_mode_raw,  # type: ignore[arg-type]
-            receiver_url=(env.get("RECEIVER_URL", "").strip() or "http://localhost:8000").rstrip(
-                "/"
+            statestore=(
+                ov["statestore"]
+                if "statestore" in ov
+                else (env.get("DAPR_STATESTORE_NAME", "").strip() or "statestore")
             ),
-            receiver_actor=env.get("RECEIVER_ACTOR", "").strip() or "ledger-cli",
-            timeout_seconds=float(env.get("DAPR_TIMEOUT_SECONDS", "5.0").strip() or "5.0"),
+            pubsub=(
+                ov["pubsub"]
+                if "pubsub" in ov
+                else (env.get("DAPR_PUBSUB_NAME", "").strip() or "pubsub")
+            ),
+            topic=(
+                ov["topic"]
+                if "topic" in ov
+                else (env.get("LEDGER_TOPIC", "").strip() or "ledger-entries")
+            ),
+            key_path=(
+                ov["key_path"]
+                if "key_path" in ov
+                else Path(
+                    env.get("SIGNING_KEY_PATH", "").strip() or ".dapr-ledger-cli/producer.pem"
+                )
+            ),
+            public_key_export_path=(
+                ov["public_key_export_path"]
+                if "public_key_export_path" in ov
+                else (Path(pub_export_raw) if pub_export_raw else None)
+            ),
+            receiver_url=(
+                ov["receiver_url"]
+                if "receiver_url" in ov
+                else (env.get("RECEIVER_URL", "").strip() or "http://localhost:8000").rstrip("/")
+            ),
+            receiver_actor=(
+                ov["receiver_actor"]
+                if "receiver_actor" in ov
+                else (env.get("RECEIVER_ACTOR", "").strip() or "ledger-cli")
+            ),
+            timeout_seconds=(
+                ov["timeout_seconds"]
+                if "timeout_seconds" in ov
+                else float(env.get("DAPR_TIMEOUT_SECONDS", "5.0").strip() or "5.0")
+            ),
         )
 
 
@@ -88,7 +176,7 @@ class LedgerContext:
 
     config: CliConfig
     signer: LocalSigner
-    storage: DaprStateLedgerStorage | UnsafeDaprStateLedgerStorage
+    storage: DaprStateLedgerStorage
     publisher: DaprEventPublisher
     runtime: LedgerRuntime
     ledger: Ledger[Any]
@@ -119,37 +207,41 @@ def entry_to_dict(entry: LedgerEntry[Any] | dict[str, Any]) -> dict[str, Any]:
 async def open_ledger_context(
     cfg: CliConfig,
     *,
+    key_resolver: KeyResolver | None = None,
+    allowed_key_ids: Collection[str] | None = None,
     transport: httpx2.AsyncBaseTransport | None = None,
 ) -> AsyncIterator[LedgerContext]:
     """Build and cleanly tear down a Dapr-backed LedgerRuntime context."""
-    signer = LocalSigner(cfg.key_path, public_key_export_path=cfg.public_key_export_path)
-    storage_cls = (
-        UnsafeDaprStateLedgerStorage if cfg.storage_mode == "unsafe" else DaprStateLedgerStorage
-    )
-    storage = storage_cls(
-        store_name=cfg.statestore,
-        dapr_http_url=cfg.dapr_http_url,
-        api_token=cfg.dapr_api_token,
-        timeout_seconds=cfg.timeout_seconds,
-        transport=transport,
-    )
-    publisher = DaprEventPublisher(
-        dapr_http_url=cfg.dapr_http_url,
-        pubsub_name=cfg.pubsub,
-        api_token=cfg.dapr_api_token,
-        timeout_seconds=cfg.timeout_seconds,
-        transport=transport,
-    )
-    factory = LedgerRuntime.create_unsafe if cfg.storage_mode == "unsafe" else LedgerRuntime.create
-    runtime = factory(
-        app_id=cfg.app_id,
-        storage=storage,
-        signer=signer,
-        publisher=publisher,
-        topic=cfg.topic,
-    )
-    try:
-        ledger = runtime.get_ledger(cfg.ledger_id)
+    async with AsyncExitStack() as stack:
+        signer = LocalSigner(cfg.key_path, public_key_export_path=cfg.public_key_export_path)
+        storage = DaprStateLedgerStorage(
+            store_name=cfg.statestore,
+            dapr_http_url=cfg.dapr_http_url,
+            api_token=cfg.dapr_api_token or "",
+            timeout_seconds=cfg.timeout_seconds,
+            transport=transport,
+        )
+        stack.push_async_callback(storage.close)
+        publisher = DaprEventPublisher(
+            dapr_http_url=cfg.dapr_http_url,
+            pubsub_name=cfg.pubsub,
+            api_token=cfg.dapr_api_token or "",
+            timeout_seconds=cfg.timeout_seconds,
+            transport=transport,
+        )
+        stack.push_async_callback(publisher.close)
+        runtime = LedgerRuntime.create(
+            app_id=cfg.app_id,
+            storage=storage,
+            signer=signer,
+            publisher=publisher,
+            topic=cfg.topic,
+            key_resolver=key_resolver,
+            allowed_key_ids=allowed_key_ids,
+            background_worker=False,
+        )
+        stack.push_async_callback(runtime.close)
+        ledger = runtime.get_ledger(cfg.ledger_id, stream_key="stream_key")
         yield LedgerContext(
             config=cfg,
             signer=signer,
@@ -158,10 +250,6 @@ async def open_ledger_context(
             runtime=runtime,
             ledger=ledger,
         )
-    finally:
-        await runtime.close()
-        await publisher.close()
-        await storage.close()
 
 
 async def append_entry(
@@ -173,10 +261,8 @@ async def append_entry(
     actor: str,
     notes: str,
 ) -> LedgerEntry[Any]:
-    """Append an entry using safe or unsafe semantics based on CliConfig.storage_mode."""
-    if cfg.storage_mode == "unsafe":
-        return await ledger.append_unsafe(stream, payload, actor=actor, notes=notes)
-    return await ledger.append(stream, payload, actor=actor, notes=notes)
+    """Append an entry via transactional DaprStateLedgerStorage."""
+    return await ledger.append(payload, actor=actor, notes=notes, stream_key=stream)
 
 
 async def op_append(
@@ -217,11 +303,16 @@ async def op_loop(
     transport: httpx2.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
     """Repeatedly append entries on a timer interval, with optional periodic head attestations."""
-    if interval < 0:
-        raise ValueError("interval must be >= 0")
-    if count < 0:
+    if (
+        isinstance(interval, bool)
+        or not isinstance(interval, (int, float))
+        or not math.isfinite(interval)
+        or interval < 0
+    ):
+        raise ValueError("interval must be finite and >= 0")
+    if isinstance(count, bool) or count < 0:
         raise ValueError("count must be >= 0 (0 means infinite)")
-    if attest_every < 0:
+    if isinstance(attest_every, bool) or attest_every < 0:
         raise ValueError("attest_every must be >= 0")
 
     stopper = stop_event or asyncio.Event()
@@ -252,7 +343,6 @@ async def op_loop(
                     "stream": stream,
                     "version": entry.version,
                     "entry_hash": entry.entry_hash,
-                    "published": entry.published,
                 }
                 if attest_every > 0 and tick % attest_every == 0:
                     chunks = await ctx.ledger.publish_head_attestation()
@@ -335,7 +425,7 @@ async def op_verify(
 ) -> dict[str, Any]:
     """Verify one stream or all streams in the configured ledger."""
     async with open_ledger_context(cfg, transport=transport) as ctx:
-        if stream:
+        if stream is not None:
             verified = await ctx.ledger.verify_stream(stream)
             tampered = [v for v in verified if v.status != "valid"]
             return {
@@ -405,10 +495,14 @@ def op_key_info(cfg: CliConfig) -> dict[str, Any]:
 async def op_receiver(
     cfg: CliConfig,
     *,
-    action: Literal["metrics", "incidents", "cursor", "checkpoint"],
+    action: Literal["metrics", "incidents", "checkpoints", "cursor", "checkpoint"],
     stream: str | None = None,
     version: int | None = None,
     limit: int = 100,
+    offset: int = 0,
+    app_id: str | None = None,
+    ledger_id: str | None = None,
+    status: Literal["active", "halted"] | None = None,
     transport: httpx2.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
     """Query the Checkpoint Receiver read API."""
@@ -419,15 +513,26 @@ async def op_receiver(
     elif action == "incidents":
         path = "/incidents"
         params = {"limit": limit}
+    elif action == "checkpoints":
+        path = "/checkpoints"
+        params = {"limit": limit, "offset": offset}
+        if app_id is not None:
+            params["app_id"] = app_id
+        if ledger_id is not None:
+            params["ledger_id"] = ledger_id
+        if status is not None:
+            params["status"] = status
     elif action == "cursor":
         if not stream:
             raise ValueError("stream is required for receiver cursor")
-        path = f"/checkpoints/{cfg.app_id}/{cfg.ledger_id}/{stream}"
+        path = _receiver_stream_path(cfg.app_id, cfg.ledger_id, stream)
         params = None
     elif action == "checkpoint":
-        if not stream or version is None:
-            raise ValueError("stream and version are required for receiver checkpoint")
-        path = f"/checkpoints/{cfg.app_id}/{cfg.ledger_id}/{stream}/{version}"
+        if not stream or not isinstance(version, int) or isinstance(version, bool) or version < 1:
+            raise ValueError(
+                "stream and positive integer version are required for receiver checkpoint"
+            )
+        path = f"{_receiver_stream_path(cfg.app_id, cfg.ledger_id, stream)}/{version}"
         params = None
     else:
         raise ValueError(f"Unsupported receiver action: {action!r}")
@@ -446,3 +551,224 @@ async def op_receiver(
         if isinstance(data, dict):
             return data
         return {"result": data}
+
+
+async def _fetch_worm_from_receiver(
+    cfg: CliConfig,
+    *,
+    stream: str,
+    transport: httpx2.AsyncBaseTransport | None = None,
+) -> tuple[list[CheckpointRecord], StreamCursor | None, SecurityIncident | None]:
+    stream_path = _receiver_stream_path(cfg.app_id, cfg.ledger_id, stream)
+    headers = {"X-Actor": cfg.receiver_actor}
+    async with httpx2.AsyncClient(
+        base_url=cfg.receiver_url.rstrip("/"),
+        timeout=cfg.timeout_seconds,
+        transport=transport,
+    ) as client:
+        cur_resp = await client.get(
+            stream_path,
+            headers=headers,
+        )
+        cursor: StreamCursor | None = None
+        if cur_resp.status_code != 404:
+            cur_resp.raise_for_status()
+            cursor = StreamCursor.model_validate(cur_resp.json())
+
+        halt_incident: SecurityIncident | None = None
+        inc_resp = await client.get("/incidents", params={"limit": 1000}, headers=headers)
+        if inc_resp.status_code != 404:
+            inc_resp.raise_for_status()
+            for item in inc_resp.json():
+                inc = SecurityIncident.model_validate(item)
+                if (
+                    inc.halted
+                    and inc.app_id == cfg.app_id
+                    and inc.ledger_id == cfg.ledger_id
+                    and inc.stream_key == stream
+                ):
+                    halt_incident = inc
+                    break
+
+        fetched: dict[int, CheckpointRecord] = {}
+        start_ver: int | None = None
+        end_ver = 0
+
+        async def _probe(ver: int) -> CheckpointRecord | None:
+            if ver < 1:
+                return None
+            if ver in fetched:
+                return fetched[ver]
+            cp_resp = await client.get(f"{stream_path}/{ver}", headers=headers)
+            if cp_resp.status_code == 404:
+                return None
+            cp_resp.raise_for_status()
+            rec = CheckpointRecord.model_validate(cp_resp.json())
+            fetched[ver] = rec
+            return rec
+
+        def _adopt_bounds(rec: CheckpointRecord) -> None:
+            nonlocal start_ver, end_ver
+            rec_start = max(1, rec.start_version)
+            start_ver = rec_start if start_ver is None else min(start_ver, rec_start)
+            end_ver = max(end_ver, rec.entry.version)
+
+        if cursor is not None and cursor.last_version >= 1:
+            last_rec = await _probe(cursor.last_version)
+            if last_rec is None:
+                raise LedgerTamperedError(
+                    stream, [f"missing_worm_checkpoint:v{cursor.last_version}"]
+                )
+            _adopt_bounds(last_rec)
+
+        candidates = [1]
+        if cursor is not None:
+            candidates.append(cursor.start_version)
+        if halt_incident is not None and halt_incident.version is not None:
+            candidates.append(halt_incident.version)
+
+        for cand in candidates:
+            if cand < 1:
+                continue
+            if start_ver is not None and start_ver <= cand <= end_ver:
+                continue
+            rec = await _probe(cand)
+            if rec is not None:
+                _adopt_bounds(rec)
+
+        if start_ver is not None:
+            while await _probe(end_ver + 1) is not None:
+                end_ver += 1
+
+            for ver in range(start_ver, end_ver + 1):
+                if await _probe(ver) is None:
+                    raise LedgerTamperedError(stream, [f"missing_worm_checkpoint:v{ver}"])
+
+            min_rec_start = min(max(1, r.start_version) for r in fetched.values())
+            if min_rec_start < start_ver:
+                for ver in range(min_rec_start, start_ver):
+                    if await _probe(ver) is None:
+                        raise LedgerTamperedError(stream, [f"missing_worm_checkpoint:v{ver}"])
+
+        records = sorted(fetched.values(), key=lambda r: r.entry.version)
+        return records, cursor, halt_incident
+
+
+def _load_worm_from_jsonl(
+    path: Path, *, app_id: str, ledger_id: str, stream: str
+) -> list[CheckpointRecord]:
+    records: list[CheckpointRecord] = []
+    for line in path.read_bytes().splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        rec = CheckpointRecord.model_validate_json(stripped)
+        if (
+            rec.entry.app_id == app_id
+            and rec.entry.ledger_id == ledger_id
+            and rec.entry.stream_key == stream
+        ):
+            records.append(rec)
+    return records
+
+
+async def op_reconcile(
+    cfg: CliConfig,
+    *,
+    stream: str,
+    worm_jsonl: Path | None = None,
+    public_key: Path | None = None,
+    restore: bool = False,
+    dry_run: bool = False,
+    cutover_to: str | None = None,
+    actor: str = "cli-operator@example.com",
+    notes: str = "epoch cutover",
+    allowed_key_ids: Collection[str] | None = None,
+    policy: AllowlistPolicy | None = None,
+    transport: httpx2.AsyncBaseTransport | None = None,
+    receiver_transport: httpx2.AsyncBaseTransport | None = None,
+) -> dict[str, Any]:
+    """Diff producer storage against WORM checkpoints and optionally restore or cut over."""
+    cursor: StreamCursor | None = None
+    halt_incident: SecurityIncident | None = None
+    if worm_jsonl is not None:
+        worm_records = _load_worm_from_jsonl(
+            worm_jsonl, app_id=cfg.app_id, ledger_id=cfg.ledger_id, stream=stream
+        )
+    else:
+        worm_records, cursor, halt_incident = await _fetch_worm_from_receiver(
+            cfg, stream=stream, transport=receiver_transport
+        )
+
+    async def _run_with_storage(
+        storage: DaprStateLedgerStorage, resolver: KeyResolver, ledger: Ledger[Any] | None
+    ) -> dict[str, Any]:
+        report = await reconcile_stream(
+            app_id=cfg.app_id,
+            ledger_id=cfg.ledger_id,
+            stream_key=stream,
+            producer_storage=storage,
+            worm_checkpoints=worm_records,
+            key_resolver=resolver,
+            cursor=cursor,
+            halt_incident=halt_incident,
+            allowed_key_ids=allowed_key_ids,
+            policy=policy,
+        )
+        out: dict[str, Any] = {"report": report.model_dump(mode="json")}
+        if restore:
+            res = await restore_stream_from_worm(
+                ledger_id=cfg.ledger_id,
+                stream_key=stream,
+                producer_storage=storage,
+                worm_checkpoints=worm_records,
+                key_resolver=resolver,
+                dry_run=dry_run,
+                app_id=cfg.app_id,
+                allowed_key_ids=allowed_key_ids,
+                policy=policy,
+            )
+            out["restore"] = res.model_dump(mode="json")
+        elif cutover_to is not None and ledger is not None:
+            cut = await cutover_stream_epoch(
+                ledger=ledger,
+                old_stream_key=stream,
+                new_stream_key=cutover_to,
+                worm_checkpoints=worm_records,
+                key_resolver=resolver,
+                actor=actor,
+                notes=notes,
+                halt_incident=halt_incident,
+                allowed_key_ids=allowed_key_ids,
+                policy=policy,
+            )
+            out["cutover"] = cut.model_dump(mode="json")
+        return out
+
+    if public_key is not None and cutover_to is None:
+        resolver = LocalPemKeyResolver(key_path=public_key)
+        storage = DaprStateLedgerStorage(
+            store_name=cfg.statestore,
+            dapr_http_url=cfg.dapr_http_url,
+            api_token=cfg.dapr_api_token or "",
+            timeout_seconds=cfg.timeout_seconds,
+            transport=transport,
+        )
+        try:
+            return await _run_with_storage(storage, resolver, None)
+        finally:
+            await storage.close()
+
+    signer_probe = LocalSigner(cfg.key_path, public_key_export_path=cfg.public_key_export_path)
+    resolver = (
+        LocalPemKeyResolver(key_path=public_key)
+        if public_key is not None
+        else LocalPemKeyResolver(inline_pems={signer_probe.key_id: signer_probe.public_pem})
+    )
+    async with open_ledger_context(
+        cfg,
+        key_resolver=resolver,
+        allowed_key_ids=allowed_key_ids,
+        transport=transport,
+    ) as ctx:
+        return await _run_with_storage(ctx.storage, resolver, ctx.ledger)

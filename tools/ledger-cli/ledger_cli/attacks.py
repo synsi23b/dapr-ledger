@@ -9,6 +9,7 @@ import httpx2
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, utils
 from dapr_ledger import LocalSigner, __version__
+from dapr_ledger._dapr_http import _validate_path_segment
 from dapr_ledger.models import LedgerEntryAppendedEvent, LedgerEntryData
 from dapr_ledger.signing import compute_local_key_id
 from dapr_ledger.verification import canonical_entry_digest, normalize_timestamp, utc_now_iso
@@ -76,26 +77,33 @@ class _DaprRawClient:
         return {}
 
     async def publish(self, event_body: dict[str, Any]) -> None:
-        url = f"/v1.0/publish/{quote(self._cfg.pubsub, safe='')}/{quote(self._cfg.topic, safe='')}"
+        pubsub = _validate_path_segment(self._cfg.pubsub, "pubsub")
+        topic = _validate_path_segment(self._cfg.topic, "topic")
+        url = f"/v1.0/publish/{quote(pubsub, safe='')}/{quote(topic, safe='')}"
         resp = await self._client.post(url, json=event_body, headers=self._headers())
         resp.raise_for_status()
 
     async def state_get(self, key: str, *, ledger_id: str) -> tuple[Any, str | None]:
-        url = f"/v1.0/state/{quote(self._cfg.statestore, safe='')}/{quote(key, safe='')}"
+        store = _validate_path_segment(self._cfg.statestore, "statestore")
+        key_clean = _validate_path_segment(key, "key")
+        url = f"/v1.0/state/{quote(store, safe='')}/{quote(key_clean, safe='')}"
         resp = await self._client.get(
             url,
             params={"metadata.partitionKey": ledger_id},
             headers=self._headers(),
         )
-        if resp.status_code == 204 or not resp.content:
+        if resp.status_code in (204, 404):
             return None, None
         resp.raise_for_status()
+        if not resp.content:
+            return None, None
         return resp.json(), resp.headers.get("ETag")
 
     async def state_save(
         self, key: str, value: Any, *, ledger_id: str, etag: str | None = None
     ) -> None:
-        url = f"/v1.0/state/{quote(self._cfg.statestore, safe='')}"
+        store = _validate_path_segment(self._cfg.statestore, "statestore")
+        url = f"/v1.0/state/{quote(store, safe='')}"
         item: dict[str, Any] = {"key": key, "value": value}
         if etag is not None:
             item["etag"] = etag
@@ -108,7 +116,9 @@ class _DaprRawClient:
         resp.raise_for_status()
 
     async def state_delete(self, key: str, *, ledger_id: str) -> None:
-        url = f"/v1.0/state/{quote(self._cfg.statestore, safe='')}/{quote(key, safe='')}"
+        store = _validate_path_segment(self._cfg.statestore, "statestore")
+        key_clean = _validate_path_segment(key, "key")
+        url = f"/v1.0/state/{quote(store, safe='')}/{quote(key_clean, safe='')}"
         resp = await self._client.delete(
             url,
             params={"metadata.partitionKey": ledger_id},

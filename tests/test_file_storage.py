@@ -44,6 +44,7 @@ class TestFileCheckpointStorage(unittest.IsolatedAsyncioTestCase):
             led = Ledger(
                 app_id="orders",
                 ledger_id="orders_ledger",
+                stream_key="stream_key",
                 storage=InMemoryLedgerStorage(),
                 signer=signer,
                 publisher=pub,
@@ -66,8 +67,8 @@ class TestFileCheckpointStorage(unittest.IsolatedAsyncioTestCase):
                 attestation_clock_skew_seconds=0.0,
             )
 
-            await led.append("ord-1", {"total": 10}, actor="alice", notes="v1")
-            await led.append("ord-1", {"total": 20}, actor="alice", notes="v2")
+            await led.append({"total": 10}, actor="alice", notes="v1", stream_key="ord-1")
+            await led.append({"total": 20}, actor="alice", notes="v2", stream_key="ord-1")
             for ev in pub.events:
                 res = await rcv.handle_event(ev.model_dump(mode="json"))
                 self.assertEqual(res.action, "SUCCESS")

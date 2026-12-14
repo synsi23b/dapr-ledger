@@ -67,8 +67,8 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 publisher=pub,
             )
             asyncio.run(
-                runtime.get_ledger("app_config_ledger").append(
-                    "rate-limits", {"rps": 100}, actor="alice@example.com", notes="init"
+                runtime.get_ledger("app_config_ledger", stream_key="stream_key").append(
+                    {"rps": 100}, actor="alice@example.com", notes="init", stream_key="rate-limits"
                 )
             )
             ev1 = pub.events[0].model_dump(mode="json")
@@ -147,8 +147,8 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 publisher=pub,
             )
             asyncio.run(
-                runtime.get_ledger("app_config_ledger").append(
-                    "rate-limits", {"rps": 100}, actor="alice@example.com", notes="init"
+                runtime.get_ledger("app_config_ledger", stream_key="stream_key").append(
+                    {"rps": 100}, actor="alice@example.com", notes="init", stream_key="rate-limits"
                 )
             )
             ev1 = pub.events[0].model_dump(mode="json")
@@ -353,8 +353,8 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 publisher=pub,
             )
             asyncio.run(
-                runtime.get_ledger("app_config_ledger").append(
-                    "rate-limits", {"rps": 100}, actor="alice@example.com", notes="init"
+                runtime.get_ledger("app_config_ledger", stream_key="stream_key").append(
+                    {"rps": 100}, actor="alice@example.com", notes="init", stream_key="rate-limits"
                 )
             )
             ev1 = pub.events[0].model_dump(mode="json")
@@ -628,9 +628,9 @@ class TestReferenceFastApiApp(unittest.TestCase):
                             publisher=pub,
                         )
                         try:
-                            ledger = rt.get_ledger("orders_ledger")
+                            ledger = rt.get_ledger("orders_ledger", stream_key="stream_key")
                             await ledger.append(
-                                "ord-1", {"amount": amount}, actor="alice", notes="init"
+                                {"amount": amount}, actor="alice", notes="init", stream_key="ord-1"
                             )
                             return pub.events[0].model_dump(mode="json")
                         finally:
@@ -1002,6 +1002,115 @@ class TestReferenceFastApiApp(unittest.TestCase):
             with TestClient(owned_app):
                 pass
         self.assertEqual(closed_res, [True])
+
+    def test_list_checkpoints_endpoint_filtering_pagination_and_auth(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pub_path = Path(tmp) / "local.pub.pem"
+            signer = LocalSigner(Path(tmp) / "local.pem", public_key_export_path=pub_path)
+            pub = InMemoryEventPublisher()
+            for app_id, ledger_id, stream_key in (
+                ("app-a", "l1", "s1"),
+                ("app-a", "l1", "s2"),
+                ("app-b", "l2", "s3"),
+            ):
+                rt = LedgerRuntime.create(
+                    app_id=app_id,
+                    storage=InMemoryLedgerStorage(),
+                    signer=signer,
+                    publisher=pub,
+                )
+                asyncio.run(
+                    rt.get_ledger(ledger_id, stream_key="stream_key").append(
+                        {"ok": 1}, actor="a", notes="n1", stream_key=stream_key
+                    )
+                )
+
+            # Fork app-a/l1/s2
+            fork_pub = InMemoryEventPublisher()
+            fork_rt = LedgerRuntime.create(
+                app_id="app-a",
+                storage=InMemoryLedgerStorage(),
+                signer=signer,
+                publisher=fork_pub,
+            )
+            asyncio.run(
+                fork_rt.get_ledger("l1", stream_key="stream_key").append(
+                    {"ok": 999}, actor="m", notes="fork", stream_key="s2"
+                )
+            )
+
+            cp_store = InMemoryCheckpointStorage()
+            policy = AllowlistPolicy(
+                AllowlistConfig(
+                    apps={
+                        "app-a": AppAllowlistEntry(ledgers=["l1"], key_ids=[signer.key_id]),
+                        "app-b": AppAllowlistEntry(ledgers=["l2"], key_ids=[signer.key_id]),
+                    }
+                )
+            )
+            app = create_app(
+                storage=cp_store,
+                key_resolver=LocalPemKeyResolver(key_path=pub_path),
+                policy=policy,
+                authenticator=Authenticator(mode="insecure-headers"),
+                app_api_token="tok",
+                read_role="Ledger.Reader",
+                config=ReferenceConfig.from_env({"DAPR_LEDGER_INSECURE_DEV": "1"}),
+            )
+            with TestClient(app) as client:
+                # Unauthenticated / missing role rejected
+                self.assertEqual(client.get("/checkpoints").status_code, 401)
+                self.assertEqual(
+                    client.get("/checkpoints", headers={"X-Actor": "bob"}).status_code, 403
+                )
+
+                for ev in pub.events:
+                    r = client.post(
+                        "/events/ledger-entries",
+                        json=_cloudevent(ev.model_dump(mode="json")),
+                        headers={"dapr-api-token": "tok"},
+                    )
+                    self.assertEqual(r.status_code, 200)
+                client.post(
+                    "/events/ledger-entries",
+                    json=_cloudevent(fork_pub.events[0].model_dump(mode="json")),
+                    headers={"dapr-api-token": "tok"},
+                )
+
+                hdrs = {"X-Actor": "alice", "X-Roles": "Ledger.Reader"}
+                r_all = client.get("/checkpoints", headers=hdrs)
+                self.assertEqual(r_all.status_code, 200)
+                self.assertEqual(r_all.json()["total"], 3)
+
+                r_halted = client.get("/checkpoints", params={"status": "halted"}, headers=hdrs)
+                self.assertEqual(r_halted.status_code, 200)
+                self.assertEqual(r_halted.json()["total"], 1)
+                self.assertEqual(r_halted.json()["items"][0]["stream_key"], "s2")
+
+                r_page = client.get(
+                    "/checkpoints",
+                    params={"app_id": "app-a", "limit": 1, "offset": 0},
+                    headers=hdrs,
+                )
+                self.assertEqual(r_page.status_code, 200)
+                self.assertEqual(r_page.json()["total"], 2)
+                self.assertTrue(r_page.json()["has_more"])
+                self.assertEqual(r_page.json()["items"][0]["stream_key"], "s1")
+
+                # Invalid identifier filter -> 422
+                self.assertEqual(
+                    client.get(
+                        "/checkpoints", params={"app_id": "../bad"}, headers=hdrs
+                    ).status_code,
+                    422,
+                )
+                # Invalid status -> 422
+                self.assertEqual(
+                    client.get(
+                        "/checkpoints", params={"status": "bogus"}, headers=hdrs
+                    ).status_code,
+                    422,
+                )
 
 
 if __name__ == "__main__":

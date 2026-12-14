@@ -33,7 +33,6 @@ from dapr_ledger import (  # noqa: E402
     LocalPemKeyResolver,
     LocalSigner,
     NullPublisher,
-    UnsafeDaprStateLedgerStorage,
 )
 from dapr_ledger._dapr_http import DaprHttpClient  # noqa: E402
 from dapr_ledger.azure import (  # noqa: E402
@@ -211,8 +210,8 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
             key_resolver=tracker,
             allowed_key_ids=[self.signer.key_id],
         )
-        rogue_led = rt.get_ledger(LEDGER)
-        await rogue_led.append(STREAM, {"x": 1}, actor="mallory", notes="forged")
+        rogue_led = rt.get_ledger(LEDGER, stream_key="stream_key")
+        await rogue_led.append({"x": 1}, actor="mallory", notes="forged", stream_key=STREAM)
         with self.assertRaises(LedgerTamperedError) as ctx:
             await rogue_led.get_latest(STREAM)
         self.assertIn("v1:unauthorized_key_id", ctx.exception.reasons)
@@ -230,27 +229,29 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
         warm = Ledger(
             app_id=APP,
             ledger_id=LEDGER,
+            stream_key="stream_key",
             storage=self.storage,
             signer=self.signer,
             publisher=self.pub,
         )
-        await warm.append(STREAM, {"n": 1}, actor="a", notes="v1")
+        await warm.append({"n": 1}, actor="a", notes="v1", stream_key=STREAM)
 
         # Tampered head entry_hash on cold pod -> LedgerTamperedError before signing
         self.storage._docs[LEDGER][0]["entry_hash"] = "0" * 64
         cold = Ledger(
             app_id=APP,
             ledger_id=LEDGER,
+            stream_key="stream_key",
             storage=self.storage,
             signer=self.signer,
             publisher=self.pub,
         )
         with self.assertRaises(LedgerTamperedError):
-            await cold.append(STREAM, {"n": 2}, actor="a", notes="v2")
+            await cold.append({"n": 2}, actor="a", notes="v2", stream_key=STREAM)
         self.assertEqual(len(self.storage._docs[LEDGER]), 1)
 
         # Restore v1 and inject an unsigned fake v2 -> warm pod rejects before signing v3
-        await warm.append("clean", {"n": 1}, actor="a", notes="v1")
+        await warm.append({"n": 1}, actor="a", notes="v1", stream_key="clean")
         self.storage._docs[LEDGER].append(
             {
                 "app_id": APP,
@@ -271,12 +272,12 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
             }
         )
         with self.assertRaises(LedgerTamperedError):
-            await warm.append("clean", {"n": 3}, actor="a", notes="v3")
+            await warm.append({"n": 3}, actor="a", notes="v3", stream_key="clean")
 
         # Corrupted head version=0 / non-int raises LedgerTamperedError
         self.storage._docs[LEDGER].append({"stream_key": "bad0", "version": 0, "entry_hash": "a"})
         with self.assertRaises(LedgerTamperedError):
-            await cold.append("bad0", {"n": 1}, actor="a", notes="v1")
+            await cold.append({"n": 1}, actor="a", notes="v1", stream_key="bad0")
 
         # Dapr sentinel head raises LedgerTamperedError
         sidecar = FakeDaprSidecar()
@@ -284,14 +285,15 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
             dled = Ledger(
                 app_id=APP,
                 ledger_id=LEDGER,
+                stream_key="stream_key",
                 storage=dst,
                 signer=self.signer,
                 publisher=NullPublisher(),
             )
-            await dled.append("s", {"n": 1}, actor="a", notes="v1")
+            await dled.append({"n": 1}, actor="a", notes="v1", stream_key="s")
             sidecar.items[dst._head_key(LEDGER, "s")] = ({"version": "bad", "entry_hash": "x"}, 2)
             with self.assertRaises(LedgerTamperedError):
-                await dled.append("s", {"n": 2}, actor="a", notes="v2")
+                await dled.append({"n": 2}, actor="a", notes="v2", stream_key="s")
 
     async def test_f3_f14_azure_incidents_container_and_credential_close(self) -> None:
         with self.assertRaises(ValueError):
@@ -386,12 +388,13 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
         led = Ledger(
             app_id=APP,
             ledger_id=LEDGER,
+            stream_key="stream_key",
             storage=self.storage,
             signer=self.signer,
             publisher=self.pub,
         )
         for i in range(1, 5):
-            await led.append(STREAM, {"n": i}, actor="a", notes=f"v{i}")
+            await led.append({"n": i}, actor="a", notes=f"v{i}", stream_key=STREAM)
         evs = [e.model_dump(mode="json") for e in self.pub.events]
 
         # Onboard stream mid-history at v3 (start_version=3, last_version=4)
@@ -445,11 +448,12 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
             led = Ledger(
                 app_id=APP,
                 ledger_id=LEDGER,
+                stream_key="stream_key",
                 storage=st,
                 signer=self.signer,
                 publisher=NullPublisher(),
             )
-            await led.append(STREAM, {"n": 1}, actor="a", notes="v1")
+            await led.append({"n": 1}, actor="a", notes="v1", stream_key=STREAM)
             self.assertEqual((await led.get_latest(STREAM)).version, 1)
             self.assertEqual(len(await led.get_history(STREAM)), 1)
             await st.mark_published(LEDGER, STREAM, 1)
@@ -473,18 +477,7 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
 
             sidecar.on_before_transaction = _clobber_genesis
             with self.assertRaises(ConcurrentWriteError):
-                await led.append("race-stream", {"n": 1}, actor="a", notes="v1")
-
-        async with UnsafeDaprStateLedgerStorage("statestore", transport=sidecar.transport()) as ust:
-            uled = Ledger(
-                app_id=APP,
-                ledger_id="unsafe_l",
-                storage=ust,
-                signer=self.signer,
-                publisher=NullPublisher(),
-            )
-            await uled.append_unsafe("us", {"n": 1}, actor="a", notes="v1")
-            self.assertEqual((await uled.get_latest("us")).version, 1)
+                await led.append({"n": 1}, actor="a", notes="v1", stream_key="race-stream")
 
         # Finding 15: URL-quoting pubsub_name, topic, store_name
         seen_urls: list[str] = []
@@ -519,11 +512,12 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
         led = Ledger(
             app_id=APP,
             ledger_id=LEDGER,
+            stream_key="stream_key",
             storage=self.storage,
             signer=self.signer,
             publisher=self.pub,
         )
-        await led.append(STREAM, {"n": 1}, actor="a", notes="v1")
+        await led.append({"n": 1}, actor="a", notes="v1", stream_key=STREAM)
         ev = self.pub.events[0].model_dump(mode="json")
         ev["key_id"] = "k" * 500
         ev["event_id"] = "e" * 500
@@ -549,13 +543,14 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
         led1 = Ledger(
             app_id=APP,
             ledger_id=LEDGER,
+            stream_key="stream_key",
             storage=self.storage,
             signer=self.signer,
             publisher=self.pub,
         )
         with patch("dapr_ledger.ledger.utc_now_iso", return_value="2026-12-12T12:00:00Z"):
             for sk in ("a", "b", "c"):
-                await led1.append(sk, {"n": 1}, actor="a", notes="v1")
+                await led1.append({"n": 1}, actor="a", notes="v1", stream_key=sk)
             for ev in self.pub.events:
                 self.assertEqual(
                     (await rcv.handle_event(ev.model_dump(mode="json"))).action, "SUCCESS"
@@ -567,7 +562,7 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
             pod1_chunks = [a.model_dump(mode="json") for a in self.pub.attestations]
             self.pub.records.clear()
 
-            await led1.append("d", {"n": 1}, actor="a", notes="v1")
+            await led1.append({"n": 1}, actor="a", notes="v1", stream_key="d")
             self.assertEqual(
                 (await rcv.handle_event(self.pub.events[-1].model_dump(mode="json"))).action,
                 "SUCCESS",
@@ -637,12 +632,13 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
         led = Ledger(
             app_id=APP,
             ledger_id=LEDGER,
+            stream_key="stream_key",
             storage=self.storage,
             signer=self.signer,
             publisher=self.pub,
         )
         for i in range(1, 7):
-            await led.append(STREAM, {"n": i}, actor="a", notes=f"v{i}")
+            await led.append({"n": i}, actor="a", notes=f"v{i}", stream_key=STREAM)
         evs = [e.model_dump(mode="json") for e in self.pub.events]
 
         backends: list[tuple[str, object]] = [
@@ -682,11 +678,12 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
         led = Ledger(
             app_id=APP,
             ledger_id=LEDGER,
+            stream_key="stream_key",
             storage=self.storage,
             signer=self.signer,
             publisher=self.pub,
         )
-        await led.append(".config", {"k": 1}, actor="a", notes="v1")
+        await led.append({"k": 1}, actor="a", notes="v1", stream_key=".config")
         self.assertEqual(
             (await rcv.handle_event(self.pub.events[0].model_dump(mode="json"))).action, "SUCCESS"
         )
@@ -696,6 +693,7 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
         fresh = Ledger(
             app_id=APP,
             ledger_id=LEDGER,
+            stream_key="stream_key",
             storage=self.storage,
             signer=self.signer,
             publisher=self.pub,
@@ -710,21 +708,23 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
         warm = Ledger(
             app_id=APP,
             ledger_id=LEDGER,
+            stream_key="stream_key",
             storage=adv_storage,
             signer=self.signer,
             publisher=NullPublisher(),
         )
-        await warm.append("fk", {"n": 1}, actor="a", notes="v1")
-        await warm.append("fk", {"n": 2}, actor="a", notes="v2")
+        await warm.append({"n": 1}, actor="a", notes="v1", stream_key="fk")
+        await warm.append({"n": 2}, actor="a", notes="v2", stream_key="fk")
         v2_entry = adv_storage._docs[LEDGER].pop()
         forker = Ledger(
             app_id=APP,
             ledger_id=LEDGER,
+            stream_key="stream_key",
             storage=adv_storage,
             signer=self.signer,
             publisher=NullPublisher(),
         )
-        await forker.append("fk", {"n": 200}, actor="b", notes="v2'")
+        await forker.append({"n": 200}, actor="b", notes="v2'", stream_key="fk")
 
         orig_get_history = adv_storage.get_history
 
@@ -742,9 +742,14 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
         bad_storage = InMemoryLedgerStorage()
         att_pub = InMemoryEventPublisher()
         att_led = Ledger(
-            app_id=APP, ledger_id=LEDGER, storage=bad_storage, signer=self.signer, publisher=att_pub
+            app_id=APP,
+            ledger_id=LEDGER,
+            stream_key="stream_key",
+            storage=bad_storage,
+            signer=self.signer,
+            publisher=att_pub,
         )
-        await att_led.append("healthy", {"n": 1}, actor="a", notes="v1")
+        await att_led.append({"n": 1}, actor="a", notes="v1", stream_key="healthy")
         bad_storage._docs[LEDGER].append(
             {"stream_key": "corrupt-v0", "version": 0, "entry_hash": "abc"}
         )

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import uuid
 from typing import Any
 
@@ -19,6 +20,7 @@ from dapr_ledger.models import (
     SecurityIncident,
     StoredLedgerEntry,
     StreamCursor,
+    StreamSnapshot,
 )
 from dapr_ledger.storage import (
     StoredEntry,
@@ -28,13 +30,15 @@ from dapr_ledger.storage import (
     deserialize_stored_entry,
     halt_blob_name,
     incident_blob_name,
+    parse_cursor_payload,
 )
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "InMemoryCheckpointStorage",
     "InMemoryEventPublisher",
     "InMemoryLedgerStorage",
-    "UnsafeInMemoryLedgerStorage",
 ]
 
 
@@ -65,11 +69,10 @@ class InMemoryEventPublisher:
 class InMemoryLedgerStorage:
     """Transactional in-memory LedgerStorage adapter for testing and ephemeral ledgers."""
 
-    is_transactional: bool = True
-
     def __init__(self) -> None:
         self._docs: dict[str, list[dict[str, Any]]] = {}
         self._locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._snapshots: dict[tuple[str, str], StreamSnapshot] = {}
 
     def _get_lock(self, ledger_id: str, stream_key: str) -> asyncio.Lock:
         key = (ledger_id, stream_key)
@@ -104,7 +107,7 @@ class InMemoryLedgerStorage:
                 raise ConcurrentWriteError(
                     f"Concurrent update detected for stream {record.stream_key!r}; retry."
                 )
-            docs.append(record.model_dump(mode="json"))
+            docs.append({**record.model_dump(mode="json"), "published": False})
             return record
 
     async def mark_published(self, ledger_id: str, stream_key: str, version: int) -> None:
@@ -120,7 +123,11 @@ class InMemoryLedgerStorage:
             return (0, ver)
         return (1, 0)
 
-    async def list_unpublished(self, ledger_id: str) -> list[StoredEntry]:
+    async def list_unpublished(
+        self, ledger_id: str, *, limit: int | None = None
+    ) -> list[StoredEntry]:
+        if limit is not None and limit < 1:
+            raise ValueError("limit must be >= 1")
         matches = [
             deserialize_stored_entry(d)
             for d in self._docs.get(ledger_id, [])
@@ -132,7 +139,7 @@ class InMemoryLedgerStorage:
                 (0, e.version) if isinstance(e, StoredLedgerEntry) else self._version_sort_key(e),
             )
         )
-        return matches
+        return matches[:limit] if limit is not None else matches
 
     async def get_latest(self, ledger_id: str, stream_key: str) -> StoredEntry | None:
         stream_docs = [
@@ -144,31 +151,46 @@ class InMemoryLedgerStorage:
         return deserialize_stored_entry(latest)
 
     async def get_history(
-        self, ledger_id: str, stream_key: str, *, min_version: int = 1
+        self,
+        ledger_id: str,
+        stream_key: str,
+        *,
+        min_version: int = 1,
+        max_version: int | None = None,
+        limit: int | None = None,
     ) -> list[StoredEntry]:
+        if limit is not None and limit < 1:
+            raise ValueError("limit must be >= 1")
         stream_docs = [
             d for d in self._docs.get(ledger_id, []) if d.get("stream_key") == stream_key
         ]
-        if min_version > 1:
+        if min_version > 1 or max_version is not None:
             stream_docs = [
                 d
                 for d in stream_docs
                 if not isinstance(ver := d.get("version"), int)
                 or isinstance(ver, bool)
                 or ver < 1
-                or ver >= min_version
+                or (ver >= min_version and (max_version is None or ver <= max_version))
             ]
         stream_docs.sort(key=self._version_sort_key)
+        if limit is not None:
+            stream_docs = stream_docs[:limit]
         return [deserialize_stored_entry(d) for d in stream_docs]
+
+    async def put_snapshot(self, ledger_id: str, snapshot: StreamSnapshot) -> None:
+        if snapshot.snapshot.ledger_id != ledger_id:
+            raise ValueError(f"Snapshot ledger_id {snapshot.snapshot.ledger_id!r} != {ledger_id!r}")
+        key = (ledger_id, snapshot.snapshot.stream_key)
+        existing = self._snapshots.get(key)
+        if existing is None or snapshot.snapshot.version > existing.snapshot.version:
+            self._snapshots[key] = snapshot
+
+    async def get_latest_snapshot(self, ledger_id: str, stream_key: str) -> StreamSnapshot | None:
+        return self._snapshots.get((ledger_id, stream_key))
 
     async def list_stream_keys(self, ledger_id: str) -> list[str]:
         return sorted({str(d["stream_key"]) for d in self._docs.get(ledger_id, [])})
-
-
-class UnsafeInMemoryLedgerStorage(InMemoryLedgerStorage):
-    """Non-transactional LedgerStorage variant requiring configure_unsafe() and append_unsafe()."""
-
-    is_transactional: bool = False
 
 
 class InMemoryCheckpointStorage:
@@ -219,11 +241,13 @@ class InMemoryCheckpointStorage:
     async def get_cursor(
         self, app_id: str, ledger_id: str, stream_key: str
     ) -> tuple[StreamCursor | None, str | None]:
-        item = self.cursors.get(cursor_blob_name(app_id, ledger_id, stream_key))
+        name = cursor_blob_name(app_id, ledger_id, stream_key)
+        item = self.cursors.get(name)
         if item is None:
             return None, None
         raw, etag = item
-        return StreamCursor.model_validate_json(raw), etag
+        cursor = parse_cursor_payload(raw, app_id, ledger_id, stream_key, log=logger, label=name)
+        return cursor, etag
 
     async def put_cursor(self, cursor: StreamCursor, etag: str | None) -> None:
         name = cursor_blob_name(cursor.app_id, cursor.ledger_id, cursor.stream_key)
@@ -239,11 +263,14 @@ class InMemoryCheckpointStorage:
 
     async def list_cursors(self) -> list[StreamCursor]:
         out: list[StreamCursor] = []
-        for raw, _ in self.cursors.values():
+        for name, (raw, _) in self.cursors.items():
             try:
-                out.append(StreamCursor.model_validate_json(raw))
+                cur = StreamCursor.model_validate_json(raw)
             except ValidationError:
                 continue
+            if cursor_blob_name(cur.app_id, cur.ledger_id, cur.stream_key) != name:
+                continue
+            out.append(cur)
         out.sort(key=lambda c: (c.app_id, c.ledger_id, c.stream_key))
         return out
 
@@ -260,6 +287,15 @@ class InMemoryCheckpointStorage:
     ) -> SecurityIncident | None:
         raw = self.halts.get(halt_blob_name(app_id, ledger_id, stream_key))
         return SecurityIncident.model_validate_json(raw) if raw is not None else None
+
+    async def list_halts(self) -> list[SecurityIncident]:
+        out: list[SecurityIncident] = []
+        for k in sorted(self.halts):
+            try:
+                out.append(SecurityIncident.model_validate_json(self.halts[k]))
+            except ValidationError:
+                continue
+        return out
 
     async def list_incidents(self, limit: int = 100) -> list[SecurityIncident]:
         out: list[SecurityIncident] = []

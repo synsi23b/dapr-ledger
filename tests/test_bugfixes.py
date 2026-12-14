@@ -49,10 +49,12 @@ from dapr_ledger.verification import canonical_attestation_digest, canonical_ent
 
 
 class _SamplePayload(BaseModel):
+    stream_key: str = "s1"
     rps: int
 
 
 class _OtherPayload(BaseModel):
+    stream_key: str = "s1"
     flag: bool
 
 
@@ -98,6 +100,7 @@ class TestAuditedBugFixes(unittest.IsolatedAsyncioTestCase):
         led = Ledger(
             app_id="svc",
             ledger_id="cfg",
+            stream_key="stream_key",
             storage=self.storage,
             signer=self.signer,
             publisher=self.pub,
@@ -117,8 +120,8 @@ class TestAuditedBugFixes(unittest.IsolatedAsyncioTestCase):
 
         # Populate three streams and checkpoint them
         for sk in ("s1", "s2", "s3"):
-            await led.append(sk, {"n": 1}, actor="alice", notes="v1")
-        await led.append("s1", {"n": 2}, actor="alice", notes="v2")
+            await led.append({"n": 1}, actor="alice", notes="v1", stream_key=sk)
+        await led.append({"n": 2}, actor="alice", notes="v2", stream_key="s1")
         for ev in self.pub.events:
             res = await rcv.handle_event(ev.model_dump(mode="json"))
             self.assertEqual(res.action, "SUCCESS")
@@ -128,6 +131,7 @@ class TestAuditedBugFixes(unittest.IsolatedAsyncioTestCase):
         fresh = Ledger(
             app_id="svc",
             ledger_id="cfg",
+            stream_key="stream_key",
             storage=self.storage,
             signer=self.signer,
             publisher=self.pub,
@@ -146,8 +150,8 @@ class TestAuditedBugFixes(unittest.IsolatedAsyncioTestCase):
         # Multi-chunk attestation: deleting s2 detected only after all chunks arrive
         self.storage.clear_stream("cfg", "s2")
         # s1 (halted) and s2 (deleted) absent; add s4, s5 so 3 active streams split across 2 chunks
-        await fresh.append("s4", {"n": 1}, actor="alice", notes="v1")
-        await fresh.append("s5", {"n": 1}, actor="alice", notes="v1")
+        await fresh.append({"n": 1}, actor="alice", notes="v1", stream_key="s4")
+        await fresh.append({"n": 1}, actor="alice", notes="v1", stream_key="s5")
         for ev in self.pub.events[-2:]:
             await rcv.handle_event(ev.model_dump(mode="json"))
         self.pub.records.clear()
@@ -184,12 +188,13 @@ class TestAuditedBugFixes(unittest.IsolatedAsyncioTestCase):
         led = Ledger(
             app_id="svc",
             ledger_id="cfg",
+            stream_key="stream_key",
             storage=self.storage,
             signer=self.signer,
             publisher=self.pub,
         )
         rcv = self._receiver(skew=0.0)
-        await led.append("s1", {"n": 1}, actor="alice", notes="v1")
+        await led.append({"n": 1}, actor="alice", notes="v1", stream_key="s1")
         await rcv.handle_event(self.pub.events[0].model_dump(mode="json"))
 
         data = HeadAttestationData(
@@ -220,13 +225,14 @@ class TestAuditedBugFixes(unittest.IsolatedAsyncioTestCase):
         led = Ledger(
             app_id="svc",
             ledger_id="cfg",
+            stream_key="stream_key",
             storage=self.storage,
             signer=self.signer,
             publisher=self.pub,
         )
         # Front-door append rejects > 500 char notes before storage/signing
         with self.assertRaises(ValueError):
-            await led.append("s1", {"ok": True}, actor="alice", notes="x" * 501)
+            await led.append({"ok": True}, actor="alice", notes="x" * 501, stream_key="s1")
         self.assertEqual(self.storage._docs.get("cfg", []), [])
         self.assertEqual(self.pub.events, [])
 
@@ -237,12 +243,13 @@ class TestAuditedBugFixes(unittest.IsolatedAsyncioTestCase):
         deferred_led = Ledger(
             app_id="svc",
             ledger_id="cfg",
+            stream_key="stream_key",
             storage=self.storage,
             signer=self.signer,
             publisher=_FlakyPub(),
         )
-        await deferred_led.append("s1", {"ok": True}, actor="alice", notes="valid")
-        await deferred_led.append("s2", {"ok": True}, actor="alice", notes="valid")
+        await deferred_led.append({"ok": True}, actor="alice", notes="valid", stream_key="s1")
+        await deferred_led.append({"ok": True}, actor="alice", notes="valid", stream_key="s2")
         # Corrupt s1 unpublished doc so _build_event fails; s2 must still retry cleanly
         self.storage.tamper_doc("cfg", 0, timestamp="not-a-timestamp")
         retried = await led.retry_unpublished()
@@ -252,7 +259,7 @@ class TestAuditedBugFixes(unittest.IsolatedAsyncioTestCase):
         # Corrupt notes length in storage -> verify_chain & get_latest raise LedgerTamperedError
         self.storage.clear_stream("cfg", "s1")
         self.storage.clear_stream("cfg", "s2")
-        await led.append("s3", {"ok": True}, actor="alice", notes="v1")
+        await led.append({"ok": True}, actor="alice", notes="v1", stream_key="s3")
         self.storage.tamper_doc("cfg", 0, notes="y" * 501)
         with self.assertRaises(LedgerTamperedError) as ctx:
             await led.get_latest("s3")
@@ -265,14 +272,17 @@ class TestAuditedBugFixes(unittest.IsolatedAsyncioTestCase):
         led: Ledger[_SamplePayload] = Ledger(
             app_id="svc",
             ledger_id="cfg",
+            stream_key="stream_key",
             storage=self.storage,
             signer=self.signer,
             publisher=self.pub,
             schema=_SamplePayload,
         )
-        await led.append("good", _SamplePayload(rps=42), actor="alice", notes="v1")
-        await led.append("bad-payload", _SamplePayload(rps=10), actor="alice", notes="v1")
-        await led.append("bad-meta", _SamplePayload(rps=20), actor="alice", notes="v1")
+        await led.append(_SamplePayload(rps=42), actor="alice", notes="v1", stream_key="good")
+        await led.append(
+            _SamplePayload(rps=10), actor="alice", notes="v1", stream_key="bad-payload"
+        )
+        await led.append(_SamplePayload(rps=20), actor="alice", notes="v1", stream_key="bad-meta")
 
         listed = {s.stream_key: s for s in await led.list_streams()}
         self.assertIsInstance(listed["good"].payload, _SamplePayload)
@@ -296,6 +306,7 @@ class TestAuditedBugFixes(unittest.IsolatedAsyncioTestCase):
         fresh: Ledger[_SamplePayload] = Ledger(
             app_id="svc",
             ledger_id="cfg",
+            stream_key="stream_key",
             storage=self.storage,
             signer=self.signer,
             publisher=self.pub,
@@ -313,12 +324,13 @@ class TestAuditedBugFixes(unittest.IsolatedAsyncioTestCase):
         led = Ledger(
             app_id="svc",
             ledger_id="cfg",
+            stream_key="stream_key",
             storage=self.storage,
             signer=self.signer,
             publisher=self.pub,
         )
         rcv = self._receiver(skew=0.0)
-        await led.append("s1", {"n": 1}, actor="alice", notes="v1")
+        await led.append({"n": 1}, actor="alice", notes="v1", stream_key="s1")
         ev1 = self.pub.events[0].model_dump(mode="json")
         self.assertEqual((await rcv.handle_event(ev1)).action, "SUCCESS")
 
@@ -413,11 +425,12 @@ class TestAuditedBugFixes(unittest.IsolatedAsyncioTestCase):
             led = Ledger(
                 app_id="svc",
                 ledger_id="cfg",
+                stream_key="stream_key",
                 storage=storage,
                 signer=self.signer,
                 publisher=NullPublisher(),
             )
-            await led.append("s1", {"n": 1}, actor="alice", notes="v1")
+            await led.append({"n": 1}, actor="alice", notes="v1", stream_key="s1")
             hkey = storage._head_key("cfg", "s1")
             sidecar.items[hkey] = ({"version": 100_000_000, "entry_hash": "x"}, 2)
             req_before = len(sidecar.requests)
@@ -439,12 +452,16 @@ class TestAuditedBugFixes(unittest.IsolatedAsyncioTestCase):
         led = Ledger(
             app_id="svc",
             ledger_id="cfg",
+            stream_key="stream_key",
             storage=self.storage,
             signer=self.signer,
             publisher=self.pub,
         )
         entries = await asyncio.gather(
-            *(led.append("hot-stream", {"i": i}, actor="alice", notes=f"n{i}") for i in range(10))
+            *(
+                led.append({"i": i}, actor="alice", notes=f"n{i}", stream_key="hot-stream")
+                for i in range(10)
+            )
         )
         self.assertEqual(sorted(e.version for e in entries), list(range(1, 11)))
         self.assertEqual(len(await led.get_history("hot-stream")), 10)
@@ -457,7 +474,7 @@ class TestAuditedBugFixes(unittest.IsolatedAsyncioTestCase):
             signer=self.signer,
             publisher=self.pub,
         )
-        untyped = rt.get_ledger("cfg")
+        untyped = rt.get_ledger("cfg", stream_key="stream_key")
         typed = rt.get_ledger("cfg", schema=_SamplePayload)
         again = rt.get_ledger("cfg")
         self.assertIs(untyped, typed)
@@ -469,7 +486,7 @@ class TestAuditedBugFixes(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             rt.get_ledger("cfg", topic="other-topic")
 
-        await typed.append("s1", _SamplePayload(rps=10), actor="alice", notes="v1")
+        await typed.append(_SamplePayload(rps=10), actor="alice", notes="v1")
         self.storage.clear_stream("cfg", "s1")
         # Background untyped lookup shares _known_heads
         with self.assertRaises(LedgerRollbackError):
@@ -571,6 +588,7 @@ class TestIncrementalGetLatest(unittest.IsolatedAsyncioTestCase):
         return Ledger(
             app_id="svc",
             ledger_id="cfg",
+            stream_key="stream_key",
             storage=self.storage,
             signer=self.signer,
             publisher=NullPublisher(),
@@ -579,7 +597,7 @@ class TestIncrementalGetLatest(unittest.IsolatedAsyncioTestCase):
     async def test_cold_vs_warm_and_delta_reads(self) -> None:
         writer = self._new_ledger()
         for i in range(50):
-            await writer.append("long", {"i": i}, actor="alice", notes=f"n{i}")
+            await writer.append({"i": i}, actor="alice", notes=f"n{i}", stream_key="long")
 
         # Local genesis appends advance _verified_heads -> get_latest reads 1 doc (v50)
         self.storage.history_calls.clear()
@@ -598,7 +616,7 @@ class TestIncrementalGetLatest(unittest.IsolatedAsyncioTestCase):
 
         # Writer appends v51..v53; reader verifies only 50..53 (4 docs), then 53 (1 doc)
         for i in range(50, 53):
-            await writer.append("long", {"i": i}, actor="alice", notes=f"n{i}")
+            await writer.append({"i": i}, actor="alice", notes=f"n{i}", stream_key="long")
         self.storage.history_calls.clear()
         self.assertEqual((await cold.get_latest("long")).version, 53)
         self.assertEqual(self.storage.history_calls, [("long", 50, 4)])
@@ -609,14 +627,14 @@ class TestIncrementalGetLatest(unittest.IsolatedAsyncioTestCase):
 
     async def test_cold_or_gapped_append_never_skips_unverified_prefix(self) -> None:
         seed = self._new_ledger()
-        await seed.append("s1", {"v": 1}, actor="alice", notes="v1")
-        await seed.append("s1", {"v": 2}, actor="alice", notes="v2")
+        await seed.append({"v": 1}, actor="alice", notes="v1", stream_key="s1")
+        await seed.append({"v": 2}, actor="alice", notes="v2", stream_key="s1")
         # Tamper v1 (non-head): cold writer verifies head v2 to append v3,
         # but must NOT establish _verified_heads because v1 was never verified.
         self.storage.tamper_doc("cfg", 0, notes="TAMPERED_V1")
 
         cold_writer = self._new_ledger()
-        await cold_writer.append("s1", {"v": 3}, actor="bob", notes="v3")
+        await cold_writer.append({"v": 3}, actor="bob", notes="v3", stream_key="s1")
         self.storage.history_calls.clear()
         with self.assertRaises(LedgerTamperedError) as ctx:
             await cold_writer.get_latest("s1")
@@ -626,12 +644,12 @@ class TestIncrementalGetLatest(unittest.IsolatedAsyncioTestCase):
         # Tampered head v2 blocks append() itself before signing v3
         node_a = self._new_ledger()
         node_b = self._new_ledger()
-        await node_a.append("s2", {"v": 1}, actor="a", notes="v1")
-        await node_b.append("s2", {"v": 2}, actor="b", notes="v2")
+        await node_a.append({"v": 1}, actor="a", notes="v1", stream_key="s2")
+        await node_b.append({"v": 2}, actor="b", notes="v2", stream_key="s2")
         v2_idx = len(self.storage._docs["cfg"]) - 1
         self.storage.tamper_doc("cfg", v2_idx, notes="TAMPERED_V2")
         with self.assertRaises(LedgerTamperedError) as app_ctx:
-            await node_a.append("s2", {"v": 3}, actor="a", notes="v3")
+            await node_a.append({"v": 3}, actor="a", notes="v3", stream_key="s2")
         self.assertTrue(
             any(r.startswith("v2:entry_hash_mismatch") for r in app_ctx.exception.reasons)
         )
@@ -641,8 +659,8 @@ class TestIncrementalGetLatest(unittest.IsolatedAsyncioTestCase):
 
     async def test_warm_anchor_detects_tamper_rollback_and_fork(self) -> None:
         led = self._new_ledger()
-        await led.append("s", {"v": 1}, actor="a", notes="v1")
-        await led.append("s", {"v": 2}, actor="a", notes="v2")
+        await led.append({"v": 1}, actor="a", notes="v1", stream_key="s")
+        await led.append({"v": 2}, actor="a", notes="v2", stream_key="s")
         self.assertEqual((await led.get_latest("s")).version, 2)
 
         # Rollback (delete v2)
@@ -654,7 +672,7 @@ class TestIncrementalGetLatest(unittest.IsolatedAsyncioTestCase):
 
         # Validly signed fork v2' at anchor v2
         forker = self._new_ledger()
-        await forker.append("s", {"v": 999}, actor="b", notes="forked-v2")
+        await forker.append({"v": 999}, actor="b", notes="forked-v2", stream_key="s")
         with self.assertRaises(LedgerRollbackError) as fk_ctx:
             await led.get_latest("s")
         self.assertIn("fork:known_v2_hash_changed", fk_ctx.exception.reasons)
@@ -672,16 +690,18 @@ class TestIncrementalGetLatest(unittest.IsolatedAsyncioTestCase):
             led = Ledger(
                 app_id="svc",
                 ledger_id="cfg",
+                stream_key="stream_key",
                 storage=st,
                 signer=self.signer,
                 publisher=NullPublisher(),
             )
             for i in range(20):
-                await led.append("s", {"i": i}, actor="alice", notes=f"n{i}")
+                await led.append({"i": i}, actor="alice", notes=f"n{i}", stream_key="s")
 
             cold = Ledger(
                 app_id="svc",
                 ledger_id="cfg",
+                stream_key="stream_key",
                 storage=st,
                 signer=self.signer,
                 publisher=NullPublisher(),
