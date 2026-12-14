@@ -34,7 +34,7 @@ ADAPTER_SLOC_BUDGET: dict[str, int] = {
     "azure.py": 549,
     "dapr_state.py": 615,
     "file_storage.py": 488,
-    "mongo.py": 166,
+    "mongo.py": 321,
     "postgres.py": 427,
     "reconcile.py": 673,
     "testing.py": 259,

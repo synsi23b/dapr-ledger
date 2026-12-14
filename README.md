@@ -136,6 +136,21 @@ async with PostgresLedgerStorage(
     ...
 ```
 
+### Append-only MongoDB storage
+
+`MongoLedgerStorage` writes immutable entries to `{ledger_id}` and snapshots to `{ledger_id}__snapshots` using `insert_one` only. It tracks unpublished entries in a separate `outbox_collection` (default `dapr_ledger_outbox`) keyed by `(ledger_id, stream_key, version, entry_hash)`. Because each pointer includes `entry_hash`, concurrent writes stay race-safe without multi-document transactions. Call `MongoLedgerStorage.grant_append_only_role_js(...)` to generate a custom `mongosh` role. That role grants `find` and `insert` on ledger and snapshot collections, and `find`, `insert`, and `remove` on the outbox collection. Create indexes with an admin user via `await storage.ensure_indexes(...)`, then pass `auto_create_indexes=False` for the runtime role:
+
+```python
+from dapr_ledger.mongo import MongoLedgerStorage
+
+await MongoLedgerStorage(admin_db).ensure_indexes("app_config_ledger")
+role_js = MongoLedgerStorage.grant_append_only_role_js(
+    "ledger_app", database="app_db", ledger_ids=["app_config_ledger"]
+)
+
+storage = MongoLedgerStorage(app_db, auto_create_indexes=False)
+```
+
 ### Snapshots and bounded history
 
 A snapshot is a signed anchor at one stream version. Pass `snapshot_interval=100` to `dapr_ledger.configure(...)`, `LedgerRuntime.create(...)`, or `Ledger(...)` to save `StreamSnapshot` records automatically, or call `await ledger.create_snapshot(stream_key)`. `MongoLedgerStorage`, `PostgresLedgerStorage`, `DaprStateLedgerStorage`, and `InMemoryLedgerStorage` support snapshots. On cold start, `get_latest()` replays from the newest signed snapshot instead of `v1` while enforcing the high-water mark in process memory. For large streams, use `iter_history()` or `iter_history_unverified()` for bounded page reads, and call `retry_unpublished(batch_size=200)` to drain batches without head-of-line blocking:

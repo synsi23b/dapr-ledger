@@ -133,11 +133,14 @@ class _MongoCollection:
     async def insert_one(self, doc: dict[str, Any]) -> None:
         self.docs.append(copy.deepcopy(doc))
 
-    async def update_one(self, filt: dict[str, Any], update: dict[str, Any]) -> None:
-        for doc in self.docs:
+    async def delete_one(self, filt: dict[str, Any]) -> None:
+        for idx, doc in enumerate(self.docs):
             if self._matches(doc, filt):
-                doc.update(update.get("$set", {}))
+                self.docs.pop(idx)
                 return
+
+    async def delete_many(self, filt: dict[str, Any]) -> None:
+        self.docs = [doc for doc in self.docs if not self._matches(doc, filt)]
 
     async def distinct(self, field: str) -> list[Any]:
         return list({d[field] for d in self.docs if field in d})
@@ -375,9 +378,10 @@ class TestSnapshotsAndPagination(unittest.IsolatedAsyncioTestCase):
 
             m_hist = await mongo_st.get_history("orders", "ms", min_version=2, limit=2)
             self.assertEqual([e.version for e in m_hist], [2, 3])
+            self.assertIn(2, db["orders"].limits_seen)
             m_unpub = await mongo_st.list_unpublished("orders", limit=2)
             self.assertEqual(len(m_unpub), 2)
-            self.assertIn(2, db["orders"].limits_seen)
+            self.assertIn(2, db["dapr_ledger_outbox"].limits_seen)
 
             cold_mongo = Ledger(
                 app_id="m-app",
