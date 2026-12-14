@@ -593,6 +593,11 @@ class AzureBlobCheckpointStorage:
         except ValidationError as exc:
             raise StorageUnavailableError(f"Corrupted halt blob: {exc}") from exc
 
+    async def list_halts(self) -> list[SecurityIncident]:
+        return await self._list_and_parse(
+            self._incidents_container, "halts/", SecurityIncident, "halts"
+        )
+
     async def list_incidents(self, limit: int = 100) -> list[SecurityIncident]:
         return await self._list_and_parse(
             self._incidents_container,

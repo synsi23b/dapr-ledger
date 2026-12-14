@@ -546,6 +546,9 @@ class DaprStateCheckpointStorage(_DaprClientMixin):
             f"{_encode_seg(ledger_id)}:{_encode_seg(stream_key)}"
         )
 
+    def _halts_index_key(self) -> str:
+        return f"{self.key_prefix}:halts:index"
+
     async def ensure_containers(self) -> None:
         return None
 
@@ -654,6 +657,13 @@ class DaprStateCheckpointStorage(_DaprClientMixin):
                 except PreconditionFailedError:
                     pass
 
+            def _add_halt(idx: list[Any]) -> list[Any] | None:
+                return None if hkey in idx else sorted([*idx, hkey])
+
+            await _update_index_list(
+                self._http, self.store_name, self._halts_index_key(), _add_halt
+            )
+
         def _add_incident(idx: list[Any]) -> list[Any] | None:
             if key in idx:
                 return None
@@ -676,6 +686,14 @@ class DaprStateCheckpointStorage(_DaprClientMixin):
             return SecurityIncident.model_validate(data)
         except ValidationError as exc:
             raise StorageUnavailableError(f"Corrupted halt record: {exc}") from exc
+
+    async def list_halts(self) -> list[SecurityIncident]:
+        idx_raw, _ = await self._http.state_get(self.store_name, self._halts_index_key())
+        if not isinstance(idx_raw, list) or not idx_raw:
+            return []
+        keys = [str(k) for k in idx_raw]
+        fetched = await _chunked_bulk_get(self._http, self.store_name, keys)
+        return _parse_models(list(fetched.items()), SecurityIncident, "halt")
 
     async def list_incidents(self, limit: int = 100) -> list[SecurityIncident]:
         idx_raw, _ = await self._http.state_get(self.store_name, self._incidents_index_key())

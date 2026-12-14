@@ -86,6 +86,7 @@ class CheckpointStorage(Protocol):
     async def get_halt(
         self, app_id: str, ledger_id: str, stream_key: str
     ) -> SecurityIncident | None: ...
+    async def list_halts(self) -> list[SecurityIncident]: ...
 
 
 def _encode_seg(segment: str) -> str:

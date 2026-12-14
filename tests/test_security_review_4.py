@@ -1,0 +1,244 @@
+from __future__ import annotations
+
+import importlib.util
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from _fake_dapr import FakeDaprSidecar  # noqa: E402
+
+import dapr_ledger  # noqa: E402
+from dapr_ledger import (  # noqa: E402
+    AllowlistPolicy,
+    CheckpointReceiver,
+    DaprStateCheckpointStorage,
+    FileCheckpointStorage,
+    Ledger,
+    LocalPemKeyResolver,
+    LocalSigner,
+)
+from dapr_ledger.azure import AzureBlobCheckpointStorage  # noqa: E402
+from dapr_ledger.models import (  # noqa: E402
+    AllowlistConfig,
+    AppAllowlistEntry,
+    StreamCursor,
+)
+from dapr_ledger.storage import cursor_blob_name  # noqa: E402
+from dapr_ledger.testing import (  # noqa: E402
+    InMemoryCheckpointStorage,
+    InMemoryEventPublisher,
+    InMemoryLedgerStorage,
+)
+
+
+class ResourceNotFoundError(Exception):
+    pass
+
+
+class ResourceExistsError(Exception):
+    pass
+
+
+class _BlobStream:
+    def __init__(self, data: bytes, etag: str) -> None:
+        self._data = data
+        self.properties = SimpleNamespace(etag=etag)
+
+    async def readall(self) -> bytes:
+        return self._data
+
+
+class _BlobClient:
+    def __init__(self, svc: _BlobServiceFake, container: str, name: str) -> None:
+        self._svc = svc
+        self._container = container
+        self._name = name
+
+    async def download_blob(self) -> _BlobStream:
+        bucket = self._svc.containers.get(self._container, {})
+        if self._name not in bucket:
+            raise ResourceNotFoundError(self._name)
+        data, etag = bucket[self._name]
+        return _BlobStream(data, etag)
+
+    async def upload_blob(
+        self,
+        data: bytes,
+        *,
+        overwrite: bool = False,
+        if_none_match: str | None = None,
+        etag: str | None = None,
+        **_: Any,
+    ) -> None:
+        bucket = self._svc.containers.setdefault(self._container, {})
+        if if_none_match == "*" and self._name in bucket:
+            raise ResourceExistsError(self._name)
+        if etag is not None and (self._name not in bucket or bucket[self._name][1] != etag):
+            raise ResourceExistsError(f"etag mismatch: {self._name}")
+        bucket[self._name] = (data, f'"{len(bucket) + 1}"')
+
+
+class _ContainerClient:
+    def __init__(self, svc: _BlobServiceFake, name: str) -> None:
+        self._svc = svc
+        self._name = name
+
+    async def create_container(self) -> None:
+        self._svc.containers.setdefault(self._name, {})
+
+    async def list_blobs(self, *, name_starts_with: str = "") -> Any:
+        for name in sorted(self._svc.containers.get(self._name, {})):
+            if name.startswith(name_starts_with):
+                yield SimpleNamespace(name=name)
+
+
+class _BlobServiceFake:
+    def __init__(self) -> None:
+        self.containers: dict[str, dict[str, tuple[bytes, str]]] = {}
+
+    def get_container_client(self, name: str) -> _ContainerClient:
+        return _ContainerClient(self, name)
+
+    def get_blob_client(self, container: str, name: str) -> _BlobClient:
+        return _BlobClient(self, container, name)
+
+    async def close(self) -> None:
+        return None
+
+
+class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
+    def tearDown(self) -> None:
+        dapr_ledger.reset()
+
+    async def test_f1_worm_halt_enforced_across_cursor_metrics_and_readyz(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            signer = LocalSigner(root / "k.pem", public_key_export_path=root / "k.pub.pem")
+            resolver = LocalPemKeyResolver(key_path=root / "k.pub.pem")
+            policy = AllowlistPolicy(
+                AllowlistConfig(
+                    apps={"app1": AppAllowlistEntry(ledgers=["orders"], key_ids=[signer.key_id])}
+                )
+            )
+            pub_ok = InMemoryEventPublisher()
+            l1 = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                storage=InMemoryLedgerStorage(),
+                signer=signer,
+                publisher=pub_ok,
+                key_resolver=resolver,
+            )
+            await l1.append("s1", {"n": 1}, actor="alice", notes="v1")
+            ev1 = pub_ok.events[0].model_dump(mode="json")
+
+            pub_fork = InMemoryEventPublisher()
+            l2 = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                storage=InMemoryLedgerStorage(),
+                signer=signer,
+                publisher=pub_fork,
+                key_resolver=resolver,
+            )
+            await l2.append("s1", {"n": 999}, actor="mallory", notes="fork")
+            ev_fork = pub_fork.events[0].model_dump(mode="json")
+
+            # 1. InMemoryCheckpointStorage: reset cursor -> active, then delete cursor
+            mem = InMemoryCheckpointStorage()
+            rec_mem = CheckpointReceiver(storage=mem, key_resolver=resolver, policy=policy)
+            await rec_mem.handle_event(ev1)
+            await rec_mem.handle_event(ev_fork)
+
+            cur_key = cursor_blob_name("app1", "orders", "s1")
+            cur_obj = StreamCursor.model_validate_json(mem.cursors[cur_key][0])
+            tampered_cur = cur_obj.model_copy(
+                update={"status": "active", "halted_reason": None, "halted_at": None}
+            )
+            mem.cursors[cur_key] = (tampered_cur.model_dump_json(), '"tampered"')
+
+            got = await rec_mem.get_cursor("app1", "orders", "s1")
+            self.assertIsNotNone(got)
+            self.assertEqual(got.status, "halted")  # type: ignore[union-attr]
+            page = await rec_mem.list_cursors(status="halted")
+            self.assertEqual([c.stream_key for c in page.items], ["s1"])
+            self.assertEqual((await rec_mem.get_metrics()).halted_streams, 1)
+
+            del mem.cursors[cur_key]
+            got_del = await rec_mem.get_cursor("app1", "orders", "s1")
+            self.assertIsNotNone(got_del)
+            self.assertEqual(got_del.status, "halted")  # type: ignore[union-attr]
+            page_del = await rec_mem.list_cursors(status="halted")
+            self.assertEqual([c.stream_key for c in page_del.items], ["s1"])
+            self.assertEqual((await rec_mem.get_metrics()).halted_streams, 1)
+
+            if importlib.util.find_spec("fastapi") is not None:
+                from fastapi.testclient import TestClient
+
+                from dapr_ledger.reference.app import create_app
+                from dapr_ledger.reference.auth import Authenticator
+                from dapr_ledger.reference.config import ReferenceConfig
+
+                app = create_app(
+                    storage=mem,
+                    key_resolver=resolver,
+                    policy=policy,
+                    authenticator=Authenticator(mode="insecure-headers"),
+                    app_api_token="tok",
+                    readyz_fail_on_halted=True,
+                    config=ReferenceConfig.from_env({"DAPR_LEDGER_INSECURE_DEV": "1"}),
+                )
+                with TestClient(app) as client:
+                    r_ready = client.get("/readyz")
+                    self.assertEqual(r_ready.status_code, 503)
+                    self.assertEqual(r_ready.json()["halted_streams"], 1)
+
+            # 2. FileCheckpointStorage: cursor deleted on disk
+            file_cp = FileCheckpointStorage(root / "file-cp")
+            await file_cp.ensure_containers()
+            rec_file = CheckpointReceiver(storage=file_cp, key_resolver=resolver, policy=policy)
+            await rec_file.handle_event(ev1)
+            await rec_file.handle_event(ev_fork)
+            file_cp._cursor_path("app1", "orders", "s1").unlink()
+            self.assertEqual((await rec_file.get_cursor("app1", "orders", "s1")).status, "halted")  # type: ignore[union-attr]
+            self.assertEqual((await rec_file.get_metrics()).halted_streams, 1)
+            self.assertEqual(
+                [c.stream_key for c in (await rec_file.list_cursors(status="halted")).items],
+                ["s1"],
+            )
+
+            # 3. AzureBlobCheckpointStorage: cursor blob deleted
+            blob_svc = _BlobServiceFake()
+            az_cp = AzureBlobCheckpointStorage(blob_service_client=blob_svc)
+            await az_cp.ensure_containers()
+            rec_az = CheckpointReceiver(storage=az_cp, key_resolver=resolver, policy=policy)
+            self.assertEqual((await rec_az.handle_event(ev1)).action, "SUCCESS")
+            self.assertEqual((await rec_az.handle_event(ev_fork)).action, "DROP")
+            del blob_svc.containers["receiver-state"][cur_key]
+            self.assertEqual((await rec_az.get_cursor("app1", "orders", "s1")).status, "halted")  # type: ignore[union-attr]
+            self.assertEqual((await rec_az.get_metrics()).halted_streams, 1)
+
+            # 4. DaprStateCheckpointStorage: cursor key deleted in state store
+            sidecar = FakeDaprSidecar()
+            async with DaprStateCheckpointStorage(
+                "statestore", transport=sidecar.transport()
+            ) as dapr_cp:
+                rec_dapr = CheckpointReceiver(storage=dapr_cp, key_resolver=resolver, policy=policy)
+                await rec_dapr.handle_event(ev1)
+                await rec_dapr.handle_event(ev_fork)
+                del sidecar.items[dapr_cp._cursor_key("app1", "orders", "s1")]
+                self.assertEqual(
+                    (await rec_dapr.get_cursor("app1", "orders", "s1")).status,  # type: ignore[union-attr]
+                    "halted",
+                )
+                self.assertEqual((await rec_dapr.get_metrics()).halted_streams, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

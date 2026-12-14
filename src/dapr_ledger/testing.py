@@ -286,6 +286,15 @@ class InMemoryCheckpointStorage:
         raw = self.halts.get(halt_blob_name(app_id, ledger_id, stream_key))
         return SecurityIncident.model_validate_json(raw) if raw is not None else None
 
+    async def list_halts(self) -> list[SecurityIncident]:
+        out: list[SecurityIncident] = []
+        for k in sorted(self.halts):
+            try:
+                out.append(SecurityIncident.model_validate_json(self.halts[k]))
+            except ValidationError:
+                continue
+        return out
+
     async def list_incidents(self, limit: int = 100) -> list[SecurityIncident]:
         out: list[SecurityIncident] = []
         for n in sorted(self.incidents.keys(), reverse=True)[:limit]:
