@@ -73,44 +73,68 @@ from dapr_ledger.azure import AzureKeyVaultKeyResolver, AzureKeyVaultSigner
 from pydantic import BaseModel
 
 
-class AppConfig(BaseModel):
-    enabled: bool = True
-    rate_limit_rps: float = 100.0
+class WorkType(BaseModel):
+    type: str
+    label: str
+    color: str
+
+
+class VerifiedDay(BaseModel):
+    user: str
+    entries: list[tuple[str, int, int, int]]  # (work_type, version, start_hour, end_hour)
 
 
 client = AsyncMongoClient("mongodb://localhost:27017")
-db = client["app_db"]
+db = client["time_tracker_db"]
 
 dapr_ledger.configure(
-    app_id="config-ledger",  # optional if DAPR_APP_ID / APP_ID is set
+    app_id="time-tracker",  # optional if DAPR_APP_ID / APP_ID is set
     storage=MongoLedgerStorage(db),
     signer=AzureKeyVaultSigner(
         vault_url="https://my-vault.vault.azure.net/",
-        key_name="config-ledger-signing",
+        key_name="time-tracker-signing",
     ),
     key_resolver=AzureKeyVaultKeyResolver(
         allowed_vault_hosts=["my-vault.vault.azure.net"],
-        allowed_key_names=["config-ledger-signing"],
+        allowed_key_names=["time-tracker-signing"],
     ),
     pubsub="pubsub",
     topic="ledger-entries",
 )
 
-# Typed Pydantic ledger or untyped dict ledger (omit schema=)
-ledger = dapr_ledger.get_ledger("app_config_ledger", schema=AppConfig)
+# Typed Pydantic ledgers or untyped dict ledger (omit schema=)
+work_types = dapr_ledger.get_ledger("work_types", schema=WorkType)
+verified_days = dapr_ledger.get_ledger("verified_days", schema=VerifiedDay)
 
-await ledger.append(
-    "rate-limits",
-    AppConfig(rate_limit_rps=250.0),
+dev = WorkType(type="dev", label="Development", color="#3b82f6")
+await work_types.append(
+    dev.type,
+    dev,
+    actor="admin@example.com",
+    notes="add dev work type",
+)
+
+dev_entry = await work_types.get_latest("dev")
+assert dev_entry is not None
+day = VerifiedDay(
+    user="alice",
+    entries=[
+        (dev_entry.stream_key, dev_entry.version, 8, 12),
+        (dev_entry.stream_key, dev_entry.version, 13, 17),
+    ],
+)
+await verified_days.append(
+    day.user,
+    day,
     actor="alice@example.com",
-    notes="raise limit for peak traffic",
+    notes="verify monday hours",
 )
 
 # Safe read (verifies full chain once, then incrementally from this process's verified head)
-latest = await ledger.get_latest("rate-limits")
+latest_day = await verified_days.get_latest("alice")
 
 # Fast unverified read (returns latest stored entry without replaying chain)
-fast_latest = await ledger.get_latest_unverified("rate-limits")
+fast_day = await verified_days.get_latest_unverified("alice")
 ```
 
 If you do not want extra database packages, use the Dapr State Store adapter from the base installation:
@@ -130,7 +154,7 @@ admin_ddl = PostgresLedgerStorage.schema_ddl()
 role_sql = PostgresLedgerStorage.grant_append_only_role_sql("ledger_app")
 
 async with PostgresLedgerStorage(
-    "postgresql://ledger_app@db.example.com:5432/app_db",
+    "postgresql://ledger_app@db.example.com:5432/time_tracker_db",
     auto_create_tables=False,
 ) as storage:
     ...
@@ -143,12 +167,13 @@ async with PostgresLedgerStorage(
 ```python
 from dapr_ledger.mongo import MongoLedgerStorage
 
-await MongoLedgerStorage(admin_db).ensure_indexes("app_config_ledger")
+await MongoLedgerStorage(admin_db).ensure_indexes("work_types")
+await MongoLedgerStorage(admin_db).ensure_indexes("verified_days")
 role_js = MongoLedgerStorage.grant_append_only_role_js(
-    "ledger_app", database="app_db", ledger_ids=["app_config_ledger"]
+    "ledger_app", database="time_tracker_db", ledger_ids=["work_types", "verified_days"]
 )
 
-storage = MongoLedgerStorage(app_db, auto_create_indexes=False)
+storage = MongoLedgerStorage(time_tracker_db, auto_create_indexes=False)
 ```
 
 ### Snapshots and bounded history
@@ -157,12 +182,12 @@ A snapshot is a signed anchor at one stream version. Pass `snapshot_interval=100
 
 ```python
 dapr_ledger.configure(..., snapshot_interval=100)
-ledger = dapr_ledger.get_ledger("app_config_ledger")
+verified_days = dapr_ledger.get_ledger("verified_days")
 
-await ledger.create_snapshot("rate-limits")
-async for entry in ledger.iter_history("rate-limits", min_version=1, page_size=500):
+await verified_days.create_snapshot("alice")
+async for entry in verified_days.iter_history("alice", min_version=1, page_size=500):
     ...
-drained = await ledger.retry_unpublished(batch_size=200)
+drained = await verified_days.retry_unpublished(batch_size=200)
 ```
 
 ### Append, outbox, and checkpoint flow
@@ -232,7 +257,7 @@ A head attestation is a signed summary of the newest entry per stream. Producers
 
 ```python
 dapr_ledger.configure(
-    app_id="config-ledger",
+    app_id="time-tracker",
     storage=storage,
     signer=signer,
     outbox_interval=5.0,    # drains retry_unpublished() (or None to disable)
@@ -447,14 +472,14 @@ from dapr_ledger import (
 
 records, cursor, halt_incident = await load_worm_checkpoints_for_stream(
     checkpoint_storage=cp_storage,
-    app_id="config-ledger",
-    ledger_id="app_config_ledger",
-    stream_key="rate-limits",
+    app_id="time-tracker",
+    ledger_id="verified_days",
+    stream_key="alice",
 )
 report = await reconcile_stream(
-    app_id="config-ledger",
-    ledger_id="app_config_ledger",
-    stream_key="rate-limits",
+    app_id="time-tracker",
+    ledger_id="verified_days",
+    stream_key="alice",
     producer_storage=prod_storage,
     worm_checkpoints=records,
     key_resolver=resolver,
@@ -463,18 +488,18 @@ report = await reconcile_stream(
 )
 if report.recommended_action == "restore_from_worm":
     await restore_stream_from_worm(
-        ledger_id="app_config_ledger",
-        stream_key="rate-limits",
+        ledger_id="verified_days",
+        stream_key="alice",
         producer_storage=prod_storage,
         worm_checkpoints=records,
         key_resolver=resolver,
-        app_id="config-ledger",
+        app_id="time-tracker",
     )
 elif report.recommended_action == "cutover_new_epoch":
     await cutover_stream_epoch(
-        ledger=ledger,
-        old_stream_key="rate-limits",
-        new_stream_key="rate-limits-v2",
+        ledger=verified_days,
+        old_stream_key="alice",
+        new_stream_key="alice-v2",
         worm_checkpoints=records,
         key_resolver=resolver,
         actor="ops@example.com",
@@ -503,22 +528,25 @@ Each entry stores the hash of the previous entry (`prev_hash: null` on `v1`). Ea
   "event_version": 1,
   "event_id": "<entry_hash>",
   "entry": {
-    "app_id": "config-ledger",
-    "ledger_id": "app_config_ledger",
+    "app_id": "time-tracker",
+    "ledger_id": "verified_days",
     "ledger_module_version": "0.2.0",
-    "stream_key": "rate-limits",
+    "stream_key": "alice",
     "version": 1,
     "actor": "alice@example.com",
-    "notes": "initial rollout",
+    "notes": "verify monday hours",
     "timestamp": "2026-12-12T15:30:00Z",
     "prev_hash": null,
     "payload": {
-      "enabled": true,
-      "rate_limit_rps": 100
+      "user": "alice",
+      "entries": [
+        ["dev", 1, 8, 12],
+        ["dev", 1, 13, 17]
+      ]
     }
   },
   "entry_hash": "<sha256-of-rfc8785-jcs(entry)>",
-  "key_id": "https://my-vault.vault.azure.net/keys/config-ledger-signing/version",
+  "key_id": "https://my-vault.vault.azure.net/keys/time-tracker-signing/version",
   "algorithm": "ES256",
   "signature": "<base64-ieee-p1363-64-bytes>"
 }
