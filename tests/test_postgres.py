@@ -147,8 +147,9 @@ class _FakeConn:
             )
             return _FakeCursor([(k,) for k in keys])
 
-        if "FROM" in sql_text and "LEFT JOIN" in sql_text:
-            if "p.version IS NULL" in sql_text:
+        if "FROM" in sql_text:
+            is_joined = "LEFT JOIN" in sql_text
+            if is_joined and "p.version IS NULL" in sql_text:
                 ledger_id = params[0]
                 rows = [
                     r
@@ -159,7 +160,7 @@ class _FakeConn:
                 rows.sort(key=lambda r: (r["stream_key"], r["version"]))
                 if "LIMIT %s" in sql_text:
                     rows = rows[: params[1]]
-            elif "ORDER BY e.version DESC LIMIT 1" in sql_text:
+            elif not is_joined and "ORDER BY e.version DESC LIMIT 1" in sql_text:
                 ledger_id, stream_key = params
                 rows = [
                     r
@@ -168,7 +169,7 @@ class _FakeConn:
                 ]
                 rows.sort(key=lambda r: r["version"], reverse=True)
                 rows = rows[:1]
-            else:
+            elif not is_joined:
                 ledger_id, stream_key = params[0], params[1]
                 idx = 2
                 min_ver = 1
@@ -193,6 +194,8 @@ class _FakeConn:
                 rows.sort(key=lambda r: r["version"])
                 if limit_val is not None:
                     rows = rows[:limit_val]
+            else:
+                raise AssertionError(f"Unexpected joined SQL: {sql_text}")
 
             return _FakeCursor(
                 [
@@ -211,7 +214,6 @@ class _FakeConn:
                         r["key_id"],
                         r["algorithm"],
                         r["signature"],
-                        (r["ledger_id"], r["stream_key"], r["version"]) in self._pool.published,
                     )
                     for r in rows
                 ]
@@ -300,7 +302,7 @@ class TestPostgresLedgerStorage(unittest.IsolatedAsyncioTestCase):
             e2 = await ledger.append("ord-1", {"amount": 20}, actor="alice", notes="second")
             self.assertEqual(e1.version, 1)
             self.assertEqual(e2.version, 2)
-            self.assertTrue(e1.published and e2.published)
+            self.assertEqual(await storage.list_unpublished("orders"), [])
             self.assertEqual(pool.ddl_calls, 1)
             self.assertEqual(len(pool.advisory_locks), 2)
 
@@ -309,7 +311,8 @@ class TestPostgresLedgerStorage(unittest.IsolatedAsyncioTestCase):
                 head_kw = sql_text.strip().split(None, 1)[0].upper()
                 self.assertNotIn(head_kw, ("UPDATE", "DELETE"))
 
-            # Cold read + min_version + list_stream_keys
+            # Cold read + min_version + list_stream_keys (zero LEFT JOIN on normal reads)
+            stmt_count_before_reads = len(pool.statements)
             cold = Ledger(
                 app_id="pg-app",
                 ledger_id="orders",
@@ -323,6 +326,8 @@ class TestPostgresLedgerStorage(unittest.IsolatedAsyncioTestCase):
             tail = await storage.get_history("orders", "ord-1", min_version=2)
             self.assertEqual([e.version for e in tail], [2])
             self.assertEqual(await storage.list_stream_keys("orders"), ["ord-1"])
+            read_stmts = [s for s, _ in pool.statements[stmt_count_before_reads:]]
+            self.assertTrue(all("LEFT JOIN" not in s for s in read_stmts))
 
             # Outbox with failing publisher
             offline = Ledger(
@@ -333,7 +338,7 @@ class TestPostgresLedgerStorage(unittest.IsolatedAsyncioTestCase):
                 publisher=_FailingPublisher(),
             )
             e3 = await offline.append("ord-2", {"x": 1}, actor="bob", notes="queued")
-            self.assertFalse(e3.published)
+            self.assertEqual(e3.version, 1)
             unpub = await storage.list_unpublished("orders")
             self.assertEqual(len(unpub), 1)
             self.assertEqual(unpub[0].stream_key, "ord-2")  # type: ignore[union-attr]

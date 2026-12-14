@@ -55,7 +55,8 @@ class TestProducerBackgroundWorker(unittest.IsolatedAsyncioTestCase):
         )
         orders = runtime.get_ledger("orders")
         entry = await orders.append("s1", {"v": 1}, actor="alice", notes="queued")
-        self.assertFalse(entry.published)
+        self.assertEqual(entry.version, 1)
+        self.assertEqual(len(await storage.list_unpublished("orders")), 1)
         self.assertEqual(len(pub.events), 0)
 
         worker = runtime.start_background_worker(outbox_interval=0.02, attest_interval=0.02)

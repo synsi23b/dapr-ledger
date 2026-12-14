@@ -29,7 +29,6 @@ _ENTRY_COLUMNS = (
     "key_id",
     "algorithm",
     "signature",
-    "published",
 )
 
 
@@ -61,7 +60,6 @@ def _row_to_stored_entry(row: tuple[Any, ...]) -> StoredEntry:
             data["payload"] = json.loads(data["payload"])
         except ValueError:
             pass
-    data["published"] = bool(data.get("published", False))
     return deserialize_stored_entry(data)
 
 
@@ -322,17 +320,16 @@ class PostgresLedgerStorage:
             async with conn.transaction():
                 await conn.execute(stmt, (ledger_id, stream_key, version))
 
-    def _select_joined(self, sql: Any) -> Any:
-        return sql.SQL(
+    def _select_entries(self, sql: Any, *, join_unpublished: bool = False) -> Any:
+        query = sql.SQL(
             "SELECT e.app_id, e.ledger_id, e.ledger_module_version, e.stream_key, "
             "e.version, e.actor, e.notes, e.timestamp, e.prev_hash, e.payload, "
-            "e.entry_hash, e.key_id, e.algorithm, e.signature, "
-            "(p.version IS NOT NULL) AS published "
-            "FROM {entries} e "
-            "LEFT JOIN {pub} p USING (ledger_id, stream_key, version) "
-        ).format(
-            entries=self._tbl(sql, self.entries_table),
-            pub=self._tbl(sql, self.published_table),
+            "e.entry_hash, e.key_id, e.algorithm, e.signature FROM {entries} e "
+        ).format(entries=self._tbl(sql, self.entries_table))
+        if not join_unpublished:
+            return query
+        return query + sql.SQL("LEFT JOIN {pub} p USING (ledger_id, stream_key, version) ").format(
+            pub=self._tbl(sql, self.published_table)
         )
 
     async def list_unpublished(
@@ -346,10 +343,10 @@ class PostgresLedgerStorage:
             "WHERE e.ledger_id = %s AND p.version IS NULL ORDER BY e.stream_key ASC, e.version ASC"
         )
         if limit is not None:
-            query = self._select_joined(sql) + sql.SQL(f"{base} LIMIT %s")
+            query = self._select_entries(sql, join_unpublished=True) + sql.SQL(f"{base} LIMIT %s")
             params: tuple[Any, ...] = (ledger_id, limit)
         else:
-            query = self._select_joined(sql) + sql.SQL(base)
+            query = self._select_entries(sql, join_unpublished=True) + sql.SQL(base)
             params = (ledger_id,)
         pool = await self._get_pool()
         async with pool.connection() as conn:
@@ -361,7 +358,7 @@ class PostgresLedgerStorage:
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
         stream_key = validate_identifier(stream_key, field_name="stream_key")
         sql, _, _ = _require_psycopg()
-        query = self._select_joined(sql) + sql.SQL(
+        query = self._select_entries(sql) + sql.SQL(
             "WHERE e.ledger_id = %s AND e.stream_key = %s ORDER BY e.version DESC LIMIT 1"
         )
         pool = await self._get_pool()
@@ -398,7 +395,7 @@ class PostgresLedgerStorage:
         if limit is not None:
             clauses.append("LIMIT %s")
             params.append(limit)
-        query = self._select_joined(sql) + sql.SQL(" ".join(clauses))
+        query = self._select_entries(sql) + sql.SQL(" ".join(clauses))
         pool = await self._get_pool()
         async with pool.connection() as conn:
             cur = await conn.execute(query, tuple(params))

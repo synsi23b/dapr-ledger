@@ -174,7 +174,7 @@ class DaprStateLedgerStorage(_DaprClientMixin):
 
     async def append_entry(self, ledger_id: str, record: StoredLedgerEntry) -> StoredLedgerEntry:
         max_retries = 5
-        doc = record.model_dump(mode="json")
+        doc = {**record.model_dump(mode="json"), "published": False}
         meta = _ledger_meta(ledger_id)
         ekey = self._entry_key(ledger_id, record.stream_key, record.version)
         hkey = self._head_key(ledger_id, record.stream_key)

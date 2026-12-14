@@ -196,7 +196,7 @@ class TestReconcileAndHaltRecovery(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             [e.entry_hash for e in history], [e1.entry_hash, e2.entry_hash, e3.entry_hash]
         )
-        self.assertTrue(all(e.published for e in history))
+        self.assertEqual(await self.prod_storage.list_unpublished("orders"), [])
 
         # Full wipe restore
         self.prod_storage._docs["orders"] = []
@@ -290,7 +290,7 @@ class TestReconcileAndHaltRecovery(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(cutover.anchored_from_version, 2)
         self.assertEqual(cutover.genesis_version, 1)
-        self.assertTrue(cutover.published)
+        self.assertEqual(await self.prod_storage.list_unpublished("orders"), [])
 
         # Receiver accepts new epoch while old stream remains halted
         rcv_cut = await self.receiver.handle_event(cut_pub.events[0].model_dump(mode="json"))

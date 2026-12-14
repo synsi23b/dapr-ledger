@@ -335,7 +335,6 @@ class Ledger(Generic[TPayload]):
                 key_id=self._signer.key_id,
                 algorithm=self._signer.algorithm,
                 signature=sig_b64,
-                published=False,
             )
             stored = await self._storage.append_entry(self.ledger_id, record)
             self._remember_head(stream_clean, (stored.version, stored.entry_hash))
@@ -370,17 +369,13 @@ class Ledger(Generic[TPayload]):
                             exc,
                         )
             event = self._build_event(stored)
-            published = False
             try:
                 await self._publisher.publish(self.topic_name, event)
                 await self._storage.mark_published(self.ledger_id, stream_clean, stored.version)
-                published = True
             except Exception as exc:
                 logger.warning("Deferred publish for %s v%s: %s", stream_clean, stored.version, exc)
 
-            return self._doc_to_entry(
-                stored, validated_payload=validated_payload, published_override=published
-            )
+            return self._doc_to_entry(stored, validated_payload=validated_payload)
 
     async def _verify_append_base(
         self, stream_key: str, latest: StoredEntry | None
@@ -467,17 +462,11 @@ class Ledger(Generic[TPayload]):
         raw: StoredEntry,
         *,
         validated_payload: Any = None,
-        published_override: bool | None = None,
     ) -> LedgerEntry[TPayload]:
         doc = raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else raw
         raw_payload = validated_payload if validated_payload is not None else doc["payload"]
         if self._schema is not None and not isinstance(raw_payload, self._schema):
             raw_payload = self._schema.model_validate(raw_payload)
-        published = (
-            published_override
-            if published_override is not None
-            else bool(doc.get("published", False))
-        )
         return LedgerEntry(
             app_id=doc.get("app_id", self.app_id),
             ledger_id=doc.get("ledger_id", self.ledger_id),
@@ -493,7 +482,6 @@ class Ledger(Generic[TPayload]):
             key_id=doc["key_id"],
             algorithm=doc["algorithm"],
             signature=doc["signature"],
-            published=published,
         )
 
     def _build_event(self, raw: StoredEntry) -> LedgerEntryAppendedEvent:

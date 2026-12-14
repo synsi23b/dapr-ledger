@@ -221,7 +221,7 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
             transport=tr,
         )
         self.assertEqual(res1["version"], 1)
-        self.assertTrue(res1["published"])
+        self.assertEqual(len(self.dapr.published), 1)
 
         ticks: list[dict[str, Any]] = []
         loop_res = await op_loop(
@@ -272,7 +272,7 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
             notes="outbox",
             transport=tr,
         )
-        self.assertFalse(res["published"])
+        self.assertEqual(res["version"], 1)
         self.assertEqual(len(self.dapr.published), 0)
 
         retried = await op_retry_unpublished(self.cfg, transport=tr)

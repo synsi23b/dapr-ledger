@@ -179,7 +179,7 @@ class MongoLedgerStorage:
             pass
 
         try:
-            await col.insert_one(record.model_dump(mode="json", exclude={"published"}))
+            await col.insert_one(record.model_dump(mode="json"))
         except duplicate_key_error as exc:
             try:
                 await outbox.delete_one(outbox_filter)
@@ -251,7 +251,6 @@ class MongoLedgerStorage:
                 if (sk, ver) in seen:
                     continue
                 seen.add((sk, ver))
-                doc["published"] = False
                 results.append(deserialize_stored_entry(doc))
                 if limit is not None and len(results) >= limit:
                     return results
@@ -265,19 +264,7 @@ class MongoLedgerStorage:
         doc = await self._collection(ledger_id).find_one(
             {"stream_key": stream_key}, sort=[("version", -1)]
         )
-        if doc is None:
-            return None
-        pending = await self._collection(self.outbox_collection).find_one(
-            {
-                "ledger_id": ledger_id,
-                "stream_key": stream_key,
-                "version": doc.get("version"),
-                "entry_hash": doc.get("entry_hash"),
-            },
-            projection={"version": 1},
-        )
-        doc["published"] = pending is None
-        return deserialize_stored_entry(doc)
+        return deserialize_stored_entry(doc) if doc is not None else None
 
     async def get_history(
         self,
@@ -304,16 +291,6 @@ class MongoLedgerStorage:
         if limit is not None:
             cursor = cursor.limit(limit)
         docs = await cursor.to_list(length=limit)
-        if not docs:
-            return []
-        pending_docs = (
-            await self._collection(self.outbox_collection)
-            .find({"ledger_id": ledger_id, "stream_key": stream_key})
-            .to_list(length=None)
-        )
-        pending = {(p.get("version"), p.get("entry_hash")) for p in pending_docs}
-        for doc in docs:
-            doc["published"] = (doc.get("version"), doc.get("entry_hash")) not in pending
         return [deserialize_stored_entry(d) for d in docs]
 
     async def put_snapshot(self, ledger_id: str, snapshot: StreamSnapshot) -> None:

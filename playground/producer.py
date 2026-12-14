@@ -86,13 +86,12 @@ async def run_producer() -> None:
                     notes=f"playground heartbeat #{seq}",
                 )
                 logger.info(
-                    "Appended %s/%s/%s v%d hash=%s published=%s",
+                    "Appended %s/%s/%s v%d hash=%s",
                     app_id,
                     ledger_id,
                     stream_key,
                     entry.version,
                     entry.entry_hash[:12],
-                    entry.published,
                 )
                 if attest_every > 0 and seq % attest_every == 0:
                     chunks = await ledger.publish_head_attestation()

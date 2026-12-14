@@ -416,8 +416,7 @@ async def _run_loop(args: argparse.Namespace, cfg: CliConfig) -> dict[str, Any]:
             )
             print(
                 f"[tick {tick_event['seq']}] stream={tick_event['stream']} "
-                f"v{tick_event['version']} hash={tick_event['entry_hash'][:12]}... "
-                f"published={tick_event['published']}{attest_note}",
+                f"v{tick_event['version']} hash={tick_event['entry_hash'][:12]}...{attest_note}",
                 flush=True,
             )
         else:

@@ -103,7 +103,7 @@ class InMemoryLedgerStorage:
                 raise ConcurrentWriteError(
                     f"Concurrent update detected for stream {record.stream_key!r}; retry."
                 )
-            docs.append(record.model_dump(mode="json"))
+            docs.append({**record.model_dump(mode="json"), "published": False})
             return record
 
     async def mark_published(self, ledger_id: str, stream_key: str, version: int) -> None:

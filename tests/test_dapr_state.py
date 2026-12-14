@@ -49,7 +49,8 @@ class TestDaprStateBackends(unittest.IsolatedAsyncioTestCase):
 
                 v1 = await ledger.append("ord-1", {"total": 10.0}, actor="svc", notes="created")
                 v2 = await ledger.append("ord-1", {"total": 25.5}, actor="svc", notes="updated")
-                self.assertTrue(v1.published and v2.published)
+                self.assertEqual((v1.version, v2.version), (1, 2))
+                self.assertEqual(await storage.list_unpublished("orders"), [])
                 self.assertEqual(len(pub.events), 2)
 
                 # Safe verified reads

@@ -140,7 +140,6 @@ class StoredLedgerEntry(BaseModel):
     key_id: str
     algorithm: str
     signature: str
-    published: bool = False
 
 
 class LedgerEntry(BaseModel, Generic[TPayload]):
@@ -158,7 +157,6 @@ class LedgerEntry(BaseModel, Generic[TPayload]):
     key_id: str
     algorithm: str
     signature: str
-    published: bool = False
 
 
 class VerifiedLedgerEntry(BaseModel, Generic[TPayload]):

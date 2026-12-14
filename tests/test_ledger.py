@@ -88,7 +88,8 @@ class TestLoggingStyleLedger(unittest.IsolatedAsyncioTestCase):
                 actor="bob@example.com",
                 notes="raise limit",
             )
-            self.assertTrue(v1.published and v2.published)
+            self.assertEqual((v1.version, v2.version), (1, 2))
+            self.assertEqual(await storage.list_unpublished("app_config_ledger"), [])
             self.assertEqual(len(pub.events), 2)
             self.assertEqual(pub.records[1][0], "ledger-entries")
             self.assertEqual(pub.records[1][1].entry.ledger_module_version, dapr_ledger.__version__)
@@ -165,13 +166,15 @@ class TestLoggingStyleLedger(unittest.IsolatedAsyncioTestCase):
 
             pub.fail_next = RuntimeError("dapr unavailable")
             entry = await ledger.append("ord-1", {"status": "paid"}, actor="checkout", notes="paid")
-            self.assertFalse(entry.published)
+            self.assertEqual(entry.version, 1)
+            self.assertEqual(len(await storage.list_unpublished("order_events")), 1)
 
             retried = await ledger.retry_unpublished()
             self.assertEqual(retried, 1)
+            self.assertEqual(await storage.list_unpublished("order_events"), [])
             latest = await ledger.get_latest("ord-1")
             assert latest is not None
-            self.assertTrue(latest.published)
+            self.assertEqual(latest.version, 1)
 
     async def test_ledger_reads_support_key_rotation_and_surface_transient_errors(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

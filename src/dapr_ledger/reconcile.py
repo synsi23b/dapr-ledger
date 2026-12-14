@@ -98,7 +98,6 @@ class EpochCutoverResult(BaseModel):
     anchored_from_checkpoint_hash: str | None
     genesis_version: int
     genesis_entry_hash: str
-    published: bool
 
 
 async def load_worm_checkpoints_for_stream(
@@ -673,7 +672,6 @@ async def restore_stream_from_worm(
                 key_id=cp.key_id,
                 algorithm=cp.algorithm,
                 signature=cp.signature,
-                published=True,
             )
             await producer_storage.append_entry(ledger_clean, record)
             await producer_storage.mark_published(ledger_clean, stream_clean, ver)
@@ -746,5 +744,4 @@ async def cutover_stream_epoch(
         anchored_from_checkpoint_hash=anchor.checkpoint_hash,
         genesis_version=genesis.version,
         genesis_entry_hash=genesis.entry_hash,
-        published=genesis.published,
     )

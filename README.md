@@ -167,7 +167,7 @@ drained = await ledger.retry_unpublished(batch_size=200)
 
 ### Append, outbox, and checkpoint flow
 
-When service code calls `append`, the producer hashes the entry with JCS SHA-256, signs it with ES256, and stores it with `published=false`. If publishing to Dapr Pub/Sub succeeds, the producer marks the entry `published=true`. If publishing fails, `retry_unpublished()` delivers the entry later. The `CheckpointReceiver` inspects the signature and allowlist, writes the WORM checkpoint, and updates its stream cursor (the receiver record of the newest accepted version).
+When service code calls `append`, the producer hashes the entry with JCS SHA-256, signs it with ES256, and queues it in its outbox. If publishing to Dapr Pub/Sub succeeds, the producer calls `mark_published` to clear the outbox item. If publishing fails, `retry_unpublished()` delivers the entry later. The `CheckpointReceiver` inspects the signature and allowlist, writes the WORM checkpoint, and updates its stream cursor (the receiver record of the newest accepted version).
 
 ```mermaid
 sequenceDiagram
@@ -185,12 +185,12 @@ sequenceDiagram
     Ledger->>Ledger: Check high-water mark & JCS SHA-256 hash
     Ledger->>Signer: ES256 sign(entry_hash)
     Signer-->>Ledger: IEEE P1363 signature
-    Ledger->>Store: append_entry(published=false)
+    Ledger->>Store: append_entry (queued in outbox)
     Ledger->>PubSub: publish(LedgerEntryAppendedEvent)
     alt Publish succeeds
         Ledger->>Store: mark_published(stream_key, version)
     else Publish fails
-        Note over Ledger,Store: Stays published=false, drained via retry_unpublished()
+        Note over Ledger,Store: Stays in outbox, drained via retry_unpublished()
     end
     PubSub->>Recv: POST /events/ledger-entries
     Recv->>Recv: Verify allowlist, JCS hash & ES256 signature

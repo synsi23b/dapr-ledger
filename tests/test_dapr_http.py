@@ -237,7 +237,8 @@ class TestDaprHttpFeatures(unittest.IsolatedAsyncioTestCase):
             )
             ledger = dapr_ledger.get_ledger("cfg")
             entry = await ledger.append("s1", {"k": 1}, actor="alice", notes="v1")
-            self.assertTrue(entry.published)
+            self.assertEqual(entry.version, 1)
+            self.assertEqual(len(sidecar.published), 1)
             self.assertEqual(sidecar.requests[0][2]["dapr-api-token"], "reg-token")
             self.assertEqual(sidecar.aclose_count, 0)
 

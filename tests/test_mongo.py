@@ -234,7 +234,7 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
 
             v1 = await ledger.append("ord-1", {"total": 10}, actor="alice", notes="created")
             v2 = await ledger.append("ord-1", {"total": 25}, actor="bob", notes="updated")
-            self.assertTrue(v1.published and v2.published)
+            self.assertEqual((v1.version, v2.version), (1, 2))
 
             # Indexes lazily created once per ledger_id + outbox (no session/transaction required)
             col = db["orders"]
@@ -251,6 +251,7 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(col.read_preferences_used)
             self.assertTrue(all(rp == ReadPreference.PRIMARY for rp in col.read_preferences_used))
 
+            outbox.find_filters.clear()
             latest = await ledger.get_latest("ord-1")
             assert latest is not None
             self.assertEqual(latest.version, 2)
@@ -259,9 +260,10 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(await ledger.get_history("ord-1")), 2)
             self.assertEqual([s.stream_key for s in await ledger.list_streams()], ["ord-1"])
 
-            # Verify _id is stripped and StoredLedgerEntry returned across seam
+            # Verify _id is stripped and StoredLedgerEntry returned with zero outbox reads
             raw_latest = await storage.get_latest("orders", "ord-1")
             self.assertIsInstance(raw_latest, StoredLedgerEntry)
+            self.assertEqual(outbox.find_filters, [])
 
             # DuplicateKeyError on insert_one -> ConcurrentWriteError and cleans up own outbox doc
             col.inject_duplicate_on_next_insert = True
@@ -308,7 +310,7 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
             )
             ledger = rt.get_ledger("orders")
             winner = await ledger.append("ord-1", {"total": 10}, actor="alice", notes="v1")
-            self.assertFalse(winner.published)
+            self.assertEqual(len(await storage.list_unpublished("orders")), 1)
 
             # Simulate a losing writer racing on v1 (has a different entry_hash)
             loser_record = StoredLedgerEntry(
@@ -326,7 +328,6 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
                 key_id=winner.key_id,
                 algorithm=winner.algorithm,
                 signature=winner.signature,
-                published=False,
             )
             outbox = db["dapr_ledger_outbox"]
             # Also seed an outbox-only crash orphan at v99 (no doc in orders collection)
@@ -365,7 +366,6 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
             # list_unpublished skips fresh orphan v99, reaps mismatched v1 loser, returns winner v1
             unpub = await storage.list_unpublished("orders")
             self.assertEqual([e.version for e in unpub], [1])
-            self.assertFalse(unpub[0].published)
             # Mismatched loser pointer was deleted immediately; fresh v99 kept within grace window
             self.assertEqual({d["version"] for d in outbox.docs}, {1, 99})
 
@@ -375,14 +375,16 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([e.version for e in unpub_after], [1])
             self.assertEqual({d["version"] for d in outbox.docs}, {1})
 
-            # mark_published deletes winner's outbox entry; reads now show published=True
+            # mark_published deletes winner's outbox entry; normal reads perform zero outbox queries
             await storage.mark_published("orders", "ord-1", 1)
             self.assertEqual(outbox.docs, [])
+            outbox.find_filters.clear()
             latest = await storage.get_latest("orders", "ord-1")
             assert latest is not None
-            self.assertTrue(latest.published)
+            self.assertEqual(latest.version, 1)
             hist = await storage.get_history("orders", "ord-1")
-            self.assertEqual([h.published for h in hist], [True])
+            self.assertEqual([h.version for h in hist], [1])
+            self.assertEqual(outbox.find_filters, [])
 
     async def test_append_only_rbac_and_role_script_generation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -401,8 +403,8 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
                 publisher=_FailingPublisher(),
             )
             fail_ledger = fail_rt.get_ledger("orders")
-            e1 = await fail_ledger.append("s1", {"step": 1}, actor="alice", notes="one")
-            self.assertFalse(e1.published)
+            await fail_ledger.append("s1", {"step": 1}, actor="alice", notes="one")
+            self.assertEqual(len(await runtime_storage.list_unpublished("orders")), 1)
 
             ok_rt = LedgerRuntime.create(
                 app_id="orders-svc",
@@ -412,15 +414,14 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
             )
             ok_ledger = ok_rt.get_ledger("orders")
             self.assertEqual(await ok_ledger.retry_unpublished(), 1)
-            e2 = await ok_ledger.append("s1", {"step": 2}, actor="alice", notes="two")
-            self.assertTrue(e2.published)
+            await ok_ledger.append("s1", {"step": 2}, actor="alice", notes="two")
+            self.assertEqual(await runtime_storage.list_unpublished("orders"), [])
             snap = await ok_ledger.create_snapshot("s1")
             self.assertIsNotNone(snap)
 
             latest = await ok_ledger.get_latest("s1")
             assert latest is not None
             self.assertEqual(latest.version, 2)
-            self.assertTrue(latest.published)
 
             js = MongoLedgerStorage.grant_append_only_role_js(
                 "ledger_app", database="app_db", ledger_ids=["orders", "audit"]

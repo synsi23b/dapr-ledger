@@ -273,7 +273,6 @@ async def op_loop(
                     "stream": stream,
                     "version": entry.version,
                     "entry_hash": entry.entry_hash,
-                    "published": entry.published,
                 }
                 if attest_every > 0 and tick % attest_every == 0:
                     chunks = await ctx.ledger.publish_head_attestation()
