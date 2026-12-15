@@ -14,6 +14,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 import dapr_ledger  # noqa: E402
 from dapr_ledger import (  # noqa: E402
+    AllowlistDecision,
+    AllowlistDenialReason,
     AllowlistPolicy,
     CheckpointReceiver,
     Ledger,
@@ -38,6 +40,7 @@ from dapr_ledger.jcs import canonicalize  # noqa: E402
 from dapr_ledger.models import (  # noqa: E402
     AllowlistConfig,
     AppAllowlistEntry,
+    CheckpointRecord,
     HeadAttestationData,
     HeadAttestationEvent,
     LedgerEntryData,
@@ -402,7 +405,10 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(pol_no_src.reload())
         self.assertEqual(
             pol_no_src.is_authorized("a", "other-l", "k1"),
-            (False, "unauthorized_ledger_id:a/other-l"),
+            AllowlistDecision.deny(
+                AllowlistDenialReason.UNAUTHORIZED_LEDGER_ID,
+                "unauthorized_ledger_id:a/other-l",
+            ),
         )
         env_json, _ = AllowlistPolicy._load_allowlist_source(
             {"ALLOWLIST_JSON": AllowlistConfig(allow_all_local=True).model_dump_json()}
@@ -490,24 +496,21 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
                 version=1,
                 actor="a",
                 notes="n",
-                timestamp="2026-12-12T12:00:00Z",
+                timestamp="not-a-timestamp",
                 prev_hash=None,
                 payload={"x": 1},
             )
-            d_ts = hashlib.sha256(canonicalize(ed_ts.model_dump(mode="json"))).digest()
-            s_ts = base64.b64encode(await signer.sign(d_ts)).decode("ascii")
             ev_ts = {
                 "event_type": "ledger_entry_appended",
                 "event_version": 1,
                 "event_id": "bad-ts",
                 "entry": ed_ts.model_dump(mode="json"),
-                "entry_hash": d_ts.hex(),
+                "entry_hash": "0" * 64,
                 "key_id": signer.key_id,
                 "algorithm": "ES256",
-                "signature": s_ts,
+                "signature": base64.b64encode(b"x" * 64).decode("ascii"),
             }
-            with patch("dapr_ledger.checkpoint._parse_utc", side_effect=ValueError("bad utc")):
-                res_ts = await receiver.handle_event(ev_ts)
+            res_ts = await receiver.handle_event(ev_ts)
             self.assertEqual((res_ts.action, res_ts.detail), ("DROP", "invalid_timestamp"))
 
             # Build valid events on stream s1
@@ -758,6 +761,94 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
             )
             page = await receiver.list_cursors()
             self.assertGreaterEqual(page.total, 1)
+
+            # Direct process_raw_event and WORM cursor recovery PreconditionFailedError path
+            class _RacyCursorStorage(_FaultyCheckpointStorage):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.fail_next_put_cursor = False
+
+                async def put_cursor(
+                    self, cursor: StreamCursor, expected_etag: str | None = None
+                ) -> None:
+                    await super().put_cursor(cursor, expected_etag)
+                    if self.fail_next_put_cursor:
+                        self.fail_next_put_cursor = False
+                        raise PreconditionFailedError("concurrent cursor advance")
+
+            racy_storage = _RacyCursorStorage()
+            racy_receiver = CheckpointReceiver(
+                storage=racy_storage, key_resolver=resolver, policy=policy
+            )
+            raw_res = await racy_receiver.process_raw_event(pub.events[0].model_dump(mode="json"))
+            self.assertEqual(raw_res.action, "SUCCESS")
+            racy_storage.cursors.clear()
+            racy_storage.fail_next_put_cursor = True
+            self.assertEqual(
+                (await racy_receiver.handle_event(pub.events[1].model_dump(mode="json"))).action,
+                "SUCCESS",
+            )
+            self.assertEqual(
+                (await racy_receiver.process_head_attestation({"bad": "att"})).action,
+                "DROP",
+            )
+
+            # BlobAlreadyExistsError with missing WORM blob + fork when cursor etag already exists
+            class _BlobRaceStorage(_FaultyCheckpointStorage):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.raise_exists_once = False
+
+                async def put_checkpoint_if_absent(self, record: CheckpointRecord) -> None:
+                    if self.raise_exists_once:
+                        self.raise_exists_once = False
+                        raise BlobAlreadyExistsError("race")
+                    await super().put_checkpoint_if_absent(record)
+
+            race_storage = _BlobRaceStorage()
+            race_receiver = CheckpointReceiver(
+                storage=race_storage, key_resolver=resolver, policy=policy
+            )
+            race_storage.raise_exists_once = True
+            res_missing = await race_receiver.handle_event(pub.events[0].model_dump(mode="json"))
+            self.assertEqual(
+                (res_missing.action, res_missing.detail),
+                ("DROP", "checkpoint_missing_for_known_version:v1"),
+            )
+
+            # Fresh stream s-race: accept v1, pre-seed conflicting v2 blob, then deliver v2
+            pub_race = InMemoryEventPublisher()
+            ledger_race = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="stream_key",
+                storage=InMemoryLedgerStorage(),
+                signer=signer,
+                publisher=pub_race,
+            )
+            await ledger_race.append({"v": 1}, actor="a", notes="v1", stream_key="s-race")
+            await ledger_race.append({"v": 2}, actor="a", notes="v2", stream_key="s-race")
+            self.assertEqual(
+                (
+                    await race_receiver.handle_event(pub_race.events[0].model_dump(mode="json"))
+                ).action,
+                "SUCCESS",
+            )
+            v2_ev = pub_race.events[1].model_dump(mode="json")
+            fork_v2 = CheckpointRecord(
+                entry=LedgerEntryData(**{**v2_ev["entry"], "notes": "other-v2"}),
+                entry_hash="f" * 64,
+                checkpoint_hash="c" * 64,
+                prev_checkpoint_hash=None,
+                start_version=1,
+                key_id=signer.key_id,
+                algorithm="ES256",
+                signature=v2_ev["signature"],
+                accepted_at="2026-12-12T12:00:00Z",
+            )
+            await race_storage.put_checkpoint_if_absent(fork_v2)
+            res_fork = await race_receiver.handle_event(v2_ev)
+            self.assertEqual((res_fork.action, res_fork.detail), ("DROP", "fork_detected:v2"))
 
 
 if __name__ == "__main__":

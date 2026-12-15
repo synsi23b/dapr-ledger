@@ -528,8 +528,8 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 encoding="utf-8",
             )
             strict_policy = AllowlistPolicy.from_env({"ALLOWLIST_PATH": str(allow_path)})
-            self.assertTrue(strict_policy.is_authorized("orders", "orders_ledger", "k1")[0])
-            self.assertFalse(strict_policy.is_authorized("orders", "orders_ledger", "k2")[0])
+            self.assertTrue(strict_policy.is_authorized("orders", "orders_ledger", "k1"))
+            self.assertFalse(strict_policy.is_authorized("orders", "orders_ledger", "k2"))
 
         # KEY_RESOLVER_BACKEND=azure enforces strict allowlist via ReferenceConfig.build_policy()
         cfg_azure_no_allow = ReferenceConfig.from_env(
@@ -550,7 +550,7 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 ),
             }
         )
-        self.assertTrue(cfg_azure_with_allow.build_policy().is_authorized("cfg", "l1", "kv-v1")[0])
+        self.assertTrue(cfg_azure_with_allow.build_policy().is_authorized("cfg", "l1", "kv-v1"))
 
         with self.assertRaises(ValueError):
             ReferenceConfig.from_env({"CHECKPOINT_STORAGE_BACKEND": "sqlite"})

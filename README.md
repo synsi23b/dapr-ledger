@@ -290,10 +290,13 @@ Follow these steps when you start producer services and rotate keys in productio
 
 ## Verified topic subscriber
 
-Use `LedgerSubscriber` in any Python microservice to consume a ledger topic with public keys only. It parses each incoming event and makes sure that the signature and JCS hash match. It also filters by `expected_app_id`, `ledger_id`, `allowed_key_ids`, or `policy`. If you pass a Pydantic `schema`, it builds the model from the entry payload before calling `on_entry`. If you omit `schema`, it passes the raw payload dictionary to `on_entry`. Events that fail these rules call your optional `on_drop` handler with a `DropReason` value and return `DROP`.
+Use `LedgerSubscriber` in any Python application to consume a ledger topic with public keys only. It parses each incoming event and makes sure that the ES256 proof, JCS hash, and timestamp are valid. It filters by `ledger_id` before verification and checks `policy`, `expected_app_id`, or `allowed_key_ids`. If you pass a Pydantic `schema`, it builds the model from the entry payload before calling `on_entry`. If you omit `schema`, it passes the raw payload dictionary to `on_entry`. Events that fail these rules call your optional `on_drop` handler with a `DropReason` value and return `DROP`.
+
+`LedgerSubscriber` is independent of HTTP frameworks, so you can feed it raw bytes with `await subscriber.handle_bytes(raw_body)` or decoded payloads with `await subscriber.handle_event(payload)` from any transport. If you use FastAPI with Dapr pub/sub, mount one or more subscribers with `mount_dapr_pubsub`:
 
 ```python
 from dapr_ledger import DropReason, LedgerSubscriber, LocalPemKeyResolver
+from dapr_ledger.fastapi import DaprPubSubRoute, mount_dapr_pubsub
 from fastapi import FastAPI
 from pydantic import BaseModel
 
@@ -310,7 +313,7 @@ def handle_entry(event, work_type: WorkType) -> None:
 
 def handle_drop(dropped) -> None:
     if dropped.reason == DropReason.SIGNATURE_INVALID:
-        print("bad signature:", dropped.event_id)
+        print("bad proof:", dropped.event_id)
 
 
 subscriber = LedgerSubscriber(
@@ -320,14 +323,15 @@ subscriber = LedgerSubscriber(
     ledger_id="work_types",
     on_entry=handle_entry,
     on_drop=handle_drop,
-    topic="ledger-entries",
 )
 
 app = FastAPI()
-subscriber.mount_fastapi(app, app_api_token="dapr-token")
+mount_dapr_pubsub(
+    app,
+    DaprPubSubRoute(handler=subscriber, topic="ledger-entries"),
+    app_api_token="dapr-token",
+)
 ```
-
-For frameworks other than FastAPI, call `await subscriber.handle_bytes(raw_body)` or `await subscriber.handle_event(payload)`.
 
 ## Checkpoint receiver usage
 

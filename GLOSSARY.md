@@ -55,3 +55,7 @@ _Avoid_: Checkpoint, bookmark, cache.
 **Epoch Cutover**:
 Starting a fresh **Stream** at version 1 whose genesis **Entry** cryptographically anchors to the last verified **Checkpoint** of a halted **Stream**.
 _Avoid_: Migration, reset, stream fork.
+
+**Head Attestation**:
+A signed summary of a producer's current **Stream** heads for one **Ledger**, sent periodically so the receiver can detect rollbacks and missing **Streams**.
+_Avoid_: Heartbeat, state dump, sync message.

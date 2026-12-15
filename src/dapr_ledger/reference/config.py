@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from dapr_ledger._internal import parse_reload_interval
-from dapr_ledger.checkpoint import AllowlistPolicy
+from dapr_ledger.allowlist import AllowlistPolicy
 from dapr_ledger.dapr_http import resolve_dapr_http_url
 from dapr_ledger.dapr_state import DaprStateCheckpointStorage
 from dapr_ledger.file_storage import FileCheckpointStorage

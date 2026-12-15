@@ -404,7 +404,7 @@ class TestAuditedBugFixes(unittest.IsolatedAsyncioTestCase):
         res_bad_ev = await rcv.handle_event(bad_ev)
         self.assertEqual(res_bad_ev.action, "DROP")
         assert res_bad_ev.incident is not None
-        self.assertEqual(res_bad_ev.incident.reason, "non_canonical_payload")
+        self.assertEqual(res_bad_ev.incident.reason, "invalid_timestamp")
 
     async def test_bug5_bulk_get_errors_and_dapr_state_head_corruption(self) -> None:
         # DaprHttpClient.state_bulk_get raises StorageUnavailableError on per-key error

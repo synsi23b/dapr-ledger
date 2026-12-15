@@ -2,21 +2,27 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
+import logging
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, Literal
+from enum import StrEnum
+from typing import Any, Literal, cast
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, utils
 from pydantic import BaseModel, ValidationError
 
+from dapr_ledger._internal import _cap_str
+from dapr_ledger.allowlist import AllowlistDenialReason, AllowlistPolicy
 from dapr_ledger.errors import KeyNotFoundError
 from dapr_ledger.jcs import canonicalize
 from dapr_ledger.models import (
     CheckpointRecord,
     HeadAttestationData,
+    HeadAttestationEvent,
     LedgerEntryAppendedEvent,
     LedgerEntryData,
     StoredLedgerEntry,
@@ -24,6 +30,8 @@ from dapr_ledger.models import (
     StreamSnapshotData,
 )
 from dapr_ledger.signing import KeyResolver
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -67,6 +75,12 @@ def normalize_timestamp(ts: datetime | str) -> str:
 def utc_now_iso() -> str:
     """Return the current UTC timestamp truncated to seconds in canonical '...Z' format."""
     return normalize_timestamp(datetime.now(UTC).replace(microsecond=0))
+
+
+def parse_utc_timestamp(ts: datetime | str) -> tuple[str, datetime]:
+    """Normalize a timestamp to canonical UTC '...Z' and return both ISO string and datetime."""
+    iso_z = normalize_timestamp(ts)
+    return iso_z, datetime.fromisoformat(iso_z.replace("Z", "+00:00"))
 
 
 def _entry_to_canonical_dict(
@@ -142,6 +156,17 @@ async def verify_entry(
     allowed_key_ids: Collection[str] | None = None,
 ) -> EntryVerificationResult:
     """Verify a single Ledger Entry's canonical SHA-256 hash and ES256 proof."""
+    raw_ts = (
+        entry.timestamp
+        if isinstance(entry, (LedgerEntryData, StoredLedgerEntry))
+        else entry.get("timestamp")
+    )
+    try:
+        normalize_timestamp(raw_ts)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return EntryVerificationResult(
+            entry_hash="", digest=b"", tamper_reasons=["invalid_timestamp"]
+        )
     try:
         digest = canonical_entry_digest(entry)
     except (TypeError, ValueError):
@@ -454,3 +479,287 @@ def checkpoint_matches_event(
     """Same signed entry content. Signature bytes are ignored on purpose: ECDSA signatures are
     malleable ((r, s) and (r, n - s) are both valid), and the incoming one is already verified."""
     return checkpoint_records_equivalent(existing, incoming)
+
+
+class DropReason(StrEnum):
+    """Reason why an incoming Entry was dropped before delivery to the application handler."""
+
+    INVALID_EVENT_PAYLOAD = "invalid_event_payload"
+    INVALID_EVENT_SCHEMA = "invalid_event_schema"
+    UNSUPPORTED_VERSION_OR_ALGORITHM = "unsupported_event_version_or_algorithm"
+    UNAUTHORIZED_APP_ID = "unauthorized_app_id"
+    UNAUTHORIZED_LEDGER_ID = "unauthorized_ledger_id"
+    UNAUTHORIZED_KEY_ID = "unauthorized_key_id"
+    NON_CANONICAL_PAYLOAD = "non_canonical_payload"
+    ENTRY_HASH_MISMATCH = "entry_hash_mismatch"
+    UNKNOWN_SIGNING_KEY = "unknown_signing_key"
+    SIGNATURE_INVALID = "signature_invalid"
+    MISSING_ACTOR_OR_NOTES = "missing_actor_or_notes"
+    INVALID_TIMESTAMP = "invalid_timestamp"
+    INVALID_PAYLOAD_SCHEMA = "invalid_payload_schema"
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedEntry:
+    """Verified incoming Entry envelope preserving the original raw dict."""
+
+    event: LedgerEntryAppendedEvent
+    raw_event: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedHeadAttestation:
+    """Verified incoming Head Attestation envelope preserving the original raw dict."""
+
+    event: HeadAttestationEvent
+    raw_event: dict[str, Any]
+    attested_at_iso: str
+    attested_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class IgnoredEvent:
+    """Non-error skipped envelope such as an ignored Ledger or Head Attestation."""
+
+    detail: Literal["ignored_ledger", "ignored_head_attestation"]
+    raw_event: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class RejectedEvent:
+    """Typed rejection outcome for an invalid or unauthorized incoming envelope."""
+
+    reason: DropReason | str
+    detail: str
+    raw_event: dict[str, Any]
+    event: LedgerEntryAppendedEvent | HeadAttestationEvent | None = None
+    event_id: str | None = None
+    key_id: str | None = None
+
+
+IncomingResult = VerifiedEntry | VerifiedHeadAttestation | IgnoredEvent | RejectedEvent
+
+
+def _tamper_to_reason(reason: str) -> DropReason | str:
+    if reason == "unsupported_algorithm":
+        return DropReason.UNSUPPORTED_VERSION_OR_ALGORITHM
+    if reason == "attestation_hash_mismatch":
+        return reason
+    try:
+        return DropReason(reason)
+    except ValueError:
+        return DropReason.SIGNATURE_INVALID
+
+
+def _reject(
+    reason: DropReason | str,
+    detail: str,
+    raw_event: dict[str, Any],
+    event: LedgerEntryAppendedEvent | HeadAttestationEvent | None = None,
+) -> RejectedEvent:
+    raw_eid = raw_event.get("event_id")
+    return RejectedEvent(
+        reason=reason,
+        detail=detail,
+        raw_event=raw_event,
+        event=event,
+        event_id=event.event_id
+        if event is not None
+        else (raw_eid if isinstance(raw_eid, str) else None),
+        key_id=event.key_id if event is not None else None,
+    )
+
+
+def _authorize_producer(
+    app_id: str,
+    ledger_id: str,
+    key_id: str,
+    *,
+    policy: AllowlistPolicy | None = None,
+    expected_app_ids: Collection[str] | None = None,
+    allowed_key_ids: Collection[str] | None = None,
+) -> tuple[DropReason, str] | None:
+    if policy is not None:
+        decision = policy.is_authorized(app_id, ledger_id, key_id)
+        if not decision:
+            reason = cast(AllowlistDenialReason, decision.reason)
+            return DropReason(reason.value), cast(str, decision.detail)
+    if expected_app_ids is not None and app_id not in expected_app_ids:
+        return DropReason.UNAUTHORIZED_APP_ID, f"unauthorized_app_id:{app_id}"
+    if allowed_key_ids is not None and key_id not in allowed_key_ids:
+        return DropReason.UNAUTHORIZED_KEY_ID, f"unauthorized_key_id:{_cap_str(key_id) or ''}"
+    return None
+
+
+async def verify_incoming_entry(
+    raw_event: dict[str, Any],
+    *,
+    key_resolver: KeyResolver,
+    policy: AllowlistPolicy | None = None,
+    ledger_ids: Collection[str] | None = None,
+    expected_app_ids: Collection[str] | None = None,
+    allowed_key_ids: Collection[str] | None = None,
+) -> VerifiedEntry | IgnoredEvent | RejectedEvent:
+    """Validate, authorize, and cryptographically verify an unwrapped Entry event dict."""
+    if policy is not None and (expected_app_ids is not None or allowed_key_ids is not None):
+        raise ValueError("Cannot pass both policy and expected_app_id/allowed_key_ids")
+    try:
+        event = LedgerEntryAppendedEvent.model_validate(raw_event)
+    except ValidationError as exc:
+        return _reject(
+            DropReason.INVALID_EVENT_SCHEMA, f"invalid_event_schema:{exc.error_count()}", raw_event
+        )
+
+    entry = event.entry
+    if ledger_ids is not None and entry.ledger_id not in ledger_ids:
+        return IgnoredEvent(detail="ignored_ledger", raw_event=raw_event)
+    if event.event_version != 1 or event.algorithm != "ES256":
+        return _reject(
+            DropReason.UNSUPPORTED_VERSION_OR_ALGORITHM,
+            "unsupported_event_version_or_algorithm",
+            raw_event,
+            event,
+        )
+
+    auth_err = _authorize_producer(
+        entry.app_id,
+        entry.ledger_id,
+        event.key_id,
+        policy=policy,
+        expected_app_ids=expected_app_ids,
+        allowed_key_ids=allowed_key_ids,
+    )
+    if auth_err is not None:
+        return _reject(auth_err[0], auth_err[1], raw_event, event)
+
+    check = await verify_entry(
+        entry,
+        entry_hash=event.entry_hash,
+        key_id=event.key_id,
+        algorithm=event.algorithm,
+        signature=event.signature,
+        key_resolver=key_resolver,
+    )
+    if not check.is_valid:
+        reason_str = check.tamper_reasons[0]
+        return _reject(_tamper_to_reason(reason_str), reason_str, raw_event, event)
+    if not entry.actor.strip() or not entry.notes.strip():
+        return _reject(
+            DropReason.MISSING_ACTOR_OR_NOTES, "missing_actor_or_notes", raw_event, event
+        )
+    return VerifiedEntry(event=event, raw_event=raw_event)
+
+
+async def verify_incoming_attestation(
+    raw_event: dict[str, Any],
+    *,
+    key_resolver: KeyResolver,
+    policy: AllowlistPolicy | None = None,
+) -> VerifiedHeadAttestation | RejectedEvent:
+    """Validate, authorize, and cryptographically verify an unwrapped Head Attestation dict."""
+    try:
+        event = HeadAttestationEvent.model_validate(raw_event)
+    except ValidationError as exc:
+        return _reject(
+            "invalid_attestation_schema",
+            f"invalid_attestation_schema:{exc.error_count()}",
+            raw_event,
+        )
+
+    data = event.attestation
+    if event.event_version != 1 or event.algorithm != "ES256":
+        return _reject(
+            DropReason.UNSUPPORTED_VERSION_OR_ALGORITHM,
+            "attestation_rejected:unsupported_attestation_version_or_algorithm",
+            raw_event,
+            event,
+        )
+    if (
+        (data.chunk_index is None) != (data.total_chunks is None)
+        or (
+            data.chunk_index is not None
+            and data.total_chunks is not None
+            and data.chunk_index >= data.total_chunks
+        )
+        or (data.total_chunks is not None and data.total_chunks > 1 and not data.batch_id)
+    ):
+        return _reject(
+            "invalid_attestation_chunks",
+            "attestation_rejected:invalid_attestation_chunks",
+            raw_event,
+            event,
+        )
+    try:
+        attested_at_iso, attested_at_dt = parse_utc_timestamp(data.attested_at)
+    except (TypeError, ValueError):
+        return _reject(
+            DropReason.INVALID_TIMESTAMP,
+            "attestation_rejected:invalid_attested_at",
+            raw_event,
+            event,
+        )
+
+    auth_err = _authorize_producer(data.app_id, data.ledger_id, event.key_id, policy=policy)
+    if auth_err is not None:
+        return _reject(auth_err[0], f"attestation_rejected:{auth_err[1]}", raw_event, event)
+
+    check = await verify_head_attestation(
+        data,
+        attestation_hash=event.attestation_hash,
+        key_id=event.key_id,
+        algorithm=event.algorithm,
+        signature=event.signature,
+        key_resolver=key_resolver,
+    )
+    if not check.is_valid:
+        tamper = check.tamper_reasons[0]
+        return _reject(
+            _tamper_to_reason(tamper), f"attestation_rejected:{tamper}", raw_event, event
+        )
+    return VerifiedHeadAttestation(event, raw_event, attested_at_iso, attested_at_dt)
+
+
+async def verify_incoming(
+    payload: Any,
+    *,
+    key_resolver: KeyResolver,
+    policy: AllowlistPolicy | None = None,
+    ledger_ids: Collection[str] | None = None,
+    expected_app_ids: Collection[str] | None = None,
+    allowed_key_ids: Collection[str] | None = None,
+    accept_attestations: bool = False,
+) -> IncomingResult:
+    """Decode raw bytes or CloudEvent payloads and verify Entry or Head Attestation envelopes."""
+    if policy is not None and (expected_app_ids is not None or allowed_key_ids is not None):
+        raise ValueError("Cannot pass both policy and expected_app_id/allowed_key_ids")
+
+    body = payload
+    if isinstance(payload, (bytes, bytearray, memoryview)):
+        raw_bytes = bytes(payload)
+        try:
+            body = json.loads(raw_bytes)
+        except (ValueError, RecursionError):
+            logger.warning("Malformed JSON body (%d bytes)", len(raw_bytes))
+            return _reject(
+                DropReason.INVALID_EVENT_PAYLOAD,
+                "invalid_event_payload",
+                {"raw": raw_bytes[:4096].decode("utf-8", errors="replace")},
+            )
+
+    raw_event = body.get("data", body) if isinstance(body, dict) else body
+    if not isinstance(raw_event, dict):
+        return _reject(DropReason.INVALID_EVENT_PAYLOAD, "invalid_event_payload", {"raw": body})
+    if raw_event.get("event_type") == "head_attestation":
+        if not accept_attestations:
+            return IgnoredEvent(detail="ignored_head_attestation", raw_event=raw_event)
+        return await verify_incoming_attestation(
+            raw_event, key_resolver=key_resolver, policy=policy
+        )
+    return await verify_incoming_entry(
+        raw_event,
+        key_resolver=key_resolver,
+        policy=policy,
+        ledger_ids=ledger_ids,
+        expected_app_ids=expected_app_ids,
+        allowed_key_ids=allowed_key_ids,
+    )

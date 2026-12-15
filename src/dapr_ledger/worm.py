@@ -7,8 +7,8 @@ from typing import Any
 
 from pydantic import BaseModel, Field, ValidationError
 
+from dapr_ledger.allowlist import AllowlistPolicy
 from dapr_ledger.azure import download_blobs_with_prefix
-from dapr_ledger.checkpoint import AllowlistPolicy
 from dapr_ledger.models import CheckpointRecord, validate_identifier
 from dapr_ledger.signing import KeyResolver
 from dapr_ledger.storage import _encode_seg, checkpoint_blob_name
@@ -202,9 +202,9 @@ async def verify_stream_checkpoints(
                 reasons.append(f"{label}_missing_or_invalid")
 
         if policy is not None:
-            authorized, auth_reason = policy.is_authorized(app_id, ledger_id, rec.key_id)
-            if not authorized:
-                reasons.append(auth_reason or "unauthorized_producer")
+            decision = policy.is_authorized(app_id, ledger_id, rec.key_id)
+            if not decision:
+                reasons.append(decision.detail or "unauthorized_producer")
 
         check = await verify_entry(
             entry,

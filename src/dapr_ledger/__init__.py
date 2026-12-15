@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from dapr_ledger.checkpoint import AllowlistPolicy, CheckpointReceiver
+from dapr_ledger.allowlist import AllowlistDecision, AllowlistDenialReason, AllowlistPolicy
+from dapr_ledger.checkpoint import CheckpointReceiver, ProcessResult
 from dapr_ledger.dapr_state import (
     DaprStateCheckpointStorage,
     DaprStateLedgerStorage,
@@ -46,7 +47,7 @@ from dapr_ledger.registry import (
     stop_background_worker,
 )
 from dapr_ledger.signing import LocalPemKeyResolver, LocalSigner
-from dapr_ledger.subscriber import DroppedEvent, DropReason, LedgerSubscriber, ProcessResult
+from dapr_ledger.subscriber import DeliveryResult, DroppedEvent, DropReason, LedgerSubscriber
 from dapr_ledger.version import __version__
 from dapr_ledger.worm import (
     StreamVerificationResult,
@@ -61,6 +62,8 @@ from dapr_ledger.worm import (
 
 __all__ = [
     "__version__",
+    "AllowlistDecision",
+    "AllowlistDenialReason",
     "AllowlistPolicy",
     "BackgroundWorker",
     "BackgroundWorkerStats",
@@ -69,6 +72,7 @@ __all__ = [
     "DaprEventPublisher",
     "DaprStateCheckpointStorage",
     "DaprStateLedgerStorage",
+    "DeliveryResult",
     "DropReason",
     "DroppedEvent",
     "EpochCutoverResult",

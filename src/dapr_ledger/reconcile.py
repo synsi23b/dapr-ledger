@@ -5,7 +5,7 @@ from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, Field
 
-from dapr_ledger.checkpoint import AllowlistPolicy
+from dapr_ledger.allowlist import AllowlistPolicy
 from dapr_ledger.errors import LedgerTamperedError
 from dapr_ledger.ledger import Ledger
 from dapr_ledger.models import (
@@ -251,11 +251,9 @@ def _apply_producer_policy(
     if policy is None:
         return
     for ver, p_doc in sorted(prod_by_ver.items()):
-        authorized, auth_reason = policy.is_authorized(
-            app_id, ledger_id, str(p_doc.get("key_id", ""))
-        )
-        if not authorized:
-            reason = auth_reason or "unauthorized_producer"
+        decision = policy.is_authorized(app_id, ledger_id, str(p_doc.get("key_id", "")))
+        if not decision:
+            reason = decision.detail or "unauthorized_producer"
             prod_reasons_by_ver.setdefault(ver, []).append(reason)
             prod_all_reasons.append(f"v{ver}:{reason}")
 

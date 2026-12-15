@@ -62,8 +62,8 @@ class TestHotReloadPolicyAndKeys(unittest.IsolatedAsyncioTestCase):
                 {"ALLOWLIST_PATH": str(allow_link), "ALLOWLIST_RELOAD_INTERVAL_SECONDS": "5.0"},
                 clock=clock,
             )
-            self.assertEqual(policy.is_authorized("app1", "orders", "k1"), (True, None))
-            self.assertFalse(policy.is_authorized("app2", "orders", "k2")[0])
+            self.assertTrue(policy.is_authorized("app1", "orders", "k1"))
+            self.assertFalse(policy.is_authorized("app2", "orders", "k2"))
 
             # Swap ConfigMap symlink to v2 adding app2 and pinning start version
             cfg2 = AllowlistConfig(
@@ -80,18 +80,18 @@ class TestHotReloadPolicyAndKeys(unittest.IsolatedAsyncioTestCase):
 
             # Before TTL expires, policy keeps previous snapshot
             clock.advance(2.0)
-            self.assertFalse(policy.is_authorized("app2", "billing", "k2")[0])
+            self.assertFalse(policy.is_authorized("app2", "billing", "k2"))
 
             # After TTL expires, policy reloads automatically
             clock.advance(3.5)
-            self.assertEqual(policy.is_authorized("app2", "billing", "k2"), (True, None))
+            self.assertTrue(policy.is_authorized("app2", "billing", "k2"))
             self.assertEqual(policy.expected_start_version("app2", "billing", "s1"), 10)
 
             # Mid-write corrupted JSON fails closed to last known-good policy
             (v2_dir / "allowlist.json").write_text('{"apps": ', encoding="utf-8")
             clock.advance(6.0)
-            self.assertEqual(policy.is_authorized("app1", "orders", "k1"), (True, None))
-            self.assertEqual(policy.is_authorized("app2", "billing", "k2"), (True, None))
+            self.assertTrue(policy.is_authorized("app1", "orders", "k1"))
+            self.assertTrue(policy.is_authorized("app2", "billing", "k2"))
 
             # Recovery after valid JSON write completes (without changing mtime requirement issues)
             cfg3 = AllowlistConfig(
@@ -99,20 +99,20 @@ class TestHotReloadPolicyAndKeys(unittest.IsolatedAsyncioTestCase):
             )
             (v2_dir / "allowlist.json").write_text(cfg3.model_dump_json(), encoding="utf-8")
             clock.advance(6.0)
-            self.assertEqual(policy.is_authorized("app3", "audit", "k3"), (True, None))
-            self.assertFalse(policy.is_authorized("app1", "orders", "k1")[0])
+            self.assertTrue(policy.is_authorized("app3", "audit", "k3"))
+            self.assertFalse(policy.is_authorized("app1", "orders", "k1"))
 
             # Strict mode refuses allow_all_local downgrade on reload
             (v2_dir / "allowlist.json").write_text(
                 json.dumps({"allow_all_local": True}), encoding="utf-8"
             )
             clock.advance(6.0)
-            self.assertEqual(policy.is_authorized("app3", "audit", "k3"), (True, None))
+            self.assertTrue(policy.is_authorized("app3", "audit", "k3"))
 
             # Missing file fails closed
             (v2_dir / "allowlist.json").unlink()
             clock.advance(6.0)
-            self.assertEqual(policy.is_authorized("app3", "audit", "k3"), (True, None))
+            self.assertTrue(policy.is_authorized("app3", "audit", "k3"))
 
     async def test_local_pem_resolver_hot_reload_single_file_and_directory(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
