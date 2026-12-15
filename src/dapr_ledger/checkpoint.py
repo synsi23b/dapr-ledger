@@ -18,6 +18,7 @@ from pydantic import ValidationError
 
 from dapr_ledger._internal import (
     KeyedAsyncLock,
+    _cap_str,
     parse_reload_interval,
     stat_fingerprint,
     validate_reload_interval,
@@ -43,24 +44,17 @@ from dapr_ledger.models import (
 )
 from dapr_ledger.signing import KeyResolver
 from dapr_ledger.storage import CheckpointStorage
+from dapr_ledger.subscriber import DroppedEvent, LedgerSubscriber, ProcessResult
 from dapr_ledger.verification import (
     checkpoint_matches_event,
     compute_checkpoint_hash,
     normalize_timestamp,
     utc_now_iso,
-    verify_entry,
     verify_head_attestation,
 )
 from dapr_ledger.version import __version__
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True)
-class ProcessResult:
-    action: Literal["SUCCESS", "RETRY", "DROP"]
-    detail: str
-    incident: SecurityIncident | None = None
 
 
 class AllowlistPolicy:
@@ -265,7 +259,6 @@ def _parse_utc(ts: str) -> datetime:
 
 _TRANSIENT_ERRORS = (StorageUnavailableError, PreconditionFailedError, KeyResolutionTransientError)
 _MAX_UNTRUSTED_RAW_BYTES = 4096
-_MAX_INCIDENT_STR = 256
 _MAX_INFLIGHT_ATTESTATION_CHUNKS = 64
 _MAX_RAW_EVENT_DEPTH = 64
 
@@ -282,13 +275,6 @@ def _exceeds_depth(obj: Any, max_depth: int = _MAX_RAW_EVENT_DEPTH) -> bool:
                 if isinstance(v, (dict, list, tuple)):
                     stack.append((v, depth + 1))
     return False
-
-
-def _cap_str(val: Any, limit: int = _MAX_INCIDENT_STR) -> str | None:
-    if not isinstance(val, str) or not val:
-        return None
-    clean = "".join("?" if (ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F) else c for c in val)
-    return clean if len(clean) <= limit else f"{clean[:limit]}...[truncated]"
 
 
 def _cap_raw_event(raw_event: dict[str, Any]) -> dict[str, Any]:
@@ -399,7 +385,14 @@ class CheckpointReceiver:
             raise ValueError("gap_timeout_seconds must be > 0 or None")
         self._storage = storage
         self._key_resolver = key_resolver
-        self._policy = policy
+        self._policy_ref = policy
+        self._subscriber: LedgerSubscriber[dict[str, Any]] = LedgerSubscriber(
+            key_resolver=key_resolver,
+            policy=policy,
+            on_entry=self._handle_verified_entry,
+            on_drop=self._handle_dropped_event,
+            on_attestation=self.process_head_attestation,
+        )
         self._attestation_skew = timedelta(seconds=attestation_clock_skew_seconds)
         self._gap_timeout_seconds = gap_timeout_seconds
         self._clock = clock
@@ -416,6 +409,15 @@ class CheckpointReceiver:
         self._last_accepted_at: str | None = None
         self._attestations_verified = 0
         self._last_attestation_at: str | None = None
+
+    @property
+    def _policy(self) -> AllowlistPolicy:
+        return self._policy_ref
+
+    @_policy.setter
+    def _policy(self, value: AllowlistPolicy) -> None:
+        self._policy_ref = value
+        self._subscriber.policy = value
 
     def _emit_counter(
         self, name: str, amount: int = 1, attributes: dict[str, Any] | None = None
@@ -633,81 +635,42 @@ class CheckpointReceiver:
         )
         return ProcessResult(action="DROP", detail=incident.reason, incident=incident)
 
-    async def handle_event(self, payload: dict[str, Any]) -> ProcessResult:
-        """Process a Dapr CloudEvent envelope or unwrapped event dict."""
-        raw_event = payload.get("data", payload) if isinstance(payload, dict) else payload
-        if not isinstance(raw_event, dict):
-            try:
-                return await self._drop_with_incident(
-                    reason="invalid_event_payload",
-                    raw_event={"raw": payload},
-                    halt_stream=False,
-                )
-            except _TRANSIENT_ERRORS as exc:
-                return ProcessResult(action="RETRY", detail=str(exc))
-        if raw_event.get("event_type") == "head_attestation":
-            return await self.process_head_attestation(raw_event)
-        return await self.process_raw_event(raw_event)
+    async def _handle_dropped_event(self, dropped: DroppedEvent) -> ProcessResult:
+        return await self._drop_with_incident(
+            reason=dropped.detail,
+            raw_event=dropped.raw_event,
+            event=dropped.event,
+            event_id=dropped.event_id,
+            halt_stream=False,
+        )
 
-    async def process_raw_event(self, raw_event: dict[str, Any]) -> ProcessResult:
-        """Process an unwrapped LedgerEntryAppendedEvent dict."""
-        try:
-            try:
-                event = LedgerEntryAppendedEvent.model_validate(raw_event)
-            except ValidationError as exc:
-                return await self._drop_with_incident(
-                    reason=f"invalid_event_schema:{exc.error_count()}",
-                    raw_event=raw_event,
-                    event_id=raw_event.get("event_id") if isinstance(raw_event, dict) else None,
-                    halt_stream=False,
-                )
-
-            # Authenticate before touching stream state: nothing below may halt a stream
-            # unless the event is validly signed by a key allowlisted for its app_id.
-            reject = await self._authenticate_entry(event)
-            if reject is not None:
-                return await self._drop_with_incident(
-                    reason=reject,
-                    raw_event=raw_event,
-                    event=event,
-                    halt_stream=False,
-                )
-
-            entry = event.entry
-            async with self._stream_locks.acquire(
-                (entry.app_id, entry.ledger_id, entry.stream_key)
-            ):
-                return await self._apply_state_machine(raw_event, event)
-        except _TRANSIENT_ERRORS as exc:
-            return ProcessResult(action="RETRY", detail=str(exc))
-
-    async def _authenticate_entry(self, event: LedgerEntryAppendedEvent) -> str | None:
-        """Return a rejection reason, or None if the event is authentic and well-formed."""
+    async def _handle_verified_entry(
+        self, event: LedgerEntryAppendedEvent, _payload: dict[str, Any]
+    ) -> ProcessResult:
         entry = event.entry
-        if event.event_version != 1 or event.algorithm != "ES256":
-            return "unsupported_event_version_or_algorithm"
-        authorized, auth_reason = self._policy.is_authorized(
-            entry.app_id, entry.ledger_id, event.key_id
-        )
-        if not authorized:
-            return auth_reason or "unauthorized_producer"
-        check = await verify_entry(
-            entry,
-            entry_hash=event.entry_hash,
-            key_id=event.key_id,
-            algorithm=event.algorithm,
-            signature=event.signature,
-            key_resolver=self._key_resolver,
-        )
-        if not check.is_valid:
-            return check.tamper_reasons[0]
-        if not entry.actor.strip() or not entry.notes.strip():
-            return "missing_actor_or_notes"
         try:
             _parse_utc(entry.timestamp)
         except (TypeError, ValueError):
-            return "invalid_timestamp"
-        return None
+            return await self._drop_with_incident(
+                reason="invalid_timestamp",
+                raw_event=event.model_dump(mode="json"),
+                event=event,
+                halt_stream=False,
+            )
+        async with self._stream_locks.acquire((entry.app_id, entry.ledger_id, entry.stream_key)):
+            return await self._apply_state_machine(event.model_dump(mode="json"), event)
+
+    async def handle_bytes(self, raw: bytes) -> ProcessResult:
+        """Decode raw JSON bytes and process a Dapr CloudEvent or unwrapped event."""
+        return await self._subscriber.handle_bytes(raw)
+
+    async def handle_event(self, payload: dict[str, Any]) -> ProcessResult:
+        """Process a Dapr CloudEvent envelope or unwrapped event dict."""
+        return await self._subscriber.handle_event(payload)
+
+    async def process_raw_event(self, raw_event: dict[str, Any]) -> ProcessResult:
+        """Process an unwrapped LedgerEntryAppendedEvent dict."""
+        return await self._subscriber.process_raw_event(raw_event)
 
     async def _scan_worm_tip(self, start_cp: CheckpointRecord) -> CheckpointRecord:
         e = start_cp.entry

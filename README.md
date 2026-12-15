@@ -288,6 +288,47 @@ Follow these steps when you start producer services and rotate keys in productio
 3. Add the new versioned Key Vault `key_id` URL to `AllowlistConfig.apps[app_id].key_ids` before you roll producer pods. Keep historical version URLs in the allowlist. Keeping them keeps `retry_unpublished()` and historical inspections authorized. On the receiver, `AllowlistPolicy` and `LocalPemKeyResolver` hot-reload file changes without a restart (`ALLOWLIST_RELOAD_INTERVAL_SECONDS` and `LOCAL_PUBLIC_KEY_RELOAD_INTERVAL_SECONDS`, default `5.0`s on the FastAPI server). If a reloaded file is unreadable or invalid, both fall back to the last known-good state.
 4. Do not delete keys in Azure Key Vault. Soft-deleted keys return `404` and cause `unknown_signing_key` errors. Enable Soft Delete and Purge Protection with retention at least equal to your WORM retention period. Deny `Microsoft.KeyVault/vaults/keys/delete` through RBAC or Azure Policy. To retire an old key version, set `enabled=false` instead of deleting it. A disabled key still serves its public JWK on `get_key`.
 
+## Verified topic subscriber
+
+Use `LedgerSubscriber` in any Python microservice to consume a ledger topic with public keys only. It parses each incoming event and makes sure that the signature and JCS hash match. It also filters by `expected_app_id`, `ledger_id`, `allowed_key_ids`, or `policy`. If you pass a Pydantic `schema`, it builds the model from the entry payload before calling `on_entry`. If you omit `schema`, it passes the raw payload dictionary to `on_entry`. Events that fail these rules call your optional `on_drop` handler with a `DropReason` value and return `DROP`.
+
+```python
+from dapr_ledger import DropReason, LedgerSubscriber, LocalPemKeyResolver
+from fastapi import FastAPI
+from pydantic import BaseModel
+
+
+class WorkType(BaseModel):
+    type: str
+    label: str
+    color: str
+
+
+def handle_entry(event, work_type: WorkType) -> None:
+    print(event.entry.stream_key, event.entry.version, work_type.label)
+
+
+def handle_drop(dropped) -> None:
+    if dropped.reason == DropReason.SIGNATURE_INVALID:
+        print("bad signature:", dropped.event_id)
+
+
+subscriber = LedgerSubscriber(
+    key_resolver=LocalPemKeyResolver("/etc/dapr-ledger/keys"),
+    schema=WorkType,
+    expected_app_id="time-tracker",
+    ledger_id="work_types",
+    on_entry=handle_entry,
+    on_drop=handle_drop,
+    topic="ledger-entries",
+)
+
+app = FastAPI()
+subscriber.mount_fastapi(app, app_api_token="dapr-token")
+```
+
+For frameworks other than FastAPI, call `await subscriber.handle_bytes(raw_body)` or `await subscriber.handle_event(payload)`.
+
 ## Checkpoint receiver usage
 
 You can embed `CheckpointReceiver` directly in Python without FastAPI. Use `AzureBlobCheckpointStorage` for cloud WORM retention, `FileCheckpointStorage` for append-only local JSONL files, or `DaprStateCheckpointStorage` for Dapr state stores. Before you run this code, create the target storage directory and set `ALLOWLIST_JSON` or `ALLOWLIST_PATH`:
@@ -403,6 +444,8 @@ You can also run the reference FastAPI server or container image. It refuses to 
 | `AUTH_MODE` | `entra` or `easyauth` (`local` uses HS256 with a 32-byte `DEV_JWT_SECRET`, and `insecure-headers` trusts `X-Actor` for development only) |
 | `APP_API_TOKEN` | Required. Dapr must send it as `dapr-api-token` on the event route |
 | `ALLOWLIST_JSON` / `ALLOWLIST_PATH` | Required |
+| `DAPR_PUBSUB_NAME` | Dapr pub/sub component name returned by `/dapr/subscribe` (default `pubsub`) |
+| `LEDGER_TOPIC` | Dapr pub/sub topic name returned by `/dapr/subscribe` (default `ledger-entries`) |
 | `READ_ROLE` | If set, the read API (`/metrics`, `/metrics/prometheus`, `/checkpoints`, `/incidents`) requires this role |
 | `INCIDENTS_CONTAINER` | Dedicated WORM container for `AzureBlobCheckpointStorage` security incidents (default `incidents`) |
 | `KEY_VAULT_ALLOWED_HOSTS` | Required when `KEY_RESOLVER_BACKEND=azure`, comma-separated. Limits the Key Vault hosts the resolver contacts |

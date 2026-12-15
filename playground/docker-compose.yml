@@ -56,6 +56,8 @@ services:
       KEY_RESOLVER_BACKEND: local
       LOCAL_PUBLIC_KEY_PATH: /data/public-keys
       ALLOWLIST_PATH: /data/config/allowlist.json
+      DAPR_PUBSUB_NAME: ${DAPR_PUBSUB_NAME:-pubsub}
+      LEDGER_TOPIC: ${LEDGER_TOPIC:-ledger-entries}
       APP_API_TOKEN: ${PLAYGROUND_APP_API_TOKEN:-playground-dapr-app-token}
       AUTH_MODE: insecure-headers
       DAPR_LEDGER_INSECURE_DEV: "1"
@@ -156,6 +158,8 @@ services:
       DAPR_HTTP_URL: http://producer-dapr:3500
       DAPR_APP_ID: ${PRODUCER_APP_ID:-playground-producer}
       LEDGER_ID: ${PRODUCER_LEDGER_ID:-demo_ledger}
+      DAPR_PUBSUB_NAME: ${DAPR_PUBSUB_NAME:-pubsub}
+      LEDGER_TOPIC: ${LEDGER_TOPIC:-ledger-entries}
       SIGNING_KEY_PATH: /data/keys/producer.pem
       PRODUCER_STREAM: ${PRODUCER_STREAM:-heartbeat}
       PRODUCER_INTERVAL_SECONDS: ${PRODUCER_INTERVAL_SECONDS:-5}
@@ -192,6 +196,8 @@ services:
       RECEIVER_URL: http://checkpoint-receiver:8000
       DAPR_APP_ID: ${PRODUCER_APP_ID:-playground-producer}
       LEDGER_ID: ${PRODUCER_LEDGER_ID:-demo_ledger}
+      DAPR_PUBSUB_NAME: ${DAPR_PUBSUB_NAME:-pubsub}
+      LEDGER_TOPIC: ${LEDGER_TOPIC:-ledger-entries}
       SIGNING_KEY_PATH: /data/keys/producer.pem
     volumes:
       - playground-keys:/data/keys:ro

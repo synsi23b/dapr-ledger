@@ -89,7 +89,9 @@ ENV PATH="/app/.venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONFAULTHANDLER=1 \
     HOST=0.0.0.0 \
-    PORT=8000
+    PORT=8000 \
+    DAPR_PUBSUB_NAME=pubsub \
+    LEDGER_TOPIC=ledger-entries
 
 EXPOSE 8000
 

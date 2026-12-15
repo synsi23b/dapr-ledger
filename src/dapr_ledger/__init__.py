@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dapr_ledger.checkpoint import AllowlistPolicy, CheckpointReceiver, ProcessResult
+from dapr_ledger.checkpoint import AllowlistPolicy, CheckpointReceiver
 from dapr_ledger.dapr_state import (
     DaprStateCheckpointStorage,
     DaprStateLedgerStorage,
@@ -15,7 +15,12 @@ from dapr_ledger.errors import (
 from dapr_ledger.file_storage import FileCheckpointStorage
 from dapr_ledger.jcs import canonicalize
 from dapr_ledger.ledger import Ledger
-from dapr_ledger.models import LedgerEntry, StreamSnapshot, StreamSnapshotData
+from dapr_ledger.models import (
+    LedgerEntry,
+    LedgerEntryAppendedEvent,
+    StreamSnapshot,
+    StreamSnapshotData,
+)
 from dapr_ledger.publisher import DaprEventPublisher, NullPublisher
 from dapr_ledger.reconcile import (
     EpochCutoverResult,
@@ -41,6 +46,7 @@ from dapr_ledger.registry import (
     stop_background_worker,
 )
 from dapr_ledger.signing import LocalPemKeyResolver, LocalSigner
+from dapr_ledger.subscriber import DroppedEvent, DropReason, LedgerSubscriber, ProcessResult
 from dapr_ledger.version import __version__
 from dapr_ledger.worm import (
     StreamVerificationResult,
@@ -63,14 +69,18 @@ __all__ = [
     "DaprEventPublisher",
     "DaprStateCheckpointStorage",
     "DaprStateLedgerStorage",
+    "DropReason",
+    "DroppedEvent",
     "EpochCutoverResult",
     "FileCheckpointStorage",
     "Ledger",
     "LedgerEntry",
+    "LedgerEntryAppendedEvent",
     "LedgerError",
     "LedgerNotConfiguredError",
     "LedgerRollbackError",
     "LedgerRuntime",
+    "LedgerSubscriber",
     "LedgerTamperedError",
     "LoadedWormStream",
     "LocalPemKeyResolver",

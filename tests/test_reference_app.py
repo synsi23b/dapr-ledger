@@ -1384,6 +1384,34 @@ class TestReferenceFastApiApp(unittest.TestCase):
         m_st.assert_called_once()
         m_res.assert_called_once()
 
+    def test_ledger_topic_and_pubsub_env_override_subscribe_route(self) -> None:
+        cfg = ReferenceConfig.from_env(
+            {
+                "DAPR_LEDGER_INSECURE_DEV": "1",
+                "AUTH_MODE": "insecure-headers",
+                "DAPR_PUBSUB_NAME": "custom-pubsub",
+                "LEDGER_TOPIC": "custom-ledger-topic",
+            }
+        )
+        app = create_app(
+            storage=InMemoryCheckpointStorage(),
+            policy=AllowlistPolicy(AllowlistConfig(allow_all_local=True)),
+            config=cfg,
+        )
+        with TestClient(app) as client:
+            sub = client.get("/dapr/subscribe")
+            self.assertEqual(sub.status_code, 200)
+            self.assertEqual(
+                sub.json(),
+                [
+                    {
+                        "pubsubname": "custom-pubsub",
+                        "topic": "custom-ledger-topic",
+                        "route": "/events/ledger-entries",
+                    }
+                ],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,7 +7,7 @@ from collections.abc import AsyncIterator, Hashable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Generic, TypeVar
+from typing import Any, Generic, TypeVar
 
 K = TypeVar("K", bound=Hashable)
 
@@ -81,3 +81,13 @@ def parse_reload_interval(
     if not math.isfinite(val) or val < 0:
         raise ValueError(f"{name} must be >= 0 or 'none', got {raw!r}")
     return val
+
+
+_MAX_INCIDENT_STR = 256
+
+
+def _cap_str(val: Any, limit: int = _MAX_INCIDENT_STR) -> str | None:
+    if not isinstance(val, str) or not val:
+        return None
+    clean = "".join("?" if (ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F) else c for c in val)
+    return clean if len(clean) <= limit else f"{clean[:limit]}...[truncated]"

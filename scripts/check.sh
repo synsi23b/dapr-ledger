@@ -145,6 +145,8 @@ print('Container hardening invariants OK')
     -e CHECKPOINT_STORAGE_BACKEND=file \
     -e AUTH_MODE=easyauth \
     -e APP_API_TOKEN=local-check-token \
+    -e DAPR_PUBSUB_NAME=smoke-pubsub \
+    -e LEDGER_TOPIC=smoke-ledger-topic \
     -e LOG_FORMAT=json \
     -e 'ALLOWLIST_JSON={"apps":{"app1":{"key_ids":["kid-1"]}}}' \
     "${APP_IMAGE}")"
@@ -171,6 +173,14 @@ req = urllib.request.Request(
 )
 with urllib.request.urlopen(req, timeout=2) as r:
     assert r.status == 200
+    subs = json.loads(r.read())
+    assert subs == [
+        {
+            'pubsubname': 'smoke-pubsub',
+            'topic': 'smoke-ledger-topic',
+            'route': '/events/ledger-entries',
+        }
+    ], subs
 print('Live hardened smoke test OK')
 "
 

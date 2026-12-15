@@ -341,13 +341,7 @@ def create_app(
             chunks.append(chunk)
         raw = b"".join(chunks)
         receiver: CheckpointReceiver = request.app.state.receiver
-        try:
-            body = json.loads(raw)
-        except (ValueError, RecursionError):
-            logger.warning("Malformed JSON body (%d bytes) on /events/ledger-entries", len(raw))
-            result = await receiver.handle_event(raw[:4096].decode("utf-8", errors="replace"))  # type: ignore[arg-type]
-            return {"status": result.action}
-        result = await receiver.handle_event(body)
+        result = await receiver.handle_bytes(raw)
         return {"status": result.action}
 
     @app.get("/metrics", response_model=MetricsSummary)
