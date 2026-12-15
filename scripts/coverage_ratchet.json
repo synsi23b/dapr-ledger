@@ -29,7 +29,7 @@
         "src/dapr_ledger/reference/auth.py": 99.3,
         "src/dapr_ledger/reference/config.py": 100.0,
         "src/dapr_ledger/registry.py": 98.1,
-        "src/dapr_ledger/signing.py": 95.8,
+        "src/dapr_ledger/signing.py": 96.7,
         "src/dapr_ledger/storage.py": 100.0,
         "src/dapr_ledger/subscriber.py": 100.0,
         "src/dapr_ledger/testing.py": 94.0,

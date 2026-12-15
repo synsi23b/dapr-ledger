@@ -3,13 +3,17 @@ from __future__ import annotations
 import asyncio
 import math
 import os
-from collections.abc import AsyncIterator, Hashable
+import threading
+import time
+from collections.abc import AsyncIterator, Callable, Hashable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Generic, TypeVar
+from typing import Any, Generic, TypeVar, cast
 
 K = TypeVar("K", bound=Hashable)
+T = TypeVar("T")
+_MISSING = object()
 
 
 @dataclass
@@ -59,13 +63,6 @@ def stat_fingerprint(path: Path) -> tuple[int, int, int] | None:
     return (st.st_mtime_ns, st.st_size, st.st_ino)
 
 
-def validate_reload_interval(value: float | None) -> float | None:
-    """Validate an optional non-negative finite reload interval in seconds."""
-    if value is not None and (not math.isfinite(value) or value < 0):
-        raise ValueError("reload_interval_seconds must be finite and >= 0 or None")
-    return value
-
-
 def parse_reload_interval(
     raw: str | None,
     *,
@@ -81,6 +78,89 @@ def parse_reload_interval(
     if not math.isfinite(val) or val < 0:
         raise ValueError(f"{name} must be >= 0 or 'none', got {raw!r}")
     return val
+
+
+class FailClosedReloader(Generic[T]):
+    """Thread-safe TTL-throttled, fingerprint-checked, fail-closed snapshot reloader."""
+
+    def __init__(
+        self,
+        *,
+        fingerprint: Callable[[], Any] | None = None,
+        loader: Callable[[bool], T] | None = None,
+        initial: Any = _MISSING,
+        reload_interval_seconds: float | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        error_types: tuple[type[Exception], ...] = (OSError, ValueError),
+        on_error: Callable[[Exception], None] | None = None,
+    ) -> None:
+        if initial is _MISSING and (fingerprint is None or loader is None):
+            raise ValueError("initial is required when fingerprint or loader is None")
+        self.lock: Any = threading.RLock()
+        self._fingerprint = fingerprint
+        self._loader = loader
+        iv = reload_interval_seconds
+        if iv is not None and (not math.isfinite(iv) or iv < 0):
+            raise ValueError("reload_interval_seconds must be finite and >= 0 or None")
+        self._reload_interval_seconds = iv
+        self._clock = clock
+        self._error_types = error_types
+        self._on_error = on_error
+        init = initial is not _MISSING
+        self._initialized = init
+        self._value: Any = initial
+        self._last_checked: float | None = clock() if init and fingerprint is not None else None
+        self._last_fingerprint: Any = fingerprint() if init and fingerprint is not None else None
+
+    @property
+    def current(self) -> T:
+        with self.lock:
+            return cast(T, self._value)
+
+    def set(self, value: T) -> None:
+        with self.lock:
+            self._value = value
+            self._initialized = True
+
+    def get(self) -> T:
+        with self.lock:
+            if not self._initialized:
+                fp = cast(Callable[[], Any], self._fingerprint)()
+                self._value = cast(Callable[[bool], T], self._loader)(False)
+                self._last_fingerprint = fp
+                self._last_checked = self._clock()
+                self._initialized = True
+            elif self._fingerprint is not None and self._reload_interval_seconds is not None:
+                self.reload(force=False)
+            return cast(T, self._value)
+
+    def reload(self, *, force: bool = False) -> bool:
+        """Reload snapshot if changed, keeping the last known-good value on failure."""
+        if self._fingerprint is None or self._loader is None:
+            return False
+        with self.lock:
+            now = self._clock()
+            if (
+                not force
+                and self._reload_interval_seconds is not None
+                and self._last_checked is not None
+                and (now - self._last_checked) < self._reload_interval_seconds
+            ):
+                return False
+            self._last_checked = now
+            fp = self._fingerprint()
+            if not force and self._initialized and fp == self._last_fingerprint:
+                return False
+            try:
+                new_value = self._loader(self._initialized)
+            except self._error_types as exc:
+                if self._on_error is not None:
+                    self._on_error(exc)
+                return False
+            self._value = new_value
+            self._last_fingerprint = fp
+            self._initialized = True
+            return True
 
 
 _MAX_INCIDENT_STR = 256

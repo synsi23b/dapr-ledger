@@ -930,8 +930,8 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
                 def __exit__(self, *args: Any) -> Any:
                     return self._inner.__exit__(*args)
 
-            spy = _LockSpy(policy._lock)
-            policy._lock = spy  # type: ignore[assignment]
+            spy = _LockSpy(policy._reloader.lock)
+            policy._reloader.lock = spy
             _ = policy.config
             self.assertEqual(spy.enters, 1)
             policy.config = cfg_b

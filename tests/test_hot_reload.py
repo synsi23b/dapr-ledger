@@ -17,6 +17,7 @@ from dapr_ledger import (  # noqa: E402
     LocalPemKeyResolver,
     LocalSigner,
 )
+from dapr_ledger._internal import FailClosedReloader  # noqa: E402
 from dapr_ledger.errors import KeyNotFoundError  # noqa: E402
 from dapr_ledger.models import AllowlistConfig, AppAllowlistEntry  # noqa: E402
 from dapr_ledger.testing import (  # noqa: E402
@@ -259,6 +260,24 @@ class TestHotReloadPolicyAndKeys(unittest.IsolatedAsyncioTestCase):
 
             res_after = await receiver.handle_event(ev2)
             self.assertEqual(res_after.action, "SUCCESS")
+
+            # FailClosedReloader edge cases and inline/missing keys_by_id
+            with self.assertRaises(ValueError):
+                FailClosedReloader()
+            silent_reloader = FailClosedReloader(
+                initial="ok",
+                fingerprint=lambda: 1,
+                loader=lambda _r: (_ for _ in ()).throw(ValueError("boom")),
+                on_error=None,
+            )
+            self.assertFalse(silent_reloader.reload(force=True))
+            self.assertEqual(silent_reloader.get(), "ok")
+
+            inline_only = LocalPemKeyResolver(inline_pems={s1.key_id: s1.public_pem})
+            self.assertFalse(inline_only.reload())
+            missing_by_id = LocalPemKeyResolver(keys_by_id={"k-miss": root / "missing.pem"})
+            with self.assertRaises(KeyNotFoundError):
+                await missing_by_id.get_public_key("k-miss")
 
 
 if __name__ == "__main__":

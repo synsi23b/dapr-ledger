@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -13,10 +12,10 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from dapr_ledger._internal import (
+    FailClosedReloader,
     _cap_str,
     parse_reload_interval,
     stat_fingerprint,
-    validate_reload_interval,
 )
 from dapr_ledger.models import AllowlistConfig
 
@@ -70,74 +69,44 @@ class AllowlistPolicy:
         strict: bool = True,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        self._config = config
-        self._source_path = Path(source_path) if source_path is not None else None
-        self._reload_interval_seconds = validate_reload_interval(reload_interval_seconds)
         self._strict = strict
-        self._clock = clock
-        self._lock = threading.RLock()
-        self._last_checked: float | None = clock() if self._source_path is not None else None
-        self._last_stat: tuple[int, int, int] | None = (
-            stat_fingerprint(self._source_path) if self._source_path is not None else None
+        path = Path(source_path) if source_path is not None else None
+        self._reloader: FailClosedReloader[AllowlistConfig] = FailClosedReloader(
+            initial=config,
+            fingerprint=(lambda: stat_fingerprint(path)) if path is not None else None,
+            loader=(lambda _r: self._load_from_disk(path)) if path is not None else None,
+            reload_interval_seconds=reload_interval_seconds,
+            clock=clock,
+            error_types=(OSError, ValueError, ValidationError),
+            on_error=lambda exc: logger.warning(
+                "Failed reloading allowlist from %s; keeping last known-good policy: %s",
+                path,
+                exc,
+            ),
         )
+
+    def _load_from_disk(self, path: Path) -> AllowlistConfig:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        cfg = AllowlistConfig.model_validate(data)
+        if self._strict and cfg.allow_all_local and not cfg.apps:
+            raise ValueError("allow_all_local without apps rejected in strict mode")
+        return cfg
 
     @property
     def config(self) -> AllowlistConfig:
-        with self._lock:
-            return self._config
+        return self._reloader.current
 
     @config.setter
     def config(self, value: AllowlistConfig) -> None:
-        with self._lock:
-            self._config = value
+        self._reloader.set(value)
 
     def reload(self, *, force: bool = False) -> bool:
         """Reload allowlist JSON from disk if changed, failing closed to last known-good."""
-        if self._source_path is None:
-            return False
-        with self._lock:
-            now = self._clock()
-            if (
-                not force
-                and self._reload_interval_seconds is not None
-                and self._last_checked is not None
-                and (now - self._last_checked) < self._reload_interval_seconds
-            ):
-                return False
-            self._last_checked = now
-            fp = stat_fingerprint(self._source_path)
-            if fp is None:
-                logger.warning(
-                    "Allowlist file unavailable at %s; keeping last known-good policy",
-                    self._source_path,
-                )
-                return False
-            if not force and fp == self._last_stat:
-                return False
-            try:
-                data = json.loads(self._source_path.read_text(encoding="utf-8"))
-                cfg = AllowlistConfig.model_validate(data)
-                if self._strict and cfg.allow_all_local and not cfg.apps:
-                    raise ValueError("allow_all_local without apps rejected in strict mode")
-            except (OSError, ValueError, ValidationError) as exc:
-                logger.warning(
-                    "Failed reloading allowlist from %s; keeping last known-good policy: %s",
-                    self._source_path,
-                    exc,
-                )
-                return False
-            self._config = cfg
-            self._last_stat = fp
-            return True
-
-    def _maybe_reload(self) -> None:
-        if self._source_path is not None and self._reload_interval_seconds is not None:
-            self.reload(force=False)
+        return self._reloader.reload(force=force)
 
     def is_authorized(self, app_id: str, ledger_id: str, key_id: str) -> AllowlistDecision:
         """Check whether an application, Ledger, and signing key are permitted by this Allowlist."""
-        self._maybe_reload()
-        cfg = self.config
+        cfg = self._reloader.get()
         if cfg.allow_all_local and not cfg.apps:
             return AllowlistDecision.allow()
         entry = cfg.apps.get(app_id)
@@ -158,8 +127,7 @@ class AllowlistPolicy:
         return AllowlistDecision.allow()
 
     def expected_start_version(self, app_id: str, ledger_id: str, stream_key: str) -> int | None:
-        self._maybe_reload()
-        pins = self.config.expected_start_versions
+        pins = self._reloader.get().expected_start_versions
         for candidate in (
             f"{app_id}/{ledger_id}/{stream_key}",
             f"{app_id}/{ledger_id}/*",

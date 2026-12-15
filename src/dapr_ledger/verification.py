@@ -86,30 +86,18 @@ def parse_utc_timestamp(ts: datetime | str) -> tuple[str, datetime]:
 def _entry_to_canonical_dict(
     entry: LedgerEntryData | StoredLedgerEntry | Mapping[str, Any],
 ) -> dict[str, Any]:
-    if isinstance(entry, (LedgerEntryData, StoredLedgerEntry)):
-        return {
-            "app_id": entry.app_id,
-            "ledger_id": entry.ledger_id,
-            "ledger_module_version": entry.ledger_module_version,
-            "stream_key": entry.stream_key,
-            "version": entry.version,
-            "actor": entry.actor,
-            "notes": entry.notes,
-            "timestamp": normalize_timestamp(entry.timestamp),
-            "prev_hash": entry.prev_hash,
-            "payload": entry.payload,
-        }
+    val = entry.get if isinstance(entry, Mapping) else lambda k, d=None: getattr(entry, k, d)
     return {
-        "app_id": entry["app_id"],
-        "ledger_id": entry["ledger_id"],
-        "ledger_module_version": entry["ledger_module_version"],
-        "stream_key": entry["stream_key"],
-        "version": entry["version"],
-        "actor": entry["actor"],
-        "notes": entry["notes"],
-        "timestamp": normalize_timestamp(entry["timestamp"]),
-        "prev_hash": entry.get("prev_hash"),
-        "payload": entry["payload"],
+        "app_id": val("app_id"),
+        "ledger_id": val("ledger_id"),
+        "ledger_module_version": val("ledger_module_version"),
+        "stream_key": val("stream_key"),
+        "version": val("version"),
+        "actor": val("actor"),
+        "notes": val("notes"),
+        "timestamp": normalize_timestamp(val("timestamp")),
+        "prev_hash": val("prev_hash"),
+        "payload": val("payload"),
     }
 
 

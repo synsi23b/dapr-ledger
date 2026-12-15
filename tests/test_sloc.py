@@ -12,8 +12,8 @@ SRC_DIR = Path(__file__).resolve().parents[1] / "src" / "dapr_ledger"
 # Neither any individual core file nor the total core SLOC may exceed these caps.
 CORE_SLOC_BUDGET: dict[str, int] = {
     "__init__.py": 117,
-    "_internal.py": 68,
-    "allowlist.py": 219,
+    "_internal.py": 142,
+    "allowlist.py": 187,
     "dapr_http.py": 329,
     "checkpoint.py": 1111,
     "errors.py": 15,
@@ -22,12 +22,12 @@ CORE_SLOC_BUDGET: dict[str, int] = {
     "models.py": 210,
     "publisher.py": 52,
     "registry.py": 485,
-    "signing.py": 272,
+    "signing.py": 240,
     "storage.py": 161,
-    "verification.py": 640,
+    "verification.py": 628,
     "version.py": 2,
 }
-MAX_CORE_SLOC = 4864
+MAX_CORE_SLOC = 4862
 
 # Backend/storage adapters, consumer/framework adapters, tools, and test doubles.
 # Capped per-file so existing adapters do not bloat; adding a new backend only
