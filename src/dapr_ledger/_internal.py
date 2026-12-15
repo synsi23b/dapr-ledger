@@ -8,6 +8,7 @@ import time
 from collections.abc import AsyncIterator, Callable, Hashable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Generic, TypeVar, cast
 
@@ -171,3 +172,30 @@ def _cap_str(val: Any, limit: int = _MAX_INCIDENT_STR) -> str | None:
         return None
     clean = "".join("?" if (ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F) else c for c in val)
     return clean if len(clean) <= limit else f"{clean[:limit]}...[truncated]"
+
+
+def normalize_timestamp(ts: datetime | str) -> str:
+    """Normalize a datetime or ISO-8601 string to canonical UTC '...Z' format."""
+    if isinstance(ts, str):
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    elif isinstance(ts, datetime):
+        dt = ts
+    else:
+        raise TypeError(f"Expected datetime or ISO-8601 str, got {type(ts).__name__}")
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    try:
+        return dt.astimezone(UTC).isoformat().replace("+00:00", "Z")
+    except OverflowError as exc:
+        raise ValueError(f"Timestamp out of UTC range: {ts!r}") from exc
+
+
+def utc_now_iso() -> str:
+    """Return the current UTC timestamp truncated to seconds in canonical '...Z' format."""
+    return normalize_timestamp(datetime.now(UTC).replace(microsecond=0))
+
+
+def parse_utc_timestamp(ts: datetime | str) -> tuple[str, datetime]:
+    """Normalize a timestamp to canonical UTC '...Z' and return both ISO string and datetime."""
+    iso_z = normalize_timestamp(ts)
+    return iso_z, datetime.fromisoformat(iso_z.replace("Z", "+00:00"))

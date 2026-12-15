@@ -9,6 +9,7 @@ from urllib.parse import quote
 
 from pydantic import ValidationError
 
+from dapr_ledger._internal import normalize_timestamp
 from dapr_ledger.errors import ConcurrentWriteError, LedgerTamperedError
 from dapr_ledger.models import (
     CheckpointRecord,
@@ -17,7 +18,6 @@ from dapr_ledger.models import (
     StreamCursor,
     StreamSnapshot,
 )
-from dapr_ledger.verification import normalize_timestamp
 
 StoredEntry = StoredLedgerEntry | dict[str, Any]
 

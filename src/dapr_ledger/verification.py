@@ -6,7 +6,7 @@ import json
 import logging
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from enum import StrEnum
 from typing import Any, Literal, cast
 
@@ -16,6 +16,9 @@ from cryptography.hazmat.primitives.asymmetric import ec, utils
 from pydantic import BaseModel, ValidationError
 
 from dapr_ledger._internal import _cap_str
+from dapr_ledger._internal import normalize_timestamp as normalize_timestamp
+from dapr_ledger._internal import parse_utc_timestamp as parse_utc_timestamp
+from dapr_ledger._internal import utc_now_iso as utc_now_iso
 from dapr_ledger.allowlist import AllowlistDenialReason, AllowlistPolicy
 from dapr_ledger.errors import KeyNotFoundError
 from dapr_ledger.jcs import canonicalize
@@ -54,33 +57,6 @@ class ChainEntryResult:
     doc: dict[str, Any]
     status: Literal["valid", "tampered"]
     tamper_reasons: list[str]
-
-
-def normalize_timestamp(ts: datetime | str) -> str:
-    """Normalize a datetime or ISO-8601 string to canonical UTC '...Z' format."""
-    if isinstance(ts, str):
-        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-    elif isinstance(ts, datetime):
-        dt = ts
-    else:
-        raise TypeError(f"Expected datetime or ISO-8601 str, got {type(ts).__name__}")
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=UTC)
-    try:
-        return dt.astimezone(UTC).isoformat().replace("+00:00", "Z")
-    except OverflowError as exc:
-        raise ValueError(f"Timestamp out of UTC range: {ts!r}") from exc
-
-
-def utc_now_iso() -> str:
-    """Return the current UTC timestamp truncated to seconds in canonical '...Z' format."""
-    return normalize_timestamp(datetime.now(UTC).replace(microsecond=0))
-
-
-def parse_utc_timestamp(ts: datetime | str) -> tuple[str, datetime]:
-    """Normalize a timestamp to canonical UTC '...Z' and return both ISO string and datetime."""
-    iso_z = normalize_timestamp(ts)
-    return iso_z, datetime.fromisoformat(iso_z.replace("Z", "+00:00"))
 
 
 def _entry_to_canonical_dict(

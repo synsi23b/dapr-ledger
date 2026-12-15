@@ -13,7 +13,8 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi import Path as PathParam
 from fastapi.responses import JSONResponse, PlainTextResponse
 
-from dapr_ledger.checkpoint import AllowlistPolicy, CheckpointReceiver
+from dapr_ledger.allowlist import AllowlistPolicy
+from dapr_ledger.checkpoint import CheckpointReceiver
 from dapr_ledger.errors import StorageUnavailableError
 from dapr_ledger.fastapi import DaprPubSubRoute, mount_dapr_pubsub
 from dapr_ledger.models import (
