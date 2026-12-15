@@ -11,7 +11,7 @@ This playground is a local Compose stack for Docker or Podman. It starts a produ
 If you test a published release instead of local source, run this command from `playground` with `CHECKPOINT_IMAGE` and `DAPR_LEDGER_SPEC`:
 
 ```bash
-CHECKPOINT_IMAGE=ghcr.io/synsi23b/dapr-ledger-checkpoint:0.2.0 DAPR_LEDGER_SPEC=dapr-ledger==0.2.0 docker compose up --build -d
+CHECKPOINT_IMAGE=ghcr.io/synsi23b/dapr-ledger-checkpoint:0.3.0 DAPR_LEDGER_SPEC=dapr-ledger==0.3.0 docker compose up --build -d
 ```
 
 Do not use these playground values in production. This stack uses `state.redis`, `AUTH_MODE=insecure-headers`, and `DAPR_LEDGER_INSECURE_DEV=1` only for local tests.
