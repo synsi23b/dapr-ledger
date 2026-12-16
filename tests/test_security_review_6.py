@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -210,6 +212,32 @@ class TestSecurityReview6(unittest.IsolatedAsyncioTestCase):
             finally:
                 await dapr_cp.close()
                 await file_cp.close()
+
+    def test_f5_ci_base_package_tests_and_bump_version_boundaries(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        ci_text = (root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        for required in (
+            "tests/test_subscriber.py",
+            "tests/test_imports.py",
+            "tests/test_security_review_6.py",
+        ):
+            self.assertIn(required, ci_text)
+
+        bump_text = (root / "scripts" / "bump_version.sh").read_text(encoding="utf-8")
+        self.assertIn("(^|[^0-9.])${OLD_REGEX}([^0-9.]|$)", bump_text)
+        # Verify the sed command in bump_version.sh does not corrupt 10.3.0 or 0.3.01
+        sample = 'version = "0.3.0"\nother = "10.3.0"\nextra = "0.3.01"\n'
+        sed_bin = shutil.which("sed") or "sed"
+        out = subprocess.check_output(  # noqa: S603
+            [sed_bin, "-E", r"s/(^|[^0-9.])0\.3\.0([^0-9.]|$)/\10.4.0\2/g"],
+            input=sample,
+            text=True,
+        )
+        self.assertIn('version = "0.4.0"', out)
+        self.assertIn('other = "10.3.0"', out)
+        self.assertIn('extra = "0.3.01"', out)
+        # Ensure bump_version.sh actually uses -E with that boundary pattern
+        self.assertIn('sed -E "s/(^|[^0-9.])${OLD_REGEX}([^0-9.]|$)/', bump_text)
 
 
 if __name__ == "__main__":

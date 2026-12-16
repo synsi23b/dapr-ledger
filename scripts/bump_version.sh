@@ -115,7 +115,7 @@ trap cleanup EXIT
 
 TMP_FILE="$(mktemp)"
 for f in "${FILES[@]}"; do
-  sed "s/${OLD_REGEX}/${NEW_VERSION}/g" "${f}" > "${TMP_FILE}"
+  sed -E "s/(^|[^0-9.])${OLD_REGEX}([^0-9.]|$)/\\1${NEW_VERSION}\\2/g" "${f}" > "${TMP_FILE}"
   cat "${TMP_FILE}" > "${f}"
 done
 
