@@ -1,0 +1,110 @@
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from dapr_ledger import AllowlistPolicy, CheckpointReceiver, Ledger, LocalSigner
+from dapr_ledger.models import AllowlistConfig, AppAllowlistEntry
+from dapr_ledger.signing import SignerKeyResolver
+from dapr_ledger.testing import (
+    InMemoryCheckpointStorage,
+    InMemoryEventPublisher,
+    InMemoryLedgerStorage,
+)
+
+
+class TestSecurityReview6(unittest.IsolatedAsyncioTestCase):
+    async def test_f1_halting_raw_event_capped_and_nan_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            signer = LocalSigner(Path(tmp) / "k.pem")
+            resolver = SignerKeyResolver(signer)
+            policy = AllowlistPolicy(
+                AllowlistConfig(
+                    apps={
+                        "app1": AppAllowlistEntry(
+                            ledgers=["ldg1"],
+                            key_ids=[signer.key_id],
+                        )
+                    }
+                )
+            )
+            cp_storage = InMemoryCheckpointStorage()
+            receiver = CheckpointReceiver(
+                storage=cp_storage,
+                key_resolver=resolver,
+                policy=policy,
+            )
+
+            # Create v1 on two separate ledgers to produce a validly signed fork at v1
+            pub_a = InMemoryEventPublisher()
+            ldg_a = Ledger(
+                app_id="app1",
+                ledger_id="ldg1",
+                stream_key="stream_key",
+                storage=InMemoryLedgerStorage(),
+                signer=signer,
+                publisher=pub_a,
+            )
+            await ldg_a.append({"v": 1}, actor="alice", notes="first", stream_key="s1")
+            res_ok = await receiver.handle_event(pub_a.events[0].model_dump(mode="json"))
+            self.assertEqual(res_ok.action, "SUCCESS")
+
+            pub_b = InMemoryEventPublisher()
+            ldg_b = Ledger(
+                app_id="app1",
+                ledger_id="ldg1",
+                stream_key="stream_key",
+                storage=InMemoryLedgerStorage(),
+                signer=signer,
+                publisher=pub_b,
+            )
+            await ldg_b.append({"v": 999}, actor="mallory", notes="fork", stream_key="s1")
+            fork_ev = pub_b.events[0].model_dump(mode="json")
+
+            # 1) Unsigned > 4096-byte padding on a halting fork must still be capped
+            padded_fork = dict(fork_ev)
+            padded_fork["padding"] = "X" * 8192
+            res_pad = await receiver.handle_event(padded_fork)
+            self.assertEqual(res_pad.action, "DROP")
+            self.assertIsNotNone(res_pad.incident)
+            assert res_pad.incident is not None
+            self.assertTrue(res_pad.incident.halted)
+            self.assertTrue(res_pad.incident.raw_event.get("truncated"))
+
+            # 2) Non-JSON-serializable extra field on a halting fork must not crash put_incident
+            cp_storage2 = InMemoryCheckpointStorage()
+            receiver2 = CheckpointReceiver(
+                storage=cp_storage2,
+                key_resolver=resolver,
+                policy=policy,
+            )
+            await receiver2.handle_event(pub_a.events[0].model_dump(mode="json"))
+            unser_fork = dict(fork_ev)
+            unser_fork["bad_obj"] = object()
+            res_unser = await receiver2.handle_event(unser_fork)
+            self.assertEqual(res_unser.action, "DROP")
+            self.assertIsNotNone(res_unser.incident)
+            assert res_unser.incident is not None
+            self.assertTrue(res_unser.incident.halted)
+            self.assertTrue(res_unser.incident.raw_event.get("unserializable"))
+            # Must serialize cleanly with strict JSON (allow_nan=False)
+            json.dumps(res_unser.incident.model_dump(mode="json"), allow_nan=False)
+
+            # 3) NaN / Infinity JSON constants rejected in handle_bytes & sanitized in handle_event
+            res_nan_bytes = await receiver.handle_bytes(b'{"bad": NaN}')
+            self.assertEqual(res_nan_bytes.action, "DROP")
+            self.assertEqual(res_nan_bytes.detail, "invalid_event_payload")
+            assert res_nan_bytes.incident is not None
+            json.dumps(res_nan_bytes.incident.model_dump(mode="json"), allow_nan=False)
+
+            res_nan_dict = await receiver.handle_event({"bad": float("nan")})
+            self.assertEqual(res_nan_dict.action, "DROP")
+            assert res_nan_dict.incident is not None
+            self.assertTrue(res_nan_dict.incident.raw_event.get("unserializable"))
+            json.dumps(res_nan_dict.incident.model_dump(mode="json"), allow_nan=False)
+
+
+if __name__ == "__main__":
+    unittest.main()

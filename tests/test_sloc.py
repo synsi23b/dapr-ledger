@@ -24,10 +24,10 @@ CORE_SLOC_BUDGET: dict[str, int] = {
     "registry.py": 485,
     "signing.py": 240,
     "storage.py": 161,
-    "verification.py": 613,
+    "verification.py": 615,
     "version.py": 2,
 }
-MAX_CORE_SLOC = 4866
+MAX_CORE_SLOC = 4868
 
 # Backend/storage adapters, consumer/framework adapters, tools, and test doubles.
 # Capped per-file so existing adapters do not bloat; adding a new backend only

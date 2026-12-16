@@ -87,7 +87,7 @@ def _exceeds_depth(obj: Any, max_depth: int = _MAX_RAW_EVENT_DEPTH) -> bool:
 def _cap_raw_event(raw_event: dict[str, Any]) -> dict[str, Any]:
     """Bound what an unauthenticated sender can make us persist per incident."""
     try:
-        encoded = json.dumps(raw_event, default=str, separators=(",", ":")).encode("utf-8")
+        encoded = json.dumps(raw_event, separators=(",", ":"), allow_nan=False).encode("utf-8")
     except (RecursionError, ValueError, TypeError):
         return {"truncated": True, "unserializable": True}
     if len(encoded) <= _MAX_UNTRUSTED_RAW_BYTES and not _exceeds_depth(raw_event):
@@ -297,11 +297,7 @@ class CheckpointReceiver:
             halted=halted,
             key_id=_cap_str(key_id),
             event_id=_cap_str(event_id),
-            raw_event=(
-                raw_event
-                if halt_stream and not _exceeds_depth(raw_event)
-                else _cap_raw_event(raw_event)
-            ),
+            raw_event=_cap_raw_event(raw_event),
         )
         await self._storage.put_incident(incident)
         self._incidents_recorded += 1

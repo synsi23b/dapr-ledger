@@ -504,6 +504,10 @@ class RejectedEvent:
 IncomingResult = VerifiedEntry | VerifiedHeadAttestation | IgnoredEvent | RejectedEvent
 
 
+def _reject_json_constant(value: str) -> Any:
+    raise ValueError(f"Invalid JSON constant: {value}")
+
+
 def _tamper_to_reason(reason: str) -> DropReason | str:
     if reason == "unsupported_algorithm":
         return DropReason.UNSUPPORTED_VERSION_OR_ALGORITHM
@@ -701,7 +705,7 @@ async def verify_incoming(
     if isinstance(payload, (bytes, bytearray, memoryview)):
         raw_bytes = bytes(payload)
         try:
-            body = json.loads(raw_bytes)
+            body = json.loads(raw_bytes, parse_constant=_reject_json_constant)
         except (ValueError, RecursionError):
             logger.warning("Malformed JSON body (%d bytes)", len(raw_bytes))
             return _reject(
