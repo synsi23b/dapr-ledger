@@ -282,6 +282,10 @@ class InMemoryCheckpointStorage:
         return out
 
     async def list_incidents(self, limit: int = 100) -> list[SecurityIncident]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+            raise ValueError("limit must be a non-negative integer")
+        if limit == 0:
+            return []
         out: list[SecurityIncident] = []
         for n in sorted(self.incidents.keys(), reverse=True)[:limit]:
             try:

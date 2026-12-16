@@ -34,14 +34,14 @@ MAX_CORE_SLOC = 4873
 # requires registering its own per-file entry here without raising MAX_CORE_SLOC.
 ADAPTER_SLOC_BUDGET: dict[str, int] = {
     "azure.py": 638,
-    "dapr_state.py": 587,
+    "dapr_state.py": 591,
     "fastapi.py": 128,
-    "file_storage.py": 496,
+    "file_storage.py": 498,
     "mongo.py": 288,
     "postgres.py": 398,
     "reconcile.py": 621,
     "subscriber.py": 170,
-    "testing.py": 248,
+    "testing.py": 252,
     "worm.py": 435,
 }
 

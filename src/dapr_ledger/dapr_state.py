@@ -661,6 +661,10 @@ class DaprStateCheckpointStorage(_DaprClientMixin):
         return _parse_models(list(fetched.items()), SecurityIncident, "halt")
 
     async def list_incidents(self, limit: int = 100) -> list[SecurityIncident]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+            raise ValueError("limit must be a non-negative integer")
+        if limit == 0:
+            return []
         idx_raw, _ = await self._http.state_get(self.store_name, self._incidents_index_key())
         if not isinstance(idx_raw, list) or not idx_raw:
             return []

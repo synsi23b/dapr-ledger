@@ -5,14 +5,18 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import httpx2
+
 from dapr_ledger import (
     AllowlistPolicy,
     CheckpointReceiver,
+    DaprStateCheckpointStorage,
+    FileCheckpointStorage,
     Ledger,
     LedgerSubscriber,
     LocalSigner,
 )
-from dapr_ledger.models import AllowlistConfig, AppAllowlistEntry
+from dapr_ledger.models import AllowlistConfig, AppAllowlistEntry, SecurityIncident
 from dapr_ledger.mongo import MongoLedgerStorage
 from dapr_ledger.signing import SignerKeyResolver
 from dapr_ledger.testing import (
@@ -170,6 +174,42 @@ class TestSecurityReview6(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(await storage.list_unpublished("ldg1"), [])
         self.assertEqual(len(outbox.docs), 0)
+
+    async def test_f4_list_incidents_rejects_negative_and_bool_limit(self) -> None:
+        class _FailTransport(httpx2.AsyncBaseTransport):
+            async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+                raise AssertionError(f"Unexpected HTTP call: {request.method} {request.url.path}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mem = InMemoryCheckpointStorage()
+            file_cp = FileCheckpointStorage(tmp)
+            dapr_cp = DaprStateCheckpointStorage(transport=_FailTransport())
+            try:
+                for st in (mem, file_cp):
+                    await st.put_incident(
+                        SecurityIncident(
+                            incident_id="inc-1",
+                            detected_at="2026-12-16T00:00:00Z",
+                            reason="test",
+                            raw_event={},
+                        )
+                    )
+                    await st.put_incident(
+                        SecurityIncident(
+                            incident_id="inc-2",
+                            detected_at="2026-12-16T00:00:01Z",
+                            reason="test",
+                            raw_event={},
+                        )
+                    )
+                for st in (mem, file_cp, dapr_cp):
+                    for bad in (-1, True, False):
+                        with self.assertRaises(ValueError):
+                            await st.list_incidents(limit=bad)
+                    self.assertEqual(await st.list_incidents(limit=0), [])
+            finally:
+                await dapr_cp.close()
+                await file_cp.close()
 
 
 if __name__ == "__main__":
