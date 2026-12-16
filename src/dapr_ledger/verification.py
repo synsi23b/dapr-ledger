@@ -522,14 +522,15 @@ def _tamper_to_reason(reason: str) -> DropReason | str:
 def _reject(
     reason: DropReason | str,
     detail: str,
-    raw_event: dict[str, Any],
+    raw_event: Any,
     event: LedgerEntryAppendedEvent | HeadAttestationEvent | None = None,
 ) -> RejectedEvent:
-    raw_eid = raw_event.get("event_id")
+    safe_raw = raw_event if isinstance(raw_event, dict) else {"raw": raw_event}
+    raw_eid = safe_raw.get("event_id")
     return RejectedEvent(
         reason=reason,
         detail=detail,
-        raw_event=raw_event,
+        raw_event=safe_raw,
         event=event,
         event_id=event.event_id
         if event is not None
@@ -571,6 +572,8 @@ async def verify_incoming_entry(
     """Validate, authorize, and cryptographically verify an unwrapped Entry event dict."""
     if policy is not None and (expected_app_ids is not None or allowed_key_ids is not None):
         raise ValueError("Cannot pass both policy and expected_app_id/allowed_key_ids")
+    if not isinstance(raw_event, dict):
+        return _reject(DropReason.INVALID_EVENT_PAYLOAD, "invalid_event_payload", raw_event)
     try:
         event = LedgerEntryAppendedEvent.model_validate(raw_event)
     except ValidationError as exc:
@@ -625,6 +628,8 @@ async def verify_incoming_attestation(
     policy: AllowlistPolicy | None = None,
 ) -> VerifiedHeadAttestation | RejectedEvent:
     """Validate, authorize, and cryptographically verify an unwrapped Head Attestation dict."""
+    if not isinstance(raw_event, dict):
+        return _reject(DropReason.INVALID_EVENT_PAYLOAD, "invalid_event_payload", raw_event)
     try:
         event = HeadAttestationEvent.model_validate(raw_event)
     except ValidationError as exc:

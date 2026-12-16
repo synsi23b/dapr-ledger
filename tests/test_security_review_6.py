@@ -5,13 +5,25 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from dapr_ledger import AllowlistPolicy, CheckpointReceiver, Ledger, LocalSigner
+from dapr_ledger import (
+    AllowlistPolicy,
+    CheckpointReceiver,
+    Ledger,
+    LedgerSubscriber,
+    LocalSigner,
+)
 from dapr_ledger.models import AllowlistConfig, AppAllowlistEntry
 from dapr_ledger.signing import SignerKeyResolver
 from dapr_ledger.testing import (
     InMemoryCheckpointStorage,
     InMemoryEventPublisher,
     InMemoryLedgerStorage,
+)
+from dapr_ledger.verification import (
+    DropReason,
+    RejectedEvent,
+    verify_incoming_attestation,
+    verify_incoming_entry,
 )
 
 
@@ -104,6 +116,39 @@ class TestSecurityReview6(unittest.IsolatedAsyncioTestCase):
             assert res_nan_dict.incident is not None
             self.assertTrue(res_nan_dict.incident.raw_event.get("unserializable"))
             json.dumps(res_nan_dict.incident.model_dump(mode="json"), allow_nan=False)
+
+    async def test_f2_non_dict_inputs_and_subscriber_process_raw_event_attestation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            signer = LocalSigner(Path(tmp) / "k.pem")
+            resolver = SignerKeyResolver(signer)
+            for bad in ([], None, "x", 123):
+                r1 = await verify_incoming_entry(bad, key_resolver=resolver)  # type: ignore[arg-type]
+                self.assertIsInstance(r1, RejectedEvent)
+                assert isinstance(r1, RejectedEvent)
+                self.assertEqual(r1.reason, DropReason.INVALID_EVENT_PAYLOAD)
+
+                r2 = await verify_incoming_attestation(bad, key_resolver=resolver)  # type: ignore[arg-type]
+                self.assertIsInstance(r2, RejectedEvent)
+                assert isinstance(r2, RejectedEvent)
+                self.assertEqual(r2.reason, DropReason.INVALID_EVENT_PAYLOAD)
+
+            dropped: list[object] = []
+
+            async def _on_entry(_ev: object, _payload: object) -> None:
+                raise AssertionError("should not be called")
+
+            async def _on_drop(d: object) -> None:
+                dropped.append(d)
+
+            sub = LedgerSubscriber(
+                key_resolver=resolver,
+                on_entry=_on_entry,
+                on_drop=_on_drop,
+            )
+            res = await sub.process_raw_event({"event_type": "head_attestation", "bad": 1})
+            self.assertEqual(res.action, "SUCCESS")
+            self.assertEqual(res.detail, "ignored_head_attestation")
+            self.assertEqual(dropped, [])
 
 
 if __name__ == "__main__":
