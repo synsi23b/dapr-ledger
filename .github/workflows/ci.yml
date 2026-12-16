@@ -40,7 +40,7 @@ jobs:
       - name: Test base package without optional extras
         run: |
           pip install -e .
-          python -m unittest tests/test_jcs.py tests/test_ledger.py tests/test_checkpoint.py tests/test_dapr_state.py tests/test_dapr_http.py tests/test_verification.py tests/test_azure.py tests/test_file_storage.py tests/test_rollback.py tests/test_hardening.py tests/test_delivery_semantics.py tests/test_bugfixes.py tests/test_sloc.py tests/test_coverage_ratchet.py tests/test_security_review_2.py tests/test_security_review_3.py tests/test_worm_verify.py tests/test_reconcile.py tests/test_hot_reload.py tests/test_background_worker.py tests/test_snapshots_and_pagination.py tests/test_security_review_4.py tests/test_security_review_5.py -v
+          python -m unittest tests/test_jcs.py tests/test_ledger.py tests/test_checkpoint.py tests/test_dapr_state.py tests/test_dapr_http.py tests/test_verification.py tests/test_subscriber.py tests/test_imports.py tests/test_azure.py tests/test_file_storage.py tests/test_rollback.py tests/test_hardening.py tests/test_delivery_semantics.py tests/test_bugfixes.py tests/test_sloc.py tests/test_coverage_ratchet.py tests/test_security_review_2.py tests/test_security_review_3.py tests/test_worm_verify.py tests/test_reconcile.py tests/test_hot_reload.py tests/test_background_worker.py tests/test_snapshots_and_pagination.py tests/test_security_review_4.py tests/test_security_review_5.py tests/test_security_review_6.py -v
       - name: Test all extras including reference FastAPI server and ledger-cli
         if: matrix.python-version != '3.14'
         run: |

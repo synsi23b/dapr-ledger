@@ -144,6 +144,8 @@ class LedgerSubscriber(Generic[TPayload]):
 
     async def process_raw_event(self, raw_event: dict[str, Any]) -> DeliveryResult:
         """Verify and dispatch an unwrapped LedgerEntryAppendedEvent dict."""
+        if isinstance(raw_event, dict) and raw_event.get("event_type") == "head_attestation":
+            return DeliveryResult(action="SUCCESS", detail="ignored_head_attestation")
         return await self._run_incoming(verify_incoming_entry(raw_event, **self._verify_kwargs))
 
     async def _run_incoming(self, coro: Awaitable[IncomingResult]) -> DeliveryResult:

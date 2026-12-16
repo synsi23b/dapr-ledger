@@ -211,10 +211,16 @@ class MongoLedgerStorage:
                 doc = await col.find_one({"stream_key": sk, "version": ver})
                 if doc is None:
                     created = ptr.get("created_at")
-                    valid_created = isinstance(created, (int, float)) and not isinstance(
-                        created, bool
+                    valid_created = (
+                        isinstance(created, (int, float))
+                        and not isinstance(created, bool)
+                        and math.isfinite(created)
                     )
-                    if not valid_created or (now - created) >= self._orphan_grace_seconds:
+                    if (
+                        not valid_created
+                        or created > now + self._orphan_grace_seconds
+                        or (now - created) >= self._orphan_grace_seconds
+                    ):
                         await outbox.delete_one(
                             {
                                 "ledger_id": ledger_id,

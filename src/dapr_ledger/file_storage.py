@@ -487,8 +487,6 @@ class FileCheckpointStorage:
             raise StorageUnavailableError(f"Failed writing incident: {exc}") from exc
 
     def _list_incidents_sync(self, limit: int) -> list[SecurityIncident]:
-        if limit <= 0:
-            return []
         with self._lock:
             self._sync_incidents_locked()
             targets = sorted(
@@ -506,6 +504,10 @@ class FileCheckpointStorage:
         return out
 
     async def list_incidents(self, limit: int = 100) -> list[SecurityIncident]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+            raise ValueError("limit must be a non-negative integer")
+        if limit == 0:
+            return []
         try:
             return await asyncio.to_thread(self._list_incidents_sync, limit)
         except StorageUnavailableError:
