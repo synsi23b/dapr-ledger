@@ -13,6 +13,7 @@ from dapr_ledger import (
     LocalSigner,
 )
 from dapr_ledger.models import AllowlistConfig, AppAllowlistEntry
+from dapr_ledger.mongo import MongoLedgerStorage
 from dapr_ledger.signing import SignerKeyResolver
 from dapr_ledger.testing import (
     InMemoryCheckpointStorage,
@@ -149,6 +150,26 @@ class TestSecurityReview6(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(res.action, "SUCCESS")
             self.assertEqual(res.detail, "ignored_head_attestation")
             self.assertEqual(dropped, [])
+
+    async def test_f3_mongo_outbox_reaps_nan_inf_and_future_orphans(self) -> None:
+        from tests.test_mongo import _FakeAsyncDatabase
+
+        db = _FakeAsyncDatabase()
+        now = 1000.0
+        storage = MongoLedgerStorage(db, orphan_grace_seconds=60.0, clock=lambda: now)
+        outbox = db["dapr_ledger_outbox"]
+        for i, bad_created in enumerate((float("nan"), float("inf"), now + 10_000.0)):
+            await outbox.insert_one(
+                {
+                    "ledger_id": "ldg1",
+                    "stream_key": f"orphan-{i}",
+                    "version": 1,
+                    "entry_hash": f"eh-{i}",
+                    "created_at": bad_created,
+                }
+            )
+        self.assertEqual(await storage.list_unpublished("ldg1"), [])
+        self.assertEqual(len(outbox.docs), 0)
 
 
 if __name__ == "__main__":
