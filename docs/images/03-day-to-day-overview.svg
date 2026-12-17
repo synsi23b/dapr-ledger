@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="220" viewBox="0 0 880 220">
+  <title>Day-to-day operations</title>
+  <desc>Four routine operating practices: compensating entries, pre-start gate, key rotation, and append-only roles.</desc>
+  <defs>
+    <marker id="arrow-blue" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#2563eb"/></marker>
+    <marker id="arrow-slate" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#475569"/></marker>
+    <marker id="arrow-green" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#059669"/></marker>
+    <marker id="arrow-amber" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#d97706"/></marker>
+    <marker id="arrow-red" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#dc2626"/></marker>
+    <marker id="arrow-purple" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#7c3aed"/></marker>
+  </defs>
+  <rect x="1" y="1" width="878" height="218" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="24" y="34" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="18" font-weight="700" fill="#0f172a">Day-to-day operations</text>
+  <text x="24" y="54" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#475569">Four routine practices that keep the ledger healthy without manual DB edits</text>
+  <rect x="24" y="76" width="196" height="122" rx="8" fill="#ffffff" stroke="#3b82f6" stroke-width="1.5"/>
+  <text x="34" y="99" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#1e40af">1. Business Fixes</text>
+  <text x="34" y="116" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Append a new</text>
+  <text x="34" y="131" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">compensating entry.</text>
+  <text x="34" y="146" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Never edit old rows.</text>
+  <rect x="236" y="76" width="196" height="122" rx="8" fill="#ffffff" stroke="#10b981" stroke-width="1.5"/>
+  <text x="246" y="99" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#065f46">2. Deployments</text>
+  <text x="246" y="116" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Pre-start gate compares</text>
+  <text x="246" y="131" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">DB heads against WORM</text>
+  <text x="246" y="146" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">before pods start.</text>
+  <rect x="448" y="76" width="196" height="122" rx="8" fill="#ffffff" stroke="#8b5cf6" stroke-width="1.5"/>
+  <text x="458" y="99" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#5b21b6">3. Key Rotation</text>
+  <text x="458" y="116" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Allowlist new key first.</text>
+  <text x="458" y="131" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Disable old keys.</text>
+  <text x="458" y="146" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Never delete old keys.</text>
+  <rect x="660" y="76" width="196" height="122" rx="8" fill="#ffffff" stroke="#f59e0b" stroke-width="1.5"/>
+  <text x="670" y="99" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#92400e">4. Guardrails</text>
+  <text x="670" y="116" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Grant SELECT + INSERT</text>
+  <text x="670" y="131" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">only. Alert on</text>
+  <text x="670" y="146" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">halted_streams.</text>
+</svg>

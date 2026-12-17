@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="214" viewBox="0 0 880 214">
+  <title>Rotating signing keys</title>
+  <desc>Five ordered steps for rotating producer signing keys without breaking historical reads.</desc>
+  <defs>
+    <marker id="arrow-blue" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#2563eb"/></marker>
+    <marker id="arrow-slate" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#475569"/></marker>
+    <marker id="arrow-green" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#059669"/></marker>
+    <marker id="arrow-amber" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#d97706"/></marker>
+    <marker id="arrow-red" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#dc2626"/></marker>
+    <marker id="arrow-purple" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#7c3aed"/></marker>
+  </defs>
+  <rect x="1" y="1" width="878" height="212" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="24" y="34" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="18" font-weight="700" fill="#0f172a">Rotating signing keys</text>
+  <text x="24" y="54" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#475569">Keep old public keys readable so historical entries stay verifiable</text>
+  <rect x="24" y="82" width="150" height="104" rx="8" fill="#ffffff" stroke="#8b5cf6" stroke-width="1.5"/>
+  <text x="99.0" y="105" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#5b21b6">1. Create Key v2</text>
+  <text x="99.0" y="122" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Add new key version</text>
+  <text x="99.0" y="137" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">in Key Vault or PEM</text>
+  <line x1="174" y1="134" x2="194" y2="134" stroke="#7c3aed" stroke-width="2.0" marker-end="url(#arrow-purple)"/>
+  <rect x="194" y="82" width="150" height="104" rx="8" fill="#ffffff" stroke="#10b981" stroke-width="1.5"/>
+  <text x="269.0" y="105" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#065f46">2. Allowlist v2</text>
+  <text x="269.0" y="122" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Add v2 to allowlist</text>
+  <text x="269.0" y="137" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Keep v1 in list</text>
+  <line x1="344" y1="134" x2="364" y2="134" stroke="#059669" stroke-width="2.0" marker-end="url(#arrow-green)"/>
+  <rect x="364" y="82" width="150" height="104" rx="8" fill="#ffffff" stroke="#64748b" stroke-width="1.5"/>
+  <text x="439.0" y="105" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#334155">3. Reload Receiver</text>
+  <text x="439.0" y="122" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#334155">Wait 5s hot-reload</text>
+  <text x="439.0" y="137" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#334155">or restart receiver</text>
+  <line x1="514" y1="134" x2="534" y2="134" stroke="#475569" stroke-width="2.0" marker-end="url(#arrow-slate)"/>
+  <rect x="534" y="82" width="150" height="104" rx="8" fill="#ffffff" stroke="#3b82f6" stroke-width="1.5"/>
+  <text x="609.0" y="105" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#1e40af">4. Deploy Pods</text>
+  <text x="609.0" y="122" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Sign new entries</text>
+  <text x="609.0" y="137" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">with Key v2</text>
+  <line x1="684" y1="134" x2="704" y2="134" stroke="#2563eb" stroke-width="2.0" marker-end="url(#arrow-blue)"/>
+  <rect x="704" y="82" width="150" height="104" rx="8" fill="#ffffff" stroke="#f59e0b" stroke-width="1.5"/>
+  <text x="779.0" y="105" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#92400e">5. Disable Key v1</text>
+  <text x="779.0" y="122" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Set v1 disabled</text>
+  <text x="779.0" y="137" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Never delete v1</text>
+</svg>

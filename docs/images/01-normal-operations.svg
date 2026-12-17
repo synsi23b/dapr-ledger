@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="320" viewBox="0 0 880 320">
+  <title>Normal operations flow</title>
+  <desc>Producers sign and save entries locally, then send them over the message bus to CheckpointReceiver and WORM storage.</desc>
+  <defs>
+    <marker id="arrow-blue" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#2563eb"/></marker>
+    <marker id="arrow-slate" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#475569"/></marker>
+    <marker id="arrow-green" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#059669"/></marker>
+    <marker id="arrow-amber" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#d97706"/></marker>
+    <marker id="arrow-red" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#dc2626"/></marker>
+    <marker id="arrow-purple" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#7c3aed"/></marker>
+  </defs>
+  <rect x="1" y="1" width="878" height="318" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="24" y="34" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="18" font-weight="700" fill="#0f172a">How normal operations work</text>
+  <text x="24" y="54" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#475569">Producers write locally first, then deliver signed copies to WORM</text>
+  <rect x="24" y="72" width="276" height="224" rx="10" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.5"/>
+  <text x="36" y="94" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#1e40af">Producer Zone</text>
+  <rect x="38" y="104" width="248" height="74" rx="8" fill="#ffffff" stroke="#3b82f6" stroke-width="1.5"/>
+  <text x="48" y="127" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#1e40af">Producer Service</text>
+  <text x="48" y="144" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Creates Entry v5 + v4 fingerprint</text>
+  <text x="48" y="159" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Signs with Key Vault private key</text>
+  <rect x="38" y="196" width="118" height="82" rx="8" fill="#ffffff" stroke="#3b82f6" stroke-width="1.5"/>
+  <text x="48" y="219" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#1e40af">Working DB</text>
+  <text x="48" y="236" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Saves v1..v5</text>
+  <text x="48" y="251" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">INSERT only</text>
+  <rect x="168" y="196" width="118" height="82" rx="8" fill="#ffffff" stroke="#3b82f6" stroke-width="1.5"/>
+  <text x="178" y="219" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#1e40af">Local Outbox</text>
+  <text x="178" y="236" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Send queue</text>
+  <text x="178" y="251" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Retries if busy</text>
+  <rect x="336" y="100" width="174" height="166" rx="10" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="348" y="122" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#334155">Dapr Pub/Sub Bus</text>
+  <rect x="350" y="134" width="146" height="54" rx="8" fill="#ffffff" stroke="#64748b" stroke-width="1.5"/>
+  <text x="423.0" y="157" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#334155">Signed Entry v5</text>
+  <text x="423.0" y="174" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#334155">Async event delivery</text>
+  <rect x="350" y="200" width="146" height="54" rx="8" fill="#ffffff" stroke="#64748b" stroke-width="1.5" stroke-dasharray="5,4"/>
+  <text x="423.0" y="223" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#334155">Head Summary</text>
+  <text x="423.0" y="240" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#334155">Every 5 minutes</text>
+  <rect x="546" y="72" width="310" height="224" rx="10" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1.5"/>
+  <text x="558" y="94" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#065f46">Receiver Zone</text>
+  <rect x="560" y="104" width="282" height="82" rx="8" fill="#ffffff" stroke="#10b981" stroke-width="1.5"/>
+  <text x="570" y="127" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#065f46">CheckpointReceiver</text>
+  <text x="570" y="144" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Checks allowlist and signature</text>
+  <text x="570" y="159" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Verifies v4 fingerprint link</text>
+  <rect x="560" y="204" width="282" height="74" rx="8" fill="#ffffff" stroke="#10b981" stroke-width="1.5"/>
+  <text x="570" y="227" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#065f46">Locked WORM Storage</text>
+  <text x="570" y="244" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Saves permanent Receipt v5 (v1..v5)</text>
+  <text x="570" y="259" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Nobody can edit or delete files</text>
+  <line x1="286" y1="146" x2="350" y2="162" stroke="#2563eb" stroke-width="2.0" marker-end="url(#arrow-blue)"/>
+  <line x1="496" y1="162" x2="560" y2="146" stroke="#475569" stroke-width="2.0" marker-end="url(#arrow-slate)"/>
+  <line x1="286" y1="232" x2="350" y2="224" stroke="#475569" stroke-width="2.0" stroke-dasharray="6,4" marker-end="url(#arrow-slate)"/>
+  <line x1="496" y1="224" x2="560" y2="168" stroke="#475569" stroke-width="2.0" stroke-dasharray="6,4" marker-end="url(#arrow-slate)"/>
+  <line x1="700" y1="186" x2="700" y2="204" stroke="#059669" stroke-width="2.0" marker-end="url(#arrow-green)"/>
+</svg>

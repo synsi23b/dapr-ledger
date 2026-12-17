@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="262" viewBox="0 0 880 262">
+  <title>Failure mode 1: Unauthenticated or forged message</title>
+  <desc>CheckpointReceiver drops forged or unlisted-key messages with a 4 KB warning incident without halting any stream.</desc>
+  <defs>
+    <marker id="arrow-blue" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#2563eb"/></marker>
+    <marker id="arrow-slate" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#475569"/></marker>
+    <marker id="arrow-green" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#059669"/></marker>
+    <marker id="arrow-amber" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#d97706"/></marker>
+    <marker id="arrow-red" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#dc2626"/></marker>
+    <marker id="arrow-purple" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#7c3aed"/></marker>
+  </defs>
+  <rect x="1" y="1" width="878" height="260" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="24" y="34" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="18" font-weight="700" fill="#0f172a">FM1: Unauthenticated or forged message on the bus</text>
+  <text x="24" y="54" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#475569">Bad messages drop with a 4 KB warning incident while real streams keep running</text>
+  <rect x="24" y="78" width="200" height="62" rx="8" fill="#ffffff" stroke="#3b82f6" stroke-width="1.5"/>
+  <text x="124.0" y="101" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#1e40af">Authorized Producer</text>
+  <text x="124.0" y="118" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Valid key on allowlist</text>
+  <rect x="270" y="78" width="170" height="62" rx="8" fill="#ffffff" stroke="#64748b" stroke-width="1.5"/>
+  <text x="355.0" y="101" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#334155">Message Bus</text>
+  <text x="355.0" y="118" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#334155">Delivers event</text>
+  <rect x="486" y="78" width="180" height="62" rx="8" fill="#ffffff" stroke="#10b981" stroke-width="1.5"/>
+  <text x="576.0" y="101" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#065f46">CheckpointReceiver</text>
+  <text x="576.0" y="118" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Accepts valid event</text>
+  <rect x="708" y="78" width="148" height="62" rx="8" fill="#ffffff" stroke="#10b981" stroke-width="1.5"/>
+  <text x="782.0" y="101" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#065f46">WORM Active</text>
+  <text x="782.0" y="118" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Zero disruption</text>
+  <line x1="224" y1="109" x2="270" y2="109" stroke="#2563eb" stroke-width="2.0" marker-end="url(#arrow-blue)"/>
+  <line x1="440" y1="109" x2="486" y2="109" stroke="#475569" stroke-width="2.0" marker-end="url(#arrow-slate)"/>
+  <line x1="666" y1="109" x2="708" y2="109" stroke="#059669" stroke-width="2.0" marker-end="url(#arrow-green)"/>
+  <rect x="24" y="168" width="200" height="72" rx="8" fill="#ffffff" stroke="#ef4444" stroke-width="1.5"/>
+  <text x="124.0" y="191" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#991b1b">Rogue or Unlisted Key</text>
+  <text x="124.0" y="208" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Forged signature or</text>
+  <text x="124.0" y="223" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">missing allowlist key</text>
+  <rect x="270" y="168" width="170" height="72" rx="8" fill="#ffffff" stroke="#64748b" stroke-width="1.5"/>
+  <text x="355.0" y="191" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#334155">Message Bus</text>
+  <text x="355.0" y="208" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#334155">Delivers message</text>
+  <rect x="486" y="168" width="180" height="72" rx="8" fill="#ffffff" stroke="#f59e0b" stroke-width="1.5"/>
+  <text x="576.0" y="191" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#92400e">Allowlist Filter</text>
+  <text x="576.0" y="208" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Rejects and returns</text>
+  <text x="576.0" y="223" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">DROP</text>
+  <rect x="708" y="168" width="148" height="72" rx="8" fill="#ffffff" stroke="#f59e0b" stroke-width="1.5"/>
+  <text x="782.0" y="191" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#92400e">4 KB Incident</text>
+  <text x="782.0" y="208" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">halted=False</text>
+  <text x="782.0" y="223" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Stream stays open</text>
+  <line x1="224" y1="204" x2="270" y2="204" stroke="#dc2626" stroke-width="2.0" marker-end="url(#arrow-red)"/>
+  <line x1="440" y1="204" x2="486" y2="204" stroke="#475569" stroke-width="2.0" marker-end="url(#arrow-slate)"/>
+  <line x1="666" y1="204" x2="708" y2="204" stroke="#d97706" stroke-width="2.0" marker-end="url(#arrow-amber)"/>
+</svg>

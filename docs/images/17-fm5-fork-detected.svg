@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="262" viewBox="0 0 880 262">
+  <title>Failure mode 5: Fork detected</title>
+  <desc>Two different signed entries at version 4 cause a permanent fork_detected halt and require epoch cutover to alice-v2.</desc>
+  <defs>
+    <marker id="arrow-blue" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#2563eb"/></marker>
+    <marker id="arrow-slate" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#475569"/></marker>
+    <marker id="arrow-green" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#059669"/></marker>
+    <marker id="arrow-amber" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#d97706"/></marker>
+    <marker id="arrow-red" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#dc2626"/></marker>
+    <marker id="arrow-purple" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#7c3aed"/></marker>
+  </defs>
+  <rect x="1" y="1" width="878" height="260" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="24" y="34" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="18" font-weight="700" fill="#0f172a">FM5: Two different entries for the same version (fork)</text>
+  <text x="24" y="54" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#475569">Two conflicting histories at v4 lock alice permanently and require cutover to alice-v2</text>
+  <rect x="24" y="120" width="146" height="62" rx="8" fill="#ffffff" stroke="#3b82f6" stroke-width="1.5"/>
+  <text x="97.0" y="143" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#1e40af">Shared History</text>
+  <text x="97.0" y="160" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">v1 -&gt; v2 -&gt; v3</text>
+  <rect x="216" y="78" width="212" height="62" rx="8" fill="#ffffff" stroke="#10b981" stroke-width="1.5"/>
+  <text x="322.0" y="101" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#065f46">WORM Receipt v4-A</text>
+  <text x="322.0" y="118" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Original accepted receipt</text>
+  <rect x="216" y="162" width="212" height="62" rx="8" fill="#ffffff" stroke="#ef4444" stroke-width="1.5"/>
+  <text x="322.0" y="185" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#991b1b">Producer Entry v4-B</text>
+  <text x="322.0" y="202" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Conflicting signed entry</text>
+  <rect x="474" y="117" width="168" height="68" rx="8" fill="#ffffff" stroke="#ef4444" stroke-width="1.5"/>
+  <text x="558.0" y="140" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#991b1b">WORM Halt Marker</text>
+  <text x="558.0" y="157" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">fork_detected</text>
+  <text x="558.0" y="172" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">alice locked</text>
+  <rect x="688" y="102" width="168" height="98" rx="8" fill="#ffffff" stroke="#8b5cf6" stroke-width="1.5"/>
+  <text x="772.0" y="125" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#5b21b6">Epoch Cutover</text>
+  <text x="772.0" y="142" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Start alice-v2 at v1</text>
+  <text x="772.0" y="157" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Anchored to</text>
+  <text x="772.0" y="172" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">WORM v4-A</text>
+  <line x1="170" y1="138" x2="216" y2="109" stroke="#059669" stroke-width="2.0" marker-end="url(#arrow-green)"/>
+  <line x1="170" y1="164" x2="216" y2="193" stroke="#dc2626" stroke-width="2.0" marker-end="url(#arrow-red)"/>
+  <line x1="428" y1="193" x2="474" y2="164" stroke="#dc2626" stroke-width="2.0" marker-end="url(#arrow-red)"/>
+  <line x1="428" y1="109" x2="688" y2="134" stroke="#059669" stroke-width="2.0" stroke-dasharray="6,4" marker-end="url(#arrow-green)"/>
+  <line x1="642" y1="151" x2="688" y2="151" stroke="#7c3aed" stroke-width="2.0" marker-end="url(#arrow-purple)"/>
+</svg>

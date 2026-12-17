@@ -16,6 +16,10 @@ _Avoid_: Log, chain, sequence.
 A single versioned, signed record appended to a **Stream**, cryptographically linked to the previous **Entry**.
 _Avoid_: Row, event, message.
 
+**Compensating Entry**:
+A signed **Entry** appended to an intact **Stream** to reverse or adjust the business value of an earlier valid **Entry**.
+_Avoid_: Storno, rollback, undo, hotfix.
+
 **Checkpoint**:
 An immutable receipt written to write-once storage after an independent receiver verifies an **Entry**.
 _Avoid_: Receipt, snapshot, record.
@@ -54,7 +58,11 @@ _Avoid_: Checkpoint, bookmark, cache.
 
 **Epoch Cutover**:
 Starting a fresh **Stream** at version 1 whose genesis **Entry** cryptographically anchors to the last verified **Checkpoint** of a halted **Stream**.
-_Avoid_: Migration, reset, stream fork.
+_Avoid_: Migration, reset, stream fork, epoch restart, roll-over.
+
+**WORM Generation**:
+An isolated write-once storage lineage started when an operator intentionally replaces or resets producer storage while keeping prior **WORM Streams** sealed.
+_Avoid_: WORM reset, container wipe, epoch restart.
 
 **Head Attestation**:
 A signed summary of a producer's current **Stream** heads for one **Ledger**, sent periodically so the receiver can detect rollbacks and missing **Streams**.
