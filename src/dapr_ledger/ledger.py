@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import inspect
 import logging
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterable
@@ -10,7 +11,8 @@ from typing import Any, Generic, Literal, TypeVar
 from pydantic import BaseModel, ValidationError
 
 from dapr_ledger._internal import KeyedAsyncLock
-from dapr_ledger.errors import LedgerRollbackError, LedgerTamperedError
+from dapr_ledger.errors import LedgerError, LedgerRollbackError, LedgerTamperedError
+from dapr_ledger.jcs import canonicalize
 from dapr_ledger.models import (
     HeadAttestationData,
     HeadAttestationEvent,
@@ -46,6 +48,29 @@ TPayload = TypeVar("TPayload")
 
 StreamHeadRef = tuple[int, str]
 """(version, entry_hash) of a Ledger Stream head."""
+
+_IO_DRIVER_PREFIXES = (
+    "aiohttp",
+    "asyncpg",
+    "azure.",
+    "botocore",
+    "bson",
+    "grpc",
+    "httpcore",
+    "httpx",
+    "motor",
+    "psycopg",
+    "pymongo",
+    "redis",
+    "sqlalchemy",
+    "sqlite3",
+    "urllib3",
+)
+
+
+def _is_driver_io_error(exc: Exception) -> bool:
+    mod = type(exc).__module__
+    return any(mod == p.rstrip(".") or mod.startswith(p) for p in _IO_DRIVER_PREFIXES)
 
 
 class Ledger(Generic[TPayload]):
@@ -248,13 +273,98 @@ class Ledger(Generic[TPayload]):
     ) -> LedgerEntry[TPayload]:
         """Append a signed entry to transactional storage."""
         self._notify_async_activity()
-        return await self._append_internal(
-            payload,
-            actor=actor,
-            notes=notes,
-            stream_key=stream_key,
+        actor_clean, notes_clean, validated_payload, payload_dict, stream_clean = (
+            self._prepare_append_inputs(
+                payload,
+                actor=actor,
+                notes=notes,
+                stream_key=stream_key,
+                require_empty=require_empty,
+            )
+        )
+        return await self._append_prepared(
+            actor_clean=actor_clean,
+            notes_clean=notes_clean,
+            validated_payload=validated_payload,
+            payload_dict=payload_dict,
+            stream_clean=stream_clean,
             require_empty=require_empty,
         )
+
+    async def best_effort_append(
+        self,
+        payload: TPayload | dict[str, Any],
+        *,
+        actor: str,
+        notes: str,
+        stream_key: str | None = None,
+        require_empty: bool = False,
+        on_error: Callable[[Exception], Any] | None = None,
+    ) -> LedgerEntry[TPayload] | None:
+        """Attempt a verified append; log LedgerError or I/O failures and return None.
+
+        Caller input errors (ValueError, TypeError, ValidationError) still raise.
+        """
+        if on_error is not None and not callable(on_error):
+            raise TypeError("on_error must be callable or None")
+        self._notify_async_activity()
+        actor_clean, notes_clean, validated_payload, payload_dict, stream_clean = (
+            self._prepare_append_inputs(
+                payload,
+                actor=actor,
+                notes=notes,
+                stream_key=stream_key,
+                require_empty=require_empty,
+            )
+        )
+        try:
+            return await self._append_prepared(
+                actor_clean=actor_clean,
+                notes_clean=notes_clean,
+                validated_payload=validated_payload,
+                payload_dict=payload_dict,
+                stream_clean=stream_clean,
+                require_empty=require_empty,
+            )
+        except Exception as exc:
+            if (
+                not isinstance(exc, (LedgerError, OSError))
+                and isinstance(
+                    exc,
+                    (
+                        ValueError,
+                        TypeError,
+                        LookupError,
+                        AttributeError,
+                        ArithmeticError,
+                        AssertionError,
+                    ),
+                )
+                and not _is_driver_io_error(exc)
+            ):
+                raise
+            if isinstance(exc, LedgerTamperedError):
+                logger.error(
+                    "Best-effort append integrity failure for %s/%s: %s",
+                    self.ledger_id,
+                    stream_clean,
+                    exc,
+                )
+            else:
+                logger.warning(
+                    "Best-effort append failed for %s/%s: %s",
+                    self.ledger_id,
+                    stream_clean,
+                    exc,
+                )
+            if on_error is not None:
+                try:
+                    res = on_error(exc)
+                    if inspect.isawaitable(res):
+                        await res
+                except Exception:
+                    logger.exception("best_effort_append on_error callback raised")
+            return None
 
     @staticmethod
     def _validate_stream_key_field(stream_key: str, schema: type[BaseModel] | None) -> str:
@@ -280,7 +390,7 @@ class Ledger(Generic[TPayload]):
         clean = Ledger._clean_text(stream_key, "stream_key")
         return validate_identifier(clean, field_name="stream_key")
 
-    async def _append_internal(
+    def _prepare_append_inputs(
         self,
         payload: Any,
         *,
@@ -288,7 +398,9 @@ class Ledger(Generic[TPayload]):
         notes: str,
         stream_key: str | None = None,
         require_empty: bool = False,
-    ) -> LedgerEntry[TPayload]:
+    ) -> tuple[str, str, Any, dict[str, Any], str]:
+        if not isinstance(require_empty, bool):
+            raise TypeError("require_empty must be a bool")
         actor_clean = self._clean_text(actor, "actor", 512)
         notes_clean = self._clean_text(notes, "notes", 500)
 
@@ -297,6 +409,19 @@ class Ledger(Generic[TPayload]):
             raise ValueError(f"payload is missing stream_key field {self.stream_key!r}")
         raw_key = payload_dict[self.stream_key] if stream_key is None else stream_key
         stream_clean = self._clean_stream_key(raw_key)
+        canonicalize(payload_dict)
+        return actor_clean, notes_clean, validated_payload, payload_dict, stream_clean
+
+    async def _append_prepared(
+        self,
+        *,
+        actor_clean: str,
+        notes_clean: str,
+        validated_payload: Any,
+        payload_dict: dict[str, Any],
+        stream_clean: str,
+        require_empty: bool = False,
+    ) -> LedgerEntry[TPayload]:
         async with self._stream_locks.acquire(stream_clean):
             latest = await self._storage.get_latest(self.ledger_id, stream_clean)
             if require_empty and latest is not None:

@@ -135,6 +135,13 @@ latest_day = await verified_days.get_latest("alice")
 
 # Fast unverified read (returns latest stored entry without replaying chain)
 fast_day = await verified_days.get_latest_unverified("alice")
+
+# Best-effort append (logs LedgerError or I/O failures and returns None)
+entry_or_none = await verified_days.best_effort_append(
+    day,
+    actor="alice@example.com",
+    notes="non-blocking audit write",
+)
 ```
 
 If you do not want extra database packages, use the Dapr State Store adapter from the base installation:
@@ -231,13 +238,14 @@ The Dapr HTTP clients handle authentication, connection pooling, and W3C trace p
 - Connection pooling: `DaprEventPublisher`, `DaprStateLedgerStorage`, and `DaprStateCheckpointStorage` reuse one pooled `httpx2.AsyncClient` per event loop. Call `await dapr_ledger.close()` (or `await runtime.close()`) to stop any running background worker and close runtime-owned publishers. Calling `configure()` again also cancels the previous background worker and closes the previous owned publisher. Close injected adapters directly with `await storage.close()` or `async with storage:`. For isolated non-global instances, use `LedgerRuntime.create(...)`.
 - W3C trace propagation: when `opentelemetry` is loaded in the process, outbound Dapr HTTP requests inject `traceparent` and `tracestate` headers automatically with no extra dependencies.
 
-### Storage backends and read guarantees
+### Storage backends, reads, and best-effort appends
 
-`dapr-ledger` requires transactional storage (storage that commits writes atomically without race conditions), and it separates full-chain reads from reads without chain replay. A stream is one ordered sequence of entries under a key. These rules control storage and read guarantees:
+`dapr-ledger` requires transactional storage (storage that commits writes atomically without race conditions). It separates full-chain reads from reads without chain replay, and strict appends from best-effort appends. A stream is one ordered sequence of entries under a key. These rules control storage, read, and append behavior:
 
 - Production transactional storage: `MongoLedgerStorage`, `PostgresLedgerStorage`, and `DaprStateLedgerStorage` commit writes atomically. For `DaprStateLedgerStorage`, use a transaction-capable store that enforces `first-write` on new keys, such as Postgres or Cosmos DB. Do not use `state.redis`. It ignores `first-write` without an ETag inside `/transaction`.
 - In-memory testing storage: use `InMemoryLedgerStorage` from `dapr_ledger.testing` for fast local tests without running a database or Redis.
 - Safe and fast reads: `get_latest()` replays from `v1` (or the newest signed `StreamSnapshot`) on first read and incrementally from the trusted head afterward. `get_history()`, `iter_history()`, `verify_stream()`, and `verify_all()` replay full signatures and hashes. Use `get_latest_unverified()`, `get_history_unverified()`, and `iter_history_unverified()` when you want fast reads without chain replay.
+- Strict and best-effort appends: `append()` raises on tampering, rollbacks, concurrency conflicts, and storage or signer outages. When a write failure must not stop business requests or evaluation trials, call `best_effort_append()`. It verifies and signs entries on healthy streams, logs `LedgerError` or I/O failures, runs an optional `on_error` callback, and returns `None`. It still raises `ValueError` or `TypeError` on invalid caller inputs.
 
 ### What safe reads guarantee
 

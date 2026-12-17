@@ -2,14 +2,16 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import ssl
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import httpx2
 from cryptography.hazmat.primitives.asymmetric import ec
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -24,7 +26,7 @@ from dapr_ledger import (  # noqa: E402
     LocalPemKeyResolver,
     LocalSigner,
 )
-from dapr_ledger.errors import KeyResolutionTransientError  # noqa: E402
+from dapr_ledger.errors import KeyResolutionTransientError, StorageUnavailableError  # noqa: E402
 from dapr_ledger.models import (  # noqa: E402
     LedgerEntryAppendedEvent,
     StoredLedgerEntry,
@@ -1246,6 +1248,244 @@ class TestLedgerEdgeCasesAndFallbacks(unittest.IsolatedAsyncioTestCase):
         )
         with self.assertRaisesRegex(LedgerTamperedError, "corrupted_head"):
             await storage.append_entry("orders", bad_rec)
+
+
+class TestBestEffortAppend(unittest.IsolatedAsyncioTestCase):
+    async def test_best_effort_append_happy_paths_and_input_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            signer = LocalSigner(Path(tmp) / "k.pem")
+            storage = _TamperableInMemoryLedgerStorage()
+            pub = _FailingPublisher()
+
+            typed_ledger = Ledger[SampleConfig](
+                app_id="app",
+                ledger_id="cfg",
+                stream_key="key",
+                storage=storage,
+                signer=signer,
+                publisher=pub,
+                schema=SampleConfig,
+            )
+            untyped_ledger = Ledger(
+                app_id="app",
+                ledger_id="events",
+                stream_key="stream_key",
+                storage=storage,
+                signer=signer,
+                publisher=pub,
+            )
+
+            # 1. Typed and untyped happy paths, plus explicit stream_key and deferred publish
+            e1 = await typed_ledger.best_effort_append(
+                SampleConfig(key="rate-limits", rate_limit_rps=50.0),
+                actor="ops@example.com",
+                notes="init",
+            )
+            assert e1 is not None
+            self.assertEqual(e1.version, 1)
+            self.assertEqual(e1.payload.rate_limit_rps, 50.0)
+
+            pub.fail_next = StorageUnavailableError("pubsub down")
+            e2 = await untyped_ledger.best_effort_append(
+                {"stream_key": "ignored", "x": 1},
+                actor="ops@example.com",
+                notes="explicit key",
+                stream_key="custom-stream",
+            )
+            assert e2 is not None
+            self.assertEqual(e2.stream_key, "custom-stream")
+            self.assertEqual(e2.version, 1)
+
+            # 2. Invalid caller inputs still raise without invoking on_error
+            cb_calls: list[Exception] = []
+
+            def _record_cb(exc: Exception) -> None:
+                cb_calls.append(exc)
+
+            with self.assertRaisesRegex(TypeError, "on_error must be callable"):
+                await typed_ledger.best_effort_append(
+                    SampleConfig(),
+                    actor="ops",
+                    notes="n",
+                    on_error="not-callable",  # type: ignore[arg-type]
+                )
+            with self.assertRaisesRegex(TypeError, "require_empty must be a bool"):
+                await typed_ledger.best_effort_append(
+                    SampleConfig(),
+                    actor="ops",
+                    notes="n",
+                    require_empty="yes",  # type: ignore[arg-type]
+                    on_error=_record_cb,
+                )
+            with self.assertRaisesRegex(ValueError, "actor is required"):
+                await typed_ledger.best_effort_append(
+                    SampleConfig(), actor="   ", notes="n", on_error=_record_cb
+                )
+            with self.assertRaisesRegex(ValueError, "notes is required"):
+                await typed_ledger.best_effort_append(
+                    SampleConfig(), actor="ops", notes="", on_error=_record_cb
+                )
+            with self.assertRaisesRegex(TypeError, "Untyped ledger payload"):
+                await untyped_ledger.best_effort_append(
+                    ["not", "a", "dict"],  # type: ignore[arg-type]
+                    actor="ops",
+                    notes="n",
+                    on_error=_record_cb,
+                )
+            with self.assertRaises(ValidationError):
+                await typed_ledger.best_effort_append(
+                    {"key": "rate-limits", "rate_limit_rps": "bad-float"},  # type: ignore[arg-type]
+                    actor="ops",
+                    notes="n",
+                    on_error=_record_cb,
+                )
+            with self.assertRaises(ValueError):
+                await untyped_ledger.best_effort_append(
+                    {"stream_key": "s1", "bad": float("nan")},
+                    actor="ops",
+                    notes="n",
+                    on_error=_record_cb,
+                )
+            with self.assertRaisesRegex(ValueError, "missing stream_key"):
+                await untyped_ledger.best_effort_append(
+                    {"x": 1}, actor="ops", notes="n", on_error=_record_cb
+                )
+            with self.assertRaisesRegex(ValueError, "already exists"):
+                await typed_ledger.best_effort_append(
+                    SampleConfig(key="rate-limits"),
+                    actor="ops",
+                    notes="n",
+                    require_empty=True,
+                    on_error=_record_cb,
+                )
+            self.assertEqual(cb_calls, [])
+
+    async def test_best_effort_append_catches_integrity_and_io_and_re_raises_bugs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            signer = LocalSigner(Path(tmp) / "k.pem")
+            storage = _TamperableInMemoryLedgerStorage()
+            pub = InMemoryEventPublisher()
+            ledger = Ledger(
+                app_id="app",
+                ledger_id="orders",
+                stream_key="stream_key",
+                storage=storage,
+                signer=signer,
+                publisher=pub,
+            )
+
+            e1 = await ledger.best_effort_append(
+                {"stream_key": "s1", "amount": 10}, actor="a", notes="v1"
+            )
+            assert e1 is not None
+
+            # 1. Tampering raises internally -> caught, logged at ERROR, no entry appended
+            storage.tamper("orders", 0, notes="hacked")
+            seen_sync: list[Exception] = []
+            with self.assertLogs("dapr_ledger.ledger", level="ERROR") as log_ctx:
+                res_tamper = await ledger.best_effort_append(
+                    {"stream_key": "s1", "amount": 20},
+                    actor="a",
+                    notes="v2",
+                    on_error=seen_sync.append,
+                )
+            self.assertIsNone(res_tamper)
+            self.assertIsInstance(seen_sync[0], LedgerTamperedError)
+            self.assertTrue(any("integrity failure" in m for m in log_ctx.output))
+            self.assertEqual(len(storage.docs["orders"]), 1)
+
+            # 2. Rollback caught & async on_error awaited
+            storage.docs["orders"].clear()
+            seen_async: list[Exception] = []
+
+            async def _async_cb(exc: Exception) -> None:
+                seen_async.append(exc)
+
+            res_rb = await ledger.best_effort_append(
+                {"stream_key": "s1", "amount": 30},
+                actor="a",
+                notes="v2",
+                on_error=_async_cb,
+            )
+            self.assertIsNone(res_rb)
+            self.assertIsInstance(seen_async[0], LedgerRollbackError)
+
+            # 3. Operational, I/O, and driver exceptions caught; on_error=None and broken on_error
+            class _FakePsycopgOpError(Exception):
+                __module__ = "psycopg"
+
+            class _FakeAzureDeserError(ValueError):
+                __module__ = "azure.core.exceptions"
+
+            class _ScriptedStorage(InMemoryLedgerStorage):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.next_exc: BaseException | None = None
+
+                async def get_latest(self, ledger_id: str, stream_key: str):
+                    if self.next_exc is not None:
+                        exc = self.next_exc
+                        self.next_exc = None
+                        raise exc
+                    return await super().get_latest(ledger_id, stream_key)
+
+            scripted = _ScriptedStorage()
+            scripted_ledger = Ledger(
+                app_id="app",
+                ledger_id="orders",
+                stream_key="stream_key",
+                storage=scripted,
+                signer=signer,
+                publisher=pub,
+            )
+
+            for err in (
+                ConcurrentWriteError("race"),
+                StorageUnavailableError("timeout"),
+                KeyResolutionTransientError("kv 503"),
+                OSError("disk full"),
+                TimeoutError("timed out"),
+                ssl.SSLCertVerificationError("bad cert"),
+                httpx2.ConnectError("unreachable"),
+                _FakePsycopgOpError("connection lost"),
+                _FakeAzureDeserError("bad wire xml"),
+            ):
+                scripted.next_exc = err
+                with self.assertLogs("dapr_ledger.ledger", level="WARNING"):
+                    out = await scripted_ledger.best_effort_append(
+                        {"stream_key": "s2", "n": 1}, actor="a", notes="n"
+                    )
+                self.assertIsNone(out)
+
+            # Callback raising an exception is logged and still returns None
+            scripted.next_exc = StorageUnavailableError("down")
+
+            def _bad_cb(_exc: Exception) -> None:
+                raise RuntimeError("hook failed")
+
+            with self.assertLogs("dapr_ledger.ledger", level="ERROR") as cb_logs:
+                out_bad_cb = await scripted_ledger.best_effort_append(
+                    {"stream_key": "s2", "n": 1},
+                    actor="a",
+                    notes="n",
+                    on_error=_bad_cb,
+                )
+            self.assertIsNone(out_bad_cb)
+            self.assertTrue(any("on_error callback raised" in m for m in cb_logs.output))
+
+            # Internal programming bug (AttributeError) is re-raised, not swallowed
+            scripted.next_exc = AttributeError("missing internal attr")
+            with self.assertRaises(AttributeError):
+                await scripted_ledger.best_effort_append(
+                    {"stream_key": "s2", "n": 1}, actor="a", notes="n"
+                )
+
+            # Cancellation propagates
+            scripted.next_exc = asyncio.CancelledError()
+            with self.assertRaises(asyncio.CancelledError):
+                await scripted_ledger.best_effort_append(
+                    {"stream_key": "s2", "n": 1}, actor="a", notes="n"
+                )
 
 
 if __name__ == "__main__":
