@@ -23,7 +23,8 @@
         "src/dapr_ledger/mongo.py": 97.9,
         "src/dapr_ledger/postgres.py": 100.0,
         "src/dapr_ledger/publisher.py": 100.0,
-        "src/dapr_ledger/reconcile.py": 98.5,
+        "src/dapr_ledger/reconcile.py": 99.1,
+        "src/dapr_ledger/reconcile_io.py": 98.2,
         "src/dapr_ledger/reference/__init__.py": 100.0,
         "src/dapr_ledger/reference/app.py": 100.0,
         "src/dapr_ledger/reference/auth.py": 99.3,
@@ -32,7 +33,7 @@
         "src/dapr_ledger/signing.py": 96.7,
         "src/dapr_ledger/storage.py": 100.0,
         "src/dapr_ledger/subscriber.py": 100.0,
-        "src/dapr_ledger/testing.py": 94.0,
+        "src/dapr_ledger/testing.py": 94.2,
         "src/dapr_ledger/verification.py": 100.0,
         "src/dapr_ledger/version.py": 100.0,
         "src/dapr_ledger/worm.py": 98.7

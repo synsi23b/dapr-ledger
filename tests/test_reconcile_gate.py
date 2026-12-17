@@ -1,0 +1,1548 @@
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import dataclasses
+import io
+import json
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import httpx2
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from dapr_ledger import (  # noqa: E402
+    AllowlistPolicy,
+    CheckpointReceiver,
+    ConcurrentWriteError,
+    Ledger,
+    LedgerTamperedError,
+    LocalPemKeyResolver,
+    LocalSigner,
+    restore_stream_from_worm,
+)
+from dapr_ledger.errors import StorageUnavailableError  # noqa: E402
+from dapr_ledger.models import AllowlistConfig, AppAllowlistEntry  # noqa: E402
+from dapr_ledger.reconcile import (  # noqa: E402
+    async_main,
+    main,
+    reconcile_ledgers,
+    replay_ahead_entries,
+)
+from dapr_ledger.reconcile_io import (  # noqa: E402
+    AzureBlobWormReader,
+    JsonlWormReader,
+    ReceiverHttpWormReader,
+    ReconcileGateConfig,
+    open_gate_resources,
+    shutdown_dapr_sidecar,
+    wait_for_dapr_sidecar,
+)
+from dapr_ledger.storage import checkpoint_blob_name  # noqa: E402
+from dapr_ledger.testing import (  # noqa: E402
+    InMemoryCheckpointStorage,
+    InMemoryEventPublisher,
+    InMemoryLedgerStorage,
+)
+from dapr_ledger.verification import compute_checkpoint_hash  # noqa: E402
+
+
+class _ConcurrentConflictStorage(InMemoryLedgerStorage):
+    """Test storage simulating a crash-retry ConcurrentWriteError on one version."""
+
+    def __init__(self, *, conflict_version: int, override_hash: str | None = None) -> None:
+        super().__init__()
+        self._conflict_version = conflict_version
+        self._override_hash = override_hash
+        self._tripped = False
+
+    async def append_entry(self, ledger_id: str, record: Any) -> Any:
+        if not self._tripped and record.version == self._conflict_version:
+            self._tripped = True
+            if self._override_hash is None:
+                await super().append_entry(ledger_id, record)
+            elif self._override_hash != "MISSING":
+                tampered = record.model_copy(update={"entry_hash": self._override_hash})
+                await super().append_entry(ledger_id, tampered)
+            raise ConcurrentWriteError("simulated parallel insert")
+        return await super().append_entry(ledger_id, record)
+
+
+class _FakeCredential:
+    def __init__(self, tokens: list[tuple[str, float]]) -> None:
+        self._tokens = list(tokens)
+        self.calls = 0
+        self.closed = False
+
+    async def get_token(self, scope: str) -> Any:
+        self.calls += 1
+        tok, exp = self._tokens[min(self.calls - 1, len(self._tokens) - 1)]
+        return types.SimpleNamespace(token=tok, expires_on=exp, scope=scope)
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class _FakeBlobStream:
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+
+    async def readall(self) -> bytes:
+        return self._data
+
+
+class _FakeBlobClient:
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+
+    async def download_blob(self) -> _FakeBlobStream:
+        return _FakeBlobStream(self._data)
+
+
+class _FakeContainerClient:
+    def __init__(self, blobs: dict[str, bytes]) -> None:
+        self._blobs = blobs
+
+    async def list_blobs(self, name_starts_with: str = ""):
+        for name in sorted(self._blobs):
+            if name.startswith(name_starts_with):
+                yield types.SimpleNamespace(name=name)
+
+
+class _FakeBlobServiceClient:
+    def __init__(self, containers: dict[str, dict[str, bytes]]) -> None:
+        self._containers = containers
+
+    def get_container_client(self, name: str) -> _FakeContainerClient:
+        return _FakeContainerClient(self._containers.get(name, {}))
+
+    def get_blob_client(self, container: str, blob: str) -> _FakeBlobClient:
+        return _FakeBlobClient(self._containers[container][blob])
+
+    async def close(self) -> None:
+        return None
+
+
+class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.pub_dir = self.root / "pubkeys"
+        self.pub_dir.mkdir()
+        self.signer = LocalSigner(
+            self.root / "key.pem",
+            public_key_export_path=self.pub_dir / "key.pub.pem",
+        )
+        self.resolver = LocalPemKeyResolver(key_path=self.pub_dir)
+        self.policy = AllowlistPolicy(
+            AllowlistConfig(
+                apps={
+                    "app1": AppAllowlistEntry(
+                        ledgers=["orders", "payments"],
+                        key_ids=[self.signer.key_id],
+                    )
+                }
+            )
+        )
+        self.pub = InMemoryEventPublisher()
+        self.prod_storage = InMemoryLedgerStorage()
+        self.orders = Ledger(
+            app_id="app1",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=self.prod_storage,
+            signer=self.signer,
+            publisher=self.pub,
+            key_resolver=self.resolver,
+        )
+        self.payments = Ledger(
+            app_id="app1",
+            ledger_id="payments",
+            stream_key="stream_key",
+            storage=self.prod_storage,
+            signer=self.signer,
+            publisher=self.pub,
+            key_resolver=self.resolver,
+        )
+        self.cp_storage = InMemoryCheckpointStorage()
+        self.receiver = CheckpointReceiver(
+            storage=self.cp_storage,
+            key_resolver=self.resolver,
+            policy=self.policy,
+            attestation_clock_skew_seconds=0.0,
+        )
+
+    async def asyncTearDown(self) -> None:
+        self._tmp.cleanup()
+
+    async def _flush_to_receiver(self, start_idx: int = 0) -> int:
+        for ev in self.pub.events[start_idx:]:
+            res = await self.receiver.handle_event(ev.model_dump(mode="json"))
+            self.assertEqual(res.action, "SUCCESS")
+        return len(self.pub.events)
+
+    def _make_receiver_transport(
+        self,
+        *,
+        fail_first_n: int = 0,
+        fail_status: int = 503,
+        transport_error: bool = False,
+        lag_cursor_by_one: bool = False,
+        page_limit: int | None = None,
+    ) -> tuple[httpx2.MockTransport, list[httpx2.Request]]:
+        requests_seen: list[httpx2.Request] = []
+        state = {"failures": 0}
+
+        async def handler(request: httpx2.Request) -> httpx2.Response:
+            requests_seen.append(request)
+            if state["failures"] < fail_first_n:
+                state["failures"] += 1
+                if transport_error:
+                    raise httpx2.ConnectError("transient network error", request=request)
+                return httpx2.Response(fail_status, json={"detail": "busy"})
+
+            path = request.url.path
+            if path == "/checkpoints":
+                app_id = request.url.params.get("app_id")
+                ledger_id = request.url.params.get("ledger_id")
+                limit = int(request.url.params.get("limit", "100"))
+                if page_limit is not None:
+                    limit = min(limit, page_limit)
+                offset = int(request.url.params.get("offset", "0"))
+                page = await self.receiver.list_cursors(
+                    app_id=app_id, ledger_id=ledger_id, limit=limit, offset=offset
+                )
+                if lag_cursor_by_one:
+                    lagged_items = []
+                    for cur in page.items:
+                        if cur.status != "halted" and cur.last_version > 1:
+                            prev = await self.receiver.get_checkpoint(
+                                cur.app_id, cur.ledger_id, cur.stream_key, cur.last_version - 1
+                            )
+                            if prev is not None:
+                                lagged_items.append(
+                                    cur.model_copy(
+                                        update={
+                                            "last_version": prev.entry.version,
+                                            "last_entry_hash": prev.entry_hash,
+                                            "last_checkpoint_hash": prev.checkpoint_hash,
+                                        }
+                                    )
+                                )
+                                continue
+                        lagged_items.append(cur)
+                    page = page.model_copy(update={"items": lagged_items})
+                return httpx2.Response(200, json=page.model_dump(mode="json"))
+
+            if path == "/incidents":
+                limit = int(request.url.params.get("limit", "100"))
+                incs = await self.receiver.list_incidents(limit=limit)
+                return httpx2.Response(200, json=[i.model_dump(mode="json") for i in incs])
+
+            parts = [p for p in path.split("/") if p]
+            if len(parts) == 4 and parts[0] == "checkpoints":
+                cur = await self.receiver.get_cursor(parts[1], parts[2], parts[3])
+                if cur is None:
+                    return httpx2.Response(404, json={"detail": "not found"})
+                return httpx2.Response(200, json=cur.model_dump(mode="json"))
+            if len(parts) == 5 and parts[0] == "checkpoints":
+                cp = await self.receiver.get_checkpoint(parts[1], parts[2], parts[3], int(parts[4]))
+                if cp is None:
+                    return httpx2.Response(404, json={"detail": "not found"})
+                return httpx2.Response(200, json=cp.model_dump(mode="json"))
+            return httpx2.Response(404, json={"detail": "unknown"})
+
+        return httpx2.MockTransport(handler), requests_seen
+
+    async def test_restore_crash_idempotency_outbox_and_concurrent_write(self) -> None:
+        await self.orders.append({"step": 1}, actor="a", notes="v1", stream_key="s1")
+        await self.orders.append({"step": 2}, actor="a", notes="v2", stream_key="s1")
+        await self._flush_to_receiver()
+        cp1 = await self.cp_storage.get_checkpoint("app1", "orders", "s1", 1)
+        cp2 = await self.cp_storage.get_checkpoint("app1", "orders", "s1", 2)
+        assert cp1 is not None and cp2 is not None
+
+        # Simulate interrupted restore where v1 was restored into DB but outbox pointer remained
+        self.prod_storage.docs["orders"] = [
+            d for d in self.prod_storage.docs["orders"] if d["version"] == 1
+        ]
+        conflict_ok = _ConcurrentConflictStorage(conflict_version=2)
+        await conflict_ok.append_entry(
+            "orders",
+            (await self.prod_storage.get_history("orders", "s1"))[0],
+        )
+        res = await restore_stream_from_worm(
+            ledger_id="orders",
+            stream_key="s1",
+            producer_storage=conflict_ok,
+            worm_checkpoints=[cp1, cp2],
+            key_resolver=self.resolver,
+        )
+        self.assertEqual(res.restored_versions, [2])
+        self.assertEqual(await conflict_ok.list_unpublished("orders"), [])
+
+        # ConcurrentWriteError with mismatched hash or missing row raises fork_detected
+        for bad_hash in ("f" * 64, "MISSING"):
+            conflict_bad = _ConcurrentConflictStorage(conflict_version=2, override_hash=bad_hash)
+            conflict_bad.docs["orders"] = list(self.prod_storage.docs["orders"])
+            with self.assertRaises(LedgerTamperedError) as ctx:
+                await restore_stream_from_worm(
+                    ledger_id="orders",
+                    stream_key="s1",
+                    producer_storage=conflict_bad,
+                    worm_checkpoints=[cp1, cp2],
+                    key_resolver=self.resolver,
+                )
+            self.assertIn("fork_detected:v2", ctx.exception.reasons)
+
+    async def test_replay_ahead_and_reconcile_ledgers_verify_and_restore(self) -> None:
+        await self.orders.append({"v": 1}, actor="a", notes="v1", stream_key="a1")
+        await self.orders.append({"v": 2}, actor="a", notes="v2", stream_key="a1")
+        await self.payments.append({"p": 1}, actor="a", notes="p1", stream_key="p1")
+        idx = await self._flush_to_receiver()
+
+        # Simulate broker losing acknowledged v3 on orders/a1 and v1 on brand-new stream orders/a2
+        await self.orders.append({"v": 3}, actor="a", notes="v3", stream_key="a1")
+        await self.orders.append({"v": 1}, actor="a", notes="v1", stream_key="a2")
+        await self.prod_storage.mark_published("orders", "a1", 3)
+        await self.prod_storage.mark_published("orders", "a2", 1)
+
+        transport, _ = self._make_receiver_transport(lag_cursor_by_one=True)
+        worm_reader = ReceiverHttpWormReader("http://receiver.local", transport=transport)
+        replay_pub = InMemoryEventPublisher()
+
+        try:
+            report = await reconcile_ledgers(
+                app_id="app1",
+                ledger_ids=["orders", "payments"],
+                producer_storage=self.prod_storage,
+                worm_reader=worm_reader,
+                key_resolver=self.resolver,
+                mode="verify",
+                publisher=replay_pub,
+                policy=self.policy,
+            )
+            self.assertTrue(report.ok)
+            self.assertEqual(len(replay_pub.events), 2)
+            # Flush replayed events to receiver and confirm WORM catches up cleanly
+            for ev in replay_pub.events:
+                res = await self.receiver.handle_event(ev.model_dump(mode="json"))
+                self.assertEqual(res.action, "SUCCESS")
+            idx = len(self.pub.events)
+
+            report_synced = await reconcile_ledgers(
+                app_id="app1",
+                ledger_ids=["orders", "payments"],
+                producer_storage=self.prod_storage,
+                worm_reader=worm_reader,
+                key_resolver=self.resolver,
+                mode="verify",
+                publisher=replay_pub,
+            )
+            self.assertTrue(report_synced.ok)
+            self.assertEqual(report_synced.ledgers[0].streams[0].status, "in_sync")
+
+            # Roll back orders/a1 completely -> verify fails closed (ok=False), restore heals it
+            self.prod_storage.docs["orders"] = [
+                d for d in self.prod_storage.docs["orders"] if d["stream_key"] != "a1"
+            ]
+            fail_report = await reconcile_ledgers(
+                app_id="app1",
+                ledger_ids=["orders"],
+                producer_storage=self.prod_storage,
+                worm_reader=worm_reader,
+                key_resolver=self.resolver,
+                mode="verify",
+            )
+            self.assertFalse(fail_report.ok)
+            self.assertEqual(fail_report.ledgers[0].streams[0].status, "rollback_detected")
+
+            restore_report = await reconcile_ledgers(
+                app_id="app1",
+                ledger_ids=["orders"],
+                producer_storage=self.prod_storage,
+                worm_reader=worm_reader,
+                key_resolver=self.resolver,
+                mode="restore",
+                publisher=replay_pub,
+            )
+            self.assertTrue(restore_report.ok)
+            self.assertEqual(restore_report.ledgers[0].streams[0].status, "restored")
+            self.assertEqual(restore_report.ledgers[0].streams[0].restored_versions, [1, 2, 3])
+            restored_latest = await self.orders.get_latest("a1")
+            self.assertIsNotNone(restored_latest)
+            self.assertEqual(restored_latest.version, 3)  # type: ignore[union-attr]
+
+            # Halt orders/a2 via fork -> both verify and restore fail closed
+            self.prod_storage.docs["orders"] = [
+                d for d in self.prod_storage.docs["orders"] if d["stream_key"] != "a2"
+            ]
+            fork_ledger = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="stream_key",
+                storage=self.prod_storage,
+                signer=self.signer,
+                publisher=self.pub,
+                key_resolver=self.resolver,
+            )
+            await fork_ledger.append({"v": 999}, actor="mallory", notes="fork", stream_key="a2")
+            fork_res = await self.receiver.handle_event(
+                self.pub.events[idx].model_dump(mode="json")
+            )
+            self.assertEqual(fork_res.action, "DROP")
+
+            halted_verify = await reconcile_ledgers(
+                app_id="app1",
+                ledger_ids=["orders"],
+                producer_storage=self.prod_storage,
+                worm_reader=worm_reader,
+                key_resolver=self.resolver,
+                mode="verify",
+                stream_keys=["a2"],
+            )
+            self.assertFalse(halted_verify.ok)
+            self.assertEqual(halted_verify.ledgers[0].streams[0].status, "halted")
+
+            halted_restore = await reconcile_ledgers(
+                app_id="app1",
+                ledger_ids=["orders"],
+                producer_storage=self.prod_storage,
+                worm_reader=worm_reader,
+                key_resolver=self.resolver,
+                mode="restore",
+                stream_keys=["a2"],
+            )
+            self.assertFalse(halted_restore.ok)
+            self.assertEqual(halted_restore.ledgers[0].streams[0].status, "halted")
+        finally:
+            await worm_reader.close()
+
+    async def test_replay_ahead_and_verify_edge_cases(self) -> None:
+        # Empty ledger stream in verify mode
+        transport, _ = self._make_receiver_transport()
+        worm_reader = ReceiverHttpWormReader("http://receiver.local", transport=transport)
+        try:
+            empty_rep = await reconcile_ledgers(
+                app_id="app1",
+                ledger_ids=["orders"],
+                producer_storage=self.prod_storage,
+                worm_reader=worm_reader,
+                key_resolver=self.resolver,
+                stream_keys=["missing"],
+            )
+            self.assertTrue(empty_rep.ok)
+            self.assertEqual(empty_rep.ledgers[0].streams[0].status, "empty")
+        finally:
+            await worm_reader.close()
+
+        # Pin enforcement in replay_ahead_entries
+        await self.orders.append({"v": 1}, actor="a", notes="v1", stream_key="pin")
+        pin_policy = AllowlistPolicy(
+            AllowlistConfig(
+                apps={"app1": AppAllowlistEntry(ledgers=["orders"], key_ids=[self.signer.key_id])},
+                expected_start_versions={"app1/orders/pin": 5},
+            )
+        )
+        with self.assertRaises(LedgerTamperedError):
+            await replay_ahead_entries(
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="pin",
+                producer_storage=self.prod_storage,
+                publisher=None,
+                key_resolver=self.resolver,
+                policy=pin_policy,
+                dry_run=True,
+            )
+
+    async def test_receiver_http_reader_auth_pagination_and_retries(self) -> None:
+        await self.orders.append({"v": 1}, actor="a", notes="v1", stream_key="s1")
+        await self.orders.append({"v": 1}, actor="a", notes="v1", stream_key="s2")
+        await self._flush_to_receiver()
+
+        # 1. Entra token cache/refresh, 2-page pagination, and transient 503 retries
+        now = {"t": 1000.0}
+        cred = _FakeCredential([("tok-1", 1200.0), ("tok-2", 1500.0)])
+        transport, seen = self._make_receiver_transport(fail_first_n=2, page_limit=1)
+        reader = ReceiverHttpWormReader(
+            "http://receiver.local",
+            entra_scope="api://receiver/.default",
+            credential=cred,
+            clock=lambda: now["t"],
+            sleep=lambda _: self._noop(),
+            transport=transport,
+        )
+        cursors = await reader.list_stream_cursors("app1", "orders")
+        self.assertEqual([c.stream_key for c in cursors], ["s1", "s2"])
+        self.assertEqual(cred.calls, 1)
+        self.assertEqual(seen[0].headers["authorization"], "Bearer tok-1")
+
+        # Advance clock past expiry-60s -> token refreshes
+        now["t"] = 1150.0
+        cur, _ = await reader.get_cursor("app1", "orders", "s1")
+        self.assertIsNotNone(cur)
+        self.assertEqual(cred.calls, 2)
+        self.assertEqual(seen[-1].headers["authorization"], "Bearer tok-2")
+        await reader.close()
+
+        # 2. Static bearer token + TransportError exhaustion raises StorageUnavailableError
+        t_err, seen_b = self._make_receiver_transport(fail_first_n=5, transport_error=True)
+        r_bearer = ReceiverHttpWormReader(
+            "http://receiver.local",
+            bearer_token="static-jwt",
+            max_retries=2,
+            sleep=lambda _: self._noop(),
+            transport=t_err,
+        )
+        with self.assertRaises(StorageUnavailableError):
+            await r_bearer.list_stream_cursors("app1", "orders")
+        self.assertEqual(seen_b[0].headers["authorization"], "Bearer static-jwt")
+        await r_bearer.close()
+
+        # 3. Dev X-Actor / X-Roles headers + HTTP 401 fail-closed
+        t_401, seen_dev = self._make_receiver_transport(fail_first_n=1, fail_status=401)
+        r_dev = ReceiverHttpWormReader(
+            "http://receiver.local",
+            actor="ops-gate",
+            roles="Ledger.Reader",
+            transport=t_401,
+        )
+        with self.assertRaises(StorageUnavailableError):
+            await r_dev.list_stream_cursors("app1", "orders")
+        self.assertEqual(seen_dev[0].headers["x-actor"], "ops-gate")
+        self.assertEqual(seen_dev[0].headers["x-roles"], "Ledger.Reader")
+        await r_dev.close()
+
+    async def _noop(self) -> None:
+        return None
+
+    async def test_jsonl_and_azure_worm_readers_double_loss_recovery(self) -> None:
+        await self.orders.append({"v": 1}, actor="a", notes="v1", stream_key="dl")
+        await self.orders.append({"v": 2}, actor="a", notes="v2", stream_key="dl")
+        await self._flush_to_receiver()
+
+        cp1 = await self.cp_storage.get_checkpoint("app1", "orders", "dl", 1)
+        cp2 = await self.cp_storage.get_checkpoint("app1", "orders", "dl", 2)
+        assert cp1 is not None and cp2 is not None
+
+        # Wipe BOTH producer DB and receiver cursors, keeping only JSONL and Azure WORM blobs
+        self.prod_storage.docs["orders"] = []
+        cp_file = self.root / "checkpoints.jsonl"
+        cp_file.write_text(
+            cp1.model_dump_json() + "\n" + cp2.model_dump_json() + "\n",
+            encoding="utf-8",
+        )
+        jsonl_reader = JsonlWormReader(cp_file)
+        rep_jsonl = await reconcile_ledgers(
+            app_id="app1",
+            ledger_ids=["orders"],
+            producer_storage=self.prod_storage,
+            worm_reader=jsonl_reader,
+            key_resolver=self.resolver,
+            mode="restore",
+        )
+        self.assertTrue(rep_jsonl.ok)
+        self.assertEqual(rep_jsonl.ledgers[0].streams[0].restored_versions, [1, 2])
+        await jsonl_reader.close()
+
+        # AzureBlobWormReader double-loss recovery + path mismatch check
+        self.prod_storage.docs["orders"] = []
+        fake_blobs = _FakeBlobServiceClient(
+            {
+                "checkpoints": {
+                    checkpoint_blob_name("app1", "orders", "dl", 1): cp1.model_dump_json().encode(),
+                    checkpoint_blob_name("app1", "orders", "dl", 2): cp2.model_dump_json().encode(),
+                },
+                "incidents": {},
+            }
+        )
+        az_reader = AzureBlobWormReader(blob_service_client=fake_blobs)
+        rep_az = await reconcile_ledgers(
+            app_id="app1",
+            ledger_ids=["orders"],
+            producer_storage=self.prod_storage,
+            worm_reader=az_reader,
+            key_resolver=self.resolver,
+            mode="restore",
+        )
+        self.assertTrue(rep_az.ok)
+        self.assertEqual(rep_az.ledgers[0].streams[0].restored_versions, [1, 2])
+        await az_reader.close()
+
+        bad_blobs = _FakeBlobServiceClient(
+            {
+                "checkpoints": {"app1/orders/dl/9999999999.json": cp1.model_dump_json().encode()},
+                "incidents": {},
+            }
+        )
+        bad_az = AzureBlobWormReader(blob_service_client=bad_blobs)
+        with self.assertRaises(LedgerTamperedError):
+            await bad_az.list_stream_cursors("app1", "orders")
+        await bad_az.close()
+
+    async def test_dapr_sidecar_wait_and_shutdown(self) -> None:
+        calls: list[tuple[str, str, str | None]] = []
+
+        async def handler(request: httpx2.Request) -> httpx2.Response:
+            calls.append((request.method, request.url.path, request.headers.get("dapr-api-token")))
+            if request.url.path == "/v1.0/healthz/outbound":
+                if len(calls) < 2:
+                    return httpx2.Response(503)
+                return httpx2.Response(204)
+            if request.url.path == "/v1.0/shutdown":
+                return httpx2.Response(204)
+            return httpx2.Response(404)
+
+        transport = httpx2.MockTransport(handler)
+        await wait_for_dapr_sidecar(
+            "http://127.0.0.1:3500",
+            api_token="tok-1",
+            timeout_seconds=5.0,
+            poll_interval_seconds=0.0,
+            transport=transport,
+            sleep=lambda _: self._noop(),
+        )
+        self.assertTrue(
+            await shutdown_dapr_sidecar(
+                "http://127.0.0.1:3500", api_token="tok-1", transport=transport
+            )
+        )
+        self.assertEqual(calls[0], ("GET", "/v1.0/healthz/outbound", "tok-1"))
+        self.assertEqual(calls[-1], ("POST", "/v1.0/shutdown", "tok-1"))
+
+        async def always_503(request: httpx2.Request) -> httpx2.Response:
+            return httpx2.Response(503)
+
+        with self.assertRaises(StorageUnavailableError):
+            await wait_for_dapr_sidecar(
+                "http://127.0.0.1:3500",
+                timeout_seconds=0.001,
+                poll_interval_seconds=0.0,
+                transport=httpx2.MockTransport(always_503),
+                sleep=lambda _: self._noop(),
+            )
+        self.assertFalse(
+            await shutdown_dapr_sidecar(
+                "http://127.0.0.1:3500", transport=httpx2.MockTransport(always_503)
+            )
+        )
+
+    async def test_config_open_resources_and_cli_exit_codes(self) -> None:
+        # 1. Auto-detect postgres & mongo with runtime-safe auto_create_*=False
+        pg_cfg = ReconcileGateConfig.from_env_and_args(
+            [],
+            environ={
+                "DAPR_APP_ID": "app1",
+                "LEDGER_IDS": "orders,payments",
+                "POSTGRES_DSN": "postgresql://ledger_app@localhost:5432/db",
+                "LOCAL_PUBLIC_KEY_PATH": str(self.pub_dir),
+            },
+        )
+        self.assertEqual(pg_cfg.storage_backend, "postgres")
+        self.assertFalse(pg_cfg.has_dapr_sidecar)
+        self.assertFalse(pg_cfg.postgres_auto_create_tables)
+        async with open_gate_resources(pg_cfg) as (storage, publisher, worm_reader, _, _):
+            self.assertEqual(type(storage).__name__, "PostgresLedgerStorage")
+            self.assertIsNone(publisher)
+            self.assertIsInstance(worm_reader, ReceiverHttpWormReader)
+
+        # Fake pymongo for mongo config test without requiring pymongo wheel
+        fake_pymongo = types.ModuleType("pymongo")
+
+        class _FakeClient:
+            def __init__(self, uri: str) -> None:
+                self.uri = uri
+
+            def __getitem__(self, name: str) -> Any:
+                return types.SimpleNamespace(name=name)
+
+            async def close(self) -> None:
+                return None
+
+        fake_pymongo.AsyncMongoClient = _FakeClient  # type: ignore[attr-defined]
+        mongo_cfg = ReconcileGateConfig.from_env_and_args(
+            [],
+            environ={
+                "DAPR_APP_ID": "app1",
+                "LEDGER_ID": "orders",
+                "MONGO_URI": "mongodb://localhost:27017",
+                "MONGO_DB": "ledger_db",
+                "SIGNING_KEY_PATH": str(self.root / "key.pem"),
+            },
+        )
+        self.assertEqual(mongo_cfg.storage_backend, "mongo")
+        self.assertFalse(mongo_cfg.mongo_auto_create_indexes)
+        with patch.dict(sys.modules, {"pymongo": fake_pymongo}):
+            async with open_gate_resources(mongo_cfg) as (m_storage, m_pub, _, _, _):
+                self.assertEqual(type(m_storage).__name__, "MongoLedgerStorage")
+                self.assertIsNone(m_pub)
+
+        # 2. End-to-end async_main & main() exit codes (0, 2, 1) with JSONL WORM + InMemory storage
+        await self.orders.append({"v": 1}, actor="a", notes="v1", stream_key="cli1")
+        await self._flush_to_receiver()
+        cp1 = await self.cp_storage.get_checkpoint("app1", "orders", "cli1", 1)
+        assert cp1 is not None
+        cp_file = self.root / "cli_checkpoints.jsonl"
+        cp_file.write_text(cp1.model_dump_json() + "\n", encoding="utf-8")
+
+        @contextlib.asynccontextmanager
+        async def _fake_open(_cfg: ReconcileGateConfig):
+            reader = JsonlWormReader(cp_file)
+            yield self.prod_storage, self.pub, reader, self.resolver, self.policy
+
+        with patch("dapr_ledger.reconcile.open_gate_resources", _fake_open):
+            code_ok, payload_ok = await async_main(
+                [
+                    "--app-id",
+                    "app1",
+                    "--ledger-id",
+                    "orders",
+                    "--worm-source",
+                    "jsonl",
+                    "--worm-jsonl",
+                    str(cp_file),
+                    "--public-key-path",
+                    str(self.pub_dir),
+                    "--json",
+                ]
+            )
+            self.assertEqual(code_ok, 0)
+            self.assertTrue(payload_ok["ok"])
+
+            # Wipe DB -> verify exits 2, restore exits 0
+            self.prod_storage.docs["orders"] = []
+            code_fail, _ = await async_main(
+                [
+                    "--app-id",
+                    "app1",
+                    "--ledger-id",
+                    "orders",
+                    "--worm-source",
+                    "jsonl",
+                    "--worm-jsonl",
+                    str(cp_file),
+                    "--public-key-path",
+                    str(self.pub_dir),
+                ]
+            )
+            self.assertEqual(code_fail, 2)
+
+            code_res, res_payload = await async_main(
+                [
+                    "--app-id",
+                    "app1",
+                    "--ledger-id",
+                    "orders",
+                    "--restore",
+                    "--worm-source",
+                    "jsonl",
+                    "--worm-jsonl",
+                    str(cp_file),
+                    "--public-key-path",
+                    str(self.pub_dir),
+                ]
+            )
+            self.assertEqual(code_res, 0)
+            self.assertEqual(res_payload["ledgers"][0]["streams"][0]["restored_versions"], [1])
+
+        # Config error -> main() returns 1
+        stderr_buf = io.StringIO()
+        with (
+            patch.dict("os.environ", {}, clear=True),
+            contextlib.redirect_stderr(stderr_buf),
+        ):
+            rc = await asyncio.to_thread(main, ["--json"])
+        self.assertEqual(rc, 1)
+        out_buf = io.StringIO()
+        with (
+            patch("dapr_ledger.reconcile.open_gate_resources", _fake_open),
+            contextlib.redirect_stdout(out_buf),
+        ):
+            rc_ok = await asyncio.to_thread(
+                main,
+                [
+                    "--app-id",
+                    "app1",
+                    "--ledger-id",
+                    "orders",
+                    "--worm-source",
+                    "jsonl",
+                    "--worm-jsonl",
+                    str(cp_file),
+                    "--public-key-path",
+                    str(self.pub_dir),
+                    "--json",
+                ],
+            )
+        self.assertEqual(rc_ok, 0)
+        self.assertTrue(json.loads(out_buf.getvalue())["ok"])
+
+    async def test_reconcile_gate_additional_branch_coverage(self) -> None:
+        from dapr_ledger.models import SecurityIncident
+        from dapr_ledger.reconcile import _extract_head
+        from dapr_ledger.reconcile_io import (
+            _close_obj,
+            _require_async_mongo_client,
+            _require_default_azure_credential,
+        )
+
+        # 1. _close_obj & ImportError helpers
+        await _close_obj(None)
+        closed_flag = {"a": False}
+
+        class _AsyncCloseable:
+            async def aclose(self) -> None:
+                closed_flag["a"] = True
+
+        await _close_obj(_AsyncCloseable())
+        self.assertTrue(closed_flag["a"])
+
+        with patch.dict(sys.modules, {"azure.identity.aio": None}):
+            with self.assertRaises(ImportError):
+                _require_default_azure_credential()
+        with patch.dict(sys.modules, {"pymongo": None}):
+            with self.assertRaises(ImportError):
+                _require_async_mongo_client()
+
+        # 2. _extract_head, replay_ahead_entries anchor/tamper, _verify_stream_gate tampered/forked
+        self.assertIsNone(_extract_head(None))
+        with self.assertRaises(ValueError):
+            _extract_head({"version": 0, "entry_hash": "x"})
+        with self.assertRaises(ValueError):
+            _extract_head({"version": 1, "entry_hash": ""})
+
+        await self.orders.append({"v": 1}, actor="a", notes="v1", stream_key="br1")
+        await self.orders.append({"v": 2}, actor="a", notes="v2", stream_key="br1")
+        await self._flush_to_receiver()
+
+        self.assertEqual(
+            await replay_ahead_entries(
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="empty_stream",
+                producer_storage=self.prod_storage,
+                publisher=None,
+                key_resolver=self.resolver,
+                after_version=0,
+            ),
+            [],
+        )
+        with self.assertRaises(LedgerTamperedError):
+            await replay_ahead_entries(
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="empty_stream",
+                producer_storage=self.prod_storage,
+                publisher=None,
+                key_resolver=self.resolver,
+                after_version=1,
+            )
+        with self.assertRaises(LedgerTamperedError):
+            await replay_ahead_entries(
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="br1",
+                producer_storage=self.prod_storage,
+                publisher=None,
+                key_resolver=self.resolver,
+                after_version=1,
+                expected_anchor_hash="0" * 64,
+            )
+
+        # Tamper v2 in DB while WORM is at v2 -> verify reports fork_detected; at v1 -> tampered
+        orig_docs = list(self.prod_storage.docs["orders"])
+        bad_doc = dict(orig_docs[1], entry_hash="f" * 64)
+        self.prod_storage.docs["orders"] = [orig_docs[0], bad_doc]
+        transport, _ = self._make_receiver_transport()
+        reader = ReceiverHttpWormReader("http://receiver.local", transport=transport)
+        try:
+            rep_fork = await reconcile_ledgers(
+                app_id="app1",
+                ledger_ids=["orders"],
+                producer_storage=self.prod_storage,
+                worm_reader=reader,
+                key_resolver=self.resolver,
+                stream_keys=["br1"],
+            )
+            self.assertFalse(rep_fork.ok)
+            self.assertEqual(rep_fork.ledgers[0].streams[0].status, "fork_detected")
+
+            # Corrupt latest head version
+            self.prod_storage.docs["orders"] = [{"stream_key": "br1", "version": 0}]
+            rep_corrupt = await reconcile_ledgers(
+                app_id="app1",
+                ledger_ids=["orders"],
+                producer_storage=self.prod_storage,
+                worm_reader=reader,
+                key_resolver=self.resolver,
+                stream_keys=["br1"],
+            )
+            self.assertFalse(rep_corrupt.ok)
+            self.assertEqual(rep_corrupt.ledgers[0].streams[0].status, "tampered")
+        finally:
+            await reader.close()
+
+        # 3. Restore mode edge cases: missing_worm_checkpoint and tampered
+        self.prod_storage.docs["orders"] = orig_docs
+        cp1 = await self.cp_storage.get_checkpoint("app1", "orders", "br1", 1)
+        cp2 = await self.cp_storage.get_checkpoint("app1", "orders", "br1", 2)
+        assert cp1 is not None and cp2 is not None
+        cp_gap_file = self.root / "gap.jsonl"
+        cp_gap_file.write_text(cp2.model_dump_json() + "\n", encoding="utf-8")
+        gap_reader = JsonlWormReader(cp_gap_file)
+        rep_gap = await reconcile_ledgers(
+            app_id="app1",
+            ledger_ids=["orders"],
+            producer_storage=self.prod_storage,
+            worm_reader=gap_reader,
+            key_resolver=self.resolver,
+            mode="restore",
+            stream_keys=["br1"],
+        )
+        self.assertFalse(rep_gap.ok)
+        self.assertEqual(rep_gap.ledgers[0].streams[0].status, "tampered")
+
+        # 4. ReceiverHttpWormReader: get_latest_checkpoint, get_halt, invalid JSON
+        t_ok, _ = self._make_receiver_transport()
+        r_ok = ReceiverHttpWormReader("http://receiver.local", transport=t_ok)
+        self.assertIsNone(await r_ok.get_latest_checkpoint("app1", "orders", "br1"))
+        self.assertIsNone(await r_ok.get_halt("app1", "orders", "br1"))
+        await r_ok.close()
+
+        async def bad_json_handler(_req: httpx2.Request) -> httpx2.Response:
+            return httpx2.Response(200, content=b"not-json")
+
+        r_bad_json = ReceiverHttpWormReader(
+            "http://receiver.local", transport=httpx2.MockTransport(bad_json_handler)
+        )
+        with self.assertRaises(StorageUnavailableError):
+            await r_bad_json.get_cursor("app1", "orders", "br1")
+        await r_bad_json.close()
+
+        # 5. JsonlWormReader & AzureBlobWormReader: incidents, missing/corrupt files
+        with self.assertRaises(FileNotFoundError):
+            await JsonlWormReader(self.root / "nope.jsonl").list_stream_cursors("app1", "orders")
+        bad_jsonl = self.root / "bad.jsonl"
+        bad_jsonl.write_text("{bad\n", encoding="utf-8")
+        with self.assertRaises(LedgerTamperedError):
+            await JsonlWormReader(bad_jsonl).list_stream_cursors("app1", "orders")
+
+        inc_file = self.root / "incidents.jsonl"
+        halt_inc = SecurityIncident(
+            incident_id="inc-1",
+            detected_at="2026-12-17T00:00:00Z",
+            reason="fork_detected:v1",
+            app_id="app1",
+            ledger_id="orders",
+            stream_key="br1",
+            version=1,
+            halted=True,
+            raw_event={},
+        )
+        inc_file.write_text(halt_inc.model_dump_json() + "\n", encoding="utf-8")
+        cp_ok_file = self.root / "checkpoints.jsonl"
+        cp_ok_file.write_text(cp1.model_dump_json() + "\n", encoding="utf-8")
+        jr = JsonlWormReader(cp_ok_file, incidents_path=inc_file)
+        self.assertIsNotNone(await jr.get_latest_checkpoint("app1", "orders", "br1"))
+        self.assertIsNotNone(await jr.get_halt("app1", "orders", "br1"))
+        self.assertIsNotNone((await jr.get_cursor("app1", "orders", "br1"))[0])
+
+        az_halt = AzureBlobWormReader(
+            blob_service_client=_FakeBlobServiceClient(
+                {
+                    "checkpoints": {
+                        checkpoint_blob_name("app1", "orders", "br1", 1): (
+                            cp1.model_dump_json().encode()
+                        )
+                    },
+                    "incidents": {
+                        "halts/app1/orders/br1.json": halt_inc.model_dump_json().encode()
+                    },
+                }
+            )
+        )
+        self.assertIsNotNone(await az_halt.get_latest_checkpoint("app1", "orders", "br1"))
+        self.assertIsNotNone(await az_halt.get_halt("app1", "orders", "br1"))
+        self.assertIsNotNone((await az_halt.get_cursor("app1", "orders", "br1"))[0])
+
+        # 6. Dapr sidecar wait timeout <= 0 and shutdown transport error
+        await wait_for_dapr_sidecar("http://127.0.0.1:3500", timeout_seconds=0.0)
+
+        async def boom(_req: httpx2.Request) -> httpx2.Response:
+            raise httpx2.ConnectError("down", request=_req)
+
+        self.assertFalse(
+            await shutdown_dapr_sidecar(
+                "http://127.0.0.1:3500", transport=httpx2.MockTransport(boom)
+            )
+        )
+
+        # 7. Config validation errors, text main(), and open_gate_resources dapr/azure/shutdown
+        for bad_env in (
+            {"DAPR_APP_ID": "app1"},
+            {"DAPR_APP_ID": "app1", "LEDGER_ID": "o", "RECONCILE_MODE": "bad"},
+            {"DAPR_APP_ID": "app1", "LEDGER_ID": "o", "LEDGER_STORAGE_BACKEND": "bad"},
+            {"DAPR_APP_ID": "app1", "LEDGER_ID": "o", "DAPR_WAIT_TIMEOUT_SECONDS": "-1"},
+            {"DAPR_APP_ID": "app1", "LEDGER_ID": "o", "WORM_SOURCE": "bad"},
+            {"DAPR_APP_ID": "app1", "LEDGER_ID": "o", "KEY_RESOLVER_BACKEND": "bad"},
+        ):
+            with self.assertRaises(ValueError):
+                ReconcileGateConfig.from_env_and_args([], environ=bad_env)
+
+        dapr_cfg = ReconcileGateConfig.from_env_and_args(
+            [],
+            environ={
+                "DAPR_APP_ID": "app1",
+                "LEDGER_ID": "orders",
+                "DAPR_HTTP_URL": "http://127.0.0.1:3500",
+                "DAPR_SHUTDOWN_ON_EXIT": "true",
+                "WORM_SOURCE": "azure",
+                "AZURE_STORAGE_ACCOUNT_URL": "https://acct.blob.core.windows.net",
+                "KEY_VAULT_ALLOWED_HOSTS": "vault.vault.azure.net",
+                "ALLOWLIST_JSON": json.dumps(
+                    {"apps": {"app1": {"ledgers": ["orders"], "key_ids": [self.signer.key_id]}}}
+                ),
+            },
+        )
+        with (
+            patch("dapr_ledger.reconcile_io.wait_for_dapr_sidecar", return_value=None),
+            patch("dapr_ledger.reconcile_io.shutdown_dapr_sidecar", return_value=True) as mock_sd,
+            patch("dapr_ledger.reconcile_io.AzureKeyVaultKeyResolver", return_value=self.resolver),
+        ):
+            async with open_gate_resources(dapr_cfg) as (st, pub, wr, _, pol):
+                self.assertEqual(type(st).__name__, "DaprStateLedgerStorage")
+                self.assertIsNotNone(pub)
+                self.assertIsInstance(wr, AzureBlobWormReader)
+                self.assertIsNotNone(pol)
+            mock_sd.assert_awaited_once()
+
+        # Text output main() on success, exit 2 (tampered), exit 1 (error), and --help (SystemExit)
+        ok_dir = self.root / "ok_worm"
+        ok_dir.mkdir()
+        cp_clean_file = ok_dir / "checkpoints.jsonl"
+        cp_clean_file.write_text(cp1.model_dump_json() + "\n", encoding="utf-8")
+
+        @contextlib.asynccontextmanager
+        async def _fake_open_text(_cfg: ReconcileGateConfig):
+            yield self.prod_storage, self.pub, JsonlWormReader(cp_clean_file), self.resolver, None
+
+        self.prod_storage.docs["orders"] = [orig_docs[0]]
+        out_txt = io.StringIO()
+        err_txt = io.StringIO()
+        with (
+            patch("dapr_ledger.reconcile.open_gate_resources", _fake_open_text),
+            contextlib.redirect_stdout(out_txt),
+            contextlib.redirect_stderr(err_txt),
+        ):
+            rc_txt = await asyncio.to_thread(
+                main,
+                [
+                    "--app-id",
+                    "app1",
+                    "--ledger-id",
+                    "orders",
+                    "--worm-source",
+                    "jsonl",
+                    "--worm-jsonl",
+                    str(cp_clean_file),
+                    "--public-key-path",
+                    str(self.pub_dir),
+                ],
+            )
+            self.assertEqual(rc_txt, 0)
+            self.assertIn("status=in_sync", out_txt.getvalue())
+
+            rc_help = await asyncio.to_thread(main, ["--help"])
+            self.assertEqual(rc_help, 0)
+
+        with (
+            patch.dict("os.environ", {}, clear=True),
+            contextlib.redirect_stderr(err_txt),
+        ):
+            rc_err = await asyncio.to_thread(main, [])
+            self.assertEqual(rc_err, 1)
+            self.assertIn("ERROR ValueError:", err_txt.getvalue())
+
+    async def test_reconcile_gate_error_and_restore_branches(self) -> None:
+        # 1. _verify_stream_gate catches tampered tail (not fork_detected)
+        await self.orders.append({"v": 1}, actor="a", notes="v1", stream_key="t1")
+        await self._flush_to_receiver()
+        await self.orders.append({"v": 2}, actor="a", notes="v2", stream_key="t1")
+        # Tamper v2 payload in DB so verify_chain fails with entry_hash_mismatch
+        docs = list(self.prod_storage.docs["orders"])
+        tampered_v2 = dict(docs[-1], payload={"v": 999})
+        self.prod_storage.docs["orders"] = [*docs[:-1], tampered_v2]
+
+        t_ok, _ = self._make_receiver_transport()
+        r_ok = ReceiverHttpWormReader("http://receiver.local", transport=t_ok)
+        try:
+            rep_t = await reconcile_ledgers(
+                app_id="app1",
+                ledger_ids=["orders"],
+                producer_storage=self.prod_storage,
+                worm_reader=r_ok,
+                key_resolver=self.resolver,
+                stream_keys=["t1"],
+            )
+            self.assertFalse(rep_t.ok)
+            self.assertEqual(rep_t.ledgers[0].streams[0].status, "tampered")
+
+            # 2. _restore_stream_gate tampered + retry_unpublished + cutover_new_epoch
+            rep_res_t = await reconcile_ledgers(
+                app_id="app1",
+                ledger_ids=["orders"],
+                producer_storage=self.prod_storage,
+                worm_reader=r_ok,
+                key_resolver=self.resolver,
+                mode="restore",
+                stream_keys=["t1"],
+            )
+            self.assertFalse(rep_res_t.ok)
+            self.assertEqual(rep_res_t.ledgers[0].streams[0].status, "tampered")
+
+            # Fix v2 back -> restore mode replays producer_ahead via retry_unpublished
+            self.prod_storage.docs["orders"] = docs
+            rep_res_ahead = await reconcile_ledgers(
+                app_id="app1",
+                ledger_ids=["orders"],
+                producer_storage=self.prod_storage,
+                worm_reader=r_ok,
+                key_resolver=self.resolver,
+                mode="restore",
+                publisher=self.pub,
+                stream_keys=["t1"],
+            )
+            self.assertTrue(rep_res_ahead.ok)
+            self.assertEqual(rep_res_ahead.ledgers[0].streams[0].status, "producer_ahead")
+            self.assertEqual(rep_res_ahead.ledgers[0].streams[0].replayed_versions, [2])
+        finally:
+            await r_ok.close()
+
+        # 3. async_main catches LedgerTamperedError -> 2 and StorageUnavailableError -> 1
+        @contextlib.asynccontextmanager
+        async def _raise_tamper(_cfg: ReconcileGateConfig):
+            raise LedgerTamperedError("s1", ["bad"])
+            yield  # pragma: no cover
+
+        @contextlib.asynccontextmanager
+        async def _raise_unavail(_cfg: ReconcileGateConfig):
+            raise StorageUnavailableError("down")
+            yield  # pragma: no cover
+
+        base_args = [
+            "--app-id",
+            "app1",
+            "--ledger-id",
+            "orders",
+            "--public-key-path",
+            str(self.pub_dir),
+        ]
+        with patch("dapr_ledger.reconcile.open_gate_resources", _raise_tamper):
+            c2, p2 = await async_main(base_args)
+            self.assertEqual(c2, 2)
+            self.assertEqual(p2["error"], "LedgerTamperedError")
+        with patch("dapr_ledger.reconcile.open_gate_resources", _raise_unavail):
+            c1, p1 = await async_main(base_args)
+            self.assertEqual(c1, 1)
+            self.assertEqual(p1["error"], "StorageUnavailableError")
+
+        # 4. ReceiverHttpWormReader lazy DefaultAzureCredential instantiation
+        fake_az_id = types.ModuleType("azure.identity.aio")
+        fake_cred = _FakeCredential([("lazy-tok", 9999999999.0)])
+        fake_az_id.DefaultAzureCredential = lambda: fake_cred  # type: ignore[attr-defined]
+        t_cred, seen_cred = self._make_receiver_transport()
+        with patch.dict(sys.modules, {"azure.identity.aio": fake_az_id}):
+            r_lazy = ReceiverHttpWormReader(
+                "http://receiver.local",
+                entra_scope="api://rx/.default",
+                transport=t_cred,
+            )
+            await r_lazy.list_stream_cursors("app1", "orders")
+            self.assertEqual(seen_cred[0].headers["authorization"], "Bearer lazy-tok")
+            await r_lazy.close()
+            self.assertTrue(fake_cred.closed)
+
+        # 5. JsonlWormReader corrupted incidents.jsonl & AzureBlobWormReader corrupted halt blob
+        cp_valid = self.root / "cp_valid.jsonl"
+        cp_valid.write_text("", encoding="utf-8")
+        bad_inc = self.root / "bad_incidents.jsonl"
+        bad_inc.write_text("{corrupt\n", encoding="utf-8")
+        with self.assertRaises(LedgerTamperedError):
+            await JsonlWormReader(cp_valid, incidents_path=bad_inc).list_stream_cursors(
+                "app1", "orders"
+            )
+
+        bad_halt_blobs = AzureBlobWormReader(
+            blob_service_client=_FakeBlobServiceClient(
+                {
+                    "checkpoints": {},
+                    "incidents": {"halts/app1/orders/s1.json": b"{corrupt"},
+                }
+            )
+        )
+        with self.assertRaises(LedgerTamperedError):
+            await bad_halt_blobs.list_stream_cursors("app1", "orders")
+
+        # 6. open_gate_resources missing config errors
+        for env_case in (
+            {
+                "DAPR_APP_ID": "app1",
+                "LEDGER_ID": "orders",
+                "LEDGER_STORAGE_BACKEND": "postgres",
+                "LOCAL_PUBLIC_KEY_PATH": str(self.pub_dir),
+            },
+            {
+                "DAPR_APP_ID": "app1",
+                "LEDGER_ID": "orders",
+                "LEDGER_STORAGE_BACKEND": "mongo",
+                "LOCAL_PUBLIC_KEY_PATH": str(self.pub_dir),
+            },
+            {
+                "DAPR_APP_ID": "app1",
+                "LEDGER_ID": "orders",
+                "LEDGER_STORAGE_BACKEND": "postgres",
+                "POSTGRES_DSN": "postgresql://u@h/d",
+                "WORM_SOURCE": "jsonl",
+                "LOCAL_PUBLIC_KEY_PATH": str(self.pub_dir),
+            },
+            {
+                "DAPR_APP_ID": "app1",
+                "LEDGER_ID": "orders",
+                "LEDGER_STORAGE_BACKEND": "postgres",
+                "POSTGRES_DSN": "postgresql://u@h/d",
+                "WORM_SOURCE": "azure",
+                "LOCAL_PUBLIC_KEY_PATH": str(self.pub_dir),
+            },
+            {
+                "DAPR_APP_ID": "app1",
+                "LEDGER_ID": "orders",
+                "LEDGER_STORAGE_BACKEND": "postgres",
+                "POSTGRES_DSN": "postgresql://u@h/d",
+            },
+        ):
+            cfg_bad = ReconcileGateConfig.from_env_and_args([], environ=env_case)
+            with self.assertRaises(ValueError):
+                async with open_gate_resources(cfg_bad):
+                    pass
+
+    async def test_reconcile_gate_final_coverage_edges(self) -> None:
+        from dapr_ledger.models import SecurityIncident
+        from dapr_ledger.reconcile_io import _synthesize_cursor
+
+        # 1. _synthesize_cursor with empty records + halt incident & empty records + None
+        halt_only = SecurityIncident(
+            incident_id="h-only",
+            detected_at="2026-12-17T00:00:00Z",
+            reason="halted_empty",
+            app_id="app1",
+            ledger_id="orders",
+            stream_key="hs",
+            version=1,
+            halted=True,
+            raw_event={},
+        )
+        self.assertIsNone(_synthesize_cursor("app1", "orders", "hs", {}, None))
+        cur_halt = _synthesize_cursor("app1", "orders", "hs", {}, halt_only)
+        self.assertIsNotNone(cur_halt)
+        self.assertEqual(cur_halt.status, "halted")  # type: ignore[union-attr]
+
+        # 2. JsonlWormReader blank lines, get_checkpoint, and _ensure_loaded cache hit
+        await self.orders.append({"v": 1}, actor="a", notes="v1", stream_key="jl")
+        await self._flush_to_receiver()
+        cp1 = await self.cp_storage.get_checkpoint("app1", "orders", "jl", 1)
+        assert cp1 is not None
+        cp_blanks = self.root / "blanks_cp.jsonl"
+        cp_blanks.write_text("\n" + cp1.model_dump_json() + "\n\n", encoding="utf-8")
+        inc_blanks = self.root / "blanks_inc.jsonl"
+        inc_blanks.write_text("\n" + halt_only.model_dump_json() + "\n", encoding="utf-8")
+        jr = JsonlWormReader(cp_blanks, incidents_path=inc_blanks)
+        self.assertIsNotNone(await jr.get_checkpoint("app1", "orders", "jl", 1))
+        self.assertIsNone(await jr.get_checkpoint("app1", "orders", "jl", 99))
+        self.assertEqual(len(await jr.list_stream_cursors("app1", "orders")), 2)
+
+        # 3. AzureBlobWormReader get_checkpoint & corrupted checkpoint blob
+        az_ok = AzureBlobWormReader(
+            blob_service_client=_FakeBlobServiceClient(
+                {
+                    "checkpoints": {
+                        checkpoint_blob_name("app1", "orders", "jl", 1): (
+                            cp1.model_dump_json().encode()
+                        )
+                    },
+                    "incidents": {},
+                }
+            )
+        )
+        self.assertIsNotNone(await az_ok.get_checkpoint("app1", "orders", "jl", 1))
+        az_bad_cp = AzureBlobWormReader(
+            blob_service_client=_FakeBlobServiceClient(
+                {
+                    "checkpoints": {checkpoint_blob_name("app1", "orders", "jl", 1): b"{bad"},
+                    "incidents": {},
+                }
+            )
+        )
+        with self.assertRaises(LedgerTamperedError):
+            await az_bad_cp.get_checkpoint("app1", "orders", "jl", 1)
+
+        # 4. ReceiverHttpWormReader injected client, 404 cursor, halted cursor + /incidents 404
+        halted_cur = halt_only.model_dump(mode="json")
+        del halted_cur
+
+        async def custom_rx(request: httpx2.Request) -> httpx2.Response:
+            if request.url.path == "/checkpoints/app1/orders/missing":
+                return httpx2.Response(404)
+            if request.url.path == "/checkpoints/app1/orders/hs":
+                return httpx2.Response(
+                    200,
+                    json={
+                        "app_id": "app1",
+                        "ledger_id": "orders",
+                        "stream_key": "hs",
+                        "start_version": 1,
+                        "last_version": 1,
+                        "last_entry_hash": "a" * 64,
+                        "last_checkpoint_hash": "b" * 64,
+                        "status": "halted",
+                        "halted_reason": "fork_detected:v1",
+                        "halted_at": "2026-12-17T00:00:00Z",
+                        "updated_at": "2026-12-17T00:00:00Z",
+                    },
+                )
+            if request.url.path == "/incidents":
+                return httpx2.Response(404)
+            if request.url.path == "/checkpoints":
+                return httpx2.Response(
+                    200,
+                    json={
+                        "items": [
+                            {
+                                "app_id": "app1",
+                                "ledger_id": "orders",
+                                "stream_key": "hs",
+                                "start_version": 1,
+                                "last_version": 1,
+                                "last_entry_hash": "a" * 64,
+                                "last_checkpoint_hash": "b" * 64,
+                                "status": "halted",
+                                "halted_reason": "fork_detected:v1",
+                                "halted_at": "2026-12-17T00:00:00Z",
+                                "updated_at": "2026-12-17T00:00:00Z",
+                            }
+                        ],
+                        "total": 1,
+                        "limit": 1000,
+                        "offset": 0,
+                        "has_more": False,
+                    },
+                )
+            return httpx2.Response(404)
+
+        injected = httpx2.AsyncClient(
+            base_url="http://receiver.local", transport=httpx2.MockTransport(custom_rx)
+        )
+        rx = ReceiverHttpWormReader("http://receiver.local", client=injected)
+        self.assertEqual(await rx.get_cursor("app1", "orders", "missing"), (None, None))
+        syn_halt = await rx.get_halt("app1", "orders", "hs")
+        self.assertIsNotNone(syn_halt)
+        self.assertEqual(syn_halt.incident_id, "cursor-halted")  # type: ignore[union-attr]
+        listed = await rx.list_stream_cursors("app1", "orders")
+        self.assertEqual(listed[0].status, "halted")
+        await rx.close()
+        await injected.aclose()
+
+        # 5. wait_for_dapr_sidecar ConnectError then 200
+        attempts = {"n": 0}
+
+        async def flaky_sidecar(request: httpx2.Request) -> httpx2.Response:
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise httpx2.ConnectError("starting", request=request)
+            return httpx2.Response(204)
+
+        await wait_for_dapr_sidecar(
+            "http://127.0.0.1:3500",
+            timeout_seconds=5.0,
+            poll_interval_seconds=0.0,
+            transport=httpx2.MockTransport(flaky_sidecar),
+            sleep=lambda _: self._noop(),
+        )
+
+        # 6. Restore mode when cutover_new_epoch is required (missing pre-worm prefix)
+        await self.orders.append({"v": 1}, actor="a", notes="v1", stream_key="cut")
+        await self.orders.append({"v": 2}, actor="a", notes="v2", stream_key="cut")
+        await self._flush_to_receiver()
+        cp_cut2 = await self.cp_storage.get_checkpoint("app1", "orders", "cut", 2)
+        assert cp_cut2 is not None
+        cp_cut2_pinned = cp_cut2.model_copy(
+            update={
+                "start_version": 2,
+                "prev_checkpoint_hash": None,
+                "checkpoint_hash": compute_checkpoint_hash(
+                    entry_hash=cp_cut2.entry_hash,
+                    prev_checkpoint_hash=None,
+                    start_version=2,
+                    key_id=cp_cut2.key_id,
+                    algorithm=cp_cut2.algorithm,
+                    signature=cp_cut2.signature,
+                ),
+            }
+        )
+        cut_file = self.root / "cut_cp.jsonl"
+        cut_file.write_text(cp_cut2_pinned.model_dump_json() + "\n", encoding="utf-8")
+        # Empty DB + WORM starts at v2 -> missing prefix -> cutover_new_epoch_required
+        self.prod_storage.docs["orders"] = []
+        rep_cut = await reconcile_ledgers(
+            app_id="app1",
+            ledger_ids=["orders"],
+            producer_storage=self.prod_storage,
+            worm_reader=JsonlWormReader(cut_file),
+            key_resolver=self.resolver,
+            mode="restore",
+            stream_keys=["cut"],
+        )
+        self.assertFalse(rep_cut.ok)
+        self.assertIn("cutover_new_epoch_required", rep_cut.ledgers[0].streams[0].reasons)
+
+        # 7. Prefix fork detection (worm_start_ver=2, producer v1 hash differs from cp2.prev_hash)
+        fork_p_store = InMemoryLedgerStorage()
+        fork_p_pub = InMemoryEventPublisher()
+        fork_p_ledger = Ledger(
+            app_id="app1",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=fork_p_store,
+            publisher=fork_p_pub,
+            signer=self.signer,
+        )
+        await fork_p_ledger.append(
+            {"stream_key": "cut", "v": 1, "fork": True}, actor="a", notes="fork1"
+        )
+        rep_pfork = await reconcile_ledgers(
+            app_id="app1",
+            ledger_ids=["orders"],
+            producer_storage=fork_p_store,
+            worm_reader=JsonlWormReader(cut_file),
+            key_resolver=self.resolver,
+            mode="restore",
+            stream_keys=["cut"],
+        )
+        self.assertFalse(rep_pfork.ok)
+        self.assertEqual(rep_pfork.ledgers[0].streams[0].status, "fork_detected")
+        self.assertIn("fork_detected:v1", rep_pfork.ledgers[0].streams[0].reasons)
+
+        # 8. Restore mode dry_run=True on an in_sync stream + policy-filtered replay_ahead_entries
+        clean_store = InMemoryLedgerStorage()
+        clean_pub = InMemoryEventPublisher()
+        clean_ledger = Ledger(
+            app_id="app1",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=clean_store,
+            publisher=clean_pub,
+            signer=self.signer,
+        )
+        await clean_ledger.append({"stream_key": "sync1", "v": 1}, actor="a", notes="v1")
+        ev1 = clean_pub.events[0]
+        await self.receiver.handle_event(ev1.model_dump(mode="json"))
+        await clean_store.mark_published("orders", "sync1", 1)
+        ok_worm = self.root / "sync_ok.jsonl"
+        cp_s1 = await self.cp_storage.get_checkpoint("app1", "orders", "sync1", 1)
+        assert cp_s1 is not None
+        ok_worm.write_text(cp_s1.model_dump_json() + "\n", encoding="utf-8")
+        rep_dry = await reconcile_ledgers(
+            app_id="app1",
+            ledger_ids=["orders"],
+            producer_storage=clean_store,
+            worm_reader=JsonlWormReader(ok_worm),
+            key_resolver=self.resolver,
+            mode="restore",
+            dry_run=True,
+            stream_keys=["sync1"],
+        )
+        self.assertTrue(rep_dry.ok)
+        self.assertEqual(rep_dry.ledgers[0].streams[0].status, "in_sync")
+
+        allow_policy = AllowlistPolicy(
+            AllowlistConfig(
+                apps={
+                    "app1": AppAllowlistEntry(
+                        ledgers=["orders"],
+                        key_ids=[self.signer.key_id],
+                    )
+                }
+            )
+        )
+        ahead_dry = await replay_ahead_entries(
+            app_id="app1",
+            ledger_id="orders",
+            stream_key="sync1",
+            producer_storage=clean_store,
+            publisher=None,
+            key_resolver=self.resolver,
+            after_version=0,
+            policy=allow_policy,
+            dry_run=True,
+        )
+        self.assertEqual(ahead_dry, [1])
+
+        # 9. JsonlWormReader missing latest + ReceiverHttpWormReader 503 exhaustion
+        j_empty = JsonlWormReader(ok_worm)
+        self.assertIsNone(await j_empty.get_latest_checkpoint("app1", "orders", "absent"))
+
+        async def always_503(_request: httpx2.Request) -> httpx2.Response:
+            return httpx2.Response(503)
+
+        c503 = httpx2.AsyncClient(
+            base_url="http://rx503.local", transport=httpx2.MockTransport(always_503)
+        )
+        rx503 = ReceiverHttpWormReader(
+            "http://rx503.local",
+            client=c503,
+            max_retries=2,
+            retry_base_delay=0.0,
+            sleep=lambda _: self._noop(),
+        )
+        with self.assertRaises(StorageUnavailableError):
+            await rx503.get_cursor("app1", "orders", "s1")
+        await rx503.close()
+        await c503.aclose()
+
+        # 10. open_gate_resources: worm_source=jsonl and worm_source=receiver missing URL
+        async def _noop_wait(*_args: Any, **_kwargs: Any) -> None:
+            return None
+
+        cfg_jsonl = ReconcileGateConfig.from_env_and_args(
+            [],
+            environ={
+                "APP_ID": "app1",
+                "LEDGER_IDS": "orders",
+                "WORM_SOURCE": "jsonl",
+                "CHECKPOINT_WORM_FILE": str(ok_worm),
+                "LEDGER_STORAGE_BACKEND": "dapr",
+                "LOCAL_PUBLIC_KEY_PATH": str(self.pub_dir),
+            },
+        )
+        with patch("dapr_ledger.reconcile_io.wait_for_dapr_sidecar", _noop_wait):
+            async with open_gate_resources(cfg_jsonl) as (_st, _pub, worm_reader, _kr, _pol):
+                self.assertIsInstance(worm_reader, JsonlWormReader)
+
+            cfg_no_url = dataclasses.replace(
+                cfg_jsonl,
+                worm_source="receiver",
+                receiver_url=None,
+            )
+            with self.assertRaises(ValueError):
+                async with open_gate_resources(cfg_no_url):
+                    pass
+
+
+if __name__ == "__main__":
+    unittest.main()

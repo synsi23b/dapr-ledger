@@ -141,6 +141,44 @@ services:
       redis:
         condition: service_healthy
 
+  reconcile-gate:
+    image: ${PLAYGROUND_PRODUCER_IMAGE:-dapr-ledger-playground-producer:local}
+    build:
+      context: ..
+      dockerfile: playground/Dockerfile
+      args:
+        DAPR_LEDGER_SPEC: ${DAPR_LEDGER_SPEC:-/tmp/dapr-ledger-src}
+    command: ["python", "-m", "dapr_ledger.reconcile", "--json"]
+    restart: "no"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      DAPR_HTTP_URL: http://producer-dapr:3500
+      RECEIVER_URL: http://checkpoint-receiver:8000
+      DAPR_APP_ID: ${PRODUCER_APP_ID:-playground-producer}
+      LEDGER_IDS: ${PRODUCER_LEDGER_ID:-demo_ledger}
+      DAPR_STATESTORE_NAME: ${DAPR_STATESTORE_NAME:-statestore}
+      DAPR_PUBSUB_NAME: ${DAPR_PUBSUB_NAME:-pubsub}
+      LEDGER_TOPIC: ${LEDGER_TOPIC:-ledger-entries}
+      LOCAL_PUBLIC_KEY_PATH: /data/public-keys
+      ALLOWLIST_PATH: /data/config/allowlist.json
+      RECONCILE_MODE: ${RECONCILE_MODE:-verify}
+    volumes:
+      - playground-public-keys:/data/public-keys:ro
+      - playground-config:/data/config:ro
+    depends_on:
+      init-keys:
+        condition: service_completed_successfully
+      checkpoint-receiver:
+        condition: service_healthy
+      producer-dapr:
+        condition: service_started
+      checkpoint-dapr:
+        condition: service_started
+
   producer:
     image: ${PLAYGROUND_PRODUCER_IMAGE:-dapr-ledger-playground-producer:local}
     build:
@@ -168,6 +206,8 @@ services:
       - playground-keys:/data/keys:ro
     depends_on:
       init-keys:
+        condition: service_completed_successfully
+      reconcile-gate:
         condition: service_completed_successfully
       producer-dapr:
         condition: service_started

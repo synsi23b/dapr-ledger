@@ -1,10 +1,11 @@
 # dapr-ledger Playground
 
-This playground is a local Compose stack for Docker or Podman. It starts a producer, a checkpoint receiver, and a Dapr environment for local tests. A checkpoint is an immutable receipt of one ledger entry. An allowlist is a list of permitted apps, ledgers, and keys. ES256 is an elliptic-curve digital signature algorithm. The Compose stack includes these five components:
+This playground is a local Compose stack for Docker or Podman. It starts a producer, a checkpoint receiver, and a Dapr environment for local tests. A checkpoint is an immutable receipt of one ledger entry. An allowlist is a list of permitted apps, ledgers, and keys. ES256 is an elliptic-curve digital signature algorithm. The Compose stack includes these six components:
 
 - Redis (`redis:7.4-alpine`): runs as the Dapr state store and Pub/Sub broker.
 - The `init-keys` service ([`init_keys.py`](init_keys.py)): generates the ES256 keypair once and writes `allowlist.json`.
 - The Checkpoint Receiver (built locally from [`../Dockerfile`](../Dockerfile) by default) and `checkpoint-dapr` (`daprio/daprd:1.15.4`).
+- The `reconcile-gate` service (`python -m dapr_ledger.reconcile`): runs once before `producer` starts and makes sure that producer state matches WORM checkpoints.
 - The Simple Producer ([`producer.py`](producer.py)) and `producer-dapr` (`daprio/daprd:1.15.4`), built from the local `dapr-ledger` checkout by default.
 - The CLI (`dapr-ledger-cli`): runs in the `cli` Compose profile and connects from your host to `http://127.0.0.1:3500`.
 

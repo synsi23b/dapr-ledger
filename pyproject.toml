@@ -59,6 +59,7 @@ all = [
 
 [project.scripts]
 dapr-ledger-checkpoint = "dapr_ledger.reference.app:main"
+dapr-ledger-reconcile = "dapr_ledger.reconcile:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/dapr_ledger"]

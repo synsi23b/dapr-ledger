@@ -10,6 +10,8 @@
 - Safe reads by default: safe reads (`get_latest()`) replay the full hash chain (entries where each hash includes the previous hash) and raise `LedgerTamperedError` on tampering. For fast reads without chain replay, call `get_latest_unverified()`, `get_history_unverified()`, or `iter_history_unverified()`.
 - Embedded or standalone checkpoint receiver: you can run `CheckpointReceiver` inside any async worker, or run the FastAPI server (`dapr-ledger[fastapi,azure]`) and GHCR container image.
 
+For a plain-English guide to daily operations, database migrations, quarantine ledgers, and all nine failure modes, read [Operations and failure modes](docs/operations-and-failure-modes.md). Read [GLOSSARY.md](GLOSSARY.md) for domain terms.
+
 ## Architecture
 
 A producer microservice appends signed entries to its local storage and writes an outbox (a local record of entries waiting to publish) entry. It publishes events over Dapr Pub/Sub to the `ledger-entries` topic. An independent `CheckpointReceiver` authorizes each event against an allowlist (a list of permitted apps, ledgers, and keys) and writes immutable checkpoints to WORM storage.
@@ -551,6 +553,16 @@ elif report.recommended_action == "cutover_new_epoch":
         notes="recover halted stream",
         halt_incident=halt_incident,
     )
+```
+
+In hands-off deployments, run `dapr-ledger-reconcile` (or `python -m dapr_ledger.reconcile`) from the producer container image before producer pods start. In default `RECONCILE_MODE=verify` mode, it compares receiver cursors over `RECEIVER_URL` against producer storage (`dapr`, `postgres`, or `mongo`). It re-publishes valid `producer_ahead` entries to Dapr Pub/Sub and exits with code `2` on rollbacks, forks, tampering, or halted streams. When live producer pods are scaled to zero, set `RECONCILE_MODE=restore` (or pass `--restore`) to restore missing entries from WORM:
+
+```bash
+# Routine pre-start gate (exits 0 when in sync or producer ahead, 2 on integrity failure)
+python -m dapr_ledger.reconcile --json
+
+# Disaster-recovery hydration (run with live producer replicas scaled to 0)
+RECONCILE_MODE=restore python -m dapr_ledger.reconcile --json
 ```
 
 ## Unified plain-JSON event format

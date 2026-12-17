@@ -1,23 +1,36 @@
 from __future__ import annotations
 
-from collections.abc import Collection, Sequence
-from typing import Any, Literal, Protocol
+import asyncio
+import json
+import sys
+from collections.abc import Collection, Mapping, Sequence
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
 from dapr_ledger.allowlist import AllowlistPolicy
-from dapr_ledger.errors import LedgerTamperedError
+from dapr_ledger.errors import ConcurrentWriteError, LedgerTamperedError, StorageUnavailableError
 from dapr_ledger.ledger import Ledger
 from dapr_ledger.models import (
     CheckpointRecord,
+    LedgerEntryAppendedEvent,
+    LedgerEntryData,
     SecurityIncident,
     StoredLedgerEntry,
     StreamCursor,
     validate_identifier,
 )
+from dapr_ledger.publisher import EventPublisher
+from dapr_ledger.reconcile_io import LoadedWormStream as LoadedWormStream
+from dapr_ledger.reconcile_io import (
+    ReconcileGateConfig,
+    WormLedgerReader,
+    open_gate_resources,
+)
+from dapr_ledger.reconcile_io import WormStreamReader as WormStreamReader
 from dapr_ledger.signing import KeyResolver
 from dapr_ledger.storage import LedgerStorage, StoredEntry
-from dapr_ledger.verification import verify_chain
+from dapr_ledger.verification import normalize_timestamp, verify_chain
 from dapr_ledger.worm import verify_stream_checkpoints
 
 
@@ -96,33 +109,45 @@ class EpochCutoverResult(BaseModel):
     genesis_entry_hash: str
 
 
-class WormStreamReader(Protocol):
-    """Read-only seam for loading WORM checkpoints, cursor, and halt state for one stream."""
+class StreamGateOutcome(BaseModel):
+    """Pre-start gate outcome for a single Ledger Stream."""
 
-    async def get_checkpoint(
-        self, app_id: str, ledger_id: str, stream_key: str, version: int
-    ) -> CheckpointRecord | None: ...
+    stream_key: str
+    status: Literal[
+        "in_sync",
+        "producer_ahead",
+        "rollback_detected",
+        "fork_detected",
+        "tampered",
+        "halted",
+        "restored",
+        "empty",
+    ]
+    ok: bool
+    producer_head_version: int | None = None
+    worm_head_version: int | None = None
+    replayed_versions: list[int] = Field(default_factory=list)
+    restored_versions: list[int] = Field(default_factory=list)
+    reasons: list[str] = Field(default_factory=list)
 
-    async def get_latest_checkpoint(
-        self, app_id: str, ledger_id: str, stream_key: str
-    ) -> CheckpointRecord | None: ...
 
-    async def get_cursor(
-        self, app_id: str, ledger_id: str, stream_key: str
-    ) -> tuple[StreamCursor | None, str | None]: ...
+class LedgerGateReport(BaseModel):
+    """Pre-start gate outcome for one Ledger."""
 
-    async def get_halt(
-        self, app_id: str, ledger_id: str, stream_key: str
-    ) -> SecurityIncident | None: ...
+    app_id: str
+    ledger_id: str
+    ok: bool
+    streams: list[StreamGateOutcome] = Field(default_factory=list)
 
 
-class LoadedWormStream(BaseModel):
-    """Loaded WORM checkpoints, cursor, halt marker, and missing versions for one stream."""
+class GateRunReport(BaseModel):
+    """Aggregate pre-start gate outcome across all configured Ledgers."""
 
-    records: list[CheckpointRecord]
-    cursor: StreamCursor | None = None
-    halt_incident: SecurityIncident | None = None
-    missing_versions: list[int] = Field(default_factory=list)
+    app_id: str
+    mode: Literal["verify", "restore"]
+    dry_run: bool = False
+    ok: bool
+    ledgers: list[LedgerGateReport] = Field(default_factory=list)
 
 
 async def load_worm_checkpoints_for_stream(
@@ -593,6 +618,19 @@ async def restore_stream_from_worm(
     already_present = sorted(prod_by_ver)
     to_restore = [ver for ver in sorted(worm_by_ver) if ver not in prod_by_ver]
     if not dry_run:
+        unpublished_docs = await producer_storage.list_unpublished(ledger_clean)
+        unpublished_vers: set[int] = set()
+        for raw in unpublished_docs:
+            doc = raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else raw
+            if doc.get("stream_key") == stream_clean:
+                raw_ver = doc.get("version")
+                if isinstance(raw_ver, int) and not isinstance(raw_ver, bool):
+                    unpublished_vers.add(raw_ver)
+
+        for ver in already_present:
+            if ver in worm_by_ver and ver in unpublished_vers:
+                await producer_storage.mark_published(ledger_clean, stream_clean, ver)
+
         for ver in to_restore:
             cp = worm_by_ver[ver]
             e = cp.entry
@@ -612,7 +650,22 @@ async def restore_stream_from_worm(
                 algorithm=cp.algorithm,
                 signature=cp.signature,
             )
-            await producer_storage.append_entry(ledger_clean, record)
+            try:
+                await producer_storage.append_entry(ledger_clean, record)
+            except ConcurrentWriteError as exc:
+                existing = await producer_storage.get_history(
+                    ledger_clean, stream_clean, min_version=ver, max_version=ver, limit=1
+                )
+                if not existing:
+                    raise LedgerTamperedError(stream_clean, [f"fork_detected:v{ver}"]) from exc
+                ex_raw = existing[0]
+                ex_hash = (
+                    ex_raw.entry_hash
+                    if isinstance(ex_raw, StoredLedgerEntry)
+                    else ex_raw.get("entry_hash")
+                )
+                if ex_hash != cp.entry_hash:
+                    raise LedgerTamperedError(stream_clean, [f"fork_detected:v{ver}"]) from exc
             await producer_storage.mark_published(ledger_clean, stream_clean, ver)
 
     new_head = max(worm_by_ver) if worm_by_ver else None
@@ -696,3 +749,528 @@ async def cutover_stream_epoch(
         genesis_version=genesis.version,
         genesis_entry_hash=genesis.entry_hash,
     )
+
+
+def _doc_to_event(doc: Mapping[str, Any]) -> LedgerEntryAppendedEvent:
+    entry_data = LedgerEntryData(
+        app_id=doc["app_id"],
+        ledger_id=doc["ledger_id"],
+        ledger_module_version=doc["ledger_module_version"],
+        stream_key=doc["stream_key"],
+        version=int(doc["version"]),
+        actor=doc["actor"],
+        notes=doc["notes"],
+        timestamp=normalize_timestamp(doc["timestamp"]),
+        prev_hash=doc.get("prev_hash"),
+        payload=doc["payload"],
+    )
+    return LedgerEntryAppendedEvent(
+        event_version=1,
+        event_id=doc["entry_hash"],
+        entry=entry_data,
+        entry_hash=doc["entry_hash"],
+        key_id=doc["key_id"],
+        algorithm=doc["algorithm"],
+        signature=doc["signature"],
+    )
+
+
+async def replay_ahead_entries(
+    *,
+    app_id: str,
+    ledger_id: str,
+    stream_key: str,
+    producer_storage: LedgerStorage,
+    publisher: EventPublisher | None,
+    key_resolver: KeyResolver,
+    topic_name: str = "ledger-entries",
+    after_version: int = 0,
+    expected_anchor_hash: str | None = None,
+    allowed_key_ids: Collection[str] | None = None,
+    policy: AllowlistPolicy | None = None,
+    dry_run: bool = False,
+) -> list[int]:
+    """Verify producer entries above `after_version` and re-publish them to Dapr Pub/Sub."""
+    app_clean = validate_identifier(app_id, field_name="app_id")
+    ledger_clean = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
+    stream_clean = validate_identifier(stream_key, field_name="stream_key")
+
+    start_ver = max(1, after_version)
+    docs = await producer_storage.get_history(ledger_clean, stream_clean, min_version=start_ver)
+    if not docs:
+        if after_version >= 1:
+            raise LedgerTamperedError(stream_clean, [f"rollback_detected:missing_v{after_version}"])
+        return []
+
+    chain_results = await verify_chain(
+        docs,
+        key_resolver=key_resolver,
+        expected_app_id=app_clean,
+        expected_ledger_id=ledger_clean,
+        expected_stream_key=stream_clean,
+        expected_start_version=start_ver,
+        allowed_key_ids=allowed_key_ids,
+    )
+    prod_by_ver, prod_reasons_by_ver, prod_all_reasons = _index_producer_docs(docs, chain_results)
+    _apply_producer_policy(
+        policy,
+        app_id=app_clean,
+        ledger_id=ledger_clean,
+        prod_by_ver=prod_by_ver,
+        prod_reasons_by_ver=prod_reasons_by_ver,
+        prod_all_reasons=prod_all_reasons,
+    )
+    if prod_all_reasons:
+        raise LedgerTamperedError(stream_clean, prod_all_reasons)
+
+    if after_version >= 1:
+        anchor_doc = prod_by_ver.get(after_version)
+        if anchor_doc is None or (
+            expected_anchor_hash is not None
+            and anchor_doc.get("entry_hash") != expected_anchor_hash
+        ):
+            raise LedgerTamperedError(stream_clean, [f"fork_detected:v{after_version}"])
+    elif policy is not None and prod_by_ver:
+        pinned = policy.expected_start_version(app_clean, ledger_clean, stream_clean)
+        first_ver = min(prod_by_ver)
+        if pinned is not None and first_ver < pinned:
+            raise LedgerTamperedError(
+                stream_clean, [f"start_version_below_pin:{first_ver}<{pinned}"]
+            )
+
+    ahead_versions = [ver for ver in sorted(prod_by_ver) if ver > after_version]
+    if not dry_run and publisher is not None:
+        for ver in ahead_versions:
+            event = _doc_to_event(prod_by_ver[ver])
+            await publisher.publish(topic_name, event)
+            await producer_storage.mark_published(ledger_clean, stream_clean, ver)
+    return ahead_versions
+
+
+def _extract_head(raw: StoredEntry | None) -> tuple[int, str] | None:
+    if raw is None:
+        return None
+    doc = raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else raw
+    ver = doc.get("version")
+    eh = doc.get("entry_hash")
+    if not isinstance(ver, int) or isinstance(ver, bool) or ver < 1:
+        raise ValueError("corrupted head version")
+    if not isinstance(eh, str) or not eh:
+        raise ValueError("corrupted head entry_hash")
+    return ver, eh
+
+
+async def _verify_stream_gate(
+    *,
+    app_id: str,
+    ledger_id: str,
+    stream_key: str,
+    cursor: StreamCursor | None,
+    producer_storage: LedgerStorage,
+    publisher: EventPublisher | None,
+    key_resolver: KeyResolver,
+    topic_name: str,
+    replay_ahead: bool,
+    dry_run: bool,
+    allowed_key_ids: Collection[str] | None,
+    policy: AllowlistPolicy | None,
+) -> StreamGateOutcome:
+    if cursor is not None and cursor.status == "halted":
+        return StreamGateOutcome(
+            stream_key=stream_key,
+            status="halted",
+            ok=False,
+            worm_head_version=cursor.last_version or None,
+            reasons=[cursor.halted_reason or "stream_halted"],
+        )
+
+    latest_raw = await producer_storage.get_latest(ledger_id, stream_key)
+    try:
+        prod_head = _extract_head(latest_raw)
+    except (KeyError, TypeError, ValueError):
+        return StreamGateOutcome(
+            stream_key=stream_key,
+            status="tampered",
+            ok=False,
+            worm_head_version=cursor.last_version if cursor is not None else None,
+            reasons=["corrupted_head"],
+        )
+
+    worm_ver = cursor.last_version if cursor is not None else 0
+    prod_ver = prod_head[0] if prod_head is not None else None
+    prod_hash = prod_head[1] if prod_head is not None else None
+
+    if worm_ver > 0 and (prod_ver is None or prod_ver < worm_ver):
+        return StreamGateOutcome(
+            stream_key=stream_key,
+            status="rollback_detected",
+            ok=False,
+            producer_head_version=prod_ver,
+            worm_head_version=worm_ver,
+            reasons=[f"rollback_detected:producer_v{prod_ver or 0}_worm_v{worm_ver}"],
+        )
+
+    if prod_ver is None and worm_ver == 0:
+        return StreamGateOutcome(stream_key=stream_key, status="empty", ok=True)
+
+    if worm_ver > 0 and prod_ver == worm_ver and cursor is not None:
+        if prod_hash != cursor.last_entry_hash:
+            return StreamGateOutcome(
+                stream_key=stream_key,
+                status="fork_detected",
+                ok=False,
+                producer_head_version=prod_ver,
+                worm_head_version=worm_ver,
+                reasons=[f"fork_detected:v{worm_ver}"],
+            )
+        return StreamGateOutcome(
+            stream_key=stream_key,
+            status="in_sync",
+            ok=True,
+            producer_head_version=prod_ver,
+            worm_head_version=worm_ver,
+        )
+
+    try:
+        replayed = await replay_ahead_entries(
+            app_id=app_id,
+            ledger_id=ledger_id,
+            stream_key=stream_key,
+            producer_storage=producer_storage,
+            publisher=publisher if replay_ahead else None,
+            key_resolver=key_resolver,
+            topic_name=topic_name,
+            after_version=worm_ver,
+            expected_anchor_hash=cursor.last_entry_hash if cursor is not None else None,
+            allowed_key_ids=allowed_key_ids,
+            policy=policy,
+            dry_run=dry_run or not replay_ahead,
+        )
+    except LedgerTamperedError as exc:
+        status: Literal["fork_detected", "tampered"] = (
+            "fork_detected"
+            if any(r.startswith("fork_detected:") for r in exc.reasons)
+            else "tampered"
+        )
+        return StreamGateOutcome(
+            stream_key=stream_key,
+            status=status,
+            ok=False,
+            producer_head_version=prod_ver,
+            worm_head_version=worm_ver or None,
+            reasons=exc.reasons,
+        )
+
+    return StreamGateOutcome(
+        stream_key=stream_key,
+        status="producer_ahead",
+        ok=True,
+        producer_head_version=prod_ver,
+        worm_head_version=worm_ver or None,
+        replayed_versions=replayed if (replay_ahead and publisher is not None) else [],
+    )
+
+
+async def _restore_stream_gate(
+    *,
+    app_id: str,
+    ledger_id: str,
+    stream_key: str,
+    worm_reader: WormLedgerReader,
+    producer_storage: LedgerStorage,
+    publisher: EventPublisher | None,
+    key_resolver: KeyResolver,
+    topic_name: str,
+    replay_ahead: bool,
+    dry_run: bool,
+    allowed_key_ids: Collection[str] | None,
+    policy: AllowlistPolicy | None,
+) -> StreamGateOutcome:
+    loaded = await load_worm_checkpoints_for_stream(
+        reader=worm_reader,
+        app_id=app_id,
+        ledger_id=ledger_id,
+        stream_key=stream_key,
+    )
+    if loaded.missing_versions:
+        return StreamGateOutcome(
+            stream_key=stream_key,
+            status="tampered",
+            ok=False,
+            worm_head_version=(loaded.cursor.last_version if loaded.cursor else None),
+            reasons=[f"missing_worm_checkpoint:v{v}" for v in loaded.missing_versions],
+        )
+
+    report = await reconcile_stream(
+        app_id=app_id,
+        ledger_id=ledger_id,
+        stream_key=stream_key,
+        producer_storage=producer_storage,
+        worm_checkpoints=loaded.records,
+        key_resolver=key_resolver,
+        cursor=loaded.cursor,
+        halt_incident=loaded.halt_incident,
+        allowed_key_ids=allowed_key_ids,
+        policy=policy,
+    )
+    if report.cursor_status == "halted":
+        return StreamGateOutcome(
+            stream_key=stream_key,
+            status="halted",
+            ok=False,
+            producer_head_version=report.producer_head_version,
+            worm_head_version=report.worm_head_version,
+            reasons=[report.halted_reason or "stream_halted"],
+        )
+    if report.classification in ("tampered", "fork_detected"):
+        reasons = [*report.worm_tamper_reasons, *report.producer_tamper_reasons]
+        if not reasons and report.forked_versions:
+            reasons = [f"fork_detected:v{v}" for v in report.forked_versions]
+        return StreamGateOutcome(
+            stream_key=stream_key,
+            status=report.classification,
+            ok=False,
+            producer_head_version=report.producer_head_version,
+            worm_head_version=report.worm_head_version,
+            reasons=reasons,
+        )
+    if report.recommended_action == "cutover_new_epoch":
+        return StreamGateOutcome(
+            stream_key=stream_key,
+            status="tampered",
+            ok=False,
+            producer_head_version=report.producer_head_version,
+            worm_head_version=report.worm_head_version,
+            reasons=["cutover_new_epoch_required"],
+        )
+    if report.recommended_action == "restore_from_worm":
+        res = await restore_stream_from_worm(
+            ledger_id=ledger_id,
+            stream_key=stream_key,
+            producer_storage=producer_storage,
+            worm_checkpoints=loaded.records,
+            key_resolver=key_resolver,
+            dry_run=dry_run,
+            app_id=app_id,
+            allowed_key_ids=allowed_key_ids,
+            policy=policy,
+        )
+        return StreamGateOutcome(
+            stream_key=stream_key,
+            status="restored",
+            ok=True,
+            producer_head_version=res.new_head_version,
+            worm_head_version=report.worm_head_version,
+            restored_versions=res.restored_versions,
+        )
+    if report.recommended_action == "retry_unpublished":
+        replayed = (
+            await replay_ahead_entries(
+                app_id=app_id,
+                ledger_id=ledger_id,
+                stream_key=stream_key,
+                producer_storage=producer_storage,
+                publisher=publisher,
+                key_resolver=key_resolver,
+                topic_name=topic_name,
+                after_version=report.worm_head_version or 0,
+                allowed_key_ids=allowed_key_ids,
+                policy=policy,
+                dry_run=dry_run,
+            )
+            if (replay_ahead and publisher is not None)
+            else []
+        )
+        return StreamGateOutcome(
+            stream_key=stream_key,
+            status="producer_ahead",
+            ok=True,
+            producer_head_version=report.producer_head_version,
+            worm_head_version=report.worm_head_version,
+            replayed_versions=replayed,
+        )
+    if report.classification == "in_sync" and not dry_run:
+        await restore_stream_from_worm(
+            ledger_id=ledger_id,
+            stream_key=stream_key,
+            producer_storage=producer_storage,
+            worm_checkpoints=loaded.records,
+            key_resolver=key_resolver,
+            dry_run=False,
+            app_id=app_id,
+            allowed_key_ids=allowed_key_ids,
+            policy=policy,
+        )
+    return StreamGateOutcome(
+        stream_key=stream_key,
+        status=report.classification,
+        ok=True,
+        producer_head_version=report.producer_head_version,
+        worm_head_version=report.worm_head_version,
+    )
+
+
+async def reconcile_ledgers(
+    *,
+    app_id: str,
+    ledger_ids: Sequence[str],
+    producer_storage: LedgerStorage,
+    worm_reader: WormLedgerReader,
+    key_resolver: KeyResolver,
+    mode: Literal["verify", "restore"] = "verify",
+    stream_keys: Sequence[str] | None = None,
+    publisher: EventPublisher | None = None,
+    topic_name: str = "ledger-entries",
+    replay_ahead: bool = True,
+    dry_run: bool = False,
+    allowed_key_ids: Collection[str] | None = None,
+    policy: AllowlistPolicy | None = None,
+) -> GateRunReport:
+    """Verify or restore all Streams across one or more Ledgers for pre-start gating."""
+    app_clean = validate_identifier(app_id, field_name="app_id")
+    clean_ledgers = [
+        validate_identifier(lid, field_name="ledger_id", is_ledger_id=True) for lid in ledger_ids
+    ]
+    filter_streams = (
+        [validate_identifier(s, field_name="stream_key") for s in stream_keys]
+        if stream_keys
+        else None
+    )
+
+    ledger_reports: list[LedgerGateReport] = []
+    for ledger_clean in clean_ledgers:
+        worm_cursors = await worm_reader.list_stream_cursors(app_clean, ledger_clean)
+        prod_keys = await producer_storage.list_stream_keys(ledger_clean)
+        cursor_by_stream = {c.stream_key: c for c in worm_cursors}
+        targets = (
+            sorted(set(filter_streams))
+            if filter_streams is not None
+            else sorted(set(cursor_by_stream) | set(prod_keys))
+        )
+
+        outcomes: list[StreamGateOutcome] = []
+        for sk in targets:
+            if mode == "verify":
+                out = await _verify_stream_gate(
+                    app_id=app_clean,
+                    ledger_id=ledger_clean,
+                    stream_key=sk,
+                    cursor=cursor_by_stream.get(sk),
+                    producer_storage=producer_storage,
+                    publisher=publisher,
+                    key_resolver=key_resolver,
+                    topic_name=topic_name,
+                    replay_ahead=replay_ahead,
+                    dry_run=dry_run,
+                    allowed_key_ids=allowed_key_ids,
+                    policy=policy,
+                )
+            else:
+                out = await _restore_stream_gate(
+                    app_id=app_clean,
+                    ledger_id=ledger_clean,
+                    stream_key=sk,
+                    worm_reader=worm_reader,
+                    producer_storage=producer_storage,
+                    publisher=publisher,
+                    key_resolver=key_resolver,
+                    topic_name=topic_name,
+                    replay_ahead=replay_ahead,
+                    dry_run=dry_run,
+                    allowed_key_ids=allowed_key_ids,
+                    policy=policy,
+                )
+            outcomes.append(out)
+
+        ledger_reports.append(
+            LedgerGateReport(
+                app_id=app_clean,
+                ledger_id=ledger_clean,
+                ok=all(o.ok for o in outcomes),
+                streams=outcomes,
+            )
+        )
+
+    return GateRunReport(
+        app_id=app_clean,
+        mode=mode,
+        dry_run=dry_run,
+        ok=all(lr.ok for lr in ledger_reports),
+        ledgers=ledger_reports,
+    )
+
+
+async def async_main(
+    argv: Sequence[str] | None = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Run the pre-start reconciliation gate and return (exit_code, report_dict)."""
+    try:
+        cfg = ReconcileGateConfig.from_env_and_args(argv, environ=environ)
+    except (ValueError, OSError) as exc:
+        return 1, {"ok": False, "error": type(exc).__name__, "detail": str(exc)}
+
+    try:
+        async with open_gate_resources(cfg) as (
+            storage,
+            publisher,
+            worm_reader,
+            key_resolver,
+            policy,
+        ):
+            report = await reconcile_ledgers(
+                app_id=cfg.app_id,
+                ledger_ids=cfg.ledger_ids,
+                producer_storage=storage,
+                worm_reader=worm_reader,
+                key_resolver=key_resolver,
+                mode=cfg.mode,
+                stream_keys=cfg.streams or None,
+                publisher=publisher,
+                topic_name=cfg.topic,
+                replay_ahead=cfg.replay_ahead,
+                dry_run=cfg.dry_run,
+                allowed_key_ids=cfg.allowed_key_ids,
+                policy=policy,
+            )
+        return (0 if report.ok else 2), report.model_dump(mode="json")
+    except LedgerTamperedError as exc:
+        return 2, {
+            "ok": False,
+            "error": type(exc).__name__,
+            "stream_key": exc.stream_key,
+            "reasons": exc.reasons,
+        }
+    except (ValueError, ImportError, OSError, StorageUnavailableError) as exc:
+        return 1, {"ok": False, "error": type(exc).__name__, "detail": str(exc)}
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Console entrypoint for `dapr-ledger-reconcile` and `python -m dapr_ledger.reconcile`."""
+    json_mode = "--json" in (argv if argv is not None else sys.argv[1:])
+    try:
+        code, payload = asyncio.run(async_main(argv))
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else 1
+    if json_mode:
+        print(json.dumps(payload, indent=2, default=str))
+    else:
+        stream = sys.stdout if code == 0 else sys.stderr
+        if "ledgers" in payload:
+            for lr in payload["ledgers"]:
+                for st in lr["streams"]:
+                    print(
+                        f"[{lr['ledger_id']}/{st['stream_key']}] status={st['status']} "
+                        f"prod=v{st['producer_head_version']} worm=v{st['worm_head_version']} "
+                        f"replayed={st['replayed_versions']} restored={st['restored_versions']} "
+                        f"reasons={st['reasons']}",
+                        file=stream,
+                    )
+        else:
+            print(f"ERROR {payload.get('error')}: {payload.get('detail', payload)}", file=stream)
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
