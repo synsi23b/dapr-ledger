@@ -8,7 +8,7 @@ import os
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType, TracebackType
-from typing import Any, Self, TypedDict, TypeVar, Unpack, overload
+from typing import Any, Literal, Self, TypedDict, TypeVar, Unpack, overload
 
 from pydantic import BaseModel
 
@@ -206,6 +206,7 @@ class _ConfigureOptions(TypedDict, total=False):
     key_resolver: KeyResolver | None
     allowed_key_ids: Iterable[str] | None
     snapshot_interval: int | None
+    on_tamper: Literal["halt", "continue"]
     background_worker: bool
     outbox_interval: float | None
     attest_interval: float | None
@@ -224,6 +225,7 @@ class _RuntimeConfig:
     key_resolver: KeyResolver | None = None
     allowed_key_ids: frozenset[str] | None = None
     snapshot_interval: int | None = None
+    on_tamper: Literal["halt", "continue"] = "halt"
     owns_publisher: bool = False
     background_worker: bool = True
     outbox_interval: float | None = 5.0
@@ -322,6 +324,7 @@ class LedgerRuntime:
         key_resolver: KeyResolver | None = None,
         allowed_key_ids: Iterable[str] | None = None,
         snapshot_interval: int | None = None,
+        on_tamper: Literal["halt", "continue"] = "halt",
         background_worker: bool = True,
         outbox_interval: float | None = 5.0,
         attest_interval: float | None = 300.0,
@@ -331,6 +334,8 @@ class LedgerRuntime:
         """Configure this runtime."""
         if snapshot_interval is not None and snapshot_interval < 1:
             raise ValueError("snapshot_interval must be >= 1 or None")
+        if on_tamper not in ("halt", "continue"):
+            raise ValueError("on_tamper must be 'halt' or 'continue'")
         _validate_interval("outbox_interval", outbox_interval)
         _validate_interval("attest_interval", attest_interval)
         resolved_app_id = _resolve_app_id(app_id)
@@ -354,6 +359,7 @@ class LedgerRuntime:
             key_resolver=key_resolver,
             allowed_key_ids=allowed_set,
             snapshot_interval=snapshot_interval,
+            on_tamper=on_tamper,
             owns_publisher=owns_publisher,
             background_worker=background_worker,
             outbox_interval=outbox_interval,
@@ -449,6 +455,7 @@ class LedgerRuntime:
             key_resolver=self._config.key_resolver,
             allowed_key_ids=self._config.allowed_key_ids,
             snapshot_interval=self._config.snapshot_interval,
+            on_tamper=self._config.on_tamper,
             _on_async_activity=self._ensure_background_worker,
         )
         self._ledgers[clean_id] = ledger

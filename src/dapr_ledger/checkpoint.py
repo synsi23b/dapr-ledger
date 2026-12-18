@@ -181,6 +181,7 @@ class CheckpointReceiver:
         policy: AllowlistPolicy,
         attestation_clock_skew_seconds: float = 60.0,
         gap_timeout_seconds: float | None = 60.0,
+        allow_chain_reset: bool = False,
         clock: Callable[[], float] = time.monotonic,
         meter: Any = None,
     ) -> None:
@@ -195,6 +196,7 @@ class CheckpointReceiver:
         self._policy = policy
         self._attestation_skew = timedelta(seconds=attestation_clock_skew_seconds)
         self._gap_timeout_seconds = gap_timeout_seconds
+        self._allow_chain_reset = bool(allow_chain_reset)
         self._clock = clock
         self._meter = meter
         self._otel_counters: dict[str, Any] = {}
@@ -209,6 +211,11 @@ class CheckpointReceiver:
         self._last_accepted_at: str | None = None
         self._attestations_verified = 0
         self._last_attestation_at: str | None = None
+
+    @property
+    def allow_chain_reset(self) -> bool:
+        """Whether non-genesis Entries with prev_hash=None continue the stream after logging."""
+        return self._allow_chain_reset
 
     def _emit_counter(
         self, name: str, amount: int = 1, attributes: dict[str, Any] | None = None
@@ -709,11 +716,21 @@ class CheckpointReceiver:
             )
 
         if entry.prev_hash != prev_cp.entry_hash:
-            return await self._drop_with_incident(
-                reason="prev_hash_mismatch",
-                raw_event=raw_event,
-                event=event,
-            )
+            if self._allow_chain_reset and entry.prev_hash is None:
+                await self._record_incident(
+                    reason=f"chain_reset_detected:v{entry.version}_after_v{cursor.last_version}",
+                    raw_event=raw_event,
+                    entry=entry,
+                    key_id=event.key_id,
+                    event_id=event.event_id,
+                    halt_stream=False,
+                )
+            else:
+                return await self._drop_with_incident(
+                    reason="prev_hash_mismatch",
+                    raw_event=raw_event,
+                    event=event,
+                )
 
         return await self._persist_checkpoint_and_cursor(
             raw_event=raw_event,
@@ -756,11 +773,21 @@ class CheckpointReceiver:
             )
 
         if entry.version > 1 and entry.prev_hash is None:
-            return await self._drop_with_incident(
-                reason="invalid_non_genesis_prev_hash",
-                raw_event=raw_event,
-                event=event,
-            )
+            if self._allow_chain_reset:
+                await self._record_incident(
+                    reason=f"chain_reset_detected:v{entry.version}_genesis",
+                    raw_event=raw_event,
+                    entry=entry,
+                    key_id=event.key_id,
+                    event_id=event.event_id,
+                    halt_stream=False,
+                )
+            else:
+                return await self._drop_with_incident(
+                    reason="invalid_non_genesis_prev_hash",
+                    raw_event=raw_event,
+                    event=event,
+                )
 
         return await self._persist_checkpoint_and_cursor(
             raw_event=raw_event,
@@ -1025,6 +1052,7 @@ class CheckpointReceiver:
                 entry=checkpoint.entry,
                 key_id=event.key_id,
                 event_id=event.event_id,
+                halt_stream=not self._allow_chain_reset,
             )
         if head.version == cursor.last_version:
             self._gap_states.pop(stream_id, None)
@@ -1078,6 +1106,7 @@ class CheckpointReceiver:
             entry=ref_entry,
             key_id=event.key_id,
             event_id=event.event_id,
+            halt_stream=not self._allow_chain_reset,
         )
 
     async def _check_missing_attested_stream(

@@ -43,6 +43,14 @@ def validate_append_continuity(
     current_head: tuple[Any, Any] | None,
 ) -> None:
     """Verify storage head integrity and optimistic append continuity for one stream."""
+    if record.prev_hash is None and record.version > 1:
+        if current_head is not None:
+            ver, _ = current_head
+            if isinstance(ver, int) and not isinstance(ver, bool) and record.version <= ver:
+                raise ConcurrentWriteError(
+                    f"Concurrent update detected for stream {stream_key!r}; retry."
+                )
+        return
     if current_head is None:
         expected_version = 1
         expected_prev_hash: str | None = None

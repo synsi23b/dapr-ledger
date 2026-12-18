@@ -295,6 +295,7 @@ async def reconcile_stream(
     halt_incident: SecurityIncident | None = None,
     allowed_key_ids: Collection[str] | None = None,
     policy: AllowlistPolicy | None = None,
+    allow_chain_reset: bool = False,
 ) -> ReconcileReport:
     """Diff producer storage against WORM checkpoints and emit a forensic report."""
     app_clean = validate_identifier(app_id, field_name="app_id")
@@ -309,6 +310,7 @@ async def reconcile_stream(
         expected_ledger_id=ledger_clean,
         expected_stream_key=stream_clean,
         allowed_key_ids=allowed_key_ids,
+        allow_chain_reset=allow_chain_reset,
     )
     prod_by_ver, prod_reasons_by_ver, prod_all_reasons = _index_producer_docs(
         producer_docs, chain_results
@@ -329,6 +331,7 @@ async def reconcile_stream(
         key_resolver=key_resolver,
         allowed_key_ids=allowed_key_ids,
         policy=policy,
+        allow_chain_reset=allow_chain_reset,
     )
     worm_by_ver = worm_check.records_by_version
     worm_all_reasons = worm_check.all_reasons
@@ -533,6 +536,7 @@ async def restore_stream_from_worm(
     app_id: str | None = None,
     allowed_key_ids: Collection[str] | None = None,
     policy: AllowlistPolicy | None = None,
+    allow_chain_reset: bool = False,
 ) -> RestoreResult:
     """Restore missing rolled-back entries into producer storage from verified WORM checkpoints."""
     ledger_clean = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
@@ -570,6 +574,7 @@ async def restore_stream_from_worm(
         key_resolver=key_resolver,
         allowed_key_ids=allowed_key_ids,
         policy=policy,
+        allow_chain_reset=allow_chain_reset,
     )
     if worm_check.all_reasons:
         raise LedgerTamperedError(stream_clean, worm_check.all_reasons)
@@ -582,6 +587,7 @@ async def restore_stream_from_worm(
         expected_ledger_id=ledger_clean,
         expected_stream_key=stream_clean,
         allowed_key_ids=allowed_key_ids,
+        allow_chain_reset=allow_chain_reset,
     )
     prod_by_ver, prod_reasons_by_ver, prod_reasons = _index_producer_docs(
         producer_docs, chain_results
@@ -789,6 +795,7 @@ async def replay_ahead_entries(
     allowed_key_ids: Collection[str] | None = None,
     policy: AllowlistPolicy | None = None,
     dry_run: bool = False,
+    allow_chain_reset: bool = False,
 ) -> list[int]:
     """Verify producer entries above `after_version` and re-publish them to Dapr Pub/Sub."""
     app_clean = validate_identifier(app_id, field_name="app_id")
@@ -802,16 +809,43 @@ async def replay_ahead_entries(
             raise LedgerTamperedError(stream_clean, [f"rollback_detected:missing_v{after_version}"])
         return []
 
+    reset_at_next = False
+    if allow_chain_reset and after_version >= 1:
+        for raw in docs:
+            doc = raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else raw
+            if doc.get("version") == after_version + 1 and doc.get("prev_hash") is None:
+                reset_at_next = True
+                break
+
+    verify_docs_in = (
+        [
+            d
+            for d in docs
+            if isinstance(
+                v := (d.version if isinstance(d, StoredLedgerEntry) else d.get("version")),
+                int,
+            )
+            and not isinstance(v, bool)
+            and v > after_version
+        ]
+        if reset_at_next
+        else docs
+    )
+    verify_start_ver = (after_version + 1) if reset_at_next else start_ver
+
     chain_results = await verify_chain(
-        docs,
+        verify_docs_in,
         key_resolver=key_resolver,
         expected_app_id=app_clean,
         expected_ledger_id=ledger_clean,
         expected_stream_key=stream_clean,
-        expected_start_version=start_ver,
+        expected_start_version=verify_start_ver,
         allowed_key_ids=allowed_key_ids,
+        allow_chain_reset=allow_chain_reset,
     )
-    prod_by_ver, prod_reasons_by_ver, prod_all_reasons = _index_producer_docs(docs, chain_results)
+    prod_by_ver, prod_reasons_by_ver, prod_all_reasons = _index_producer_docs(
+        verify_docs_in, chain_results
+    )
     _apply_producer_policy(
         policy,
         app_id=app_clean,
@@ -823,7 +857,7 @@ async def replay_ahead_entries(
     if prod_all_reasons:
         raise LedgerTamperedError(stream_clean, prod_all_reasons)
 
-    if after_version >= 1:
+    if after_version >= 1 and not reset_at_next:
         anchor_doc = prod_by_ver.get(after_version)
         if anchor_doc is None or (
             expected_anchor_hash is not None
@@ -874,6 +908,7 @@ async def _verify_stream_gate(
     dry_run: bool,
     allowed_key_ids: Collection[str] | None,
     policy: AllowlistPolicy | None,
+    allow_chain_reset: bool = False,
 ) -> StreamGateOutcome:
     if cursor is not None and cursor.status == "halted":
         return StreamGateOutcome(
@@ -945,6 +980,7 @@ async def _verify_stream_gate(
             allowed_key_ids=allowed_key_ids,
             policy=policy,
             dry_run=dry_run or not replay_ahead,
+            allow_chain_reset=allow_chain_reset,
         )
     except LedgerTamperedError as exc:
         status: Literal["fork_detected", "tampered"] = (
@@ -985,6 +1021,7 @@ async def _restore_stream_gate(
     dry_run: bool,
     allowed_key_ids: Collection[str] | None,
     policy: AllowlistPolicy | None,
+    allow_chain_reset: bool = False,
 ) -> StreamGateOutcome:
     loaded = await load_worm_checkpoints_for_stream(
         reader=worm_reader,
@@ -1012,6 +1049,7 @@ async def _restore_stream_gate(
         halt_incident=loaded.halt_incident,
         allowed_key_ids=allowed_key_ids,
         policy=policy,
+        allow_chain_reset=allow_chain_reset,
     )
     if report.cursor_status == "halted":
         return StreamGateOutcome(
@@ -1054,6 +1092,7 @@ async def _restore_stream_gate(
             app_id=app_id,
             allowed_key_ids=allowed_key_ids,
             policy=policy,
+            allow_chain_reset=allow_chain_reset,
         )
         return StreamGateOutcome(
             stream_key=stream_key,
@@ -1077,6 +1116,7 @@ async def _restore_stream_gate(
                 allowed_key_ids=allowed_key_ids,
                 policy=policy,
                 dry_run=dry_run,
+                allow_chain_reset=allow_chain_reset,
             )
             if (replay_ahead and publisher is not None)
             else []
@@ -1100,6 +1140,7 @@ async def _restore_stream_gate(
             app_id=app_id,
             allowed_key_ids=allowed_key_ids,
             policy=policy,
+            allow_chain_reset=allow_chain_reset,
         )
     return StreamGateOutcome(
         stream_key=stream_key,
@@ -1125,6 +1166,7 @@ async def reconcile_ledgers(
     dry_run: bool = False,
     allowed_key_ids: Collection[str] | None = None,
     policy: AllowlistPolicy | None = None,
+    allow_chain_reset: bool = False,
 ) -> GateRunReport:
     """Verify or restore all Streams across one or more Ledgers for pre-start gating."""
     app_clean = validate_identifier(app_id, field_name="app_id")
@@ -1164,6 +1206,7 @@ async def reconcile_ledgers(
                     dry_run=dry_run,
                     allowed_key_ids=allowed_key_ids,
                     policy=policy,
+                    allow_chain_reset=allow_chain_reset,
                 )
             else:
                 out = await _restore_stream_gate(
@@ -1179,6 +1222,7 @@ async def reconcile_ledgers(
                     dry_run=dry_run,
                     allowed_key_ids=allowed_key_ids,
                     policy=policy,
+                    allow_chain_reset=allow_chain_reset,
                 )
             outcomes.append(out)
 
@@ -1233,6 +1277,7 @@ async def async_main(
                 dry_run=cfg.dry_run,
                 allowed_key_ids=cfg.allowed_key_ids,
                 policy=policy,
+                allow_chain_reset=cfg.allow_chain_reset,
             )
         return (0 if report.ok else 2), report.model_dump(mode="json")
     except LedgerTamperedError as exc:

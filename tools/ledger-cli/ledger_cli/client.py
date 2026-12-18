@@ -653,6 +653,7 @@ async def op_reconcile(
     notes: str = "epoch cutover",
     allowed_key_ids: Collection[str] | None = None,
     policy: AllowlistPolicy | None = None,
+    allow_chain_reset: bool = False,
     transport: httpx2.AsyncBaseTransport | None = None,
     receiver_transport: httpx2.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
@@ -683,6 +684,7 @@ async def op_reconcile(
             halt_incident=halt_incident,
             allowed_key_ids=allowed_key_ids,
             policy=policy,
+            allow_chain_reset=allow_chain_reset,
         )
         out: dict[str, Any] = {"report": report.model_dump(mode="json")}
         if restore:
@@ -696,6 +698,7 @@ async def op_reconcile(
                 app_id=cfg.app_id,
                 allowed_key_ids=allowed_key_ids,
                 policy=policy,
+                allow_chain_reset=allow_chain_reset,
             )
             out["restore"] = res.model_dump(mode="json")
         elif cutover_to is not None and ledger is not None:

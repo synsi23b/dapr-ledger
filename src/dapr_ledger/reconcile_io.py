@@ -812,6 +812,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional allowlisted key_id (repeatable)",
     )
     parser.add_argument("--allowlist-path", type=Path, help="Optional allowlist JSON file path")
+    parser.add_argument(
+        "--allow-chain-reset",
+        action="store_true",
+        default=None,
+        help="Allow non-genesis entries/checkpoints with prev_hash=None (in-place continuation)",
+    )
     parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
     return parser
 
@@ -867,6 +873,7 @@ class ReconcileGateConfig:
     allowlist_path: Path | None
     json_output: bool
     _environ: dict[str, str]
+    allow_chain_reset: bool = False
 
     @classmethod
     def from_env_and_args(
@@ -1048,6 +1055,11 @@ class ReconcileGateConfig:
         )
 
         json_output = bool(args.json or env.get("LOG_FORMAT", "").strip().lower() == "json")
+        allow_chain_reset = (
+            args.allow_chain_reset
+            if args.allow_chain_reset is not None
+            else _parse_bool(env.get("ALLOW_CHAIN_RESET"), default=False)
+        )
 
         return cls(
             app_id=app_id,
@@ -1137,6 +1149,7 @@ class ReconcileGateConfig:
             allowlist_path=allowlist_path,
             json_output=json_output,
             _environ=env,
+            allow_chain_reset=allow_chain_reset,
         )
 
 

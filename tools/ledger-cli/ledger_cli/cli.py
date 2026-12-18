@@ -182,6 +182,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_vw.add_argument("--filter-app-id", help="Filter verification to a single app_id")
     p_vw.add_argument("--filter-ledger-id", help="Filter verification to a single ledger_id")
     p_vw.add_argument("--stream", help="Filter verification to a single stream_key")
+    p_vw.add_argument(
+        "--allow-chain-reset",
+        action="store_true",
+        help="Allow non-genesis checkpoints with prev_hash=None (in-place continuation)",
+    )
 
     # reconcile
     p_rec = sub.add_parser(
@@ -234,6 +239,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--notes",
         default="epoch cutover",
         help="Audit notes recorded on --cutover-to genesis entry",
+    )
+    p_rec.add_argument(
+        "--allow-chain-reset",
+        action="store_true",
+        help="Allow non-genesis entries/checkpoints with prev_hash=None (in-place continuation)",
     )
 
     # receiver
@@ -471,6 +481,7 @@ async def _run_verify_worm(args: argparse.Namespace) -> tuple[int, dict[str, Any
                 ledger_id=args.filter_ledger_id,
                 stream_key=args.stream,
                 allowed_key_ids=args.allowed_key_ids,
+                allow_chain_reset=args.allow_chain_reset,
             )
         else:
             report = await verify_worm_azure_blob(
@@ -483,6 +494,7 @@ async def _run_verify_worm(args: argparse.Namespace) -> tuple[int, dict[str, Any
                 ledger_id=args.filter_ledger_id,
                 stream_key=args.stream,
                 allowed_key_ids=args.allowed_key_ids,
+                allow_chain_reset=args.allow_chain_reset,
             )
     finally:
         if owns_close:
@@ -540,6 +552,7 @@ async def _dispatch(args: argparse.Namespace, cfg: CliConfig) -> tuple[int, Any]
             notes=args.notes,
             allowed_key_ids=args.allowed_key_ids,
             policy=rec_policy,
+            allow_chain_reset=args.allow_chain_reset,
         )
         cls = res["report"]["classification"]
         remediated = (args.restore and not args.dry_run) or args.cutover_to is not None

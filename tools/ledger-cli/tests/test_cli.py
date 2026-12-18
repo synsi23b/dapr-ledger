@@ -1031,6 +1031,85 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "to_version must be between"):
             await attack_rollback_storage(self.cfg, stream="edge-s", to_version=1, transport=tr)
 
+    async def test_verify_worm_and_reconcile_allow_chain_reset_cli(self) -> None:
+        from dapr_ledger import Ledger
+        from dapr_ledger.testing import InMemoryEventPublisher, InMemoryLedgerStorage
+
+        prod = InMemoryLedgerStorage()
+        pub = InMemoryEventPublisher()
+        rx = CheckpointReceiver(
+            storage=self.cp_storage,
+            key_resolver=LocalPemKeyResolver(
+                inline_pems={self.signer.key_id: self.signer.public_pem}
+            ),
+            policy=self.receiver._policy,
+            allow_chain_reset=True,
+        )
+        ldg = Ledger(
+            app_id=self.cfg.app_id,
+            ledger_id=self.cfg.ledger_id,
+            stream_key="stream_key",
+            storage=prod,
+            signer=self.signer,
+            publisher=pub,
+            key_resolver=LocalPemKeyResolver(
+                inline_pems={self.signer.key_id: self.signer.public_pem}
+            ),
+            on_tamper="continue",
+        )
+        await ldg.append({"stream_key": "cli-rst", "v": 1}, actor="a", notes="v1")
+        prod.docs[self.cfg.ledger_id][0]["notes"] = "tampered"
+        await ldg.append({"stream_key": "cli-rst", "v": 2}, actor="a", notes="v2-reset")
+        for _, ev in pub.records:
+            await rx.handle_event(ev.model_dump(mode="json"))
+
+        c1 = await self.cp_storage.get_checkpoint(self.cfg.app_id, self.cfg.ledger_id, "cli-rst", 1)
+        c2 = await self.cp_storage.get_checkpoint(self.cfg.app_id, self.cfg.ledger_id, "cli-rst", 2)
+        assert c1 is not None and c2 is not None
+        worm_path = Path(self._tmp.name) / "cli_reset.jsonl"
+        worm_path.write_text(
+            c1.model_dump_json() + "\n" + c2.model_dump_json() + "\n", encoding="utf-8"
+        )
+        rc_strict, _ = await cli._dispatch(
+            cli.build_parser().parse_args(
+                [
+                    "verify-worm",
+                    "--jsonl",
+                    str(worm_path),
+                    "--public-key",
+                    str(self.pub_path),
+                ]
+            ),
+            self.cfg,
+        )
+        self.assertEqual(rc_strict, 2)
+        rc_ok, vw_res = await cli._dispatch(
+            cli.build_parser().parse_args(
+                [
+                    "verify-worm",
+                    "--jsonl",
+                    str(worm_path),
+                    "--public-key",
+                    str(self.pub_path),
+                    "--allow-chain-reset",
+                ]
+            ),
+            self.cfg,
+        )
+        self.assertEqual(rc_ok, 0)
+        self.assertTrue(vw_res["valid"])
+
+        rec_res = await op_reconcile(
+            self.cfg,
+            stream="cli-rst",
+            worm_jsonl=worm_path,
+            public_key=self.pub_path,
+            restore=True,
+            allow_chain_reset=True,
+            transport=self.dapr.transport(),
+        )
+        self.assertEqual(rec_res["restore"]["restored_versions"], [1, 2])
+
 
 if __name__ == "__main__":
     unittest.main()

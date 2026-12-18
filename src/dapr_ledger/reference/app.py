@@ -239,6 +239,7 @@ def create_app(
                 policy=resolved_policy,
                 attestation_clock_skew_seconds=cfg.attestation_clock_skew_seconds,
                 gap_timeout_seconds=cfg.gap_timeout_seconds,
+                allow_chain_reset=cfg.allow_chain_reset,
             )
             app.state.pubsub_name = pubsub_name or cfg.pubsub_name
             app.state.ledger_topic = ledger_topic or cfg.ledger_topic

@@ -276,6 +276,7 @@ async def verify_chain(
     expected_ledger_id: str | None = None,
     expected_stream_key: str | None = None,
     allowed_key_ids: Collection[str] | None = None,
+    allow_chain_reset: bool = False,
 ) -> list[ChainEntryResult]:
     """Replay and verify version continuity, prev_hash links, schema, and proofs.
 
@@ -305,7 +306,14 @@ async def verify_chain(
         if not valid_ver or version != expected_version:
             reasons.append(f"version_gap:expected_{expected_version}_got_{version}")
 
-        if (seen_any or expected_start_version == 1) and doc.get("prev_hash") != expected_prev_hash:
+        is_chain_reset = (
+            allow_chain_reset and valid_ver and version > 1 and doc.get("prev_hash") is None
+        )
+        if (
+            not is_chain_reset
+            and (seen_any or expected_start_version == 1)
+            and doc.get("prev_hash") != expected_prev_hash
+        ):
             reasons.append("prev_hash_mismatch")
 
         raw_payload = doc.get("payload")

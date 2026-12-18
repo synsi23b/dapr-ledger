@@ -112,7 +112,9 @@ When a producer detects tampering or missing rows on stream `alice`, `Ledger.app
 
 ![Healthy streams keep running while writes for damaged stream alice route to a separate quarantine ledger.](images/11-quarantine-ledger.svg)
 
-If you evaluate `dapr-ledger` in shadow mode or allow audit drops during incidents, call `best_effort_append` as a drop-in replacement for `append`. It logs `LedgerError` or storage and signer failures, runs an optional `on_error` callback, and returns `None` without writing onto a damaged stream.
+If your application runs live queries or aggregation pipelines on one collection, configure `on_tamper="continue"` on the producer and `ALLOW_CHAIN_RESET=true` on `CheckpointReceiver` and reconciliation jobs. When tampering, row loss, or un-signed legacy rows appear on `alice`, the producer writes the next highest version in place with `prev_hash=null`. The receiver logs a non-halting `chain_reset_detected` security incident in WORM and keeps saving every new receipt in WORM under `alice`.
+
+If you evaluate `dapr-ledger` in shadow mode without `on_tamper="continue"`, call `best_effort_append` as a drop-in replacement for `append`. It logs `LedgerError` or storage and signer failures, runs an optional `on_error` callback, and returns `None` without writing onto a damaged stream.
 
 If a user-facing action for `alice` must never fail and must still leave a WORM receipt during an investigation, use a separate quarantine ledger. Because each quarantine stream starts cleanly at version 1, `CheckpointReceiver` accepts it and writes a permanent WORM receipt. A quarantine ledger records the pending business action in WORM without touching the damaged stream:
 

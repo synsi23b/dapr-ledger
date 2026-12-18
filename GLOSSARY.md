@@ -60,6 +60,10 @@ _Avoid_: Checkpoint, bookmark, cache.
 Starting a fresh **Stream** at version 1 whose genesis **Entry** cryptographically anchors to the last verified **Checkpoint** of a halted **Stream**.
 _Avoid_: Migration, reset, stream fork, epoch restart, roll-over.
 
+**Chain Reset**:
+An explicit opt-in **Entry** at a version above 1 with `prev_hash=null` that continues a **Stream** in place after tampering or legacy migration.
+_Avoid_: Silent overwrite, fork, in-place rewrite.
+
 **WORM Generation**:
 An isolated write-once storage lineage started when an operator intentionally replaces or resets producer storage while keeping prior **WORM Streams** sealed.
 _Avoid_: WORM reset, container wipe, epoch restart.
