@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import importlib.util
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
@@ -38,7 +41,10 @@ from dapr_ledger.reconcile_io import (
     AzureBlobWormReader,
     JsonlWormReader,
     ReceiverHttpWormReader,
+    ReconcileGateConfig,
+    open_gate_resources,
 )
+from dapr_ledger.reference.config import ReferenceConfig
 from dapr_ledger.signing import LocalSigner, SignerKeyResolver
 from dapr_ledger.storage import checkpoint_blob_name
 from dapr_ledger.testing import (
@@ -843,3 +849,113 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(r1.status_code, 422)
                     r2 = client.get(f"/checkpoints?offset={big}", headers=hdrs)
                     self.assertEqual(r2.status_code, 422)
+
+    async def test_f5_reconcile_token_clear_config_validation_and_entra_token_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            signer = LocalSigner(Path(td) / "k.pem")
+            pub_path = Path(td) / "k.pub.pem"
+            pub_path.write_bytes(signer.public_pem)
+            jsonl = Path(td) / "cp.jsonl"
+            jsonl.write_text("", encoding="utf-8")
+
+            with patch.dict(os.environ, {"DAPR_API_TOKEN": "ambient-secret"}):
+                cfg_cleared = ReconcileGateConfig.from_env_and_args(
+                    ["--dapr-api-token", ""],
+                    environ={
+                        "APP_ID": "app1",
+                        "LEDGER_IDS": "orders",
+                        "WORM_SOURCE": "jsonl",
+                        "CHECKPOINT_WORM_FILE": str(jsonl),
+                        "KEY_RESOLVER_BACKEND": "local",
+                        "LOCAL_PUBLIC_KEY_PATH": str(pub_path),
+                        "ALLOW_ALL_LOCAL": "1",
+                    },
+                )
+                cfg_omitted = ReconcileGateConfig.from_env_and_args(
+                    [],
+                    environ={
+                        "APP_ID": "app1",
+                        "LEDGER_IDS": "orders",
+                        "WORM_SOURCE": "jsonl",
+                        "CHECKPOINT_WORM_FILE": str(jsonl),
+                        "KEY_RESOLVER_BACKEND": "local",
+                        "LOCAL_PUBLIC_KEY_PATH": str(pub_path),
+                        "ALLOW_ALL_LOCAL": "1",
+                    },
+                )
+                self.assertIsNone(cfg_cleared.dapr_api_token)
+                self.assertIsNone(cfg_omitted.dapr_api_token)
+
+                with (
+                    patch("dapr_ledger.reconcile_io.wait_for_dapr_sidecar", new=AsyncMock()),
+                    patch("dapr_ledger.reconcile_io.shutdown_dapr_sidecar", new=AsyncMock()),
+                ):
+                    async with open_gate_resources(cfg_cleared) as (
+                        storage,
+                        publisher,
+                        _worm,
+                        _kr,
+                        _pol,
+                    ):
+                        self.assertIsNone(storage._http.api_token)
+                        assert publisher is not None
+                        self.assertIsNone(publisher.api_token)
+
+            base_env = {
+                "APP_ID": "app1",
+                "LEDGER_IDS": "orders",
+                "WORM_SOURCE": "jsonl",
+                "CHECKPOINT_WORM_FILE": str(jsonl),
+                "KEY_RESOLVER_BACKEND": "local",
+                "LOCAL_PUBLIC_KEY_PATH": str(pub_path),
+                "ALLOW_ALL_LOCAL": "1",
+            }
+            for bad_args in (
+                ["--http-timeout", "nan"],
+                ["--http-timeout", "0"],
+                ["--http-retries", "0"],
+                ["--statestore", ".."],
+            ):
+                with self.assertRaises(ValueError):
+                    ReconcileGateConfig.from_env_and_args(bad_args, environ=base_env)
+
+            for bad_kwargs in (
+                {"timeout_seconds": float("nan")},
+                {"timeout_seconds": 0},
+                {"max_retries": 0},
+                {"max_retries": True},
+                {"retry_base_delay": -0.1},
+                {"bearer_token": "tok\r\nEvil: 1"},
+            ):
+                with self.assertRaises(ValueError):
+                    ReceiverHttpWormReader("http://127.0.0.1:8080", **bad_kwargs)
+
+            with self.assertRaises(ValueError):
+                ReferenceConfig.from_env({"DAPR_STATESTORE_NAME": ".."})
+
+            class _SlowCredential:
+                def __init__(self) -> None:
+                    self.calls = 0
+
+                async def get_token(self, scope: str) -> Any:
+                    self.calls += 1
+                    await asyncio.sleep(0.01)
+                    return SimpleNamespace(token=f"tok-{scope}", expires_on=9999999999.0)
+
+            seen_auth: list[str] = []
+
+            def handler(request: httpx2.Request) -> httpx2.Response:
+                seen_auth.append(request.headers.get("Authorization", ""))
+                return httpx2.Response(404)
+
+            cred = _SlowCredential()
+            reader = ReceiverHttpWormReader(
+                "http://127.0.0.1:8080",
+                entra_scope="api://rx/.default",
+                credential=cred,
+                transport=httpx2.MockTransport(handler),
+            )
+            await asyncio.gather(*(reader.get_cursor("app1", "led1", "s1") for _ in range(8)))
+            self.assertEqual(cred.calls, 1)
+            self.assertEqual(seen_auth, ["Bearer tok-api://rx/.default"] * 8)
+            await reader.close()

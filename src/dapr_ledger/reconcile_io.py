@@ -20,9 +20,9 @@ from pydantic import BaseModel, Field, ValidationError
 from dapr_ledger.allowlist import AllowlistPolicy
 from dapr_ledger.azure import AzureKeyVaultKeyResolver, download_blobs_with_prefix
 from dapr_ledger.dapr_http import (
-    resolve_dapr_api_token,
     resolve_dapr_http_url,
     validate_dapr_url,
+    validate_path_segment,
 )
 from dapr_ledger.dapr_state import DaprStateLedgerStorage
 from dapr_ledger.errors import LedgerTamperedError, StorageUnavailableError
@@ -196,6 +196,17 @@ def _stream_path(app_id: str, ledger_id: str, stream_key: str) -> str:
     )
 
 
+def _clean_header_value(raw: str | None, name: str) -> str | None:
+    if raw is None:
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in cleaned):
+        raise ValueError(f"Invalid {name}")
+    return cleaned
+
+
 class ReceiverHttpWormReader:
     """Production HTTP WormLedgerReader backed by CheckpointReceiver's read endpoints."""
 
@@ -217,13 +228,30 @@ class ReceiverHttpWormReader:
         sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
     ) -> None:
         self.receiver_url = validate_dapr_url(receiver_url)
-        self._bearer_token = bearer_token.strip() if bearer_token and bearer_token.strip() else None
-        self._entra_scope = entra_scope.strip() if entra_scope and entra_scope.strip() else None
-        self._actor = actor.strip() or "dapr-ledger-reconcile"
-        self._roles = roles.strip() if roles and roles.strip() else None
-        self._timeout_seconds = timeout_seconds
-        self._max_retries = max(1, max_retries)
-        self._retry_base_delay = retry_base_delay
+        self._bearer_token = _clean_header_value(bearer_token, "bearer_token")
+        self._entra_scope = _clean_header_value(entra_scope, "entra_scope")
+        self._actor = _clean_header_value(actor, "actor") or "dapr-ledger-reconcile"
+        self._roles = _clean_header_value(roles, "roles")
+        if (
+            isinstance(timeout_seconds, bool)
+            or not isinstance(timeout_seconds, (int, float))
+            or not math.isfinite(timeout_seconds)
+            or timeout_seconds <= 0
+        ):
+            raise ValueError("timeout_seconds must be finite and > 0")
+        if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 1:
+            raise ValueError("max_retries must be >= 1")
+        if (
+            isinstance(retry_base_delay, bool)
+            or not isinstance(retry_base_delay, (int, float))
+            or not math.isfinite(retry_base_delay)
+            or retry_base_delay < 0
+        ):
+            raise ValueError("retry_base_delay must be finite and >= 0")
+        self._timeout_seconds = float(timeout_seconds)
+        self._max_retries = max_retries
+        self._retry_base_delay = float(retry_base_delay)
+        self._token_lock = asyncio.Lock()
         self._injected_credential = credential
         self._owned_credential: Any = None
         self._cached_token: str | None = None
@@ -258,17 +286,18 @@ class ReceiverHttpWormReader:
         if self._bearer_token is not None:
             return {"Authorization": f"Bearer {self._bearer_token}"}
         if self._entra_scope is not None:
-            now = self._clock()
-            if self._cached_token is None or now >= self._cached_token_expiry - 60.0:
-                cred = self._injected_credential or self._owned_credential
-                if cred is None:
-                    cred_cls = _require_default_azure_credential()
-                    cred = cred_cls()
-                    self._owned_credential = cred
-                access = await cred.get_token(self._entra_scope)
-                self._cached_token = access.token
-                self._cached_token_expiry = float(access.expires_on)
-            return {"Authorization": f"Bearer {self._cached_token}"}
+            async with self._token_lock:
+                now = self._clock()
+                if self._cached_token is None or now >= self._cached_token_expiry - 60.0:
+                    cred = self._injected_credential or self._owned_credential
+                    if cred is None:
+                        cred_cls = _require_default_azure_credential()
+                        cred = cred_cls()
+                        self._owned_credential = cred
+                    access = await cred.get_token(self._entra_scope)
+                    self._cached_token = access.token
+                    self._cached_token_expiry = float(access.expires_on)
+                return {"Authorization": f"Bearer {self._cached_token}"}
         headers = {"X-Actor": self._actor}
         if self._roles is not None:
             headers["X-Roles"] = self._roles
@@ -1024,7 +1053,7 @@ class ReconcileGateConfig:
         dapr_api_token = (
             args.dapr_api_token.strip() or None
             if args.dapr_api_token is not None
-            else (env.get("DAPR_API_TOKEN", "").strip() or resolve_dapr_api_token(None))
+            else (env.get("DAPR_API_TOKEN", "").strip() or None)
         )
 
         wait_timeout_raw = (
@@ -1054,11 +1083,15 @@ class ReconcileGateConfig:
             if args.http_timeout is not None
             else float(env.get("RECEIVER_HTTP_TIMEOUT_SECONDS", "10.0").strip() or "10.0")
         )
+        if not math.isfinite(http_timeout) or http_timeout <= 0:
+            raise ValueError("http_timeout must be finite and > 0")
         http_retries = (
             args.http_retries
             if args.http_retries is not None
             else int(env.get("RECEIVER_HTTP_RETRIES", "4").strip() or "4")
         )
+        if http_retries < 1:
+            raise ValueError("http_retries must be >= 1")
 
         worm_jsonl = args.worm_jsonl or (
             Path(raw) if (raw := env.get("CHECKPOINT_WORM_FILE", "").strip()) else None
@@ -1121,11 +1154,18 @@ class ReconcileGateConfig:
             has_dapr_sidecar=has_dapr_sidecar,
             dapr_http_url=dapr_http_url,
             dapr_api_token=dapr_api_token,
-            statestore=(
-                args.statestore or env.get("DAPR_STATESTORE_NAME", "").strip() or "statestore"
+            statestore=validate_path_segment(
+                args.statestore or env.get("DAPR_STATESTORE_NAME", "").strip() or "statestore",
+                "statestore",
             ),
-            pubsub=(args.pubsub or env.get("DAPR_PUBSUB_NAME", "").strip() or "pubsub"),
-            topic=(args.topic or env.get("LEDGER_TOPIC", "").strip() or "ledger-entries"),
+            pubsub=validate_path_segment(
+                args.pubsub or env.get("DAPR_PUBSUB_NAME", "").strip() or "pubsub",
+                "pubsub",
+            ),
+            topic=validate_path_segment(
+                args.topic or env.get("LEDGER_TOPIC", "").strip() or "ledger-entries",
+                "topic",
+            ),
             ordering_metadata_key=(
                 args.ordering_metadata_key
                 or env.get("DAPR_ORDERING_METADATA_KEY", "").strip()
@@ -1244,7 +1284,7 @@ async def open_gate_resources(
         if cfg.has_dapr_sidecar and cfg.dapr_http_url is not None:
             await wait_for_dapr_sidecar(
                 cfg.dapr_http_url,
-                api_token=cfg.dapr_api_token,
+                api_token=cfg.dapr_api_token or "",
                 timeout_seconds=cfg.dapr_wait_timeout,
             )
 
@@ -1280,7 +1320,7 @@ async def open_gate_resources(
                 dapr_storage = DaprStateLedgerStorage(
                     store_name=cfg.statestore,
                     dapr_http_url=cfg.dapr_http_url,
-                    api_token=cfg.dapr_api_token,
+                    api_token=cfg.dapr_api_token or "",
                 )
                 stack.push_async_callback(_close_obj, dapr_storage)
                 storage = dapr_storage
@@ -1290,7 +1330,7 @@ async def open_gate_resources(
                 dapr_pub = DaprEventPublisher(
                     dapr_http_url=cfg.dapr_http_url,
                     pubsub_name=cfg.pubsub,
-                    api_token=cfg.dapr_api_token,
+                    api_token=cfg.dapr_api_token or "",
                     ordering_metadata_key=cfg.ordering_metadata_key,
                 )
                 stack.push_async_callback(_close_obj, dapr_pub)
@@ -1338,5 +1378,5 @@ async def open_gate_resources(
             if cfg.shutdown_dapr_sidecar and cfg.has_dapr_sidecar and cfg.dapr_http_url is not None:
                 await shutdown_dapr_sidecar(
                     cfg.dapr_http_url,
-                    api_token=cfg.dapr_api_token,
+                    api_token=cfg.dapr_api_token or "",
                 )
