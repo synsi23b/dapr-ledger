@@ -37,7 +37,8 @@ from dapr_ledger.mongo import MongoLedgerStorage
 from dapr_ledger.postgres import PostgresLedgerStorage
 from dapr_ledger.publisher import DaprEventPublisher, EventPublisher
 from dapr_ledger.signing import KeyResolver, LocalPemKeyResolver, LocalSigner
-from dapr_ledger.storage import LedgerStorage, _encode_seg, checkpoint_blob_name
+from dapr_ledger.storage import LedgerStorage, _encode_seg, checkpoint_blob_name, halt_blob_name
+from dapr_ledger.verification import checkpoint_records_equivalent
 
 logger = logging.getLogger(__name__)
 
@@ -336,9 +337,6 @@ class ReceiverHttpWormReader:
     async def get_halt(
         self, app_id: str, ledger_id: str, stream_key: str
     ) -> SecurityIncident | None:
-        cursor, _ = await self.get_cursor(app_id, ledger_id, stream_key)
-        if cursor is None or cursor.status != "halted":
-            return None
         if self._halted_incidents_cache is None:
             raw_list = await self._get_json("/incidents", params={"limit": 200}, allow_404=True)
             cache: dict[tuple[str, str, str], SecurityIncident] = {}
@@ -351,6 +349,9 @@ class ReceiverHttpWormReader:
         cached = self._halted_incidents_cache.get((app_id, ledger_id, stream_key))
         if cached is not None:
             return cached
+        cursor, _ = await self.get_cursor(app_id, ledger_id, stream_key)
+        if cursor is None or cursor.status != "halted":
+            return None
         return SecurityIncident(
             incident_id="cursor-halted",
             detected_at=cursor.halted_at or cursor.updated_at,
@@ -365,7 +366,7 @@ class ReceiverHttpWormReader:
 
     async def _fast_forward_cursor(
         self, cursor: StreamCursor, sem: asyncio.Semaphore
-    ) -> StreamCursor:
+    ) -> StreamCursor | None:
         if cursor.status == "halted":
             return cursor
         async with sem:
@@ -379,8 +380,30 @@ class ReceiverHttpWormReader:
                     break
                 latest_rec = rec
                 probe_ver += 1
-        if latest_rec is None:
-            return cursor
+            if latest_rec is None and cursor.last_version >= 1:
+                latest_rec = await self.get_checkpoint(
+                    cursor.app_id, cursor.ledger_id, cursor.stream_key, cursor.last_version
+                )
+            if latest_rec is None:
+                for cand in dict.fromkeys((cursor.start_version, 1)):
+                    if cand < 1 or cand == cursor.last_version:
+                        continue
+                    rec = await self.get_checkpoint(
+                        cursor.app_id, cursor.ledger_id, cursor.stream_key, cand
+                    )
+                    if rec is not None:
+                        latest_rec = rec
+                        probe_ver = cand + 1
+                        while (
+                            nxt := await self.get_checkpoint(
+                                cursor.app_id, cursor.ledger_id, cursor.stream_key, probe_ver
+                            )
+                        ) is not None:
+                            latest_rec = nxt
+                            probe_ver += 1
+                        break
+            if latest_rec is None:
+                return None
         return cursor.model_copy(
             update={
                 "start_version": latest_rec.start_version,
@@ -413,7 +436,8 @@ class ReceiverHttpWormReader:
                 break
             offset += len(page.items)
         sem = asyncio.Semaphore(_CURSOR_PROBE_CONCURRENCY)
-        return list(await asyncio.gather(*(self._fast_forward_cursor(c, sem) for c in cursors)))
+        gathered = await asyncio.gather(*(self._fast_forward_cursor(c, sem) for c in cursors))
+        return [c for c in gathered if c is not None]
 
 
 def _synthesize_cursor(
@@ -492,7 +516,16 @@ class JsonlWormReader:
             except (ValidationError, ValueError) as exc:
                 raise LedgerTamperedError("__worm__", [f"corrupted_jsonl_line:{lineno}"]) from exc
             sid = (rec.entry.app_id, rec.entry.ledger_id, rec.entry.stream_key)
-            self._records.setdefault(sid, {})[rec.entry.version] = rec
+            by_ver = self._records.setdefault(sid, {})
+            existing = by_ver.get(rec.entry.version)
+            if existing is not None:
+                reason = (
+                    f"duplicate_version:v{rec.entry.version}"
+                    if checkpoint_records_equivalent(existing, rec)
+                    else f"fork_detected:v{rec.entry.version}"
+                )
+                raise LedgerTamperedError(rec.entry.stream_key, [reason])
+            by_ver[rec.entry.version] = rec
 
         if self.incidents_path is not None and self.incidents_path.is_file():
             for lineno, raw in enumerate(self.incidents_path.read_bytes().splitlines(), start=1):
@@ -611,7 +644,16 @@ class AzureBlobWormReader:
                     rec.entry.stream_key, [f"blob_path_mismatch:expected_{expected_name}"]
                 )
             sid = (rec.entry.app_id, rec.entry.ledger_id, rec.entry.stream_key)
-            self._records.setdefault(sid, {})[rec.entry.version] = rec
+            by_ver = self._records.setdefault(sid, {})
+            existing = by_ver.get(rec.entry.version)
+            if existing is not None:
+                reason = (
+                    f"duplicate_version:v{rec.entry.version}"
+                    if checkpoint_records_equivalent(existing, rec)
+                    else f"fork_detected:v{rec.entry.version}"
+                )
+                raise LedgerTamperedError(rec.entry.stream_key, [reason])
+            by_ver[rec.entry.version] = rec
 
         halt_prefix = f"halts/{_encode_seg(app_id)}/{_encode_seg(ledger_id)}/"
         halt_blobs = await download_blobs_with_prefix(
@@ -627,8 +669,15 @@ class AzureBlobWormReader:
                 inc = SecurityIncident.model_validate_json(raw)
             except (ValidationError, ValueError) as exc:
                 raise LedgerTamperedError("__worm__", [f"corrupted_halt_blob:{name}"]) from exc
-            if inc.halted and inc.app_id and inc.ledger_id and inc.stream_key:
-                self._halts.setdefault((inc.app_id, inc.ledger_id, inc.stream_key), inc)
+            if (
+                not inc.halted
+                or not (inc.app_id and inc.ledger_id and inc.stream_key)
+                or name != halt_blob_name(inc.app_id, inc.ledger_id, inc.stream_key)
+            ):
+                raise LedgerTamperedError(
+                    inc.stream_key or "__worm__", [f"invalid_halt_blob:{name}"]
+                )
+            self._halts.setdefault((inc.app_id, inc.ledger_id, inc.stream_key), inc)
         self._loaded_ledgers.add(pair)
 
     async def get_checkpoint(

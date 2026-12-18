@@ -893,6 +893,58 @@ def _extract_head(raw: StoredEntry | None) -> tuple[int, str] | None:
     return ver, eh
 
 
+async def _verify_producer_gate_prefix(
+    app_id: str,
+    ledger_id: str,
+    stream_key: str,
+    *,
+    producer_storage: LedgerStorage,
+    key_resolver: KeyResolver,
+    allowed_key_ids: Collection[str] | None,
+    policy: AllowlistPolicy | None,
+    allow_chain_reset: bool,
+    start_version: int = 1,
+    max_version: int | None = None,
+) -> tuple[dict[int, dict[str, Any]], list[str]]:
+    docs = await producer_storage.get_history(
+        ledger_id, stream_key, min_version=start_version, max_version=max_version
+    )
+    if allow_chain_reset:
+        for idx in range(len(docs) - 1, -1, -1):
+            raw = docs[idx]
+            doc = raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else raw
+            v = doc.get("version")
+            if (
+                isinstance(v, int)
+                and not isinstance(v, bool)
+                and v > 1
+                and doc.get("prev_hash") is None
+            ):
+                docs = docs[idx:]
+                start_version = v
+                break
+    chain_results = await verify_chain(
+        docs,
+        key_resolver=key_resolver,
+        expected_app_id=app_id,
+        expected_ledger_id=ledger_id,
+        expected_stream_key=stream_key,
+        expected_start_version=start_version,
+        allowed_key_ids=allowed_key_ids,
+        allow_chain_reset=allow_chain_reset,
+    )
+    prod_by_ver, prod_reasons_by_ver, prod_all_reasons = _index_producer_docs(docs, chain_results)
+    _apply_producer_policy(
+        policy,
+        app_id=app_id,
+        ledger_id=ledger_id,
+        prod_by_ver=prod_by_ver,
+        prod_reasons_by_ver=prod_reasons_by_ver,
+        prod_all_reasons=prod_all_reasons,
+    )
+    return prod_by_ver, prod_all_reasons
+
+
 async def _verify_stream_gate(
     *,
     app_id: str,
@@ -908,7 +960,18 @@ async def _verify_stream_gate(
     allowed_key_ids: Collection[str] | None,
     policy: AllowlistPolicy | None,
     allow_chain_reset: bool = False,
+    worm_reader: WormLedgerReader | None = None,
 ) -> StreamGateOutcome:
+    if cursor is None and worm_reader is not None:
+        halt_inc = await worm_reader.get_halt(app_id, ledger_id, stream_key)
+        if halt_inc is not None and halt_inc.halted:
+            return StreamGateOutcome(
+                stream_key=stream_key,
+                status="halted",
+                ok=False,
+                worm_head_version=halt_inc.version,
+                reasons=[halt_inc.reason],
+            )
     if cursor is not None and cursor.status == "halted":
         return StreamGateOutcome(
             stream_key=stream_key,
@@ -934,6 +997,47 @@ async def _verify_stream_gate(
     prod_ver = prod_head[0] if prod_head is not None else None
     prod_hash = prod_head[1] if prod_head is not None else None
 
+    if cursor is None and worm_reader is not None:
+        probe_v = (prod_ver or 0) + 1
+        ahead_cp = await worm_reader.get_checkpoint(app_id, ledger_id, stream_key, probe_v)
+        if ahead_cp is None and prod_ver is None:
+            ahead_cp = await worm_reader.get_checkpoint(app_id, ledger_id, stream_key, 1)
+        if ahead_cp is not None:
+            tip_cp = ahead_cp
+            while (
+                nxt := await worm_reader.get_checkpoint(
+                    app_id, ledger_id, stream_key, tip_cp.entry.version + 1
+                )
+            ) is not None:
+                tip_cp = nxt
+            cursor = StreamCursor(
+                app_id=app_id,
+                ledger_id=ledger_id,
+                stream_key=stream_key,
+                start_version=tip_cp.start_version,
+                last_version=tip_cp.entry.version,
+                last_entry_hash=tip_cp.entry_hash,
+                last_checkpoint_hash=tip_cp.checkpoint_hash,
+                status="active",
+                updated_at=tip_cp.accepted_at,
+            )
+            worm_ver = cursor.last_version
+        elif prod_ver is not None:
+            at_prod = await worm_reader.get_checkpoint(app_id, ledger_id, stream_key, prod_ver)
+            if at_prod is not None:
+                cursor = StreamCursor(
+                    app_id=app_id,
+                    ledger_id=ledger_id,
+                    stream_key=stream_key,
+                    start_version=at_prod.start_version,
+                    last_version=at_prod.entry.version,
+                    last_entry_hash=at_prod.entry_hash,
+                    last_checkpoint_hash=at_prod.checkpoint_hash,
+                    status="active",
+                    updated_at=at_prod.accepted_at,
+                )
+                worm_ver = at_prod.entry.version
+
     if worm_ver > 0 and (prod_ver is None or prod_ver < worm_ver):
         return StreamGateOutcome(
             stream_key=stream_key,
@@ -957,6 +1061,27 @@ async def _verify_stream_gate(
                 worm_head_version=worm_ver,
                 reasons=[f"fork_detected:v{worm_ver}"],
             )
+        prod_by_ver, prod_all_reasons = await _verify_producer_gate_prefix(
+            app_id,
+            ledger_id,
+            stream_key,
+            producer_storage=producer_storage,
+            key_resolver=key_resolver,
+            allowed_key_ids=allowed_key_ids,
+            policy=policy,
+            allow_chain_reset=allow_chain_reset,
+            start_version=cursor.start_version if cursor.start_version > 1 else 1,
+            max_version=worm_ver,
+        )
+        if prod_all_reasons or worm_ver not in prod_by_ver:
+            return StreamGateOutcome(
+                stream_key=stream_key,
+                status="tampered",
+                ok=False,
+                producer_head_version=prod_ver,
+                worm_head_version=worm_ver,
+                reasons=prod_all_reasons or [f"missing_version:v{worm_ver}"],
+            )
         return StreamGateOutcome(
             stream_key=stream_key,
             status="in_sync",
@@ -964,6 +1089,31 @@ async def _verify_stream_gate(
             producer_head_version=prod_ver,
             worm_head_version=worm_ver,
         )
+
+    if worm_ver > 1 and not allow_chain_reset:
+        prod_by_ver, prod_all_reasons = await _verify_producer_gate_prefix(
+            app_id,
+            ledger_id,
+            stream_key,
+            producer_storage=producer_storage,
+            key_resolver=key_resolver,
+            allowed_key_ids=allowed_key_ids,
+            policy=policy,
+            allow_chain_reset=False,
+            start_version=cursor.start_version
+            if (cursor is not None and cursor.start_version > 1)
+            else 1,
+            max_version=worm_ver,
+        )
+        if prod_all_reasons or worm_ver not in prod_by_ver:
+            return StreamGateOutcome(
+                stream_key=stream_key,
+                status="tampered",
+                ok=False,
+                producer_head_version=prod_ver,
+                worm_head_version=worm_ver,
+                reasons=prod_all_reasons or [f"missing_version:v{worm_ver}"],
+            )
 
     try:
         replayed = await replay_ahead_entries(
@@ -1206,6 +1356,7 @@ async def reconcile_ledgers(
                     allowed_key_ids=allowed_key_ids,
                     policy=policy,
                     allow_chain_reset=allow_chain_reset,
+                    worm_reader=worm_reader,
                 )
             else:
                 out = await _restore_stream_gate(
