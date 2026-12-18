@@ -560,6 +560,36 @@ class CheckpointReceiver:
             return await self._advance_cursor_to_checkpoint(tip, etag)
         return None, etag
 
+    async def _recover_active_cursor_readonly(
+        self,
+        app_id: str,
+        ledger_id: str,
+        stream_key: str,
+        *,
+        probe_versions: Iterable[int] = (),
+    ) -> StreamCursor | None:
+        cp: CheckpointRecord | None = None
+        for ver in sorted({v for v in probe_versions if v >= 1}, reverse=True):
+            cp = await self._storage.get_checkpoint(app_id, ledger_id, stream_key, ver)
+            if cp is not None:
+                break
+        if cp is None:
+            cp = await self._storage.get_latest_checkpoint(app_id, ledger_id, stream_key)
+        if cp is None:
+            return None
+        tip = await self._scan_worm_tip(cp)
+        return StreamCursor(
+            app_id=app_id,
+            ledger_id=ledger_id,
+            stream_key=stream_key,
+            start_version=tip.start_version,
+            last_version=tip.entry.version,
+            last_entry_hash=tip.entry_hash,
+            last_checkpoint_hash=tip.checkpoint_hash,
+            status="active",
+            updated_at=tip.accepted_at,
+        )
+
     async def _resolve_stream_state(
         self,
         app_id: str,
@@ -572,11 +602,10 @@ class CheckpointReceiver:
     ) -> _ResolvedStreamState:
         """Resolve authoritative stream state from mutable cursor plus immutable WORM state."""
         cursor, etag = await self._storage.get_cursor(app_id, ledger_id, stream_key)
-        if cursor is not None and cursor.status == "halted":
-            return _ResolvedStreamState("halted", cursor=cursor, etag=etag)
-
         halt_inc = await self._storage.get_halt(app_id, ledger_id, stream_key)
-        if halt_inc is not None:
+        if halt_inc is not None and halt_inc.halted:
+            if cursor is not None and cursor.status == "halted":
+                return _ResolvedStreamState("halted", cursor=cursor, etag=etag)
             halted, new_etag = await self._persist_halted_cursor(
                 app_id,
                 ledger_id,
@@ -592,14 +621,20 @@ class CheckpointReceiver:
                 "halted", cursor=halted, etag=new_etag, healed_halt_incident=halt_inc
             )
 
-        if cursor is None and probe_versions:
+        if cursor is not None and cursor.status == "halted":
+            cursor, etag = await self._recover_cursor_if_worm_exists(
+                app_id,
+                ledger_id,
+                stream_key,
+                probe_versions=[*probe_versions, 1, cursor.start_version, cursor.last_version],
+                etag=etag,
+            )
+        elif cursor is None and probe_versions:
             cursor, etag = await self._recover_cursor_if_worm_exists(
                 app_id, ledger_id, stream_key, probe_versions=probe_versions, etag=etag
             )
         if cursor is None:
             return _ResolvedStreamState("empty", etag=etag)
-        if cursor.status == "halted":
-            return _ResolvedStreamState("halted", cursor=cursor, etag=etag)
 
         tip = (
             await self._storage.get_checkpoint(app_id, ledger_id, stream_key, cursor.last_version)
@@ -620,8 +655,6 @@ class CheckpointReceiver:
             )
             if cursor is None:
                 return _ResolvedStreamState("empty", etag=etag)
-            if cursor.status == "halted":
-                return _ResolvedStreamState("halted", cursor=cursor, etag=etag)
             tip = await self._storage.get_checkpoint(
                 app_id, ledger_id, stream_key, cursor.last_version
             )
@@ -632,8 +665,6 @@ class CheckpointReceiver:
             fast_forward_if_above is not None and fast_forward_if_above > cursor.last_version + 1
         ):
             cursor, etag = await self._fast_forward_stale_cursor(cursor, etag)
-            if cursor.status == "halted":
-                return _ResolvedStreamState("halted", cursor=cursor, etag=etag)
             if cursor.last_version != tip.entry.version:
                 refreshed = await self._storage.get_checkpoint(
                     app_id, ledger_id, stream_key, cursor.last_version
@@ -939,7 +970,7 @@ class CheckpointReceiver:
             )
 
         if complete_keys is not None:
-            cursors = await self._storage.list_cursors()
+            cursors = await self._authoritative_cursors()
             for cur in cursors:
                 if (
                     cur.app_id == data.app_id
@@ -1153,21 +1184,45 @@ class CheckpointReceiver:
 
     async def get_cursor(self, app_id: str, ledger_id: str, stream_key: str) -> StreamCursor | None:
         cursor, _ = await self._storage.get_cursor(app_id, ledger_id, stream_key)
-        if cursor is not None and cursor.status == "halted":
-            return cursor
         halt_inc = await self._storage.get_halt(app_id, ledger_id, stream_key)
         if halt_inc is not None and halt_inc.halted:
-            return self._overlay_worm_halt(cursor, halt_inc)
+            return (
+                cursor
+                if (cursor is not None and cursor.status == "halted")
+                else self._overlay_worm_halt(cursor, halt_inc)
+            )
+        if cursor is not None and cursor.status == "halted":
+            return await self._recover_active_cursor_readonly(
+                app_id,
+                ledger_id,
+                stream_key,
+                probe_versions=(1, cursor.start_version, cursor.last_version),
+            )
         return cursor
 
     async def _authoritative_cursors(self) -> list[StreamCursor]:
         cursors = await self._storage.list_cursors()
         halts = await self._storage.list_halts()
-        by_sid = {(c.app_id, c.ledger_id, c.stream_key): c for c in cursors}
-        for h in halts:
-            if not (h.halted and h.app_id and h.ledger_id and h.stream_key):
-                continue
-            sid = (h.app_id, h.ledger_id, h.stream_key)
+        halt_by_sid = {
+            (h.app_id, h.ledger_id, h.stream_key): h
+            for h in halts
+            if h.halted and h.app_id and h.ledger_id and h.stream_key
+        }
+        by_sid: dict[tuple[str, str, str], StreamCursor] = {}
+        for c in cursors:
+            sid = (c.app_id, c.ledger_id, c.stream_key)
+            if c.status == "halted" and sid not in halt_by_sid:
+                active_c = await self._recover_active_cursor_readonly(
+                    c.app_id,
+                    c.ledger_id,
+                    c.stream_key,
+                    probe_versions=(1, c.start_version, c.last_version),
+                )
+                if active_c is not None:
+                    by_sid[sid] = active_c
+            else:
+                by_sid[sid] = c
+        for sid, h in halt_by_sid.items():
             by_sid[sid] = self._overlay_worm_halt(by_sid.get(sid), h)
         return [by_sid[sid] for sid in sorted(by_sid)]
 

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import hashlib
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,9 +10,23 @@ from unittest.mock import AsyncMock, patch
 
 import httpx2
 
+from dapr_ledger.allowlist import AllowlistPolicy
+from dapr_ledger.checkpoint import CheckpointReceiver
 from dapr_ledger.errors import LedgerTamperedError
+from dapr_ledger.jcs import canonicalize
 from dapr_ledger.ledger import Ledger
-from dapr_ledger.models import CheckpointRecord, LedgerEntryData, SecurityIncident
+from dapr_ledger.models import (
+    AllowlistConfig,
+    AppAllowlistEntry,
+    CheckpointRecord,
+    HeadAttestationData,
+    HeadAttestationEvent,
+    LedgerEntryAppendedEvent,
+    LedgerEntryData,
+    SecurityIncident,
+    StreamCursor,
+    StreamHead,
+)
 from dapr_ledger.reconcile import reconcile_ledgers
 from dapr_ledger.reconcile_io import (
     AzureBlobWormReader,
@@ -19,7 +35,11 @@ from dapr_ledger.reconcile_io import (
 )
 from dapr_ledger.signing import LocalSigner, SignerKeyResolver
 from dapr_ledger.storage import checkpoint_blob_name
-from dapr_ledger.testing import InMemoryEventPublisher, InMemoryLedgerStorage
+from dapr_ledger.testing import (
+    InMemoryCheckpointStorage,
+    InMemoryEventPublisher,
+    InMemoryLedgerStorage,
+)
 from dapr_ledger.verification import compute_checkpoint_hash
 
 
@@ -379,3 +399,154 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
             ):
                 with self.assertRaisesRegex(LedgerTamperedError, "duplicate_version:v1"):
                     await az_dup.get_checkpoint("app1", "led1", "s1", 1)
+
+    async def test_f2_spoofed_mutable_halted_cursor_cannot_freeze_stream_or_suppress_attestation(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            signer = LocalSigner(Path(td) / "k.pem")
+            resolver = SignerKeyResolver(signer)
+            prod_storage = InMemoryLedgerStorage()
+            cp_storage = InMemoryCheckpointStorage()
+            policy = AllowlistPolicy(
+                AllowlistConfig(
+                    apps={"app1": AppAllowlistEntry(ledgers=["led1"], key_ids=[signer.key_id])}
+                )
+            )
+            receiver = CheckpointReceiver(storage=cp_storage, key_resolver=resolver, policy=policy)
+            ledger: Ledger[dict[str, Any]] = Ledger(
+                storage=prod_storage,
+                publisher=InMemoryEventPublisher(),
+                app_id="app1",
+                ledger_id="led1",
+                stream_key="s1",
+                signer=signer,
+            )
+
+            async def send_entry(e: Any) -> None:
+                doc = e.model_dump(mode="json")
+                ev = LedgerEntryAppendedEvent(
+                    event_version=1,
+                    event_id=doc["entry_hash"],
+                    entry=LedgerEntryData(
+                        app_id=doc["app_id"],
+                        ledger_id=doc["ledger_id"],
+                        ledger_module_version=doc["ledger_module_version"],
+                        stream_key=doc["stream_key"],
+                        version=doc["version"],
+                        schema_version=doc.get("schema_version", 0),
+                        actor=doc["actor"],
+                        notes=doc["notes"],
+                        timestamp=doc["timestamp"],
+                        prev_hash=doc.get("prev_hash"),
+                        payload=doc["payload"],
+                    ),
+                    entry_hash=doc["entry_hash"],
+                    key_id=doc["key_id"],
+                    algorithm=doc["algorithm"],
+                    signature=doc["signature"],
+                )
+                res = await receiver.handle_event(ev.model_dump(mode="json"))
+                self.assertEqual(res.action, "SUCCESS")
+
+            e1 = await ledger.append({"a": 1}, actor="u", notes="n1", stream_key="s1")
+            e2 = await ledger.append({"a": 2}, actor="u", notes="n2", stream_key="s1")
+            s2_1 = await ledger.append({"b": 1}, actor="u", notes="n1", stream_key="s2")
+            s2_2 = await ledger.append({"b": 2}, actor="u", notes="n2", stream_key="s2")
+            for ev in (e1, e2, s2_1, s2_2):
+                await send_entry(ev)
+
+            # Spoof mutable cursors for s1, s2, and phantom s-phantom to status="halted"
+            for sk, last_ver in (("s1", 2), ("s2", 2), ("s-phantom", 1)):
+                cur, etag = await cp_storage.get_cursor("app1", "led1", sk)
+                spoof = (
+                    cur.model_copy(
+                        update={
+                            "status": "halted",
+                            "halted_reason": "spoofed_halt",
+                            "halted_at": "2026-12-18T00:00:00Z",
+                        }
+                    )
+                    if cur is not None
+                    else StreamCursor(
+                        app_id="app1",
+                        ledger_id="led1",
+                        stream_key=sk,
+                        start_version=1,
+                        last_version=last_ver,
+                        last_entry_hash="a" * 64,
+                        last_checkpoint_hash="b" * 64,
+                        status="halted",
+                        halted_reason="spoofed_halt",
+                        halted_at="2026-12-18T00:00:00Z",
+                        updated_at="2026-12-18T00:00:00Z",
+                    )
+                )
+                await cp_storage.put_cursor(spoof, etag=etag)
+
+            c_s1 = await receiver.get_cursor("app1", "led1", "s1")
+            self.assertIsNotNone(c_s1)
+            assert c_s1 is not None
+            self.assertEqual(c_s1.status, "active")
+            self.assertIsNone(await receiver.get_cursor("app1", "led1", "s-phantom"))
+            halted_page = await receiver.list_cursors(status="halted")
+            self.assertEqual(halted_page.items, [])
+            metrics = await receiver.get_metrics()
+            self.assertEqual(metrics.halted_streams, 0)
+
+            # Append v3 on s1 -> must succeed and heal mutable cursor back to active
+            e3 = await ledger.append({"a": 3}, actor="u", notes="n3", stream_key="s1")
+            await send_entry(e3)
+            c_s1_after, _ = await cp_storage.get_cursor("app1", "led1", "s1")
+            assert c_s1_after is not None
+            self.assertEqual(c_s1_after.status, "active")
+            self.assertEqual(c_s1_after.last_version, 3)
+
+            # Wipe s2 from producer and send signed HeadAttestation omitting s2
+            async def send_attestation(heads: list[StreamHead], attested_at: str) -> Any:
+                data = HeadAttestationData(
+                    app_id="app1",
+                    ledger_id="led1",
+                    ledger_module_version="0.1.0",
+                    attested_at=attested_at,
+                    heads=heads,
+                )
+                digest = hashlib.sha256(
+                    canonicalize(data.model_dump(mode="json", exclude_none=True))
+                ).digest()
+                sig = base64.b64encode(await signer.sign(digest)).decode("ascii")
+                att = HeadAttestationEvent(
+                    event_version=1,
+                    event_id=f"att-{attested_at}",
+                    attestation=data,
+                    attestation_hash=digest.hex(),
+                    key_id=signer.key_id,
+                    algorithm=signer.algorithm,
+                    signature=sig,
+                )
+                return await receiver.handle_event(att.model_dump(mode="json"))
+
+            att_res = await send_attestation(
+                [StreamHead(stream_key="s1", version=3, entry_hash=e3.entry_hash)],
+                "2099-01-01T00:01:00Z",
+            )
+            self.assertEqual(att_res.action, "DROP")
+            halt_s2 = await cp_storage.get_halt("app1", "led1", "s2")
+            self.assertIsNotNone(halt_s2)
+            assert halt_s2 is not None
+            self.assertEqual(halt_s2.reason, "rollback_detected:attested_missing_checkpointed_v2")
+
+            # Follow-up attestations on genuine WORM-halted s2 (in heads and omitted) -> skipped
+            att_res2 = await send_attestation(
+                [
+                    StreamHead(stream_key="s1", version=3, entry_hash=e3.entry_hash),
+                    StreamHead(stream_key="s2", version=2, entry_hash=s2_2.entry_hash),
+                ],
+                "2099-01-01T00:02:00Z",
+            )
+            self.assertEqual(att_res2.action, "SUCCESS")
+            att_res3 = await send_attestation(
+                [StreamHead(stream_key="s1", version=3, entry_hash=e3.entry_hash)],
+                "2099-01-01T00:03:00Z",
+            )
+            self.assertEqual(att_res3.action, "SUCCESS")
