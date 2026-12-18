@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import importlib.util
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,13 +10,15 @@ from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import httpx2
+from pydantic import BaseModel, ValidationError
 
 from dapr_ledger.allowlist import AllowlistPolicy
-from dapr_ledger.checkpoint import CheckpointReceiver
+from dapr_ledger.checkpoint import CheckpointReceiver, _cap_raw_event
 from dapr_ledger.errors import LedgerTamperedError
 from dapr_ledger.jcs import canonicalize
 from dapr_ledger.ledger import Ledger
 from dapr_ledger.models import (
+    MAX_SCHEMA_VERSION,
     AllowlistConfig,
     AppAllowlistEntry,
     CheckpointRecord,
@@ -26,6 +29,9 @@ from dapr_ledger.models import (
     SecurityIncident,
     StreamCursor,
     StreamHead,
+    StreamSnapshotData,
+    compile_schema_table,
+    resolve_schema_for_version,
 )
 from dapr_ledger.reconcile import cutover_stream_epoch, reconcile_ledgers
 from dapr_ledger.reconcile_io import (
@@ -749,3 +755,91 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(cut_res.anchored_from_version, 6)
             self.assertEqual(cut_res.genesis_version, 1)
+
+    async def test_f4_safe_int_bounds_raw_event_bignum_summary_and_schema_lookup(self) -> None:
+        class _V0(BaseModel):
+            x: int
+
+        table, _, _ = compile_schema_table([(0, _V0)])
+        for bad_sv in (-1, True, MAX_SCHEMA_VERSION + 1):
+            with self.assertRaises((TypeError, ValueError)):
+                resolve_schema_for_version(table, bad_sv)
+
+        big = 1 << 53
+        with self.assertRaises(ValidationError):
+            LedgerEntryData(
+                app_id="app1",
+                ledger_id="led1",
+                ledger_module_version="0.3.0",
+                stream_key="s1",
+                version=big,
+                actor="u",
+                notes="n",
+                timestamp="2026-12-18T00:00:00Z",
+                prev_hash=None,
+                payload={"a": 1},
+            )
+        with self.assertRaises(ValidationError):
+            StreamHead(stream_key="s1", version=big, entry_hash="a" * 64)
+        with self.assertRaises(ValidationError):
+            StreamSnapshotData(
+                app_id="app1",
+                ledger_id="led1",
+                ledger_module_version="0.3.0",
+                stream_key="s1",
+                version=big,
+                entry_hash="a" * 64,
+                created_at="2026-12-18T00:00:00Z",
+            )
+        with self.assertRaises(ValidationError):
+            HeadAttestationData(
+                app_id="app1",
+                ledger_id="led1",
+                ledger_module_version="0.3.0",
+                attested_at="2026-12-18T00:00:00Z",
+                heads=[],
+                chunk_index=big,
+                total_chunks=big,
+            )
+        with self.assertRaises(ValidationError):
+            SecurityIncident(
+                incident_id="inc-1",
+                detected_at="2026-12-18T00:00:00Z",
+                reason="r",
+                version=big,
+                raw_event={},
+            )
+        with self.assertRaises(ValidationError):
+            AllowlistConfig(expected_start_versions={"app1/led1/s1": big})
+
+        capped = _cap_raw_event({"nested": [10**400]})
+        self.assertTrue(capped["truncated"])
+        self.assertIsInstance(capped["prefix"], str)
+
+        if importlib.util.find_spec("fastapi") is not None:
+            from fastapi.testclient import TestClient
+
+            from dapr_ledger.reference.app import create_app
+            from dapr_ledger.reference.auth import Authenticator
+            from dapr_ledger.reference.config import ReferenceConfig
+
+            with tempfile.TemporaryDirectory() as td:
+                signer = LocalSigner(Path(td) / "k.pem")
+                resolver = SignerKeyResolver(signer)
+                cfg = ReferenceConfig(
+                    insecure_dev=True,
+                    auth_mode="insecure-headers",
+                )
+                app = create_app(
+                    storage=InMemoryCheckpointStorage(),
+                    key_resolver=resolver,
+                    policy=AllowlistPolicy(AllowlistConfig(allow_all_local=True)),
+                    authenticator=Authenticator(mode="insecure-headers"),
+                    config=cfg,
+                )
+                with TestClient(app) as client:
+                    hdrs = {"X-Actor": "auditor"}
+                    r1 = client.get(f"/checkpoints/app1/orders/s1/{big}", headers=hdrs)
+                    self.assertEqual(r1.status_code, 422)
+                    r2 = client.get(f"/checkpoints?offset={big}", headers=hdrs)
+                    self.assertEqual(r2.status_code, 422)

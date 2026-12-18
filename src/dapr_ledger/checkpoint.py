@@ -19,6 +19,7 @@ from dapr_ledger.errors import (
     PreconditionFailedError,
     StorageUnavailableError,
 )
+from dapr_ledger.jcs import _MAX_SAFE_INT
 from dapr_ledger.models import (
     CheckpointRecord,
     HeadAttestationEvent,
@@ -68,7 +69,7 @@ _MAX_INFLIGHT_ATTESTATION_CHUNKS = 64
 _MAX_RAW_EVENT_DEPTH = 64
 
 
-def _exceeds_depth(obj: Any, max_depth: int = _MAX_RAW_EVENT_DEPTH) -> bool:
+def _needs_raw_summary(obj: Any, max_depth: int = _MAX_RAW_EVENT_DEPTH) -> bool:
     stack: list[tuple[Any, int]] = [(obj, 0)]
     while stack:
         cur, depth = stack.pop()
@@ -79,6 +80,8 @@ def _exceeds_depth(obj: Any, max_depth: int = _MAX_RAW_EVENT_DEPTH) -> bool:
             for v in vals:
                 if isinstance(v, (dict, list, tuple)):
                     stack.append((v, depth + 1))
+                elif isinstance(v, int) and not isinstance(v, bool) and abs(v) > _MAX_SAFE_INT:
+                    return True
     return False
 
 
@@ -88,7 +91,7 @@ def _cap_raw_event(raw_event: dict[str, Any]) -> dict[str, Any]:
         encoded = json.dumps(raw_event, separators=(",", ":"), allow_nan=False).encode("utf-8")
     except (RecursionError, ValueError, TypeError):
         return {"truncated": True, "unserializable": True}
-    if len(encoded) <= _MAX_UNTRUSTED_RAW_BYTES and not _exceeds_depth(raw_event):
+    if len(encoded) <= _MAX_UNTRUSTED_RAW_BYTES and not _needs_raw_summary(raw_event):
         return raw_event
     return {
         "truncated": True,
