@@ -21,10 +21,13 @@ from dapr_ledger.errors import (
 )
 from dapr_ledger.jcs import _MAX_SAFE_INT
 from dapr_ledger.models import (
+    AllowlistConfig,
     CheckpointRecord,
     HeadAttestationEvent,
     LedgerEntryAppendedEvent,
     LedgerEntryData,
+    LedgerPolicyMarker,
+    LedgerPolicyRecord,
     MetricsSummary,
     SecurityIncident,
     StreamCursor,
@@ -182,7 +185,6 @@ class CheckpointReceiver:
         policy: AllowlistPolicy,
         attestation_clock_skew_seconds: float = 60.0,
         gap_timeout_seconds: float | None = 60.0,
-        allow_chain_reset: bool = False,
         clock: Callable[[], float] = time.monotonic,
         meter: Any = None,
     ) -> None:
@@ -197,11 +199,14 @@ class CheckpointReceiver:
         self._policy = policy
         self._attestation_skew = timedelta(seconds=attestation_clock_skew_seconds)
         self._gap_timeout_seconds = gap_timeout_seconds
-        self._allow_chain_reset = bool(allow_chain_reset)
         self._clock = clock
         self._meter = meter
         self._otel_counters: dict[str, Any] = {}
         self._stream_locks: KeyedAsyncLock[tuple[str, str, str]] = KeyedAsyncLock()
+        self._ledger_locks: KeyedAsyncLock[tuple[str, str]] = KeyedAsyncLock()
+        self._sealed_ledgers: set[tuple[str, str]] = set()
+        self._warned_policy_ledgers: set[tuple[str, str]] = set()
+        self._last_synced_cfg: AllowlistConfig | None = None
         self._gap_states: dict[tuple[str, str, str], _GapState] = {}
         self._attestation_chunks: dict[tuple[str, str, str, str, int], dict[int, set[str]]] = {}
         self._checkpoints_written = 0
@@ -213,10 +218,96 @@ class CheckpointReceiver:
         self._attestations_verified = 0
         self._last_attestation_at: str | None = None
 
-    @property
-    def allow_chain_reset(self) -> bool:
-        """Whether non-genesis Entries with prev_hash=None continue the stream after logging."""
-        return self._allow_chain_reset
+    async def _seal_ledger_worm(self, app_id: str, ledger_id: str) -> None:
+        pair = (app_id, ledger_id)
+        if pair in self._sealed_ledgers:
+            return
+        await self._storage.put_ledger_policy_if_absent(
+            LedgerPolicyRecord(
+                app_id=app_id,
+                ledger_id=ledger_id,
+                marker="sealed",
+                recorded_at=utc_now_iso(),
+            )
+        )
+        self._sealed_ledgers.add(pair)
+
+    async def _sync_policy_seals(self) -> None:
+        cfg = self._policy.active_config()
+        if cfg is self._last_synced_cfg:
+            return
+        for app_id, entry in cfg.apps.items():
+            reset_allowed = set(entry.chain_reset_ledgers)
+            for ledger_id in entry.ledgers:
+                if ledger_id not in reset_allowed:
+                    async with self._ledger_locks.acquire((app_id, ledger_id)):
+                        await self._seal_ledger_worm(app_id, ledger_id)
+        self._last_synced_cfg = cfg
+
+    async def _resolve_ledger_chain_reset(
+        self,
+        app_id: str,
+        ledger_id: str,
+        *,
+        entry_allows: bool | None = None,
+        is_empty_stream_v1: bool = False,
+    ) -> bool:
+        await self._sync_policy_seals()
+        pair = (app_id, ledger_id)
+        async with self._ledger_locks.acquire(pair):
+            policy_allows = self._policy.allows_chain_reset(app_id, ledger_id)
+            if entry_allows is False or not policy_allows:
+                await self._seal_ledger_worm(app_id, ledger_id)
+                if entry_allows is True and pair not in self._warned_policy_ledgers:
+                    self._warned_policy_ledgers.add(pair)
+                    logger.error(
+                        "Producer sent allow_chain_reset=True for strict/sealed ledger "
+                        "%s/%s; sealing WORM policy",
+                        app_id,
+                        ledger_id,
+                    )
+                return False
+            markers: frozenset[LedgerPolicyMarker] = frozenset()
+            if pair not in self._sealed_ledgers:
+                markers = await self._storage.get_ledger_policy(app_id, ledger_id)
+                if "sealed" in markers:
+                    self._sealed_ledgers.add(pair)
+            if pair in self._sealed_ledgers:
+                if pair not in self._warned_policy_ledgers:
+                    self._warned_policy_ledgers.add(pair)
+                    logger.error(
+                        "chain_reset_ledgers ignored for WORM-sealed ledger "
+                        "%s/%s; enforcing strict mode",
+                        app_id,
+                        ledger_id,
+                    )
+                return False
+            if "opt_in" in markers:
+                return True
+            existing_cursors = await self._authoritative_cursors()
+            has_existing = any(
+                c.app_id == app_id and c.ledger_id == ledger_id for c in existing_cursors
+            )
+            if has_existing or not is_empty_stream_v1:
+                await self._seal_ledger_worm(app_id, ledger_id)
+                if pair not in self._warned_policy_ledgers:
+                    self._warned_policy_ledgers.add(pair)
+                    logger.error(
+                        "chain_reset_ledgers rejected for non-empty or non-genesis ledger "
+                        "%s/%s; sealed WORM policy",
+                        app_id,
+                        ledger_id,
+                    )
+                return False
+            await self._storage.put_ledger_policy_if_absent(
+                LedgerPolicyRecord(
+                    app_id=app_id,
+                    ledger_id=ledger_id,
+                    marker="opt_in",
+                    recorded_at=utc_now_iso(),
+                )
+            )
+            return True
 
     def _emit_counter(
         self, name: str, amount: int = 1, attributes: dict[str, Any] | None = None
@@ -712,6 +803,12 @@ class CheckpointReceiver:
         if state.status == "empty" or state.cursor is None or state.tip is None:
             return await self._handle_empty_stream(raw_event, event, etag=state.etag)
 
+        can_reset = await self._resolve_ledger_chain_reset(
+            entry.app_id,
+            entry.ledger_id,
+            entry_allows=entry.allow_chain_reset,
+            is_empty_stream_v1=False,
+        )
         cursor, etag, prev_cp = state.cursor, state.etag, state.tip
 
         if entry.version < prev_cp.start_version:
@@ -747,8 +844,10 @@ class CheckpointReceiver:
                 detail=f"version_gap:expected_{cursor.last_version + 1}_got_{entry.version}",
             )
 
+        is_chain_reset = False
         if entry.prev_hash != prev_cp.entry_hash:
-            if self._allow_chain_reset and entry.prev_hash is None:
+            if can_reset and entry.allow_chain_reset and entry.prev_hash is None:
+                is_chain_reset = True
                 await self._record_incident(
                     reason=f"chain_reset_detected:v{entry.version}_after_v{cursor.last_version}",
                     raw_event=raw_event,
@@ -769,6 +868,7 @@ class CheckpointReceiver:
             event=event,
             start_version=prev_cp.start_version,
             prev_checkpoint_hash=prev_cp.checkpoint_hash,
+            chain_reset=is_chain_reset,
             etag=etag,
         )
 
@@ -805,22 +905,18 @@ class CheckpointReceiver:
             )
 
         if entry.version > 1 and entry.prev_hash is None:
-            if self._allow_chain_reset:
-                await self._record_incident(
-                    reason=f"chain_reset_detected:v{entry.version}_genesis",
-                    raw_event=raw_event,
-                    entry=entry,
-                    key_id=event.key_id,
-                    event_id=event.event_id,
-                    halt_stream=False,
-                )
-            else:
-                return await self._drop_with_incident(
-                    reason="invalid_non_genesis_prev_hash",
-                    raw_event=raw_event,
-                    event=event,
-                )
+            return await self._drop_with_incident(
+                reason="invalid_non_genesis_prev_hash",
+                raw_event=raw_event,
+                event=event,
+            )
 
+        await self._resolve_ledger_chain_reset(
+            entry.app_id,
+            entry.ledger_id,
+            entry_allows=entry.allow_chain_reset,
+            is_empty_stream_v1=(entry.version == 1),
+        )
         return await self._persist_checkpoint_and_cursor(
             raw_event=raw_event,
             event=event,
@@ -836,6 +932,7 @@ class CheckpointReceiver:
         event: LedgerEntryAppendedEvent,
         start_version: int,
         prev_checkpoint_hash: str | None,
+        chain_reset: bool = False,
         etag: str | None,
     ) -> ProcessResult:
         entry = event.entry
@@ -847,6 +944,7 @@ class CheckpointReceiver:
             key_id=event.key_id,
             algorithm=event.algorithm,
             signature=event.signature,
+            chain_reset=chain_reset,
         )
         record = CheckpointRecord(
             format_version=1,
@@ -855,6 +953,7 @@ class CheckpointReceiver:
             checkpoint_hash=checkpoint_hash,
             prev_checkpoint_hash=prev_checkpoint_hash,
             start_version=start_version,
+            chain_reset=chain_reset,
             key_id=event.key_id,
             algorithm=event.algorithm,
             signature=event.signature,
@@ -925,6 +1024,7 @@ class CheckpointReceiver:
         )
 
     async def _apply_verified_attestation(self, verified: VerifiedHeadAttestation) -> ProcessResult:
+        await self._sync_policy_seals()
         event = verified.event
         raw_event = verified.raw_event
         data = event.attestation
@@ -1078,13 +1178,16 @@ class CheckpointReceiver:
         if checkpoint is None:
             return "skipped"
         if checkpoint.entry_hash != head.entry_hash:
+            can_reset = await self._resolve_ledger_chain_reset(
+                data.app_id, data.ledger_id, entry_allows=None, is_empty_stream_v1=False
+            )
             return await self._record_incident(
                 reason=f"fork_detected:attested_v{head.version}_hash_differs",
                 raw_event=raw_event,
                 entry=checkpoint.entry,
                 key_id=event.key_id,
                 event_id=event.event_id,
-                halt_stream=not self._allow_chain_reset,
+                halt_stream=not can_reset,
             )
         if head.version == cursor.last_version:
             self._gap_states.pop(stream_id, None)
@@ -1132,13 +1235,19 @@ class CheckpointReceiver:
                 else lost_cp
             )
             ref_entry = (latest_cp or lost_cp).entry
+        can_reset = await self._resolve_ledger_chain_reset(
+            event.attestation.app_id,
+            event.attestation.ledger_id,
+            entry_allows=None,
+            is_empty_stream_v1=False,
+        )
         return await self._record_incident(
             reason=reason,
             raw_event=raw_event,
             entry=ref_entry,
             key_id=event.key_id,
             event_id=event.event_id,
-            halt_stream=not self._allow_chain_reset,
+            halt_stream=not can_reset,
         )
 
     async def _check_missing_attested_stream(
@@ -1250,6 +1359,7 @@ class CheckpointReceiver:
         if offset < 0:
             raise ValueError("offset must be >= 0")
 
+        await self._sync_policy_seals()
         cursors = await self._authoritative_cursors()
         filtered = [
             c
@@ -1281,6 +1391,7 @@ class CheckpointReceiver:
         return await self._storage.list_incidents(limit=limit)
 
     async def get_metrics(self) -> MetricsSummary:
+        await self._sync_policy_seals()
         cursors = await self._authoritative_cursors()
         halted = sum(1 for c in cursors if c.status == "halted")
         return MetricsSummary(

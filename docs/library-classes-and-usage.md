@@ -82,7 +82,7 @@ Use this table as a table of contents for the library classes. Each row links to
 | `Ledger` | `schema_version` | Integer schema version stamped onto newly appended entries. |
 | `Ledger` | `schema_for_version(schema_version)` | Return the registered payload model class for `schema_version`. |
 | `Ledger` | `allowed_key_ids` | Frozenset of accepted signing key IDs, or `None`. |
-| `Ledger` | `on_tamper` | Policy on tampering or rollback (`"halt"` or `"continue"`). |
+| `Ledger` | `on_tamper` | Policy on tampering or rollback (`"halt"` or `"continue"`, new ledgers only). |
 | `BackgroundWorker` | `start()` | Start the configured outbox and attestation asyncio tasks. |
 | `BackgroundWorker` | `stop()` | Stop the loops and await clean task termination. |
 | `BackgroundWorker` | `cancel_nowait()` | Set the stop event and cancel running tasks immediately. |
@@ -162,7 +162,8 @@ Signers implement the `Signer` protocol to produce 64-byte ES256 (`IEEE P1363`) 
 | `AllowlistPolicy` | `is_authorized(app_id, ledger_id, key_id)` | Return an `AllowlistDecision` for one producer and key. |
 | `AllowlistPolicy` | `expected_start_version(app_id, ledger_id, stream_key)` | Return the configured start version pin or `None` for `"any"`. |
 | `AllowlistPolicy` | `reload(*, force=False)` | Reload allowlist JSON from disk and fail closed on errors. |
-| `AllowlistPolicy` | `config` | Active `AllowlistConfig` model (readable and settable). |
+| `AllowlistPolicy` | `allows_chain_reset(app_id, ledger_id)` | Return whether `chain_reset_ledgers` permits chain resets for this ledger. |
+| `AllowlistPolicy` | `active_config()` | Return the active `AllowlistConfig`, triggering hot-reload if due. |
 | `AllowlistDecision` | `allow()` | Construct an allowed `AllowlistDecision`. |
 | `AllowlistDecision` | `deny(reason, detail)` | Construct a denied `AllowlistDecision` with reason and detail. |
 | `CheckpointReceiver` | `handle_bytes(raw)` | Decode raw JSON bytes and route entry or attestation events. |
@@ -174,7 +175,6 @@ Signers implement the `Signer` protocol to produce 64-byte ES256 (`IEEE P1363`) 
 | `CheckpointReceiver` | `list_cursors(*, app_id=None, ledger_id=None, status=None, limit=100, offset=0)` | Return a paginated `StreamCursorPage` of stream cursors. |
 | `CheckpointReceiver` | `list_incidents(limit=100)` | Return recent `SecurityIncident` records. |
 | `CheckpointReceiver` | `get_metrics()` | Return a `MetricsSummary` snapshot of stream and event counters. |
-| `CheckpointReceiver` | `allow_chain_reset` | `True` when `prev_hash=None` chain resets continue in place. |
 
 ### Checkpoint storage, testing, audit, and reconciliation methods
 
@@ -217,7 +217,7 @@ Each section below matches one row or group in the class directory above. Read e
 
 ### LedgerRuntime and module functions
 
-`LedgerRuntime` owns producer configuration, registered `Ledger` instances, and the `BackgroundWorker`. Call `dapr_ledger.configure(...)` once at startup to configure the global default runtime, or call `LedgerRuntime.create(...)` for an isolated runtime per test or tenant. Both support `app_id` (falling back to `DAPR_APP_ID` or `APP_ID`), `storage`, `signer`, `key_resolver`, `allowed_key_ids`, `pubsub`, `topic`, `snapshot_interval`, and `on_tamper`.
+`LedgerRuntime` owns producer configuration, registered `Ledger` instances, and the `BackgroundWorker`. Call `dapr_ledger.configure(...)` once at startup to configure the global default runtime, or call `LedgerRuntime.create(...)` for an isolated runtime per test or tenant. Both support `app_id` (falling back to `DAPR_APP_ID` or `APP_ID`), `storage`, `signer`, `key_resolver`, `allowed_key_ids`, `pubsub`, `topic`, `snapshot_interval`, and `on_tamper` (which can also be overridden per ledger on `get_ledger(..., on_tamper=...)`).
 
 Call `await runtime.close()` (or `await dapr_ledger.close()`) during shutdown to stop the background worker and close runtime-owned publishers. Calling `configure()` again also cancels the previous background worker and closes the previous owned publisher.
 
@@ -650,7 +650,13 @@ await dapr_cp.close()
 `InMemoryLedgerStorage`, `InMemoryCheckpointStorage`, and `InMemoryEventPublisher` in `dapr_ledger.testing` run full producer-to-receiver tests without databases or Dapr sidecars. `InMemoryEventPublisher` exposes `events`, `attestations`, `records`, and `clear()`. `InMemoryLedgerStorage` and `InMemoryCheckpointStorage` enforce the same concurrency and ETag rules as production backends.
 
 ```python
-from dapr_ledger import AllowlistPolicy, CheckpointReceiver, LedgerRuntime, LocalPemKeyResolver, LocalSigner
+from dapr_ledger import (
+    AllowlistPolicy,
+    CheckpointReceiver,
+    LedgerRuntime,
+    LocalPemKeyResolver,
+    LocalSigner,
+)
 from dapr_ledger.models import AllowlistConfig, AppAllowlistEntry
 from dapr_ledger.testing import (
     InMemoryCheckpointStorage,

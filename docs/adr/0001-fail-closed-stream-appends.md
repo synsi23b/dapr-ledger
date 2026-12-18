@@ -17,5 +17,5 @@ These rules isolate integrity failures to one stream and define recovery for bot
 
 - Unauthenticated Pub/Sub events never halt a stream, and runtime `SELECT, INSERT` (`find, insert`) database roles prevent application code from mutating stored entries.
 - Privileged database tampering blocks only the affected `stream_key`, while other streams in the `Ledger` continue and `Epoch Cutover` keeps the same collection.
-- Services that cannot fail a request during a stream halt can catch `LedgerTamperedError` and append `v1` records to a separate quarantine `Ledger`. When application queries cannot split across stream keys, teams can opt in to in-place `Chain Reset` continuation as recorded in [ADR 0003](0003-opt-in-in-place-chain-continuation.md).
+- Services that cannot fail a request during a stream halt can catch `LedgerTamperedError` and append `v1` records to a separate quarantine `Ledger`. When application queries on a new `Ledger` cannot split across stream keys, teams can opt in to ledger-scoped in-place `Chain Reset` continuation as recorded in [ADR 0004](0004-ledger-scoped-one-way-chain-reset-seal.md).
 - Intentional database resets rotate `CHECKPOINTS_CONTAINER` and `INCIDENTS_CONTAINER` (or JSONL file paths) to a new WORM generation. If the replacement database is a non-empty backup, set `expected_start_versions` to `"any"` in the allowlist.

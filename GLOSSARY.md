@@ -61,8 +61,12 @@ Starting a fresh **Stream** at version 1 whose genesis **Entry** cryptographical
 _Avoid_: Migration, reset, stream fork, epoch restart, roll-over.
 
 **Chain Reset**:
-An explicit opt-in **Entry** at a version above 1 with `prev_hash=null` that continues a **Stream** in place after tampering or legacy migration.
+An explicit opt-in **Entry** at a version above 1 with `prev_hash=null` that continues an active **Stream** in place after tampering on an opted-in **Ledger**.
 _Avoid_: Silent overwrite, fork, in-place rewrite.
+
+**Chain Reset Seal**:
+A write-once **Ledger** marker that permanently locks out future **Chain Resets** once a **Ledger** starts in strict mode or transitions from opted-in to strict mode.
+_Avoid_: Policy lock, opt-out toggle, reset flag.
 
 **WORM Generation**:
 An isolated write-once storage lineage started when an operator intentionally replaces or resets producer storage while keeping prior **WORM Streams** sealed.

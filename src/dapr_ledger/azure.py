@@ -18,13 +18,20 @@ from dapr_ledger.errors import (
     PreconditionFailedError,
     StorageUnavailableError,
 )
-from dapr_ledger.models import CheckpointRecord, SecurityIncident, StreamCursor
+from dapr_ledger.models import (
+    CheckpointRecord,
+    LedgerPolicyMarker,
+    LedgerPolicyRecord,
+    SecurityIncident,
+    StreamCursor,
+)
 from dapr_ledger.storage import (
     checkpoint_blob_name,
     cursor_blob_name,
     halt_blob_name,
     incident_blob_name,
     parse_cursor_payload,
+    policy_blob_name,
 )
 
 logger = logging.getLogger(__name__)
@@ -706,3 +713,37 @@ class AzureBlobCheckpointStorage:
             limit=limit,
             reverse=True,
         )
+
+    async def put_ledger_policy_if_absent(self, record: LedgerPolicyRecord) -> None:
+        blob = self._service.get_blob_client(
+            self._incidents_container,
+            policy_blob_name(record.app_id, record.ledger_id, record.marker),
+        )
+        try:
+            await blob.upload_blob(
+                record.model_dump_json().encode("utf-8"), overwrite=False, if_none_match="*"
+            )
+        except Exception as exc:
+            if not self._is_already_exists_error(exc):
+                raise StorageUnavailableError(f"Failed writing ledger policy: {exc}") from exc
+
+    async def get_ledger_policy(self, app_id: str, ledger_id: str) -> frozenset[LedgerPolicyMarker]:
+        markers: set[LedgerPolicyMarker] = set()
+        for marker in ("opt_in", "sealed"):
+            blob = self._service.get_blob_client(
+                self._incidents_container, policy_blob_name(app_id, ledger_id, marker)
+            )
+            try:
+                raw = await (await blob.download_blob()).readall()
+            except Exception as exc:
+                if _is_azure_error(exc, "ResourceNotFoundError"):
+                    continue
+                raise StorageUnavailableError(f"Failed reading ledger policy: {exc}") from exc
+            try:
+                rec = LedgerPolicyRecord.model_validate_json(raw)
+            except ValidationError as exc:
+                raise StorageUnavailableError(f"Corrupted ledger policy blob: {exc}") from exc
+            if (rec.app_id, rec.ledger_id, rec.marker) != (app_id, ledger_id, marker):
+                raise StorageUnavailableError("Mismatched ledger policy blob")
+            markers.add(rec.marker)
+        return frozenset(markers)

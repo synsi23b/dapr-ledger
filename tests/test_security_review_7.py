@@ -64,6 +64,11 @@ def _make_checkpoints(
     prev_cp_hash: str | None = None
     now = "2026-12-18T00:00:00Z"
     for doc in docs:
+        is_reset = bool(
+            doc.get("version", 1) > 1
+            and doc.get("prev_hash") is None
+            and doc.get("allow_chain_reset") is True
+        )
         entry = LedgerEntryData(
             app_id=doc["app_id"],
             ledger_id=doc["ledger_id"],
@@ -71,6 +76,7 @@ def _make_checkpoints(
             stream_key=doc["stream_key"],
             version=doc["version"],
             schema_version=doc.get("schema_version", 0),
+            allow_chain_reset=bool(doc.get("allow_chain_reset") is True),
             actor=doc["actor"],
             notes=doc["notes"],
             timestamp=doc["timestamp"],
@@ -84,6 +90,7 @@ def _make_checkpoints(
             key_id=doc["key_id"],
             algorithm=doc["algorithm"],
             signature=doc["signature"],
+            chain_reset=is_reset,
         )
         rec = CheckpointRecord(
             entry=entry,
@@ -92,6 +99,7 @@ def _make_checkpoints(
             algorithm=doc["algorithm"],
             signature=doc["signature"],
             start_version=start_version,
+            chain_reset=is_reset,
             prev_checkpoint_hash=prev_cp_hash,
             checkpoint_hash=cp_hash,
             accepted_at=now,
@@ -270,7 +278,9 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
                             "has_more": False,
                         },
                     )
-                if request.url.path.startswith("/checkpoints/app1/led1/"):
+                if request.url.path.startswith(
+                    "/checkpoints/app1/led1/"
+                ) or request.url.path.startswith("/checkpoints/app1/led-rst/"):
                     parts = request.url.path.split("/")
                     if len(parts) == 6:
                         sk, ver_s = parts[4], parts[5]
@@ -312,38 +322,43 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(outcomes["s-del-sync"].status, "in_sync")
             self.assertEqual(outcomes["s-halted"].status, "halted")
 
-            # allow_chain_reset=True exercises _verify_producer_gate_prefix reset scan
+            # Ledger-scoped chain reset exercises _verify_producer_gate_prefix reset scan
             rst_ledger: Ledger[dict[str, Any]] = Ledger(
                 storage=storage,
                 publisher=InMemoryEventPublisher(),
                 app_id="app1",
-                ledger_id="led1",
+                ledger_id="led-rst",
                 stream_key="s-rst",
                 signer=signer,
                 on_tamper="continue",
             )
-            await rst_ledger.append({"r": 1}, actor="u", notes="n1", stream_key="s-rst")
-            for d in storage.docs["led1"]:
+            r1 = await rst_ledger.append({"r": 1}, actor="u", notes="n1", stream_key="s-rst")
+            for d in storage.docs["led-rst"]:
                 if d["stream_key"] == "s-rst" and d["version"] == 1:
                     d["payload"] = {"r": 999}
             r2 = await rst_ledger.append({"r": 2}, actor="u", notes="n2", stream_key="s-rst")
             r3 = await rst_ledger.append({"r": 3}, actor="u", notes="n3", stream_key="s-rst")
             cps_rst = _make_checkpoints(
-                [r2.model_dump(mode="json"), r3.model_dump(mode="json")], start_version=2
+                [
+                    r1.model_dump(mode="json"),
+                    r2.model_dump(mode="json"),
+                    r3.model_dump(mode="json"),
+                ],
+                start_version=1,
             )
-            cp_map[("s-rst", 2)] = cps_rst[0]
-            cp_map[("s-rst", 3)] = cps_rst[1]
+            cp_map[("s-rst", 1)] = cps_rst[0]
+            cp_map[("s-rst", 2)] = cps_rst[1]
+            cp_map[("s-rst", 3)] = cps_rst[2]
             report_reset = await reconcile_ledgers(
                 app_id="app1",
-                ledger_ids=["led1"],
+                ledger_ids=["led-rst"],
                 worm_reader=reader,
                 producer_storage=storage,
                 publisher=None,
                 key_resolver=resolver,
-                stream_keys=["s-rst", "s-spoof"],
+                stream_keys=["s-rst"],
                 mode="verify",
                 replay_ahead=False,
-                allow_chain_reset=True,
             )
             self.assertTrue(report_reset.ok)
 
@@ -740,16 +755,34 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
                 on_tamper="halt",
             )
+            bad_worm = [
+                rec.model_copy(
+                    update={
+                        "chain_reset": False,
+                        "checkpoint_hash": compute_checkpoint_hash(
+                            entry_hash=rec.entry_hash,
+                            prev_checkpoint_hash=rec.prev_checkpoint_hash,
+                            start_version=rec.start_version,
+                            key_id=rec.key_id,
+                            algorithm=rec.algorithm,
+                            signature=rec.signature,
+                            chain_reset=False,
+                        ),
+                    }
+                )
+                if rec.entry.version == 4
+                else rec
+                for rec in worm_all
+            ]
             with self.assertRaises(LedgerTamperedError):
                 await cutover_stream_epoch(
                     ledger=strict_ledger,
                     old_stream_key="s-hist",
                     new_stream_key="s-hist-e2-fail",
-                    worm_checkpoints=worm_all,
+                    worm_checkpoints=bad_worm,
                     key_resolver=resolver,
                     actor="u",
                     notes="cutover",
-                    allow_chain_reset=False,
                 )
             cut_res = await cutover_stream_epoch(
                 ledger=strict_ledger,
@@ -759,7 +792,6 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
                 actor="u",
                 notes="cutover",
-                allow_chain_reset=True,
             )
             self.assertEqual(cut_res.anchored_from_version, 6)
             self.assertEqual(cut_res.genesis_version, 1)

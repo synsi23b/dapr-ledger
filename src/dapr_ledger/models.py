@@ -12,6 +12,10 @@ TPayload = TypeVar("TPayload")
 _MAX_SAFE_INT = (1 << 53) - 1
 _IDENTIFIER_RE = re.compile(r"\A[A-Za-z0-9._-]{1,128}\Z")
 MAX_SCHEMA_VERSION = 65535
+POLICY_STREAM_KEY = "system.policy"
+POLICY_OPT_IN_HASH = "policy:chain_reset_opt_in"
+POLICY_SEALED_HASH = "policy:chain_reset_sealed"
+LedgerPolicyMarker = Literal["opt_in", "sealed"]
 SchemaSpec = type[BaseModel] | Sequence[tuple[int, type[BaseModel]]]
 SchemaTable = tuple[type[BaseModel] | None, ...]
 
@@ -90,7 +94,13 @@ def resolve_schema_for_version(table: SchemaTable, schema_version: int) -> type[
     return table[sv] if sv < len(table) else table[-1]
 
 
-def validate_identifier(value: str, *, field_name: str, is_ledger_id: bool = False) -> str:
+def validate_identifier(
+    value: str,
+    *,
+    field_name: str,
+    is_ledger_id: bool = False,
+    disallow_system: bool = False,
+) -> str:
     """Validate app_id, ledger_id, or stream_key against safe identifier rules."""
     if not isinstance(value, str):
         raise ValueError(f"{field_name} must be a string")
@@ -98,8 +108,8 @@ def validate_identifier(value: str, *, field_name: str, is_ledger_id: bool = Fal
         raise ValueError(
             f"{field_name} must be 1-128 chars of [A-Za-z0-9._-] and cannot be '.' or '..'"
         )
-    if is_ledger_id and value.startswith("system."):
-        raise ValueError("ledger_id cannot start with 'system.'")
+    if (is_ledger_id or disallow_system) and value.startswith("system."):
+        raise ValueError(f"{field_name} cannot start with 'system.'")
     return value
 
 
@@ -110,15 +120,20 @@ SafeLedgerId = Annotated[
 SafeStreamKey = Annotated[
     str, AfterValidator(lambda v: validate_identifier(v, field_name="stream_key"))
 ]
+SafeEntryStreamKey = Annotated[
+    str,
+    AfterValidator(lambda v: validate_identifier(v, field_name="stream_key", disallow_system=True)),
+]
 
 
 class LedgerEntryData(BaseModel):
     app_id: SafeAppId
     ledger_id: SafeLedgerId
     ledger_module_version: str = Field(..., min_length=1, max_length=128)
-    stream_key: SafeStreamKey
+    stream_key: SafeEntryStreamKey
     version: int = Field(..., strict=True, ge=1, le=_MAX_SAFE_INT)
     schema_version: int = Field(default=0, strict=True, ge=0, le=MAX_SCHEMA_VERSION)
+    allow_chain_reset: bool = Field(default=False, strict=True)
     actor: str = Field(..., min_length=1, max_length=512)
     notes: str = Field(..., min_length=1, max_length=500)
     timestamp: str = Field(..., min_length=1, max_length=64)
@@ -169,7 +184,7 @@ class StreamSnapshot(BaseModel):
 class StreamHead(BaseModel):
     """Latest (version, entry_hash) of one Ledger Stream as seen in producer storage."""
 
-    stream_key: SafeStreamKey
+    stream_key: SafeEntryStreamKey
     version: int = Field(..., strict=True, ge=1, le=_MAX_SAFE_INT)
     entry_hash: str = Field(..., min_length=1, max_length=128)
 
@@ -212,6 +227,7 @@ class StoredLedgerEntry(BaseModel):
     stream_key: str
     version: int = Field(..., strict=True, ge=1, le=_MAX_SAFE_INT)
     schema_version: int = Field(default=0, strict=True, ge=0, le=MAX_SCHEMA_VERSION)
+    allow_chain_reset: bool = Field(default=False, strict=True)
     actor: str
     notes: str
     timestamp: str
@@ -230,6 +246,7 @@ class LedgerEntry(BaseModel, Generic[TPayload]):
     stream_key: str
     version: int = Field(..., strict=True, ge=1, le=_MAX_SAFE_INT)
     schema_version: int = Field(default=0, strict=True, ge=0, le=MAX_SCHEMA_VERSION)
+    allow_chain_reset: bool = Field(default=False, strict=True)
     payload: TPayload
     notes: str = Field(..., min_length=1, max_length=500)
     actor: str
@@ -267,6 +284,7 @@ class CheckpointRecord(BaseModel):
     checkpoint_hash: str
     prev_checkpoint_hash: str | None
     start_version: int = Field(..., strict=True, ge=1, le=_MAX_SAFE_INT)
+    chain_reset: bool = Field(default=False, strict=True)
     key_id: str
     algorithm: str
     signature: str
@@ -309,8 +327,18 @@ class SecurityIncident(BaseModel):
     raw_event: dict[str, Any]
 
 
+class LedgerPolicyRecord(BaseModel):
+    """Immutable per-ledger policy marker persisted in receiver WORM storage."""
+
+    app_id: SafeAppId
+    ledger_id: SafeLedgerId
+    marker: LedgerPolicyMarker
+    recorded_at: str = Field(..., min_length=1, max_length=64)
+
+
 class AppAllowlistEntry(BaseModel):
     ledgers: list[str] = Field(default_factory=list)
+    chain_reset_ledgers: list[str] = Field(default_factory=list)
     key_ids: list[str] = Field(default_factory=list)
 
 
@@ -328,6 +356,14 @@ class AllowlistConfig(BaseModel):
             validate_identifier(app_id, field_name="app_id")
             for ledger_id in entry.ledgers:
                 validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
+            allowed_ledgers = set(entry.ledgers)
+            for reset_ledger in entry.chain_reset_ledgers:
+                validate_identifier(reset_ledger, field_name="ledger_id", is_ledger_id=True)
+                if reset_ledger not in allowed_ledgers:
+                    raise ValueError(
+                        f"chain_reset_ledgers entry {reset_ledger!r} for app {app_id!r} "
+                        "must also appear in ledgers"
+                    )
         for pattern in self.expected_start_versions:
             parts = pattern.split("/")
             if len(parts) != 3:

@@ -411,6 +411,7 @@ class LedgerRuntime:
         schema_version: int | None = None,
         stream_key: str | None = None,
         topic: str | None = None,
+        on_tamper: Literal["halt", "continue"] | None = None,
     ) -> Ledger[dict[str, Any]]: ...
 
     @overload
@@ -422,6 +423,7 @@ class LedgerRuntime:
         schema_version: int | None = None,
         stream_key: str | None = None,
         topic: str | None = None,
+        on_tamper: Literal["halt", "continue"] | None = None,
     ) -> Ledger[TModel]: ...
 
     @overload
@@ -433,6 +435,7 @@ class LedgerRuntime:
         schema_version: int | None = None,
         stream_key: str | None = None,
         topic: str | None = None,
+        on_tamper: Literal["halt", "continue"] | None = None,
     ) -> Ledger[TModel]: ...
 
     def get_ledger(
@@ -443,10 +446,13 @@ class LedgerRuntime:
         schema_version: int | None = None,
         stream_key: str | None = None,
         topic: str | None = None,
+        on_tamper: Literal["halt", "continue"] | None = None,
     ) -> Ledger[Any]:
         """Return a configured Ledger instance by ledger_id."""
         if self._config is None:
             raise LedgerNotConfiguredError("dapr_ledger is not configured; call configure() first.")
+        if on_tamper is not None and on_tamper not in ("halt", "continue"):
+            raise ValueError("on_tamper must be 'halt' or 'continue'")
         clean_id = validate_identifier(ledger_id.strip(), field_name="ledger_id", is_ledger_id=True)
         existing = self._ledgers.get(clean_id)
         if existing is not None:
@@ -455,6 +461,7 @@ class LedgerRuntime:
                 schema=schema,
                 schema_version=schema_version,
                 stream_key=stream_key,
+                on_tamper=on_tamper,
             )
             return existing
 
@@ -475,7 +482,7 @@ class LedgerRuntime:
             key_resolver=self._config.key_resolver,
             allowed_key_ids=self._config.allowed_key_ids,
             snapshot_interval=self._config.snapshot_interval,
-            on_tamper=self._config.on_tamper,
+            on_tamper=on_tamper or self._config.on_tamper,
             _on_async_activity=self._ensure_background_worker,
         )
         self._ledgers[clean_id] = ledger

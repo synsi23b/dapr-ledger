@@ -1032,18 +1032,29 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
             await attack_rollback_storage(self.cfg, stream="edge-s", to_version=1, transport=tr)
 
     async def test_verify_worm_and_reconcile_allow_chain_reset_cli(self) -> None:
-        from dapr_ledger import Ledger
+        from dapr_ledger import AllowlistPolicy, Ledger
+        from dapr_ledger.models import AllowlistConfig, AppAllowlistEntry
         from dapr_ledger.testing import InMemoryEventPublisher, InMemoryLedgerStorage
 
         prod = InMemoryLedgerStorage()
         pub = InMemoryEventPublisher()
+        reset_policy = AllowlistPolicy(
+            AllowlistConfig(
+                apps={
+                    self.cfg.app_id: AppAllowlistEntry(
+                        ledgers=[self.cfg.ledger_id],
+                        chain_reset_ledgers=[self.cfg.ledger_id],
+                        key_ids=[self.signer.key_id],
+                    )
+                }
+            )
+        )
         rx = CheckpointReceiver(
             storage=self.cp_storage,
             key_resolver=LocalPemKeyResolver(
                 inline_pems={self.signer.key_id: self.signer.public_pem}
             ),
-            policy=self.receiver._policy,
-            allow_chain_reset=True,
+            policy=reset_policy,
         )
         ldg = Ledger(
             app_id=self.cfg.app_id,
@@ -1066,23 +1077,11 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
         c1 = await self.cp_storage.get_checkpoint(self.cfg.app_id, self.cfg.ledger_id, "cli-rst", 1)
         c2 = await self.cp_storage.get_checkpoint(self.cfg.app_id, self.cfg.ledger_id, "cli-rst", 2)
         assert c1 is not None and c2 is not None
+        self.assertTrue(c2.chain_reset)
         worm_path = Path(self._tmp.name) / "cli_reset.jsonl"
         worm_path.write_text(
             c1.model_dump_json() + "\n" + c2.model_dump_json() + "\n", encoding="utf-8"
         )
-        rc_strict, _ = await cli._dispatch(
-            cli.build_parser().parse_args(
-                [
-                    "verify-worm",
-                    "--jsonl",
-                    str(worm_path),
-                    "--public-key",
-                    str(self.pub_path),
-                ]
-            ),
-            self.cfg,
-        )
-        self.assertEqual(rc_strict, 2)
         rc_ok, vw_res = await cli._dispatch(
             cli.build_parser().parse_args(
                 [
@@ -1091,7 +1090,6 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
                     str(worm_path),
                     "--public-key",
                     str(self.pub_path),
-                    "--allow-chain-reset",
                 ]
             ),
             self.cfg,
@@ -1105,7 +1103,6 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
             worm_jsonl=worm_path,
             public_key=self.pub_path,
             restore=True,
-            allow_chain_reset=True,
             transport=self.dapr.transport(),
         )
         self.assertEqual(rec_res["restore"]["restored_versions"], [1, 2])
@@ -1116,7 +1113,6 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
             worm_jsonl=worm_path,
             public_key=self.pub_path,
             cutover_to="cli-rst-epoch2",
-            allow_chain_reset=True,
             transport=self.dapr.transport(),
         )
         self.assertEqual(cut_res["cutover"]["new_stream_key"], "cli-rst-epoch2")

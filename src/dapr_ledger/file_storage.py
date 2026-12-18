@@ -18,7 +18,13 @@ from dapr_ledger.errors import (
     PreconditionFailedError,
     StorageUnavailableError,
 )
-from dapr_ledger.models import CheckpointRecord, SecurityIncident, StreamCursor
+from dapr_ledger.models import (
+    CheckpointRecord,
+    LedgerPolicyMarker,
+    LedgerPolicyRecord,
+    SecurityIncident,
+    StreamCursor,
+)
 from dapr_ledger.storage import _encode_seg, parse_cursor_payload
 
 try:
@@ -105,6 +111,7 @@ class FileCheckpointStorage:
         *,
         checkpoints_path: Path | str | None = None,
         incidents_path: Path | str | None = None,
+        policies_path: Path | str | None = None,
     ) -> None:
         self.root_dir = Path(root_dir)
         self.checkpoints_path = (
@@ -117,6 +124,9 @@ class FileCheckpointStorage:
             if incidents_path is not None
             else self.root_dir / "incidents.jsonl"
         )
+        self.policies_path = (
+            Path(policies_path) if policies_path is not None else self.root_dir / "policies.jsonl"
+        )
         self.cursors_dir = self.root_dir / "cursors"
         self._lock = threading.Lock()
 
@@ -128,6 +138,10 @@ class FileCheckpointStorage:
         self._halt_offsets: dict[tuple[str, str, str], tuple[int, int]] = {}
         self._inc_indexed_size: int = 0
         self._inc_inode: int | None = None
+
+        self._policy_markers: dict[tuple[str, str], set[LedgerPolicyMarker]] = {}
+        self._policy_indexed_size: int = 0
+        self._policy_inode: int | None = None
 
     def _sync_log(
         self,
@@ -216,6 +230,23 @@ class FileCheckpointStorage:
         self._inc_indexed_size = new_size
         self._inc_inode = new_inode
 
+    def _sync_policies_locked(self) -> None:
+        def _on_policy(rec: LedgerPolicyRecord, _pos: int, _length: int) -> None:
+            self._policy_markers.setdefault((rec.app_id, rec.ledger_id), set()).add(rec.marker)
+
+        new_size, new_inode, reset = self._sync_log(
+            self.policies_path,
+            self._policy_indexed_size,
+            self._policy_inode,
+            LedgerPolicyRecord,
+            _on_policy,
+            "Policy",
+        )
+        if reset:
+            self._policy_markers.clear()
+        self._policy_indexed_size = new_size
+        self._policy_inode = new_inode
+
     def _append_jsonl_locked(
         self,
         path: Path,
@@ -271,11 +302,12 @@ class FileCheckpointStorage:
     def _ensure_containers_sync(self) -> None:
         with self._lock:
             self.cursors_dir.mkdir(parents=True, exist_ok=True)
-            for path in (self.checkpoints_path, self.incidents_path):
+            for path in (self.checkpoints_path, self.incidents_path, self.policies_path):
                 fd = _open_append_fd(path)
                 os.close(fd)
             self._sync_checkpoints_locked()
             self._sync_incidents_locked()
+            self._sync_policies_locked()
 
     async def ensure_containers(self) -> None:
         try:
@@ -556,6 +588,42 @@ class FileCheckpointStorage:
             raise
         except (OSError, ValidationError) as exc:
             raise StorageUnavailableError(f"Failed listing halt markers: {exc}") from exc
+
+    def _put_ledger_policy_sync(self, record: LedgerPolicyRecord) -> None:
+        key = (record.app_id, record.ledger_id)
+        with self._lock:
+            self._sync_policies_locked()
+            if record.marker in self._policy_markers.get(key, ()):
+                return
+            _, _, new_size, inode = self._append_jsonl_locked(
+                self.policies_path,
+                record.model_dump_json().encode("utf-8"),
+                sync_fn=self._sync_policies_locked,
+            )
+            self._policy_markers.setdefault(key, set()).add(record.marker)
+            self._policy_indexed_size = new_size
+            self._policy_inode = inode
+
+    async def put_ledger_policy_if_absent(self, record: LedgerPolicyRecord) -> None:
+        try:
+            await asyncio.to_thread(self._put_ledger_policy_sync, record)
+        except StorageUnavailableError:
+            raise
+        except OSError as exc:
+            raise StorageUnavailableError(f"Failed writing ledger policy: {exc}") from exc
+
+    def _get_ledger_policy_sync(self, app_id: str, ledger_id: str) -> frozenset[LedgerPolicyMarker]:
+        with self._lock:
+            self._sync_policies_locked()
+            return frozenset(self._policy_markers.get((app_id, ledger_id), ()))
+
+    async def get_ledger_policy(self, app_id: str, ledger_id: str) -> frozenset[LedgerPolicyMarker]:
+        try:
+            return await asyncio.to_thread(self._get_ledger_policy_sync, app_id, ledger_id)
+        except StorageUnavailableError:
+            raise
+        except OSError as exc:
+            raise StorageUnavailableError(f"Failed reading ledger policy: {exc}") from exc
 
     async def close(self) -> None:
         return None

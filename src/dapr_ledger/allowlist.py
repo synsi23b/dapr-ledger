@@ -96,6 +96,15 @@ class AllowlistPolicy:
     def config(self) -> AllowlistConfig:
         return self._reloader.current
 
+    def active_config(self) -> AllowlistConfig:
+        """Return the current allowlist config, triggering hot-reload if due."""
+        return self._reloader.get()
+
+    def allows_chain_reset(self, app_id: str, ledger_id: str) -> bool:
+        """Return whether the active allowlist permits chain reset for (app_id, ledger_id)."""
+        entry = self._reloader.get().apps.get(app_id)
+        return entry is not None and ledger_id in entry.chain_reset_ledgers
+
     @config.setter
     def config(self, value: AllowlistConfig) -> None:
         self._reloader.set(value)

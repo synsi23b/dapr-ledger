@@ -16,6 +16,8 @@ from dapr_ledger.errors import (
 )
 from dapr_ledger.models import (
     CheckpointRecord,
+    LedgerPolicyMarker,
+    LedgerPolicyRecord,
     SecurityIncident,
     StoredLedgerEntry,
     StreamCursor,
@@ -502,6 +504,12 @@ class DaprStateCheckpointStorage(_DaprClientMixin):
             f"{_encode_seg(ledger_id)}:{_encode_seg(stream_key)}"
         )
 
+    def _policy_key(self, app_id: str, ledger_id: str, marker: str) -> str:
+        return (
+            f"{self.key_prefix}:policy:{_encode_seg(app_id)}:"
+            f"{_encode_seg(ledger_id)}:{_encode_seg(marker)}"
+        )
+
     def _halts_index_key(self) -> str:
         return f"{self.key_prefix}:halts:index"
 
@@ -671,3 +679,33 @@ class DaprStateCheckpointStorage(_DaprClientMixin):
         keys = sorted((str(k) for k in idx_raw), reverse=True)[:limit]
         fetched = await _chunked_bulk_get(self._http, self.store_name, keys)
         return _parse_models([(k, fetched.get(k)) for k in keys], SecurityIncident, "incident")
+
+    async def put_ledger_policy_if_absent(self, record: LedgerPolicyRecord) -> None:
+        key = self._policy_key(record.app_id, record.ledger_id, record.marker)
+        existing, _ = await self._http.state_get(self.store_name, key)
+        if existing is not None:
+            return
+        try:
+            await self._http.state_save(
+                self.store_name,
+                [_first_write_item(key, record.model_dump(mode="json"), None)],
+            )
+        except PreconditionFailedError:
+            pass
+
+    async def get_ledger_policy(self, app_id: str, ledger_id: str) -> frozenset[LedgerPolicyMarker]:
+        keys = [self._policy_key(app_id, ledger_id, m) for m in ("opt_in", "sealed")]
+        fetched = await _chunked_bulk_get(self._http, self.store_name, keys)
+        markers: set[LedgerPolicyMarker] = set()
+        for marker, key in zip(("opt_in", "sealed"), keys, strict=True):
+            raw = fetched.get(key)
+            if raw is None:
+                continue
+            try:
+                rec = LedgerPolicyRecord.model_validate(raw)
+            except ValidationError as exc:
+                raise StorageUnavailableError(f"Corrupted ledger policy record: {exc}") from exc
+            if (rec.app_id, rec.ledger_id, rec.marker) != (app_id, ledger_id, marker):
+                raise StorageUnavailableError("Mismatched ledger policy record")
+            markers.add(rec.marker)
+        return frozenset(markers)

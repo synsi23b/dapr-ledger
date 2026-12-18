@@ -10,6 +10,7 @@ from dapr_ledger.errors import (
     ConcurrentWriteError,
     LedgerError,
     LedgerNotConfiguredError,
+    LedgerPolicyError,
     LedgerRollbackError,
     LedgerTamperedError,
 )
@@ -84,6 +85,7 @@ __all__ = [
     "LedgerEntryAppendedEvent",
     "LedgerError",
     "LedgerNotConfiguredError",
+    "LedgerPolicyError",
     "LedgerRollbackError",
     "LedgerRuntime",
     "LedgerSubscriber",

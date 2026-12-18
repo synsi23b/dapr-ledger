@@ -13,6 +13,8 @@ from dapr_ledger._internal import normalize_timestamp
 from dapr_ledger.errors import ConcurrentWriteError, LedgerTamperedError
 from dapr_ledger.models import (
     CheckpointRecord,
+    LedgerPolicyMarker,
+    LedgerPolicyRecord,
     SecurityIncident,
     StoredLedgerEntry,
     StreamCursor,
@@ -43,7 +45,7 @@ def validate_append_continuity(
     current_head: tuple[Any, Any] | None,
 ) -> None:
     """Verify storage head integrity and optimistic append continuity for one stream."""
-    if record.prev_hash is None and record.version > 1:
+    if record.allow_chain_reset and record.prev_hash is None and record.version > 1:
         if current_head is not None:
             ver, _ = current_head
             if isinstance(ver, int) and not isinstance(ver, bool) and record.version <= ver:
@@ -161,6 +163,10 @@ class CheckpointStorage(Protocol):
         self, app_id: str, ledger_id: str, stream_key: str
     ) -> SecurityIncident | None: ...
     async def list_halts(self) -> list[SecurityIncident]: ...
+    async def put_ledger_policy_if_absent(self, record: LedgerPolicyRecord) -> None: ...
+    async def get_ledger_policy(
+        self, app_id: str, ledger_id: str
+    ) -> frozenset[LedgerPolicyMarker]: ...
 
 
 def _encode_seg(segment: str) -> str:
@@ -187,6 +193,10 @@ def incident_blob_name(detected_at: str, incident_id: str) -> str:
 
 def halt_blob_name(app_id: str, ledger_id: str, stream_key: str) -> str:
     return f"halts/{_encode_seg(app_id)}/{_encode_seg(ledger_id)}/{_encode_seg(stream_key)}.json"
+
+
+def policy_blob_name(app_id: str, ledger_id: str, marker: str) -> str:
+    return f"policies/{_encode_seg(app_id)}/{_encode_seg(ledger_id)}/{_encode_seg(marker)}.json"
 
 
 def parse_cursor_payload(

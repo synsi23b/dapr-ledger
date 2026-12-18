@@ -9,6 +9,10 @@ class LedgerNotConfiguredError(LedgerError):
     """Raised when get_ledger() is called before configure()."""
 
 
+class LedgerPolicyError(LedgerError, ValueError):
+    """Raised when a ledger policy configuration violates new-ledger or one-way seal rules."""
+
+
 class ConcurrentWriteError(LedgerError):
     """Raised when a parallel write races on the same stream version."""
 

@@ -8,7 +8,7 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes
@@ -17,10 +17,13 @@ from pydantic import ValidationError
 
 from dapr_ledger._internal import _cap_str, normalize_timestamp, parse_utc_timestamp
 from dapr_ledger.allowlist import AllowlistDenialReason, AllowlistPolicy
-from dapr_ledger.errors import KeyNotFoundError
+from dapr_ledger.errors import KeyNotFoundError, LedgerTamperedError
 from dapr_ledger.jcs import canonicalize
 from dapr_ledger.models import (
     MAX_SCHEMA_VERSION,
+    POLICY_OPT_IN_HASH,
+    POLICY_SEALED_HASH,
+    POLICY_STREAM_KEY,
     CheckpointRecord,
     HeadAttestationData,
     HeadAttestationEvent,
@@ -34,6 +37,9 @@ from dapr_ledger.models import (
     resolve_schema_for_version,
 )
 from dapr_ledger.signing import KeyResolver
+
+if TYPE_CHECKING:
+    from dapr_ledger.storage import LedgerStorage
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +80,18 @@ def _extract_schema_version(
     return entry["schema_version"] if "schema_version" in entry else 0
 
 
+def _extract_allow_chain_reset(
+    entry: LedgerEntryData | StoredLedgerEntry | Mapping[str, Any],
+) -> Any:
+    if isinstance(entry, (LedgerEntryData, StoredLedgerEntry)):
+        return entry.allow_chain_reset
+    return entry["allow_chain_reset"] if "allow_chain_reset" in entry else False
+
+
+def _valid_allow_chain_reset(value: Any) -> bool:
+    return isinstance(value, bool)
+
+
 def _entry_to_canonical_dict(
     entry: LedgerEntryData | StoredLedgerEntry | Mapping[str, Any],
 ) -> dict[str, Any]:
@@ -81,6 +99,9 @@ def _entry_to_canonical_dict(
     sv = _extract_schema_version(entry)
     if not _valid_schema_version(sv):
         raise ValueError(f"Invalid schema_version: {sv!r}")
+    acr = _extract_allow_chain_reset(entry)
+    if not _valid_allow_chain_reset(acr):
+        raise ValueError(f"Invalid allow_chain_reset: {acr!r}")
     return {
         "app_id": val("app_id"),
         "ledger_id": val("ledger_id"),
@@ -88,6 +109,7 @@ def _entry_to_canonical_dict(
         "stream_key": val("stream_key"),
         "version": val("version"),
         "schema_version": sv,
+        "allow_chain_reset": acr,
         "actor": val("actor"),
         "notes": val("notes"),
         "timestamp": normalize_timestamp(val("timestamp")),
@@ -153,6 +175,10 @@ async def verify_entry(
     if not _valid_schema_version(_extract_schema_version(entry)):
         return EntryVerificationResult(
             entry_hash="", digest=b"", tamper_reasons=["schema_version_missing_or_invalid"]
+        )
+    if not _valid_allow_chain_reset(_extract_allow_chain_reset(entry)):
+        return EntryVerificationResult(
+            entry_hash="", digest=b"", tamper_reasons=["allow_chain_reset_invalid"]
         )
     try:
         digest = canonical_entry_digest(entry)
@@ -299,7 +325,7 @@ async def verify_chain(
     expected_ledger_id: str | None = None,
     expected_stream_key: str | None = None,
     allowed_key_ids: Collection[str] | None = None,
-    allow_chain_reset: bool = False,
+    allow_chain_reset: bool | Collection[int] = False,
 ) -> list[ChainEntryResult]:
     """Replay and verify version continuity, prev_hash links, schema, and proofs.
 
@@ -330,8 +356,23 @@ async def verify_chain(
         if not valid_ver or version != expected_version:
             reasons.append(f"version_gap:expected_{expected_version}_got_{version}")
 
-        is_chain_reset = (
-            allow_chain_reset and valid_ver and version > 1 and doc.get("prev_hash") is None
+        raw_acr = doc["allow_chain_reset"] if "allow_chain_reset" in doc else False
+        valid_acr = _valid_allow_chain_reset(raw_acr)
+        if not valid_acr:
+            reasons.append("allow_chain_reset_invalid")
+
+        reset_ver_ok = (
+            allow_chain_reset
+            if isinstance(allow_chain_reset, bool)
+            else (valid_ver and version in allow_chain_reset)
+        )
+        is_chain_reset = bool(
+            reset_ver_ok
+            and valid_acr
+            and raw_acr
+            and valid_ver
+            and version > 1
+            and doc.get("prev_hash") is None
         )
         if (
             not is_chain_reset
@@ -376,7 +417,7 @@ async def verify_chain(
             reasons.append("timestamp_missing_or_invalid")
             ts_iso = ""
 
-        if ts_iso and valid_sv:
+        if ts_iso and valid_sv and valid_acr:
             canonical_entry = {
                 "app_id": doc.get("app_id"),
                 "ledger_id": doc.get("ledger_id"),
@@ -384,6 +425,7 @@ async def verify_chain(
                 "stream_key": doc.get("stream_key"),
                 "version": version,
                 "schema_version": raw_sv,
+                "allow_chain_reset": raw_acr,
                 "actor": raw_actor if isinstance(raw_actor, str) else "",
                 "notes": raw_notes if isinstance(raw_notes, str) else "",
                 "timestamp": ts_iso,
@@ -419,9 +461,12 @@ def compute_checkpoint_hash(
     key_id: str,
     algorithm: str,
     signature: str,
+    chain_reset: bool = False,
 ) -> str:
     """Compute the deterministic SHA-256 hash of a checkpoint chain record."""
-    payload = {
+    if not isinstance(chain_reset, bool):
+        raise TypeError("chain_reset must be a bool")
+    payload: dict[str, Any] = {
         "format_version": 1,
         "entry_hash": entry_hash,
         "prev_checkpoint_hash": prev_checkpoint_hash,
@@ -430,6 +475,8 @@ def compute_checkpoint_hash(
         "algorithm": algorithm,
         "signature": signature,
     }
+    if chain_reset:
+        payload["chain_reset"] = True
     return hashlib.sha256(canonicalize(payload)).hexdigest()
 
 
@@ -441,6 +488,7 @@ def safe_compute_checkpoint_hash(
     key_id: str,
     algorithm: str,
     signature: str,
+    chain_reset: bool = False,
 ) -> str | None:
     """Compute a checkpoint hash, returning None when canonicalization rejects inputs."""
     try:
@@ -451,9 +499,46 @@ def safe_compute_checkpoint_hash(
             key_id=key_id,
             algorithm=algorithm,
             signature=signature,
+            chain_reset=chain_reset,
         )
     except (TypeError, ValueError, RecursionError):
         return None
+
+
+async def verify_producer_policy_snapshot(
+    storage: LedgerStorage,
+    *,
+    app_id: str,
+    ledger_id: str,
+    key_resolver: KeyResolver,
+    allowed_key_ids: Collection[str] | None = None,
+    policy: AllowlistPolicy | None = None,
+) -> Literal["unset", "opt_in", "sealed"]:
+    """Read and verify the signed producer-side ledger policy snapshot."""
+    snap = await storage.get_latest_snapshot(ledger_id, POLICY_STREAM_KEY)
+    if snap is None:
+        return "unset"
+    snap_check = await verify_stream_snapshot(
+        snap,
+        key_resolver=key_resolver,
+        expected_app_id=app_id,
+        expected_ledger_id=ledger_id,
+        expected_stream_key=POLICY_STREAM_KEY,
+        allowed_key_ids=allowed_key_ids,
+    )
+    reasons = list(snap_check.tamper_reasons)
+    if policy is not None:
+        decision = policy.is_authorized(app_id, ledger_id, snap.key_id)
+        if not decision:
+            reasons.append(decision.detail or "unauthorized_producer")
+    if reasons:
+        raise LedgerTamperedError(POLICY_STREAM_KEY, [f"policy:{r}" for r in reasons])
+    ver, eh = snap.snapshot.version, snap.snapshot.entry_hash
+    if ver == 1 and eh == POLICY_OPT_IN_HASH:
+        return "opt_in"
+    if ver == 2 and eh == POLICY_SEALED_HASH:
+        return "sealed"
+    raise LedgerTamperedError(POLICY_STREAM_KEY, ["policy:invalid_policy_state"])
 
 
 def _normalized_entry_dict(entry: LedgerEntryData) -> dict[str, Any]:

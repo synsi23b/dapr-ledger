@@ -10,11 +10,14 @@ from dapr_ledger._internal import KeyedAsyncLock
 from dapr_ledger.errors import (
     BlobAlreadyExistsError,
     PreconditionFailedError,
+    StorageUnavailableError,
 )
 from dapr_ledger.models import (
     CheckpointRecord,
     HeadAttestationEvent,
     LedgerEntryAppendedEvent,
+    LedgerPolicyMarker,
+    LedgerPolicyRecord,
     SecurityIncident,
     StoredLedgerEntry,
     StreamCursor,
@@ -29,6 +32,7 @@ from dapr_ledger.storage import (
     halt_blob_name,
     incident_blob_name,
     parse_cursor_payload,
+    policy_blob_name,
     validate_append_continuity,
 )
 
@@ -185,6 +189,7 @@ class InMemoryCheckpointStorage:
         self.cursors: dict[str, tuple[str, str]] = {}
         self.incidents: dict[str, str] = {}
         self.halts: dict[str, str] = {}
+        self.policies: dict[str, str] = {}
 
     async def ensure_containers(self) -> None:
         return None
@@ -257,6 +262,27 @@ class InMemoryCheckpointStorage:
             out.append(cur)
         out.sort(key=lambda c: (c.app_id, c.ledger_id, c.stream_key))
         return out
+
+    async def put_ledger_policy_if_absent(self, record: LedgerPolicyRecord) -> None:
+        self.policies.setdefault(
+            policy_blob_name(record.app_id, record.ledger_id, record.marker),
+            record.model_dump_json(),
+        )
+
+    async def get_ledger_policy(self, app_id: str, ledger_id: str) -> frozenset[LedgerPolicyMarker]:
+        markers: set[LedgerPolicyMarker] = set()
+        for marker in ("opt_in", "sealed"):
+            raw = self.policies.get(policy_blob_name(app_id, ledger_id, marker))
+            if raw is None:
+                continue
+            try:
+                rec = LedgerPolicyRecord.model_validate_json(raw)
+            except ValidationError as exc:
+                raise StorageUnavailableError(f"Corrupted ledger policy record: {exc}") from exc
+            if (rec.app_id, rec.ledger_id, rec.marker) != (app_id, ledger_id, marker):
+                raise StorageUnavailableError("Mismatched ledger policy record")
+            markers.add(rec.marker)
+        return frozenset(markers)
 
     async def put_incident(self, incident: SecurityIncident) -> None:
         raw = incident.model_dump_json()

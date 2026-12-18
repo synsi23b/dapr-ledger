@@ -80,7 +80,6 @@ async def verify_stream_checkpoints(
     expected_stream_key: str | None = None,
     allowed_key_ids: Collection[str] | None = None,
     sources: Sequence[str] | None = None,
-    allow_chain_reset: bool = False,
 ) -> StreamVerificationResult:
     """Verify all WORM checkpoints for a single stream and return indexed records and issues."""
     if sources is not None and len(sources) != len(records):
@@ -154,13 +153,15 @@ async def verify_stream_checkpoints(
 
         if idx == 0:
             stream_start_version = rec.start_version
+            if rec.chain_reset:
+                reasons.append("invalid_genesis_chain_reset")
             if ver != rec.start_version:
                 reasons.append(f"start_version_mismatch:expected_{rec.start_version}_got_{ver}")
             if rec.prev_checkpoint_hash is not None:
                 reasons.append("invalid_genesis_prev_checkpoint_hash")
             if ver == 1 and entry.prev_hash is not None:
                 reasons.append("invalid_genesis_prev_hash")
-            elif ver > 1 and not entry.prev_hash and not allow_chain_reset:
+            elif ver > 1 and not entry.prev_hash:
                 reasons.append("invalid_non_genesis_prev_hash")
             if policy is not None:
                 pinned = policy.expected_start_version(app_id, ledger_id, stream_key)
@@ -176,9 +177,12 @@ async def verify_stream_checkpoints(
             expected_ver = (prev_version + 1) if prev_version is not None else ver
             if ver != expected_ver:
                 reasons.append(f"version_gap:expected_{expected_ver}_got_{ver}")
-            if entry.prev_hash != prev_entry_hash and not (
-                allow_chain_reset and entry.prev_hash is None
-            ):
+            if rec.chain_reset:
+                if entry.prev_hash is not None:
+                    reasons.append("invalid_chain_reset_prev_hash")
+                if not entry.allow_chain_reset:
+                    reasons.append("chain_reset_not_opted_in")
+            elif entry.prev_hash != prev_entry_hash:
                 reasons.append("prev_hash_mismatch")
             if rec.prev_checkpoint_hash != prev_checkpoint_hash:
                 reasons.append("prev_checkpoint_hash_mismatch")
@@ -190,6 +194,7 @@ async def verify_stream_checkpoints(
             key_id=rec.key_id,
             algorithm=rec.algorithm,
             signature=rec.signature,
+            chain_reset=rec.chain_reset,
         )
         if expected_cp_hash is None or rec.checkpoint_hash != expected_cp_hash:
             reasons.append("checkpoint_hash_mismatch")
@@ -269,7 +274,6 @@ async def verify_checkpoint_chain(
     expected_stream_key: str | None = None,
     allowed_key_ids: Collection[str] | None = None,
     sources: Sequence[str] | None = None,
-    allow_chain_reset: bool = False,
 ) -> WormVerificationReport:
     """Verify stored WORM checkpoints offline without trusting receiver state or cursors."""
     if sources is not None and len(sources) != len(records):
@@ -307,7 +311,6 @@ async def verify_checkpoint_chain(
             expected_stream_key=expected_stream_key,
             allowed_key_ids=allowed_key_ids,
             sources=stream_srcs,
-            allow_chain_reset=allow_chain_reset,
         )
         streams.append(result.report)
 
@@ -346,7 +349,6 @@ async def verify_worm_jsonl(
     ledger_id: str | None = None,
     stream_key: str | None = None,
     allowed_key_ids: Collection[str] | None = None,
-    allow_chain_reset: bool = False,
 ) -> WormVerificationReport:
     """Verify a FileCheckpointStorage `checkpoints.jsonl` WORM log offline."""
     log_path = Path(path)
@@ -379,7 +381,6 @@ async def verify_worm_jsonl(
         expected_stream_key=stream_key,
         allowed_key_ids=allowed_key_ids,
         sources=sources,
-        allow_chain_reset=allow_chain_reset,
     )
     if not parse_issues:
         return report
@@ -418,7 +419,6 @@ async def verify_worm_azure_blob(
     ledger_id: str | None = None,
     stream_key: str | None = None,
     allowed_key_ids: Collection[str] | None = None,
-    allow_chain_reset: bool = False,
 ) -> WormVerificationReport:
     """Verify an Azure Blob WORM `checkpoints` container offline using only public keys."""
     prefix = _blob_prefix(app_id, ledger_id, stream_key)
@@ -477,7 +477,6 @@ async def verify_worm_azure_blob(
         expected_stream_key=stream_key,
         allowed_key_ids=allowed_key_ids,
         sources=sources,
-        allow_chain_reset=allow_chain_reset,
     )
 
     updated_streams: list[WormStreamReport] = []
