@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.util
 import sys
 import tempfile
 import unittest
@@ -28,7 +29,6 @@ from dapr_ledger.models import (  # noqa: E402
     compile_schema_table,
     resolve_schema_for_version,
 )
-from dapr_ledger.postgres import PostgresLedgerStorage  # noqa: E402
 from dapr_ledger.reconcile import replay_ahead_entries, restore_stream_from_worm  # noqa: E402
 from dapr_ledger.testing import InMemoryLedgerStorage  # noqa: E402
 from dapr_ledger.verification import (  # noqa: E402
@@ -37,7 +37,8 @@ from dapr_ledger.verification import (  # noqa: E402
     verify_chain,
     verify_entry,
 )
-from tests.test_postgres import _FakePool  # noqa: E402
+
+_HAS_PSYCOPG = importlib.util.find_spec("psycopg") is not None
 
 
 class _OrderV1(BaseModel):
@@ -399,7 +400,11 @@ class TestSchemaVersioning(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(drop_bad.action, "DROP")
             self.assertTrue(drop_bad.detail.startswith("invalid_payload_schema:"))
 
+    @unittest.skipUnless(_HAS_PSYCOPG, "psycopg extra not installed")
     async def test_postgres_and_reconcile_preserve_schema_version(self) -> None:
+        from dapr_ledger.postgres import PostgresLedgerStorage
+        from tests.test_postgres import _FakePool
+
         with tempfile.TemporaryDirectory() as tmp:
             pub = Path(tmp) / "pub.pem"
             signer = LocalSigner(Path(tmp) / "priv.pem", public_key_export_path=pub)

@@ -94,7 +94,7 @@ while IFS= read -r matched; do
   if ! is_known_file "${matched}"; then
     extra_files+=("${matched}")
   fi
-done < <(git grep -lE -- "(^|[^0-9.])${OLD_REGEX}([^0-9.]|$)" || true)
+done < <(git grep -lE -- "(^|[^0-9.])${OLD_REGEX}([^0-9.]|$)" -- . ':!tests/' ':!tools/ledger-cli/tests/' ':!sec_reviews/' || true)
 
 if [ "${#extra_files[@]}" -gt 0 ]; then
   echo "ERROR: extra file(s) match previous version ${OLD_VERSION}:" >&2
@@ -115,7 +115,8 @@ trap cleanup EXIT
 
 TMP_FILE="$(mktemp)"
 for f in "${FILES[@]}"; do
-  sed -E "s/(^|[^0-9.])${OLD_REGEX}([^0-9.]|$)/\\1${NEW_VERSION}\\2/g" "${f}" > "${TMP_FILE}"
+  sed -E "s/(^|[^0-9.])${OLD_REGEX}([^0-9.]|$)/\\1${NEW_VERSION}\\2/g" "${f}" \
+    | sed -E "s/(^|[^0-9.])${OLD_REGEX}([^0-9.]|$)/\\1${NEW_VERSION}\\2/g" > "${TMP_FILE}"
   cat "${TMP_FILE}" > "${f}"
 done
 

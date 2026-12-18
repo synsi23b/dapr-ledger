@@ -5,6 +5,9 @@ import base64
 import hashlib
 import importlib.util
 import os
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -44,7 +47,6 @@ from dapr_ledger.reconcile_io import (
     ReconcileGateConfig,
     open_gate_resources,
 )
-from dapr_ledger.reference.config import ReferenceConfig
 from dapr_ledger.signing import LocalSigner, SignerKeyResolver
 from dapr_ledger.storage import checkpoint_blob_name
 from dapr_ledger.testing import (
@@ -930,8 +932,11 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(ValueError):
                     ReceiverHttpWormReader("http://127.0.0.1:8080", **bad_kwargs)
 
-            with self.assertRaises(ValueError):
-                ReferenceConfig.from_env({"DAPR_STATESTORE_NAME": ".."})
+            if importlib.util.find_spec("fastapi") is not None:
+                from dapr_ledger.reference.config import ReferenceConfig
+
+                with self.assertRaises(ValueError):
+                    ReferenceConfig.from_env({"DAPR_STATESTORE_NAME": ".."})
 
             class _SlowCredential:
                 def __init__(self) -> None:
@@ -959,3 +964,98 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(cred.calls, 1)
             self.assertEqual(seen_auth, ["Bearer tok-api://rx/.default"] * 8)
             await reader.close()
+
+    def test_f7_bump_version_excludes_tests_ci_matrix_and_dockerignore(self) -> None:
+        repo_root = Path(__file__).resolve().parents[1]
+        bump_src = repo_root / "scripts" / "bump_version.sh"
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            (td_path / "scripts").mkdir()
+            (td_path / "scripts" / "bump_version.sh").write_text(
+                bump_src.read_text(encoding="utf-8"), encoding="utf-8"
+            )
+            (td_path / "src" / "dapr_ledger").mkdir(parents=True)
+            (td_path / "tools" / "ledger-cli" / "ledger_cli").mkdir(parents=True)
+            (td_path / "playground").mkdir()
+            (td_path / "tests").mkdir()
+            (td_path / "sec_reviews").mkdir()
+
+            (td_path / "pyproject.toml").write_text('version = "0.3.0"\n', encoding="utf-8")
+            (td_path / "src" / "dapr_ledger" / "version.py").write_text(
+                '__version__ = "0.3.0"\n', encoding="utf-8"
+            )
+            (td_path / "tools" / "ledger-cli" / "pyproject.toml").write_text(
+                'version = "0.3.0"\ndapr-ledger>=0.3.0\n', encoding="utf-8"
+            )
+            (td_path / "tools" / "ledger-cli" / "ledger_cli" / "__init__.py").write_text(
+                '__version__ = "0.3.0"\n', encoding="utf-8"
+            )
+            (td_path / "README.md").write_text("0.3.0/0.3.0 10.3.0 0.3.01\n", encoding="utf-8")
+            (td_path / "playground" / "README.md").write_text("0.3.0\n", encoding="utf-8")
+            (td_path / "tests" / "sample.py").write_text('v = "0.3.0"\n', encoding="utf-8")
+            (td_path / "sec_reviews" / "security_review_7.md").write_text(
+                "v = 0.3.0\n", encoding="utf-8"
+            )
+
+            git_bin = shutil.which("git")
+            bash_bin = shutil.which("bash")
+            assert git_bin is not None and bash_bin is not None
+            subprocess.run([git_bin, "init"], cwd=td, check=True, capture_output=True)  # noqa: S603
+            subprocess.run(  # noqa: S603
+                [git_bin, "config", "user.email", "t@t"], cwd=td, check=True, capture_output=True
+            )
+            subprocess.run(  # noqa: S603
+                [git_bin, "config", "user.name", "t"], cwd=td, check=True, capture_output=True
+            )
+            subprocess.run([git_bin, "add", "."], cwd=td, check=True, capture_output=True)  # noqa: S603
+
+            proc = subprocess.run(  # noqa: S603
+                [bash_bin, "scripts/bump_version.sh", "0.4.0"],
+                cwd=td,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertEqual(
+                (td_path / "README.md").read_text(encoding="utf-8"),
+                "0.4.0/0.4.0 10.3.0 0.3.01\n",
+            )
+            self.assertEqual(
+                (td_path / "tests" / "sample.py").read_text(encoding="utf-8"),
+                'v = "0.3.0"\n',
+            )
+            self.assertEqual(
+                (td_path / "sec_reviews" / "security_review_7.md").read_text(encoding="utf-8"),
+                "v = 0.3.0\n",
+            )
+
+        ci_text = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn("tests/test_schema_versioning.py", ci_text)
+        self.assertIn("tests/test_security_review_7.py", ci_text)
+
+        dockerignore = (repo_root / ".dockerignore").read_text(encoding="utf-8").splitlines()
+        self.assertIn(".worktrees", dockerignore)
+        self.assertIn("sec_reviews", dockerignore)
+
+        if os.environ.get("_NO_EXTRAS_SUBPROC") != "1":
+            code = (
+                "import sys, unittest\n"
+                "for m in ('psycopg','psycopg_pool','pymongo','fastapi','jwt','uvicorn','azure'):\n"
+                "    sys.modules[m] = None\n"
+                "res = unittest.main(module=None, "
+                "argv=['unittest','tests.test_schema_versioning','tests.test_security_review_7'], "
+                "exit=False)\n"
+                "sys.exit(0 if res.result.wasSuccessful() else 1)\n"
+            )
+            env = dict(os.environ)
+            env["_NO_EXTRAS_SUBPROC"] = "1"
+            env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{repo_root / 'src'}"
+            sub = subprocess.run(  # noqa: S603
+                [sys.executable, "-c", code],
+                cwd=repo_root,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(sub.returncode, 0, msg=sub.stdout + "\n" + sub.stderr)
