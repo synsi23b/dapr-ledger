@@ -8,7 +8,7 @@ from pathlib import Path
 
 from dapr_ledger._internal import parse_reload_interval
 from dapr_ledger.allowlist import AllowlistPolicy
-from dapr_ledger.dapr_http import resolve_dapr_http_url
+from dapr_ledger.dapr_http import resolve_dapr_http_url, validate_path_segment
 from dapr_ledger.dapr_state import DaprStateCheckpointStorage
 from dapr_ledger.file_storage import FileCheckpointStorage
 from dapr_ledger.reference.auth import Authenticator
@@ -180,15 +180,21 @@ class ReferenceConfig:
             checkpoint_dir=Path(checkpoint_dir_raw or "/data/checkpoint-store"),
             checkpoint_worm_file=Path(worm_file_raw) if worm_file_raw else None,
             checkpoint_incidents_file=Path(incidents_file_raw) if incidents_file_raw else None,
-            dapr_statestore_name=statestore or "statestore",
+            dapr_statestore_name=validate_path_segment(statestore or "statestore", "statestore"),
             dapr_http_url=dapr_http_url,
             dapr_api_token=env.get("DAPR_API_TOKEN", "").strip(),
             key_resolver_backend=key_resolver_backend,
             local_public_key_path=Path(
                 env.get("LOCAL_PUBLIC_KEY_PATH", "/data/public-keys/local-es256.pub.pem")
             ),
-            pubsub_name=env.get("DAPR_PUBSUB_NAME", "pubsub").strip() or "pubsub",
-            ledger_topic=env.get("LEDGER_TOPIC", "ledger-entries").strip() or "ledger-entries",
+            pubsub_name=validate_path_segment(
+                env.get("DAPR_PUBSUB_NAME", "pubsub").strip() or "pubsub",
+                "pubsub_name",
+            ),
+            ledger_topic=validate_path_segment(
+                env.get("LEDGER_TOPIC", "ledger-entries").strip() or "ledger-entries",
+                "topic",
+            ),
             app_api_token=env.get("APP_API_TOKEN", "").strip() or None,
             startup_retry_attempts=retry_attempts,
             startup_retry_delay_seconds=retry_delay,

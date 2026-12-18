@@ -35,6 +35,7 @@ from dapr_ledger.models import (
     StreamCursor,
     validate_identifier,
 )
+from dapr_ledger.reconcile_io import JsonlWormReader
 from dapr_ledger.signing import KeyResolver
 from dapr_ledger.storage import _encode_seg
 
@@ -622,22 +623,21 @@ async def _fetch_worm_from_receiver(
     return loaded
 
 
-def _load_worm_from_jsonl(
+async def _load_worm_from_jsonl(
     path: Path, *, app_id: str, ledger_id: str, stream: str
-) -> list[CheckpointRecord]:
-    records: list[CheckpointRecord] = []
-    for line in path.read_bytes().splitlines():
-        stripped = line.strip()
-        if not stripped:
-            continue
-        rec = CheckpointRecord.model_validate_json(stripped)
-        if (
-            rec.entry.app_id == app_id
-            and rec.entry.ledger_id == ledger_id
-            and rec.entry.stream_key == stream
-        ):
-            records.append(rec)
-    return records
+) -> LoadedWormStream:
+    reader = JsonlWormReader(path)
+    loaded = await load_worm_checkpoints_for_stream(
+        reader=reader,
+        app_id=app_id,
+        ledger_id=ledger_id,
+        stream_key=stream,
+    )
+    if loaded.missing_versions:
+        raise LedgerTamperedError(
+            stream, [f"missing_worm_checkpoint:v{v}" for v in loaded.missing_versions]
+        )
+    return loaded
 
 
 async def op_reconcile(
@@ -658,17 +658,16 @@ async def op_reconcile(
     receiver_transport: httpx2.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
     """Diff producer storage against WORM checkpoints and optionally restore or cut over."""
-    cursor: StreamCursor | None = None
-    halt_incident: SecurityIncident | None = None
-    if worm_jsonl is not None:
-        worm_records = _load_worm_from_jsonl(
+    loaded = (
+        await _load_worm_from_jsonl(
             worm_jsonl, app_id=cfg.app_id, ledger_id=cfg.ledger_id, stream=stream
         )
-    else:
-        loaded = await _fetch_worm_from_receiver(cfg, stream=stream, transport=receiver_transport)
-        worm_records = loaded.records
-        cursor = loaded.cursor
-        halt_incident = loaded.halt_incident
+        if worm_jsonl is not None
+        else await _fetch_worm_from_receiver(cfg, stream=stream, transport=receiver_transport)
+    )
+    worm_records = loaded.records
+    cursor = loaded.cursor
+    halt_incident = loaded.halt_incident
 
     async def _run_with_storage(
         storage: DaprStateLedgerStorage, resolver: KeyResolver, ledger: Ledger[Any] | None
@@ -688,6 +687,10 @@ async def op_reconcile(
         )
         out: dict[str, Any] = {"report": report.model_dump(mode="json")}
         if restore:
+            if report.cursor_status == "halted":
+                raise LedgerTamperedError(
+                    stream, [f"stream_halted:{report.halted_reason or 'stream_halted'}"]
+                )
             res = await restore_stream_from_worm(
                 ledger_id=cfg.ledger_id,
                 stream_key=stream,
@@ -713,6 +716,7 @@ async def op_reconcile(
                 halt_incident=halt_incident,
                 allowed_key_ids=allowed_key_ids,
                 policy=policy,
+                allow_chain_reset=allow_chain_reset,
             )
             out["cutover"] = cut.model_dump(mode="json")
         return out

@@ -86,7 +86,8 @@ def compile_schema_table(
 
 def resolve_schema_for_version(table: SchemaTable, schema_version: int) -> type[BaseModel] | None:
     """Return the Pydantic model class registered for schema_version in O(1)."""
-    return table[schema_version] if schema_version < len(table) else table[-1]
+    sv = _validate_schema_version_int(schema_version)
+    return table[sv] if sv < len(table) else table[-1]
 
 
 def validate_identifier(value: str, *, field_name: str, is_ledger_id: bool = False) -> str:
@@ -116,7 +117,7 @@ class LedgerEntryData(BaseModel):
     ledger_id: SafeLedgerId
     ledger_module_version: str = Field(..., min_length=1, max_length=128)
     stream_key: SafeStreamKey
-    version: int = Field(..., strict=True, ge=1)
+    version: int = Field(..., strict=True, ge=1, le=_MAX_SAFE_INT)
     schema_version: int = Field(default=0, strict=True, ge=0, le=MAX_SCHEMA_VERSION)
     actor: str = Field(..., min_length=1, max_length=512)
     notes: str = Field(..., min_length=1, max_length=500)
@@ -148,7 +149,7 @@ class StreamSnapshotData(BaseModel):
     ledger_id: SafeLedgerId
     ledger_module_version: str = Field(..., min_length=1, max_length=128)
     stream_key: SafeStreamKey
-    version: int = Field(..., strict=True, ge=1)
+    version: int = Field(..., strict=True, ge=1, le=_MAX_SAFE_INT)
     entry_hash: str = Field(..., min_length=1, max_length=128)
     created_at: str = Field(..., min_length=1, max_length=64)
 
@@ -169,7 +170,7 @@ class StreamHead(BaseModel):
     """Latest (version, entry_hash) of one Ledger Stream as seen in producer storage."""
 
     stream_key: SafeStreamKey
-    version: int = Field(..., strict=True, ge=1)
+    version: int = Field(..., strict=True, ge=1, le=_MAX_SAFE_INT)
     entry_hash: str = Field(..., min_length=1, max_length=128)
 
 
@@ -183,8 +184,8 @@ class HeadAttestationData(BaseModel):
     attested_at: str = Field(..., min_length=1, max_length=64)
     heads: list[StreamHead]
     batch_id: str | None = Field(default=None, min_length=1, max_length=128)
-    chunk_index: int | None = Field(default=None, strict=True, ge=0)
-    total_chunks: int | None = Field(default=None, strict=True, ge=1)
+    chunk_index: int | None = Field(default=None, strict=True, ge=0, le=_MAX_SAFE_INT)
+    total_chunks: int | None = Field(default=None, strict=True, ge=1, le=_MAX_SAFE_INT)
 
 
 class HeadAttestationEvent(BaseModel):
@@ -301,7 +302,7 @@ class SecurityIncident(BaseModel):
     app_id: str | None = None
     ledger_id: str | None = None
     stream_key: str | None = None
-    version: int | None = None
+    version: int | None = Field(default=None, strict=True, ge=0, le=_MAX_SAFE_INT)
     halted: bool = False
     key_id: str | None = Field(default=None, max_length=512)
     event_id: str | None = Field(default=None, max_length=512)
@@ -313,7 +314,7 @@ class AppAllowlistEntry(BaseModel):
     key_ids: list[str] = Field(default_factory=list)
 
 
-StartVersionPin = Annotated[int, Field(strict=True, ge=1)] | Literal["any"]
+StartVersionPin = Annotated[int, Field(strict=True, ge=1, le=_MAX_SAFE_INT)] | Literal["any"]
 
 
 class AllowlistConfig(BaseModel):

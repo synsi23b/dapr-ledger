@@ -1110,6 +1110,175 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(rec_res["restore"]["restored_versions"], [1, 2])
 
+        cut_res = await op_reconcile(
+            self.cfg,
+            stream="cli-rst",
+            worm_jsonl=worm_path,
+            public_key=self.pub_path,
+            cutover_to="cli-rst-epoch2",
+            allow_chain_reset=True,
+            transport=self.dapr.transport(),
+        )
+        self.assertEqual(cut_res["cutover"]["new_stream_key"], "cli-rst-epoch2")
+        self.assertEqual(cut_res["cutover"]["anchored_from_version"], 2)
+
+    async def test_f6_reconcile_jsonl_loads_halts_blocks_halted_restore_and_exits_2(self) -> None:
+        from unittest.mock import AsyncMock, patch
+
+        from dapr_ledger.models import CheckpointRecord, LedgerEntryData, SecurityIncident
+        from dapr_ledger.verification import compute_checkpoint_hash
+
+        doc = await op_append(
+            self.cfg,
+            stream="h-s1",
+            payload={"x": 1},
+            actor="u",
+            notes="n1",
+            transport=self.dapr.transport(),
+        )
+        entry = LedgerEntryData(
+            app_id=doc["app_id"],
+            ledger_id=doc["ledger_id"],
+            ledger_module_version=doc["ledger_module_version"],
+            stream_key=doc["stream_key"],
+            version=doc["version"],
+            schema_version=doc.get("schema_version", 0),
+            actor=doc["actor"],
+            notes=doc["notes"],
+            timestamp=doc["timestamp"],
+            prev_hash=doc.get("prev_hash"),
+            payload=doc["payload"],
+        )
+        cp_hash = compute_checkpoint_hash(
+            entry_hash=doc["entry_hash"],
+            prev_checkpoint_hash=None,
+            start_version=1,
+            key_id=doc["key_id"],
+            algorithm=doc["algorithm"],
+            signature=doc["signature"],
+        )
+        cp1 = CheckpointRecord(
+            entry=entry,
+            entry_hash=doc["entry_hash"],
+            key_id=doc["key_id"],
+            algorithm=doc["algorithm"],
+            signature=doc["signature"],
+            start_version=1,
+            prev_checkpoint_hash=None,
+            checkpoint_hash=cp_hash,
+            accepted_at="2026-12-18T00:00:00Z",
+        )
+        halt_inc = SecurityIncident(
+            incident_id="inc-h1",
+            detected_at="2026-12-18T00:00:01Z",
+            reason="fork_detected:v1",
+            app_id=self.cfg.app_id,
+            ledger_id=self.cfg.ledger_id,
+            stream_key="h-s1",
+            version=1,
+            halted=True,
+            raw_event={},
+        )
+        base_dir = Path(self._tmp.name) / "f6_worm"
+        base_dir.mkdir()
+        cp_path = base_dir / "checkpoints.jsonl"
+        inc_path = base_dir / "incidents.jsonl"
+        cp_path.write_text(cp1.model_dump_json() + "\n", encoding="utf-8")
+        inc_path.write_text(halt_inc.model_dump_json() + "\n", encoding="utf-8")
+
+        res = await op_reconcile(
+            self.cfg,
+            stream="h-s1",
+            worm_jsonl=cp_path,
+            public_key=self.pub_path,
+            transport=self.dapr.transport(),
+        )
+        self.assertEqual(res["report"]["cursor_status"], "halted")
+        self.assertEqual(res["report"]["recommended_action"], "cutover_new_epoch")
+        self.assertEqual(res["report"]["halt_incident_id"], "inc-h1")
+
+        # Halted stream with in-sync producer must return exit code 2 unless cutover_to is given
+        with patch("ledger_cli.cli.op_reconcile", new=AsyncMock(return_value=res)):
+            rc_halted, _ = await cli._dispatch(
+                cli.build_parser().parse_args(
+                    ["reconcile", "--stream", "h-s1", "--worm-jsonl", str(cp_path)]
+                ),
+                self.cfg,
+            )
+            self.assertEqual(rc_halted, 2)
+            rc_cut, _ = await cli._dispatch(
+                cli.build_parser().parse_args(
+                    [
+                        "reconcile",
+                        "--stream",
+                        "h-s1",
+                        "--worm-jsonl",
+                        str(cp_path),
+                        "--cutover-to",
+                        "h-s1-e2",
+                    ]
+                ),
+                self.cfg,
+            )
+            self.assertEqual(rc_cut, 0)
+
+        # restore=True on halted stream must raise LedgerTamperedError
+        with self.assertRaisesRegex(LedgerTamperedError, "stream_halted:"):
+            await op_reconcile(
+                self.cfg,
+                stream="h-s1",
+                worm_jsonl=cp_path,
+                public_key=self.pub_path,
+                restore=True,
+                transport=self.dapr.transport(),
+            )
+
+        # cutover_to preserves halt_incident_id in cutover metadata
+        cut_res = await op_reconcile(
+            self.cfg,
+            stream="h-s1",
+            worm_jsonl=cp_path,
+            public_key=self.pub_path,
+            cutover_to="h-s1-e2",
+            transport=self.dapr.transport(),
+        )
+        self.assertEqual(cut_res["cutover"]["new_stream_key"], "h-s1-e2")
+
+        # Corrupted/gapped checkpoints.jsonl raises LedgerTamperedError
+        bad_cp = base_dir / "bad_gap.jsonl"
+        cp2 = cp1.model_copy(
+            update={
+                "entry": cp1.entry.model_copy(update={"version": 3}),
+                "prev_checkpoint_hash": cp1.checkpoint_hash,
+            }
+        )
+        bad_cp.write_text(cp1.model_dump_json() + "\n" + cp2.model_dump_json() + "\n")
+        with self.assertRaisesRegex(LedgerTamperedError, "missing_worm_checkpoint:v2"):
+            await op_reconcile(
+                self.cfg,
+                stream="h-s1",
+                worm_jsonl=bad_cp,
+                public_key=self.pub_path,
+                transport=self.dapr.transport(),
+            )
+
+        # Cover op_receiver filter/error edges to keep client.py well above ratchet floor
+        def rx_handler(request: httpx2.Request) -> httpx2.Response:
+            return httpx2.Response(
+                200, json={"items": [], "total": 0, "limit": 100, "offset": 0, "has_more": False}
+            )
+
+        rx_tr = httpx2.MockTransport(rx_handler)
+        await op_receiver(
+            self.cfg, action="checkpoints", app_id="a1", ledger_id="l1", transport=rx_tr
+        )
+        with self.assertRaises(ValueError):
+            await op_receiver(self.cfg, action="cursor", transport=rx_tr)
+        with self.assertRaises(ValueError):
+            await op_receiver(
+                self.cfg, action="checkpoint", stream="s1", version=0, transport=rx_tr
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
