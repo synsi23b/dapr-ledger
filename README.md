@@ -104,9 +104,11 @@ dapr_ledger.configure(
     topic="ledger-entries",
 )
 
-# Register each ledger with its Pydantic schema (or omit schema=) and payload stream_key field
+# Register each ledger with its Pydantic schema (or [(min_schema_v, Model), ...] for schema evolution)
 work_types = dapr_ledger.get_ledger("work_types", schema=WorkType, stream_key="type")
 verified_days = dapr_ledger.get_ledger("verified_days", schema=VerifiedDay, stream_key="user")
+# Example multi-version registration:
+# orders = dapr_ledger.get_ledger("orders", schema=[(5, OrderV2), (0, OrderV1)], stream_key="order_id")
 
 dev = WorkType(type="dev", label="Development", color="#3b82f6")
 await work_types.append(

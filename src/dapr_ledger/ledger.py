@@ -14,17 +14,23 @@ from dapr_ledger._internal import KeyedAsyncLock, normalize_timestamp, utc_now_i
 from dapr_ledger.errors import LedgerError, LedgerRollbackError, LedgerTamperedError
 from dapr_ledger.jcs import canonicalize
 from dapr_ledger.models import (
+    MAX_SCHEMA_VERSION,
     HeadAttestationData,
     HeadAttestationEvent,
     LedgerEntry,
     LedgerEntryAppendedEvent,
     LedgerEntryData,
+    SchemaSpec,
+    SchemaTable,
     StoredLedgerEntry,
     StreamHead,
     StreamSnapshot,
     StreamSnapshotData,
     StreamSummary,
     VerifiedLedgerEntry,
+    _validate_schema_version_int,
+    compile_schema_table,
+    resolve_schema_for_version,
     validate_identifier,
 )
 from dapr_ledger.publisher import EventPublisher
@@ -83,7 +89,8 @@ class Ledger(Generic[TPayload]):
         storage: LedgerStorage,
         signer: Signer,
         publisher: EventPublisher,
-        schema: type[BaseModel] | None = None,
+        schema: SchemaSpec | None = None,
+        schema_version: int | None = None,
         topic_name: str = "ledger-entries",
         ledger_module_version: str = __version__,
         key_resolver: KeyResolver | None = None,
@@ -92,9 +99,13 @@ class Ledger(Generic[TPayload]):
         on_tamper: Literal["halt", "continue"] = "halt",
         _on_async_activity: Callable[[], Any] | None = None,
     ) -> None:
+        schema_table, schema_pairs, active_sv = compile_schema_table(
+            schema, schema_version=schema_version
+        )
+        active_schema = schema_table[-1] if schema_table is not None else None
         self.app_id = validate_identifier(app_id, field_name="app_id")
         self.ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
-        self.stream_key = self._validate_stream_key_field(stream_key, schema)
+        self.stream_key = self._validate_stream_key_field(stream_key, active_schema)
         self._storage = storage
         self._signer = signer
         self._key_resolver = key_resolver or SignerKeyResolver(signer)
@@ -112,7 +123,10 @@ class Ledger(Generic[TPayload]):
         self._snapshot_interval = snapshot_interval
         self._on_tamper: Literal["halt", "continue"] = on_tamper
         self._publisher = publisher
-        self._schema = schema
+        self._schema_table = schema_table
+        self._schema_pairs = schema_pairs
+        self._schema_version = active_sv
+        self._schema = active_schema
         self.topic_name = topic_name
         self.ledger_module_version = ledger_module_version
         # In-process high-water mark per stream. Storage must never show an older head,
@@ -130,8 +144,27 @@ class Ledger(Generic[TPayload]):
 
     @property
     def schema(self) -> type[BaseModel] | None:
-        """Payload schema registered with this Ledger, if any."""
+        """Active payload schema registered with this Ledger, if any."""
         return self._schema
+
+    @property
+    def schema_table(self) -> SchemaTable | None:
+        """Flattened O(1) lookup tuple mapping schema_version to model class, if any."""
+        return self._schema_table
+
+    @property
+    def schema_version(self) -> int:
+        """Schema version stamped onto newly appended entries."""
+        return self._schema_version
+
+    def schema_for_version(self, schema_version: int) -> type[BaseModel] | None:
+        """Return the registered payload schema for schema_version in O(1)."""
+        sv = _validate_schema_version_int(schema_version)
+        return (
+            None
+            if self._schema_table is None
+            else resolve_schema_for_version(self._schema_table, sv)
+        )
 
     @property
     def on_tamper(self) -> Literal["halt", "continue"]:
@@ -142,23 +175,37 @@ class Ledger(Generic[TPayload]):
         self,
         *,
         topic: str | None = None,
-        schema: type[BaseModel] | None = None,
+        schema: SchemaSpec | None = None,
+        schema_version: int | None = None,
         stream_key: str | None = None,
     ) -> None:
         """Verify repeated get_ledger parameters match and bind a schema if previously unset."""
         if topic is not None and topic != self.topic_name:
             raise ValueError(f"Ledger {self.ledger_id!r} topic conflict: {self.topic_name!r}")
-        if schema is not None and self._schema is not None and schema is not self._schema:
-            raise ValueError(f"Ledger {self.ledger_id!r} schema conflict: {self._schema.__name__}")
+        new_table, new_pairs, new_sv = compile_schema_table(schema, schema_version=schema_version)
+        if new_table is not None:
+            if self._schema_table is not None:
+                if new_table != self._schema_table or (
+                    schema_version is not None and new_sv != self._schema_version
+                ):
+                    raise ValueError(f"Ledger {self.ledger_id!r} schema conflict")
+            elif self._schema_version != 0 and new_sv != self._schema_version:
+                raise ValueError(f"Ledger {self.ledger_id!r} schema_version conflict")
+        elif schema_version is not None and new_sv != self._schema_version:
+            raise ValueError(f"Ledger {self.ledger_id!r} schema_version conflict")
+        new_active = new_table[-1] if new_table is not None else None
         if (
             stream_key is not None
-            and self._validate_stream_key_field(stream_key, schema or self._schema)
+            and self._validate_stream_key_field(stream_key, new_active or self._schema)
             != self.stream_key
         ):
             raise ValueError(f"Ledger {self.ledger_id!r} stream_key conflict: {self.stream_key!r}")
-        if self._schema is None and schema is not None:
-            self._validate_stream_key_field(self.stream_key, schema)
-            self._schema = schema
+        if self._schema_table is None and new_table is not None:
+            self._validate_stream_key_field(self.stream_key, new_active)
+            self._schema_table = new_table
+            self._schema_pairs = new_pairs
+            self._schema = new_active
+            self._schema_version = new_sv
 
     def _notify_async_activity(self) -> None:
         if self._on_async_activity is not None:
@@ -473,6 +520,7 @@ class Ledger(Generic[TPayload]):
                     "ledger_module_version": self.ledger_module_version,
                     "stream_key": stream_clean,
                     "version": version,
+                    "schema_version": self._schema_version,
                     "actor": actor_clean,
                     "notes": notes_clean,
                     "timestamp": timestamp_iso,
@@ -490,6 +538,7 @@ class Ledger(Generic[TPayload]):
                 ledger_module_version=self.ledger_module_version,
                 stream_key=stream_clean,
                 version=version,
+                schema_version=self._schema_version,
                 payload=payload_dict,
                 notes=notes_clean,
                 actor=actor_clean,
@@ -658,15 +707,23 @@ class Ledger(Generic[TPayload]):
         validated_payload: Any = None,
     ) -> LedgerEntry[TPayload]:
         doc = raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else raw
+        raw_sv = _validate_schema_version_int(
+            doc["schema_version"] if "schema_version" in doc else 0
+        )
         raw_payload = validated_payload if validated_payload is not None else doc["payload"]
-        if self._schema is not None and not isinstance(raw_payload, self._schema):
-            raw_payload = self._schema.model_validate(raw_payload)
+        if self._schema_table is not None:
+            model_cls = resolve_schema_for_version(self._schema_table, raw_sv)
+            if model_cls is None:
+                raise ValueError(f"No schema registered for schema_version {raw_sv}")
+            if not isinstance(raw_payload, model_cls):
+                raw_payload = model_cls.model_validate(raw_payload)
         return LedgerEntry(
             app_id=doc.get("app_id", self.app_id),
             ledger_id=doc.get("ledger_id", self.ledger_id),
             ledger_module_version=doc.get("ledger_module_version", self.ledger_module_version),
             stream_key=doc["stream_key"],
             version=int(doc["version"]),
+            schema_version=raw_sv,
             payload=raw_payload,
             notes=doc["notes"],
             actor=doc["actor"],
@@ -693,6 +750,7 @@ class Ledger(Generic[TPayload]):
             ledger_module_version=doc.get("ledger_module_version", self.ledger_module_version),
             stream_key=doc["stream_key"],
             version=int(doc["version"]),
+            schema_version=doc["schema_version"] if "schema_version" in doc else 0,
             actor=doc["actor"],
             notes=doc["notes"],
             timestamp=ts_iso,
@@ -1207,7 +1265,7 @@ class Ledger(Generic[TPayload]):
         return await verify_chain(
             docs,
             key_resolver=self._key_resolver,
-            schema=self._schema,
+            schema=self._schema_pairs,
             expected_start_version=expected_start_version,
             expected_app_id=self.app_id,
             expected_ledger_id=self.ledger_id,
@@ -1280,6 +1338,7 @@ class Ledger(Generic[TPayload]):
             return StreamSummary(
                 stream_key=stream_key,
                 latest_version=entry.version,
+                schema_version=entry.schema_version,
                 payload=entry.payload,
                 actor=entry.actor,
                 timestamp=entry.timestamp,
@@ -1310,9 +1369,18 @@ class Ledger(Generic[TPayload]):
             if status == "valid":
                 status = "tampered"
                 reasons.append(f"v{latest_version}:invalid_entry_envelope")
+            raw_sv = doc["schema_version"] if "schema_version" in doc else 0
+            schema_version = (
+                raw_sv
+                if isinstance(raw_sv, int)
+                and not isinstance(raw_sv, bool)
+                and 0 <= raw_sv <= MAX_SCHEMA_VERSION
+                else None
+            )
             return StreamSummary(
                 stream_key=stream_key,
                 latest_version=latest_version,
+                schema_version=schema_version,
                 payload=doc.get("payload"),
                 actor=v if isinstance(v := doc.get("actor"), str) else None,
                 timestamp=parsed_ts,

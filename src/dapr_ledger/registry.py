@@ -5,7 +5,7 @@ import inspect
 import logging
 import math
 import os
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType, TracebackType
 from typing import Any, Literal, Self, TypedDict, TypeVar, Unpack, overload
@@ -17,7 +17,7 @@ from dapr_ledger.errors import (
     LedgerRollbackError,
 )
 from dapr_ledger.ledger import Ledger
-from dapr_ledger.models import validate_identifier
+from dapr_ledger.models import SchemaSpec, validate_identifier
 from dapr_ledger.publisher import DaprEventPublisher, EventPublisher
 from dapr_ledger.signing import KeyResolver, Signer
 from dapr_ledger.storage import LedgerStorage
@@ -408,6 +408,7 @@ class LedgerRuntime:
         ledger_id: str,
         schema: None = None,
         *,
+        schema_version: int | None = None,
         stream_key: str | None = None,
         topic: str | None = None,
     ) -> Ledger[dict[str, Any]]: ...
@@ -418,6 +419,18 @@ class LedgerRuntime:
         ledger_id: str,
         schema: type[TModel],
         *,
+        schema_version: int | None = None,
+        stream_key: str | None = None,
+        topic: str | None = None,
+    ) -> Ledger[TModel]: ...
+
+    @overload
+    def get_ledger(
+        self,
+        ledger_id: str,
+        schema: Sequence[tuple[int, type[TModel]]],
+        *,
+        schema_version: int | None = None,
         stream_key: str | None = None,
         topic: str | None = None,
     ) -> Ledger[TModel]: ...
@@ -425,8 +438,9 @@ class LedgerRuntime:
     def get_ledger(
         self,
         ledger_id: str,
-        schema: type[BaseModel] | None = None,
+        schema: SchemaSpec | None = None,
         *,
+        schema_version: int | None = None,
         stream_key: str | None = None,
         topic: str | None = None,
     ) -> Ledger[Any]:
@@ -436,7 +450,12 @@ class LedgerRuntime:
         clean_id = validate_identifier(ledger_id.strip(), field_name="ledger_id", is_ledger_id=True)
         existing = self._ledgers.get(clean_id)
         if existing is not None:
-            existing.reconcile_registration(topic=topic, schema=schema, stream_key=stream_key)
+            existing.reconcile_registration(
+                topic=topic,
+                schema=schema,
+                schema_version=schema_version,
+                stream_key=stream_key,
+            )
             return existing
 
         if stream_key is None:
@@ -450,6 +469,7 @@ class LedgerRuntime:
             signer=self._config.signer,
             publisher=self._config.publisher,
             schema=schema,
+            schema_version=schema_version,
             topic_name=resolved_topic,
             ledger_module_version=self._config.ledger_module_version,
             key_resolver=self._config.key_resolver,

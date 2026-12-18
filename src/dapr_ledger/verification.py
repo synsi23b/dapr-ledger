@@ -13,21 +13,25 @@ from typing import Any, Literal, cast
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, utils
-from pydantic import BaseModel, ValidationError
+from pydantic import ValidationError
 
 from dapr_ledger._internal import _cap_str, normalize_timestamp, parse_utc_timestamp
 from dapr_ledger.allowlist import AllowlistDenialReason, AllowlistPolicy
 from dapr_ledger.errors import KeyNotFoundError
 from dapr_ledger.jcs import canonicalize
 from dapr_ledger.models import (
+    MAX_SCHEMA_VERSION,
     CheckpointRecord,
     HeadAttestationData,
     HeadAttestationEvent,
     LedgerEntryAppendedEvent,
     LedgerEntryData,
+    SchemaSpec,
     StoredLedgerEntry,
     StreamSnapshot,
     StreamSnapshotData,
+    compile_schema_table,
+    resolve_schema_for_version,
 )
 from dapr_ledger.signing import KeyResolver
 
@@ -56,16 +60,34 @@ class ChainEntryResult:
     tamper_reasons: list[str]
 
 
+def _valid_schema_version(value: Any) -> bool:
+    return (
+        isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= MAX_SCHEMA_VERSION
+    )
+
+
+def _extract_schema_version(
+    entry: LedgerEntryData | StoredLedgerEntry | Mapping[str, Any],
+) -> Any:
+    if isinstance(entry, (LedgerEntryData, StoredLedgerEntry)):
+        return entry.schema_version
+    return entry["schema_version"] if "schema_version" in entry else 0
+
+
 def _entry_to_canonical_dict(
     entry: LedgerEntryData | StoredLedgerEntry | Mapping[str, Any],
 ) -> dict[str, Any]:
     val = entry.get if isinstance(entry, Mapping) else lambda k, d=None: getattr(entry, k, d)
+    sv = _extract_schema_version(entry)
+    if not _valid_schema_version(sv):
+        raise ValueError(f"Invalid schema_version: {sv!r}")
     return {
         "app_id": val("app_id"),
         "ledger_id": val("ledger_id"),
         "ledger_module_version": val("ledger_module_version"),
         "stream_key": val("stream_key"),
         "version": val("version"),
+        "schema_version": sv,
         "actor": val("actor"),
         "notes": val("notes"),
         "timestamp": normalize_timestamp(val("timestamp")),
@@ -127,6 +149,10 @@ async def verify_entry(
     except (TypeError, ValueError):
         return EntryVerificationResult(
             entry_hash="", digest=b"", tamper_reasons=["invalid_timestamp"]
+        )
+    if not _valid_schema_version(_extract_schema_version(entry)):
+        return EntryVerificationResult(
+            entry_hash="", digest=b"", tamper_reasons=["schema_version_missing_or_invalid"]
         )
     try:
         digest = canonical_entry_digest(entry)
@@ -267,7 +293,7 @@ async def verify_chain(
     docs: Sequence[StoredLedgerEntry | Mapping[str, Any]],
     *,
     key_resolver: KeyResolver,
-    schema: type[BaseModel] | None = None,
+    schema: SchemaSpec | None = None,
     expected_start_version: int = 1,
     expected_app_id: str | None = None,
     expected_ledger_id: str | None = None,
@@ -280,6 +306,7 @@ async def verify_chain(
     `expected_*` bind every entry to the ledger/stream being read, so a validly signed chain
     copied from another app, ledger or stream (same signing key) is reported as tampered.
     """
+    schema_table, _, _ = compile_schema_table(schema)
     expected_context = {
         "app_id": expected_app_id,
         "ledger_id": expected_ledger_id,
@@ -313,17 +340,26 @@ async def verify_chain(
         ):
             reasons.append("prev_hash_mismatch")
 
+        raw_sv = doc["schema_version"] if "schema_version" in doc else 0
+        valid_sv = _valid_schema_version(raw_sv)
+        if not valid_sv:
+            reasons.append("schema_version_missing_or_invalid")
+
         raw_payload = doc.get("payload")
         if not isinstance(raw_payload, dict):
             reasons.append("schema_violation")
             canonical_payload: dict[str, Any] = {}
         else:
             canonical_payload = raw_payload
-            if schema is not None:
-                try:
-                    schema.model_validate(raw_payload)
-                except ValidationError:
+            if schema_table is not None and valid_sv:
+                model_cls = resolve_schema_for_version(schema_table, raw_sv)
+                if model_cls is None:
                     reasons.append("schema_violation")
+                else:
+                    try:
+                        model_cls.model_validate(raw_payload)
+                    except ValidationError:
+                        reasons.append("schema_violation")
 
         raw_notes = doc.get("notes")
         if not isinstance(raw_notes, str) or not raw_notes.strip() or len(raw_notes) > 500:
@@ -340,13 +376,14 @@ async def verify_chain(
             reasons.append("timestamp_missing_or_invalid")
             ts_iso = ""
 
-        if ts_iso:
+        if ts_iso and valid_sv:
             canonical_entry = {
                 "app_id": doc.get("app_id"),
                 "ledger_id": doc.get("ledger_id"),
                 "ledger_module_version": doc.get("ledger_module_version"),
                 "stream_key": doc.get("stream_key"),
                 "version": version,
+                "schema_version": raw_sv,
                 "actor": raw_actor if isinstance(raw_actor, str) else "",
                 "notes": raw_notes if isinstance(raw_notes, str) else "",
                 "timestamp": ts_iso,

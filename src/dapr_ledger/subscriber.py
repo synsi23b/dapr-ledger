@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Awaitable, Callable, Collection
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass
 from typing import Any, Generic, Literal, TypeVar, cast, overload
 
@@ -13,7 +13,14 @@ from dapr_ledger.errors import (
     PreconditionFailedError,
     StorageUnavailableError,
 )
-from dapr_ledger.models import LedgerEntryAppendedEvent
+from dapr_ledger.models import (
+    LedgerEntryAppendedEvent,
+    SchemaSpec,
+    SchemaTable,
+    _validate_schema_version_int,
+    compile_schema_table,
+    resolve_schema_for_version,
+)
 from dapr_ledger.signing import KeyResolver
 from dapr_ledger.verification import (
     DropReason,
@@ -74,7 +81,7 @@ class LedgerSubscriber(Generic[TPayload]):
         *,
         key_resolver: KeyResolver,
         on_entry: EntryHandler[TModel],
-        schema: type[TModel],
+        schema: type[TModel] | Sequence[tuple[int, type[TModel]]],
         policy: AllowlistPolicy | None = None,
         expected_app_id: str | Collection[str] | None = None,
         ledger_id: str | Collection[str] | None = None,
@@ -101,19 +108,19 @@ class LedgerSubscriber(Generic[TPayload]):
         *,
         key_resolver: KeyResolver,
         on_entry: EntryHandler[Any],
-        schema: type[BaseModel] | None = None,
+        schema: SchemaSpec | None = None,
         policy: AllowlistPolicy | None = None,
         expected_app_id: str | Collection[str] | None = None,
         ledger_id: str | Collection[str] | None = None,
         allowed_key_ids: str | Collection[str] | None = None,
         on_drop: DropHandler | None = None,
     ) -> None:
-        if schema is not None and not (isinstance(schema, type) and issubclass(schema, BaseModel)):
-            raise TypeError("schema must be a Pydantic BaseModel subclass or None")
+        schema_table, _, _ = compile_schema_table(schema)
         if policy is not None and (expected_app_id is not None or allowed_key_ids is not None):
             raise ValueError("Cannot pass both policy and expected_app_id/allowed_key_ids")
 
-        self._schema = schema
+        self._schema_table = schema_table
+        self._schema = schema_table[-1] if schema_table is not None else None
         self._on_entry = on_entry
         self._on_drop = on_drop
         self._policy = policy
@@ -129,6 +136,20 @@ class LedgerSubscriber(Generic[TPayload]):
     def policy(self) -> AllowlistPolicy | None:
         """Read-only Allowlist policy configured on this subscriber."""
         return self._policy
+
+    @property
+    def schema_table(self) -> SchemaTable | None:
+        """Flattened O(1) lookup tuple mapping schema_version to model class, if any."""
+        return self._schema_table
+
+    def schema_for_version(self, schema_version: int) -> type[BaseModel] | None:
+        """Return the registered payload schema for schema_version in O(1)."""
+        sv = _validate_schema_version_int(schema_version)
+        return (
+            None
+            if self._schema_table is None
+            else resolve_schema_for_version(self._schema_table, sv)
+        )
 
     async def handle_bytes(self, raw: bytes) -> DeliveryResult:
         """Decode raw JSON bytes and process the resulting event payload."""
@@ -168,9 +189,19 @@ class LedgerSubscriber(Generic[TPayload]):
             verified = cast(VerifiedEntry, outcome)
             event = verified.event
             parsed: Any = event.entry.payload
-            if self._schema is not None:
+            if self._schema_table is not None:
+                model_cls = resolve_schema_for_version(
+                    self._schema_table, event.entry.schema_version
+                )
+                if model_cls is None:
+                    return await self._emit_drop(
+                        DropReason.INVALID_PAYLOAD_SCHEMA,
+                        f"unregistered_schema_version:{event.entry.schema_version}",
+                        raw_event=verified.raw_event,
+                        event=event,
+                    )
                 try:
-                    parsed = self._schema.model_validate(parsed)
+                    parsed = model_cls.model_validate(parsed)
                 except ValidationError as exc:
                     return await self._emit_drop(
                         DropReason.INVALID_PAYLOAD_SCHEMA,

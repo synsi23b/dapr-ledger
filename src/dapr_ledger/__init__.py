@@ -17,8 +17,10 @@ from dapr_ledger.file_storage import FileCheckpointStorage
 from dapr_ledger.jcs import canonicalize
 from dapr_ledger.ledger import Ledger
 from dapr_ledger.models import (
+    MAX_SCHEMA_VERSION,
     LedgerEntry,
     LedgerEntryAppendedEvent,
+    SchemaSpec,
     StreamSnapshot,
     StreamSnapshotData,
 )
@@ -89,10 +91,12 @@ __all__ = [
     "LoadedWormStream",
     "LocalPemKeyResolver",
     "LocalSigner",
+    "MAX_SCHEMA_VERSION",
     "NullPublisher",
     "ProcessResult",
     "ReconcileReport",
     "RestoreResult",
+    "SchemaSpec",
     "StreamSnapshot",
     "StreamSnapshotData",
     "StreamVerificationResult",

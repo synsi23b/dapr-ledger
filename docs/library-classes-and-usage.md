@@ -53,7 +53,7 @@ Use this table as a table of contents for the library classes. Each row links to
 |---|---|---|
 | `LedgerRuntime` | `create(*, storage, signer, ...)` | Create and configure an isolated runtime instance. |
 | `LedgerRuntime` | `configure(*, storage, signer, ...)` | Set storage, signer, publisher, and worker parameters on this runtime. |
-| `LedgerRuntime` | `get_ledger(ledger_id, schema=None, *, stream_key=None, topic=None)` | Return a cached `Ledger` or register a new one. |
+| `LedgerRuntime` | `get_ledger(ledger_id, schema=None, *, schema_version=None, stream_key=None, topic=None)` | Return a cached `Ledger` or register a new one. |
 | `LedgerRuntime` | `start_background_worker(*, outbox_interval=5.0, attest_interval=300.0, ...)` | Start background outbox retry and head attestation loops. |
 | `LedgerRuntime` | `stop_background_worker()` | Stop the active background worker and await task shutdown. |
 | `LedgerRuntime` | `close()` | Stop the worker, close runtime-owned publishers, and reset state. |
@@ -76,8 +76,11 @@ Use this table as a table of contents for the library classes. Each row links to
 | `Ledger` | `list_streams()` | List unverified `StreamSummary` items for all streams in storage. |
 | `Ledger` | `ensure_indexes()` | Ask the storage backend to create indexes or tables. |
 | `Ledger` | `validate_payload(payload)` | Parse a payload against `schema` and return a model and dictionary. |
-| `Ledger` | `reconcile_registration(*, topic=None, schema=None, stream_key=None)` | Make sure that repeated `get_ledger` calls match existing registration. |
-| `Ledger` | `schema` | Pydantic model class registered with this ledger, or `None`. |
+| `Ledger` | `reconcile_registration(*, topic=None, schema=None, schema_version=None, stream_key=None)` | Make sure that repeated `get_ledger` calls match existing registration. |
+| `Ledger` | `schema` | Active Pydantic model class registered with this ledger, or `None`. |
+| `Ledger` | `schema_table` | Flattened `O(1)` lookup tuple mapping `schema_version` to model class, or `None`. |
+| `Ledger` | `schema_version` | Integer schema version stamped onto newly appended entries. |
+| `Ledger` | `schema_for_version(schema_version)` | Return the registered payload model class for `schema_version`. |
 | `Ledger` | `allowed_key_ids` | Frozenset of accepted signing key IDs, or `None`. |
 | `Ledger` | `on_tamper` | Policy on tampering or rollback (`"halt"` or `"continue"`). |
 | `BackgroundWorker` | `start()` | Start the configured outbox and attestation asyncio tasks. |
@@ -151,6 +154,8 @@ Signers implement the `Signer` protocol to produce 64-byte ES256 (`IEEE P1363`) 
 | `LedgerSubscriber` | `handle_event(payload)` | Process a CloudEvent envelope or unwrapped event dictionary. |
 | `LedgerSubscriber` | `process_raw_event(raw_event)` | Inspect and dispatch an unwrapped `LedgerEntryAppendedEvent` dictionary. |
 | `LedgerSubscriber` | `policy` | Optional `AllowlistPolicy` bound to this subscriber. |
+| `LedgerSubscriber` | `schema_table` | Flattened `O(1)` lookup tuple mapping `schema_version` to model class, or `None`. |
+| `LedgerSubscriber` | `schema_for_version(schema_version)` | Return the registered payload model class for `schema_version`. |
 | `DaprPubSubRoute` | `subscription_config()` | Return the Dapr `/dapr/subscribe` dictionary for this route. |
 | `AllowlistPolicy` | `from_env(environ=None, *, reload_interval_seconds=None, clock=...)` | Load policy from `ALLOWLIST_JSON` or `ALLOWLIST_PATH` (fail-closed). |
 | `AllowlistPolicy` | `from_env_insecure_dev(environ=None, *, reload_interval_seconds=None, clock=...)` | Accept any producer when no allowlist is set (local dev only). |
@@ -259,7 +264,7 @@ await dapr_ledger.close()
 
 ### Ledger
 
-`Ledger` appends entries signed with ES256 (an elliptic-curve digital signature algorithm). It signs digests built with RFC 8785 JCS (a formatter that turns JSON into one exact byte sequence). Pass `schema=MyModel` to parse payloads into Pydantic models, or omit `schema` to use raw dictionaries. Pass `stream_key` when registering the ledger so `append()` extracts the stream key from each payload automatically.
+`Ledger` appends entries signed with ES256 (an elliptic-curve digital signature algorithm). It signs digests built with RFC 8785 JCS (a formatter that turns JSON into one exact byte sequence). Pass `schema=MyModel` for a single schema, `schema=[(5, ModelV2), (0, ModelV1)]` (plus optional `schema_version=N`) for versioned schema evolution, or omit `schema` to use raw dictionaries. Pass `stream_key` when registering the ledger so `append()` extracts the stream key from each payload automatically.
 
 Safe reads (`get_latest()`, `get_history()`, `iter_history()`) replay the hash chain and raise `LedgerTamperedError` or `LedgerRollbackError` on tampering. A high-water mark is the newest version and hash that a process remembers in memory. Fast reads (`get_latest_unverified()`, `get_history_unverified()`, `iter_history_unverified()`) return stored entries without chain replay. A stream snapshot is a signed anchor at one stream version that speeds up cold-start reads. Use `best_effort_append()` when audit failures must not block business requests, and use `verify_stream()` or `verify_all()` to inspect streams without raising.
 

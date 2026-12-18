@@ -71,3 +71,7 @@ _Avoid_: WORM reset, container wipe, epoch restart.
 **Head Attestation**:
 A signed summary of a producer's current **Stream** heads for one **Ledger**, sent periodically so the receiver can detect rollbacks and missing **Streams**.
 _Avoid_: Heartbeat, state dump, sync message.
+
+**Schema Version**:
+An unsigned integer (`0..65535`, signed inside each **Entry** hash) identifying which Pydantic payload model version produced the **Entry** so historical and evolved **Entries** deserialize cleanly.
+_Avoid_: Format version, module version, migration ID.
