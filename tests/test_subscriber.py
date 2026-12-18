@@ -24,10 +24,10 @@ from dapr_ledger import (  # noqa: E402
     LocalPemKeyResolver,
     LocalSigner,
 )
+from dapr_ledger._internal import utc_now_iso  # noqa: E402
 from dapr_ledger.errors import KeyResolutionTransientError, StorageUnavailableError  # noqa: E402
 from dapr_ledger.jcs import canonicalize  # noqa: E402
 from dapr_ledger.models import AllowlistConfig, AppAllowlistEntry, LedgerEntryData  # noqa: E402
-from dapr_ledger.verification import utc_now_iso  # noqa: E402
 
 
 class _WorkTypePayload(BaseModel):

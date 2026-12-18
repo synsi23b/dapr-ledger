@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Literal, cast
 
-from dapr_ledger._internal import KeyedAsyncLock, _cap_str
+from dapr_ledger._internal import KeyedAsyncLock, _cap_str, parse_utc_timestamp, utc_now_iso
 from dapr_ledger.allowlist import AllowlistPolicy
 from dapr_ledger.errors import (
     BlobAlreadyExistsError,
@@ -40,8 +40,6 @@ from dapr_ledger.verification import (
     VerifiedHeadAttestation,
     checkpoint_matches_event,
     compute_checkpoint_hash,
-    parse_utc_timestamp,
-    utc_now_iso,
     verify_incoming,
     verify_incoming_attestation,
     verify_incoming_entry,

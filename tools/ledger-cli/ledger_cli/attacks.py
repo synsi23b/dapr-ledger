@@ -9,10 +9,11 @@ import httpx2
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, utils
 from dapr_ledger import LocalSigner, __version__
+from dapr_ledger._internal import normalize_timestamp, utc_now_iso
 from dapr_ledger.dapr_http import DaprHttpClient
 from dapr_ledger.models import LedgerEntryAppendedEvent, LedgerEntryData
 from dapr_ledger.signing import compute_local_key_id
-from dapr_ledger.verification import canonical_entry_digest, normalize_timestamp, utc_now_iso
+from dapr_ledger.verification import canonical_entry_digest
 
 from ledger_cli.client import CliConfig, append_entry, entry_to_dict, open_ledger_context
 

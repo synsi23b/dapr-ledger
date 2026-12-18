@@ -27,6 +27,7 @@ from dapr_ledger import (
     reconcile_stream,
     restore_stream_from_worm,
 )
+from dapr_ledger._internal import utc_now_iso
 from dapr_ledger.dapr_http import resolve_dapr_http_url, validate_dapr_url, validate_path_segment
 from dapr_ledger.models import (
     CheckpointRecord,
@@ -36,7 +37,6 @@ from dapr_ledger.models import (
 )
 from dapr_ledger.signing import KeyResolver
 from dapr_ledger.storage import _encode_seg
-from dapr_ledger.verification import utc_now_iso
 
 
 def _receiver_stream_path(app_id: str, ledger_id: str, stream: str) -> str:

@@ -1,6 +1,6 @@
 # Core Functionality Call Graph (`dapr_ledger`)
 
-Function call graph of the core modules defined in `CORE_SLOC_BUDGET` ([test_sloc.py](../tests/test_sloc.py#L13-L30)):
+Function call graph of the core protocol, verification, state-machine, and runtime modules in `src/dapr_ledger/`:
 
 ```mermaid
 flowchart TD
@@ -163,8 +163,7 @@ flowchart TD
     pub_p --> http_c
 ```
 
-## Notes for AST Circular-Import Tests & SLOC Guard
+## Module Dependency Notes
 
-- **Current module graph is a clean DAG** across all of `src/dapr_ledger/` (zero circular imports; the only function-local import is `dapr_ledger.azure` inside [reference/config.py](../src/dapr_ledger/reference/config.py)).
-- **Resolved `storage.py -> verification.py` inversion:** Timestamp helpers (`normalize_timestamp`, `utc_now_iso`, `parse_utc_timestamp`) live in [_internal.py](../src/dapr_ledger/_internal.py) (re-exported from [verification.py](../src/dapr_ledger/verification.py) for backwards compatibility), so [storage.py](../src/dapr_ledger/storage.py) only depends on leaf core modules (`_internal`, `errors`, `models`).
-- **SLOC guard status:** Core modules total `4866` SLOC (`MAX_CORE_SLOC = 4866` in [test_sloc.py](../tests/test_sloc.py)). AST circular-import and layering tests live in [test_imports.py](../tests/test_imports.py).
+- **Clean DAG:** All modules under `src/dapr_ledger/` form a directed acyclic graph with zero circular imports (the only function-local import is `dapr_ledger.azure` inside [reference/config.py](../src/dapr_ledger/reference/config.py) so Azure SDK extras stay optional).
+- **Layering boundaries:** Core modules do not import backend/framework adapters or `dapr_ledger.reference`, and [storage.py](../src/dapr_ledger/storage.py) depends only on leaf core modules ([_internal.py](../src/dapr_ledger/_internal.py), [errors.py](../src/dapr_ledger/errors.py), [models.py](../src/dapr_ledger/models.py)).

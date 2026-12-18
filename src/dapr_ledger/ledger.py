@@ -10,7 +10,7 @@ from typing import Any, Generic, Literal, TypeVar
 
 from pydantic import BaseModel, ValidationError
 
-from dapr_ledger._internal import KeyedAsyncLock
+from dapr_ledger._internal import KeyedAsyncLock, normalize_timestamp, utc_now_iso
 from dapr_ledger.errors import LedgerError, LedgerRollbackError, LedgerTamperedError
 from dapr_ledger.jcs import canonicalize
 from dapr_ledger.models import (
@@ -35,8 +35,6 @@ from dapr_ledger.verification import (
     canonical_attestation_digest,
     canonical_entry_digest,
     canonical_snapshot_digest,
-    normalize_timestamp,
-    utc_now_iso,
     verify_chain,
     verify_stream_snapshot,
 )

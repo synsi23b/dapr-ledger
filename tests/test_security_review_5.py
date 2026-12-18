@@ -233,8 +233,8 @@ class TestSecurityReview5(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(m_etag, "8")
 
     async def test_f2_timestamp_overflow_and_deeply_nested_raw_events_do_not_crash(self) -> None:
+        from dapr_ledger._internal import normalize_timestamp
         from dapr_ledger.storage import deserialize_stored_entry
-        from dapr_ledger.verification import normalize_timestamp
 
         with tempfile.TemporaryDirectory() as tmp:
             pub_path = Path(tmp) / "k.pub.pem"

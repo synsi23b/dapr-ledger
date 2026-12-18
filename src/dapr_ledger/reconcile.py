@@ -8,6 +8,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from dapr_ledger._internal import normalize_timestamp
 from dapr_ledger.allowlist import AllowlistPolicy
 from dapr_ledger.errors import ConcurrentWriteError, LedgerTamperedError, StorageUnavailableError
 from dapr_ledger.ledger import Ledger
@@ -22,15 +23,11 @@ from dapr_ledger.models import (
 )
 from dapr_ledger.publisher import EventPublisher
 from dapr_ledger.reconcile_io import LoadedWormStream as LoadedWormStream
-from dapr_ledger.reconcile_io import (
-    ReconcileGateConfig,
-    WormLedgerReader,
-    open_gate_resources,
-)
+from dapr_ledger.reconcile_io import ReconcileGateConfig, WormLedgerReader, open_gate_resources
 from dapr_ledger.reconcile_io import WormStreamReader as WormStreamReader
 from dapr_ledger.signing import KeyResolver
 from dapr_ledger.storage import LedgerStorage, StoredEntry
-from dapr_ledger.verification import normalize_timestamp, verify_chain
+from dapr_ledger.verification import verify_chain
 from dapr_ledger.worm import verify_stream_checkpoints
 
 

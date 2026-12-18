@@ -24,6 +24,7 @@ from dapr_ledger import (  # noqa: E402
     LocalSigner,
     NullPublisher,
 )
+from dapr_ledger._internal import normalize_timestamp  # noqa: E402
 from dapr_ledger.errors import KeyNotFoundError, KeyResolutionTransientError  # noqa: E402
 from dapr_ledger.models import (  # noqa: E402
     AllowlistConfig,
@@ -36,7 +37,7 @@ from dapr_ledger.models import (  # noqa: E402
     StreamSnapshotData,
 )
 from dapr_ledger.testing import InMemoryLedgerStorage  # noqa: E402
-from dapr_ledger.verification import (  # noqa: E402  # noqa: E402
+from dapr_ledger.verification import (  # noqa: E402
     EntryVerificationResult,
     RejectedEvent,
     canonical_entry_digest,
@@ -44,7 +45,6 @@ from dapr_ledger.verification import (  # noqa: E402  # noqa: E402
     checkpoint_matches_event,
     checkpoint_records_equivalent,
     compute_checkpoint_hash,
-    normalize_timestamp,
     safe_compute_checkpoint_hash,
     verify_chain,
     verify_entry,
