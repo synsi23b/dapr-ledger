@@ -1,37 +1,33 @@
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import logging
-import math
-import os
 import sys
-import threading
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable, Iterable, Mapping
-from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from collections.abc import Awaitable, Callable, Iterable
+from dataclasses import dataclass
 from datetime import datetime, timedelta
-from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
-from pydantic import ValidationError
-
+from dapr_ledger._internal import KeyedAsyncLock, _cap_str, parse_utc_timestamp, utc_now_iso
+from dapr_ledger.allowlist import AllowlistPolicy
 from dapr_ledger.errors import (
     BlobAlreadyExistsError,
     KeyResolutionTransientError,
     PreconditionFailedError,
     StorageUnavailableError,
 )
-from dapr_ledger.jcs import canonicalize
+from dapr_ledger.jcs import _MAX_SAFE_INT
 from dapr_ledger.models import (
     AllowlistConfig,
     CheckpointRecord,
     HeadAttestationEvent,
     LedgerEntryAppendedEvent,
     LedgerEntryData,
+    LedgerPolicyMarker,
+    LedgerPolicyRecord,
     MetricsSummary,
     SecurityIncident,
     StreamCursor,
@@ -42,10 +38,15 @@ from dapr_ledger.models import (
 from dapr_ledger.signing import KeyResolver
 from dapr_ledger.storage import CheckpointStorage
 from dapr_ledger.verification import (
-    normalize_timestamp,
-    utc_now_iso,
-    verify_entry,
-    verify_head_attestation,
+    IncomingResult,
+    RejectedEvent,
+    VerifiedEntry,
+    VerifiedHeadAttestation,
+    checkpoint_matches_event,
+    compute_checkpoint_hash,
+    verify_incoming,
+    verify_incoming_attestation,
+    verify_incoming_entry,
 )
 from dapr_ledger.version import __version__
 
@@ -54,317 +55,24 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class ProcessResult:
+    """Dapr pub/sub handler result telling the sidecar whether to accept, retry, or drop."""
+
     action: Literal["SUCCESS", "RETRY", "DROP"]
     detail: str
     incident: SecurityIncident | None = None
 
 
-def _stat_fingerprint(path: Path) -> tuple[int, int, int] | None:
-    try:
-        st = os.stat(path)
-    except OSError:
-        return None
-    return (st.st_mtime_ns, st.st_size, st.st_ino)
-
-
-def _parse_reload_interval(raw: str | None) -> float | None:
-    if raw is None:
-        return None
-    clean = raw.strip().lower()
-    if not clean:
-        return None
-    if clean in ("none", "off", "disabled"):
-        return None
-    val = float(clean)
-    if not math.isfinite(val) or val < 0:
-        raise ValueError(f"Reload interval must be >= 0 or 'none', got {raw!r}")
-    return val
-
-
-class AllowlistPolicy:
-    """Enforces app_id -> (ledgers + key_ids) authorization and optional start version pins."""
-
-    def __init__(
-        self,
-        config: AllowlistConfig,
-        *,
-        source_path: Path | str | None = None,
-        reload_interval_seconds: float | None = None,
-        strict: bool = True,
-        clock: Callable[[], float] = time.monotonic,
-    ) -> None:
-        if reload_interval_seconds is not None and (
-            not math.isfinite(reload_interval_seconds) or reload_interval_seconds < 0
-        ):
-            raise ValueError("reload_interval_seconds must be finite and >= 0 or None")
-        self._config = config
-        self._source_path = Path(source_path) if source_path is not None else None
-        self._reload_interval_seconds = reload_interval_seconds
-        self._strict = strict
-        self._clock = clock
-        self._lock = threading.RLock()
-        self._last_checked: float | None = clock() if self._source_path is not None else None
-        self._last_stat: tuple[int, int, int] | None = (
-            _stat_fingerprint(self._source_path) if self._source_path is not None else None
-        )
-
-    @property
-    def config(self) -> AllowlistConfig:
-        with self._lock:
-            return self._config
-
-    @config.setter
-    def config(self, value: AllowlistConfig) -> None:
-        with self._lock:
-            self._config = value
-
-    def reload(self, *, force: bool = False) -> bool:
-        """Reload allowlist JSON from disk if changed, failing closed to last known-good."""
-        if self._source_path is None:
-            return False
-        with self._lock:
-            now = self._clock()
-            if (
-                not force
-                and self._reload_interval_seconds is not None
-                and self._last_checked is not None
-                and (now - self._last_checked) < self._reload_interval_seconds
-            ):
-                return False
-            self._last_checked = now
-            fp = _stat_fingerprint(self._source_path)
-            if fp is None:
-                logger.warning(
-                    "Allowlist file unavailable at %s; keeping last known-good policy",
-                    self._source_path,
-                )
-                return False
-            if not force and fp == self._last_stat:
-                return False
-            try:
-                data = json.loads(self._source_path.read_text(encoding="utf-8"))
-                cfg = AllowlistConfig.model_validate(data)
-                if self._strict and cfg.allow_all_local and not cfg.apps:
-                    raise ValueError("allow_all_local without apps rejected in strict mode")
-            except (OSError, ValueError, ValidationError) as exc:
-                logger.warning(
-                    "Failed reloading allowlist from %s; keeping last known-good policy: %s",
-                    self._source_path,
-                    exc,
-                )
-                return False
-            self._config = cfg
-            self._last_stat = fp
-            return True
-
-    def _maybe_reload(self) -> None:
-        if self._source_path is not None and self._reload_interval_seconds is not None:
-            self.reload(force=False)
-
-    def is_authorized(self, app_id: str, ledger_id: str, key_id: str) -> tuple[bool, str | None]:
-        self._maybe_reload()
-        cfg = self.config
-        if cfg.allow_all_local and not cfg.apps:
-            return True, None
-        entry = cfg.apps.get(app_id)
-        if entry is None:
-            return False, f"unauthorized_app_id:{app_id}"
-        if ledger_id not in entry.ledgers:
-            return False, f"unauthorized_ledger_id:{app_id}/{ledger_id}"
-        if key_id not in entry.key_ids:
-            return False, f"unauthorized_key_id:{_cap_str(key_id) or ''}"
-        return True, None
-
-    def expected_start_version(self, app_id: str, ledger_id: str, stream_key: str) -> int | None:
-        self._maybe_reload()
-        pins = self.config.expected_start_versions
-        for candidate in (
-            f"{app_id}/{ledger_id}/{stream_key}",
-            f"{app_id}/{ledger_id}/*",
-            f"{app_id}/*/*",
-            "*/*/*",
-        ):
-            if candidate in pins:
-                pin = pins[candidate]
-                return None if pin == "any" else pin
-        return 1
-
-    @staticmethod
-    def _load_allowlist_from_env(
-        environ: Mapping[str, str] | None = None,
-    ) -> AllowlistConfig | None:
-        cfg, _ = AllowlistPolicy._load_allowlist_source(environ)
-        return cfg
-
-    @staticmethod
-    def _load_allowlist_source(
-        environ: Mapping[str, str] | None = None,
-    ) -> tuple[AllowlistConfig | None, Path | None]:
-        env = os.environ if environ is None else environ
-        raw_json = env.get("ALLOWLIST_JSON", "").strip()
-        raw_path = env.get("ALLOWLIST_PATH", "").strip()
-
-        if raw_json:
-            return AllowlistConfig.model_validate_json(raw_json), None
-        if raw_path:
-            path = Path(raw_path)
-            data = json.loads(path.read_text(encoding="utf-8"))
-            return AllowlistConfig.model_validate(data), path
-        return None, None
-
-    @classmethod
-    def _resolve_reload_args(
-        cls,
-        environ: Mapping[str, str] | None,
-        reload_interval_seconds: float | None,
-        clock: Callable[[], float],
-    ) -> dict[str, Any]:
-        env = os.environ if environ is None else environ
-        raw_interval = env.get("ALLOWLIST_RELOAD_INTERVAL_SECONDS")
-        interval = (
-            _parse_reload_interval(raw_interval)
-            if raw_interval is not None and raw_interval.strip()
-            else reload_interval_seconds
-        )
-        return {"reload_interval_seconds": interval, "clock": clock}
-
-    @classmethod
-    def from_env(
-        cls,
-        environ: Mapping[str, str] | None = None,
-        *,
-        reload_interval_seconds: float | None = None,
-        clock: Callable[[], float] = time.monotonic,
-    ) -> AllowlistPolicy:
-        """Build AllowlistPolicy from env, requiring ALLOWLIST_JSON or ALLOWLIST_PATH."""
-        cfg, source_path = cls._load_allowlist_source(environ)
-        if cfg is None:
-            raise ValueError(
-                "ALLOWLIST_JSON or ALLOWLIST_PATH is required "
-                "(use AllowlistPolicy.from_env_insecure_dev() for local development)"
-            )
-        if cfg.allow_all_local and not cfg.apps:
-            raise ValueError(
-                "allow_all_local without apps accepts any producer; "
-                "use AllowlistPolicy.from_env_insecure_dev() for local development"
-            )
-        extra = (
-            cls._resolve_reload_args(environ, reload_interval_seconds, clock)
-            if source_path is not None
-            else {}
-        )
-        return cls(cfg, source_path=source_path, strict=True, **extra)
-
-    @classmethod
-    def from_env_insecure_dev(
-        cls,
-        environ: Mapping[str, str] | None = None,
-        *,
-        reload_interval_seconds: float | None = None,
-        clock: Callable[[], float] = time.monotonic,
-    ) -> AllowlistPolicy:
-        """Build AllowlistPolicy from env, accepting ANY producer if no allowlist is set.
-
-        Local development only: any key the resolver knows may then sign for any app_id.
-        """
-        cfg, source_path = cls._load_allowlist_source(environ)
-        if cfg is None:
-            logger.warning("No allowlist configured: accepting any producer (insecure dev mode)")
-            cfg = AllowlistConfig(allow_all_local=True)
-        extra = (
-            cls._resolve_reload_args(environ, reload_interval_seconds, clock)
-            if source_path is not None
-            else {}
-        )
-        return cls(cfg, source_path=source_path, strict=False, **extra)
-
-
-def _compute_checkpoint_hash(
-    *,
-    entry_hash: str,
-    prev_checkpoint_hash: str | None,
-    start_version: int,
-    key_id: str,
-    algorithm: str,
-    signature: str,
-) -> str:
-    payload = {
-        "format_version": 1,
-        "entry_hash": entry_hash,
-        "prev_checkpoint_hash": prev_checkpoint_hash,
-        "start_version": start_version,
-        "key_id": key_id,
-        "algorithm": algorithm,
-        "signature": signature,
-    }
-    return hashlib.sha256(canonicalize(payload)).hexdigest()
-
-
-def _normalized_entry_dict(entry: LedgerEntryData) -> dict[str, Any]:
-    dumped = entry.model_dump(mode="json")
-    try:
-        dumped["timestamp"] = normalize_timestamp(entry.timestamp)
-    except (TypeError, ValueError):
-        pass
-    return dumped
-
-
-def _safe_compute_checkpoint_hash(
-    *,
-    entry_hash: str,
-    prev_checkpoint_hash: str | None,
-    start_version: int,
-    key_id: str,
-    algorithm: str,
-    signature: str,
-) -> str | None:
-    try:
-        return _compute_checkpoint_hash(
-            entry_hash=entry_hash,
-            prev_checkpoint_hash=prev_checkpoint_hash,
-            start_version=start_version,
-            key_id=key_id,
-            algorithm=algorithm,
-            signature=signature,
-        )
-    except (TypeError, ValueError, RecursionError):
-        return None
-
-
-def _records_equivalent(a: CheckpointRecord, b: CheckpointRecord) -> bool:
-    if a.entry_hash != b.entry_hash or a.key_id != b.key_id or a.algorithm != b.algorithm:
-        return False
-    try:
-        return canonicalize(_normalized_entry_dict(a.entry)) == canonicalize(
-            _normalized_entry_dict(b.entry)
-        )
-    except (TypeError, ValueError, RecursionError):
-        return False
-
-
-def _entries_equivalent(existing: CheckpointRecord, incoming: LedgerEntryAppendedEvent) -> bool:
-    """Same signed entry content. Signature bytes are ignored on purpose: ECDSA signatures are
-    malleable ((r, s) and (r, n - s) are both valid), and the incoming one is already verified."""
-    return (
-        existing.entry_hash == incoming.entry_hash
-        and existing.key_id == incoming.key_id
-        and existing.algorithm == incoming.algorithm
-        and canonicalize(_normalized_entry_dict(existing.entry))
-        == canonicalize(_normalized_entry_dict(incoming.entry))
-    )
-
-
 def _parse_utc(ts: str) -> datetime:
-    return datetime.fromisoformat(normalize_timestamp(ts).replace("Z", "+00:00"))
+    return parse_utc_timestamp(ts)[1]
 
 
+_TRANSIENT_ERRORS = (StorageUnavailableError, PreconditionFailedError, KeyResolutionTransientError)
 _MAX_UNTRUSTED_RAW_BYTES = 4096
-_MAX_INCIDENT_STR = 256
 _MAX_INFLIGHT_ATTESTATION_CHUNKS = 64
 _MAX_RAW_EVENT_DEPTH = 64
 
 
-def _exceeds_depth(obj: Any, max_depth: int = _MAX_RAW_EVENT_DEPTH) -> bool:
+def _needs_raw_summary(obj: Any, max_depth: int = _MAX_RAW_EVENT_DEPTH) -> bool:
     stack: list[tuple[Any, int]] = [(obj, 0)]
     while stack:
         cur, depth = stack.pop()
@@ -375,23 +83,18 @@ def _exceeds_depth(obj: Any, max_depth: int = _MAX_RAW_EVENT_DEPTH) -> bool:
             for v in vals:
                 if isinstance(v, (dict, list, tuple)):
                     stack.append((v, depth + 1))
+                elif isinstance(v, int) and not isinstance(v, bool) and abs(v) > _MAX_SAFE_INT:
+                    return True
     return False
-
-
-def _cap_str(val: Any, limit: int = _MAX_INCIDENT_STR) -> str | None:
-    if not isinstance(val, str) or not val:
-        return None
-    clean = "".join("?" if (ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F) else c for c in val)
-    return clean if len(clean) <= limit else f"{clean[:limit]}...[truncated]"
 
 
 def _cap_raw_event(raw_event: dict[str, Any]) -> dict[str, Any]:
     """Bound what an unauthenticated sender can make us persist per incident."""
     try:
-        encoded = json.dumps(raw_event, default=str, separators=(",", ":")).encode("utf-8")
+        encoded = json.dumps(raw_event, separators=(",", ":"), allow_nan=False).encode("utf-8")
     except (RecursionError, ValueError, TypeError):
         return {"truncated": True, "unserializable": True}
-    if len(encoded) <= _MAX_UNTRUSTED_RAW_BYTES and not _exceeds_depth(raw_event):
+    if len(encoded) <= _MAX_UNTRUSTED_RAW_BYTES and not _needs_raw_summary(raw_event):
         return raw_event
     return {
         "truncated": True,
@@ -402,16 +105,56 @@ def _cap_raw_event(raw_event: dict[str, Any]) -> dict[str, Any]:
 
 
 @dataclass
-class _StreamLock:
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    users: int = 0
-
-
-@dataclass
 class _GapState:
     expected_version: int
     first_seen: float
     incident_recorded: bool = False
+
+
+@dataclass(frozen=True)
+class _ResolvedStreamState:
+    status: Literal["empty", "active", "halted"]
+    cursor: StreamCursor | None = None
+    etag: str | None = None
+    tip: CheckpointRecord | None = None
+    healed_halt_incident: SecurityIncident | None = None
+
+
+def _build_halted_cursor(
+    cursor: StreamCursor | None,
+    *,
+    app_id: str,
+    ledger_id: str,
+    stream_key: str,
+    start_version: int,
+    reason: str,
+    halted_at: str,
+    updated_at: str | None = None,
+) -> StreamCursor:
+    if cursor is None:
+        return StreamCursor(
+            app_id=app_id,
+            ledger_id=ledger_id,
+            stream_key=stream_key,
+            start_version=start_version,
+            last_version=0,
+            last_entry_hash="",
+            last_checkpoint_hash="",
+            status="halted",
+            halted_reason=reason,
+            halted_at=halted_at,
+            updated_at=updated_at or halted_at,
+        )
+    if cursor.status == "halted":
+        return cursor
+    updates: dict[str, Any] = {
+        "status": "halted",
+        "halted_reason": cursor.halted_reason or reason,
+        "halted_at": cursor.halted_at or halted_at,
+    }
+    if updated_at is not None:
+        updates["updated_at"] = updated_at
+    return cursor.model_copy(update=updates)
 
 
 def _incident_metric_reason(reason: str) -> str:
@@ -459,7 +202,11 @@ class CheckpointReceiver:
         self._clock = clock
         self._meter = meter
         self._otel_counters: dict[str, Any] = {}
-        self._stream_locks: dict[tuple[str, str, str], _StreamLock] = {}
+        self._stream_locks: KeyedAsyncLock[tuple[str, str, str]] = KeyedAsyncLock()
+        self._ledger_locks: KeyedAsyncLock[tuple[str, str]] = KeyedAsyncLock()
+        self._sealed_ledgers: set[tuple[str, str]] = set()
+        self._warned_policy_ledgers: set[tuple[str, str]] = set()
+        self._last_synced_cfg: AllowlistConfig | None = None
         self._gap_states: dict[tuple[str, str, str], _GapState] = {}
         self._attestation_chunks: dict[tuple[str, str, str, str, int], dict[int, set[str]]] = {}
         self._checkpoints_written = 0
@@ -470,6 +217,97 @@ class CheckpointReceiver:
         self._last_accepted_at: str | None = None
         self._attestations_verified = 0
         self._last_attestation_at: str | None = None
+
+    async def _seal_ledger_worm(self, app_id: str, ledger_id: str) -> None:
+        pair = (app_id, ledger_id)
+        if pair in self._sealed_ledgers:
+            return
+        await self._storage.put_ledger_policy_if_absent(
+            LedgerPolicyRecord(
+                app_id=app_id,
+                ledger_id=ledger_id,
+                marker="sealed",
+                recorded_at=utc_now_iso(),
+            )
+        )
+        self._sealed_ledgers.add(pair)
+
+    async def _sync_policy_seals(self) -> None:
+        cfg = self._policy.active_config()
+        if cfg is self._last_synced_cfg:
+            return
+        for app_id, entry in cfg.apps.items():
+            reset_allowed = set(entry.chain_reset_ledgers)
+            for ledger_id in entry.ledgers:
+                if ledger_id not in reset_allowed:
+                    async with self._ledger_locks.acquire((app_id, ledger_id)):
+                        await self._seal_ledger_worm(app_id, ledger_id)
+        self._last_synced_cfg = cfg
+
+    async def _resolve_ledger_chain_reset(
+        self,
+        app_id: str,
+        ledger_id: str,
+        *,
+        entry_allows: bool | None = None,
+        is_empty_stream_v1: bool = False,
+    ) -> bool:
+        await self._sync_policy_seals()
+        pair = (app_id, ledger_id)
+        async with self._ledger_locks.acquire(pair):
+            policy_allows = self._policy.allows_chain_reset(app_id, ledger_id)
+            if entry_allows is False or not policy_allows:
+                await self._seal_ledger_worm(app_id, ledger_id)
+                if entry_allows is True and pair not in self._warned_policy_ledgers:
+                    self._warned_policy_ledgers.add(pair)
+                    logger.error(
+                        "Producer sent allow_chain_reset=True for strict/sealed ledger "
+                        "%s/%s; sealing WORM policy",
+                        app_id,
+                        ledger_id,
+                    )
+                return False
+            markers: frozenset[LedgerPolicyMarker] = frozenset()
+            if pair not in self._sealed_ledgers:
+                markers = await self._storage.get_ledger_policy(app_id, ledger_id)
+                if "sealed" in markers:
+                    self._sealed_ledgers.add(pair)
+            if pair in self._sealed_ledgers:
+                if pair not in self._warned_policy_ledgers:
+                    self._warned_policy_ledgers.add(pair)
+                    logger.error(
+                        "chain_reset_ledgers ignored for WORM-sealed ledger "
+                        "%s/%s; enforcing strict mode",
+                        app_id,
+                        ledger_id,
+                    )
+                return False
+            if "opt_in" in markers:
+                return True
+            existing_cursors = await self._authoritative_cursors()
+            has_existing = any(
+                c.app_id == app_id and c.ledger_id == ledger_id for c in existing_cursors
+            )
+            if has_existing or not is_empty_stream_v1:
+                await self._seal_ledger_worm(app_id, ledger_id)
+                if pair not in self._warned_policy_ledgers:
+                    self._warned_policy_ledgers.add(pair)
+                    logger.error(
+                        "chain_reset_ledgers rejected for non-empty or non-genesis ledger "
+                        "%s/%s; sealed WORM policy",
+                        app_id,
+                        ledger_id,
+                    )
+                return False
+            await self._storage.put_ledger_policy_if_absent(
+                LedgerPolicyRecord(
+                    app_id=app_id,
+                    ledger_id=ledger_id,
+                    marker="opt_in",
+                    recorded_at=utc_now_iso(),
+                )
+            )
+            return True
 
     def _emit_counter(
         self, name: str, amount: int = 1, attributes: dict[str, Any] | None = None
@@ -488,24 +326,6 @@ class CheckpointReceiver:
                 counter.add(amount)
         except Exception:
             return
-
-    @asynccontextmanager
-    async def _acquire_stream_lock(
-        self, app_id: str, ledger_id: str, stream_key: str
-    ) -> AsyncIterator[None]:
-        key = (app_id, ledger_id, stream_key)
-        entry = self._stream_locks.get(key)
-        if entry is None:
-            entry = _StreamLock()
-            self._stream_locks[key] = entry
-        entry.users += 1
-        try:
-            async with entry.lock:
-                yield
-        finally:
-            entry.users -= 1
-            if entry.users == 0 and self._stream_locks.get(key) is entry:
-                self._stream_locks.pop(key, None)
 
     async def _persist_halted_cursor(
         self,
@@ -528,29 +348,15 @@ class CheckpointReceiver:
                 cur, cur_etag = await self._storage.get_cursor(app_id, ledger_id, stream_key)
             if cur is not None and not fetch_first and cur.status == "halted":
                 return cur, cur_etag
-            halted = (
-                StreamCursor(
-                    app_id=app_id,
-                    ledger_id=ledger_id,
-                    stream_key=stream_key,
-                    start_version=start_version,
-                    last_version=0,
-                    last_entry_hash="",
-                    last_checkpoint_hash="",
-                    status="halted",
-                    halted_reason=reason,
-                    halted_at=halted_at,
-                    updated_at=now,
-                )
-                if cur is None
-                else cur.model_copy(
-                    update={
-                        "status": "halted",
-                        "halted_reason": cur.halted_reason or reason,
-                        "halted_at": cur.halted_at or halted_at,
-                        "updated_at": now,
-                    }
-                )
+            halted = _build_halted_cursor(
+                cur,
+                app_id=app_id,
+                ledger_id=ledger_id,
+                stream_key=stream_key,
+                start_version=start_version,
+                reason=reason,
+                halted_at=halted_at,
+                updated_at=now,
             )
             try:
                 await self._storage.put_cursor(halted, cur_etag)
@@ -590,11 +396,7 @@ class CheckpointReceiver:
             halted=halted,
             key_id=_cap_str(key_id),
             event_id=_cap_str(event_id),
-            raw_event=(
-                raw_event
-                if halt_stream and not _exceeds_depth(raw_event)
-                else _cap_raw_event(raw_event)
-            ),
+            raw_event=_cap_raw_event(raw_event),
         )
         await self._storage.put_incident(incident)
         self._incidents_recorded += 1
@@ -701,11 +503,14 @@ class CheckpointReceiver:
         *,
         reason: str,
         raw_event: dict[str, Any],
+        event: LedgerEntryAppendedEvent | None = None,
         entry: LedgerEntryData | None = None,
         key_id: str | None = None,
         event_id: str | None = None,
         halt_stream: bool = True,
     ) -> ProcessResult:
+        if event is not None:
+            entry, key_id, event_id = event.entry, event.key_id, event.event_id
         incident = await self._record_incident(
             reason=reason,
             raw_event=raw_event,
@@ -716,89 +521,56 @@ class CheckpointReceiver:
         )
         return ProcessResult(action="DROP", detail=incident.reason, incident=incident)
 
+    async def _run_incoming(self, coro: Awaitable[IncomingResult]) -> ProcessResult:
+        try:
+            outcome = await coro
+            if isinstance(outcome, VerifiedEntry):
+                entry = outcome.event.entry
+                async with self._stream_locks.acquire(
+                    (entry.app_id, entry.ledger_id, entry.stream_key)
+                ):
+                    return await self._apply_state_machine(outcome.raw_event, outcome.event)
+            if isinstance(outcome, VerifiedHeadAttestation):
+                return await self._apply_verified_attestation(outcome)
+            rejected = cast(RejectedEvent, outcome)
+            entry_ev = (
+                rejected.event if isinstance(rejected.event, LedgerEntryAppendedEvent) else None
+            )
+            return await self._drop_with_incident(
+                reason=rejected.detail,
+                raw_event=rejected.raw_event,
+                event=entry_ev,
+                key_id=rejected.key_id,
+                event_id=rejected.event_id,
+                halt_stream=False,
+            )
+        except _TRANSIENT_ERRORS as exc:
+            return ProcessResult(action="RETRY", detail=str(exc))
+
+    async def handle_bytes(self, raw: bytes) -> ProcessResult:
+        """Decode raw JSON bytes and process a Dapr CloudEvent or unwrapped event."""
+        return await self._run_incoming(
+            verify_incoming(
+                raw, key_resolver=self._key_resolver, policy=self._policy, accept_attestations=True
+            )
+        )
+
     async def handle_event(self, payload: dict[str, Any]) -> ProcessResult:
         """Process a Dapr CloudEvent envelope or unwrapped event dict."""
-        raw_event = payload.get("data", payload) if isinstance(payload, dict) else payload
-        if not isinstance(raw_event, dict):
-            try:
-                return await self._drop_with_incident(
-                    reason="invalid_event_payload",
-                    raw_event={"raw": payload},
-                    halt_stream=False,
-                )
-            except (
-                StorageUnavailableError,
-                PreconditionFailedError,
-                KeyResolutionTransientError,
-            ) as exc:
-                return ProcessResult(action="RETRY", detail=str(exc))
-        if raw_event.get("event_type") == "head_attestation":
-            return await self.process_head_attestation(raw_event)
-        return await self.process_raw_event(raw_event)
+        return await self._run_incoming(
+            verify_incoming(
+                payload,
+                key_resolver=self._key_resolver,
+                policy=self._policy,
+                accept_attestations=True,
+            )
+        )
 
     async def process_raw_event(self, raw_event: dict[str, Any]) -> ProcessResult:
         """Process an unwrapped LedgerEntryAppendedEvent dict."""
-        try:
-            try:
-                event = LedgerEntryAppendedEvent.model_validate(raw_event)
-            except ValidationError as exc:
-                return await self._drop_with_incident(
-                    reason=f"invalid_event_schema:{exc.error_count()}",
-                    raw_event=raw_event,
-                    event_id=raw_event.get("event_id") if isinstance(raw_event, dict) else None,
-                    halt_stream=False,
-                )
-
-            # Authenticate before touching stream state: nothing below may halt a stream
-            # unless the event is validly signed by a key allowlisted for its app_id.
-            reject = await self._authenticate_entry(event)
-            if reject is not None:
-                return await self._drop_with_incident(
-                    reason=reject,
-                    raw_event=raw_event,
-                    entry=event.entry,
-                    key_id=event.key_id,
-                    event_id=event.event_id,
-                    halt_stream=False,
-                )
-
-            entry = event.entry
-            async with self._acquire_stream_lock(entry.app_id, entry.ledger_id, entry.stream_key):
-                return await self._apply_state_machine(raw_event, event)
-        except (
-            StorageUnavailableError,
-            PreconditionFailedError,
-            KeyResolutionTransientError,
-        ) as exc:
-            return ProcessResult(action="RETRY", detail=str(exc))
-
-    async def _authenticate_entry(self, event: LedgerEntryAppendedEvent) -> str | None:
-        """Return a rejection reason, or None if the event is authentic and well-formed."""
-        entry = event.entry
-        if event.event_version != 1 or event.algorithm != "ES256":
-            return "unsupported_event_version_or_algorithm"
-        authorized, auth_reason = self._policy.is_authorized(
-            entry.app_id, entry.ledger_id, event.key_id
+        return await self._run_incoming(
+            verify_incoming_entry(raw_event, key_resolver=self._key_resolver, policy=self._policy)
         )
-        if not authorized:
-            return auth_reason or "unauthorized_producer"
-        check = await verify_entry(
-            entry,
-            entry_hash=event.entry_hash,
-            key_id=event.key_id,
-            algorithm=event.algorithm,
-            signature=event.signature,
-            key_resolver=self._key_resolver,
-        )
-        if not check.is_valid:
-            return check.tamper_reasons[0]
-        if not entry.actor.strip() or not entry.notes.strip():
-            return "missing_actor_or_notes"
-        try:
-            _parse_utc(entry.timestamp)
-        except (TypeError, ValueError):
-            return "invalid_timestamp"
-        return None
 
     async def _scan_worm_tip(self, start_cp: CheckpointRecord) -> CheckpointRecord:
         e = start_cp.entry
@@ -876,159 +648,181 @@ class CheckpointReceiver:
             if cp is not None:
                 tip = await self._scan_worm_tip(cp)
                 return await self._advance_cursor_to_checkpoint(tip, etag)
-        latest_fn = getattr(self._storage, "get_latest_checkpoint", None)
-        if callable(latest_fn):
-            cp = await latest_fn(app_id, ledger_id, stream_key)
-            if cp is not None:
-                tip = await self._scan_worm_tip(cp)
-                return await self._advance_cursor_to_checkpoint(tip, etag)
+        cp = await self._storage.get_latest_checkpoint(app_id, ledger_id, stream_key)
+        if cp is not None:
+            tip = await self._scan_worm_tip(cp)
+            return await self._advance_cursor_to_checkpoint(tip, etag)
         return None, etag
 
-    async def _verify_or_heal_cursor(
+    async def _recover_active_cursor_readonly(
         self,
         app_id: str,
         ledger_id: str,
         stream_key: str,
-        cursor: StreamCursor,
-        etag: str | None,
-    ) -> tuple[StreamCursor | None, str | None, CheckpointRecord | None]:
-        cp = (
+        *,
+        probe_versions: Iterable[int] = (),
+    ) -> StreamCursor | None:
+        cp: CheckpointRecord | None = None
+        for ver in sorted({v for v in probe_versions if v >= 1}, reverse=True):
+            cp = await self._storage.get_checkpoint(app_id, ledger_id, stream_key, ver)
+            if cp is not None:
+                break
+        if cp is None:
+            cp = await self._storage.get_latest_checkpoint(app_id, ledger_id, stream_key)
+        if cp is None:
+            return None
+        tip = await self._scan_worm_tip(cp)
+        return StreamCursor(
+            app_id=app_id,
+            ledger_id=ledger_id,
+            stream_key=stream_key,
+            start_version=tip.start_version,
+            last_version=tip.entry.version,
+            last_entry_hash=tip.entry_hash,
+            last_checkpoint_hash=tip.checkpoint_hash,
+            status="active",
+            updated_at=tip.accepted_at,
+        )
+
+    async def _resolve_stream_state(
+        self,
+        app_id: str,
+        ledger_id: str,
+        stream_key: str,
+        *,
+        probe_versions: Iterable[int] = (),
+        fast_forward: bool = False,
+        fast_forward_if_above: int | None = None,
+    ) -> _ResolvedStreamState:
+        """Resolve authoritative stream state from mutable cursor plus immutable WORM state."""
+        cursor, etag = await self._storage.get_cursor(app_id, ledger_id, stream_key)
+        halt_inc = await self._storage.get_halt(app_id, ledger_id, stream_key)
+        if halt_inc is not None and halt_inc.halted:
+            if cursor is not None and cursor.status == "halted":
+                return _ResolvedStreamState("halted", cursor=cursor, etag=etag)
+            halted, new_etag = await self._persist_halted_cursor(
+                app_id,
+                ledger_id,
+                stream_key,
+                start_version=halt_inc.version or 1,
+                reason=halt_inc.reason,
+                halted_at=halt_inc.detected_at,
+                cursor=cursor,
+                etag=etag,
+                fetch_first=False,
+            )
+            return _ResolvedStreamState(
+                "halted", cursor=halted, etag=new_etag, healed_halt_incident=halt_inc
+            )
+
+        if cursor is not None and cursor.status == "halted":
+            cursor, etag = await self._recover_cursor_if_worm_exists(
+                app_id,
+                ledger_id,
+                stream_key,
+                probe_versions=[*probe_versions, 1, cursor.start_version, cursor.last_version],
+                etag=etag,
+            )
+        elif cursor is None and probe_versions:
+            cursor, etag = await self._recover_cursor_if_worm_exists(
+                app_id, ledger_id, stream_key, probe_versions=probe_versions, etag=etag
+            )
+        if cursor is None:
+            return _ResolvedStreamState("empty", etag=etag)
+
+        tip = (
             await self._storage.get_checkpoint(app_id, ledger_id, stream_key, cursor.last_version)
             if cursor.last_version >= 1
             else None
         )
-        if cp is not None and (
-            cp.start_version,
-            cp.entry_hash,
-            cp.checkpoint_hash,
-        ) == (cursor.start_version, cursor.last_entry_hash, cursor.last_checkpoint_hash):
-            return cursor, etag, cp
-        healed, new_etag = await self._recover_cursor_if_worm_exists(
-            app_id,
-            ledger_id,
-            stream_key,
-            probe_versions=[1, cursor.start_version, cursor.last_version],
-            etag=etag,
-        )
-        if healed is None:
-            return None, new_etag, None
-        tip = await self._storage.get_checkpoint(app_id, ledger_id, stream_key, healed.last_version)
-        return healed, new_etag, tip
+        if tip is None or (tip.start_version, tip.entry_hash, tip.checkpoint_hash) != (
+            cursor.start_version,
+            cursor.last_entry_hash,
+            cursor.last_checkpoint_hash,
+        ):
+            cursor, etag = await self._recover_cursor_if_worm_exists(
+                app_id,
+                ledger_id,
+                stream_key,
+                probe_versions=[1, cursor.start_version, cursor.last_version],
+                etag=etag,
+            )
+            if cursor is None:
+                return _ResolvedStreamState("empty", etag=etag)
+            tip = await self._storage.get_checkpoint(
+                app_id, ledger_id, stream_key, cursor.last_version
+            )
+            if tip is None:
+                return _ResolvedStreamState("empty", etag=etag)
 
-    async def _enforce_worm_halt(
-        self,
-        app_id: str,
-        ledger_id: str,
-        stream_key: str,
-        cursor: StreamCursor | None,
-        etag: str | None,
-    ) -> tuple[StreamCursor | None, str | None, SecurityIncident | None]:
-        if cursor is not None and cursor.status == "halted":
-            return cursor, etag, None
-        get_halt = getattr(self._storage, "get_halt", None)
-        if not callable(get_halt):
-            return cursor, etag, None
-        halt_inc = await get_halt(app_id, ledger_id, stream_key)
-        if halt_inc is None:
-            return cursor, etag, None
-        halted, new_etag = await self._persist_halted_cursor(
-            app_id,
-            ledger_id,
-            stream_key,
-            start_version=halt_inc.version or 1,
-            reason=halt_inc.reason,
-            halted_at=halt_inc.detected_at,
-            cursor=cursor,
-            etag=etag,
-            fetch_first=False,
-        )
-        return halted, new_etag, halt_inc
+        if fast_forward or (
+            fast_forward_if_above is not None and fast_forward_if_above > cursor.last_version + 1
+        ):
+            cursor, etag = await self._fast_forward_stale_cursor(cursor, etag)
+            if cursor.last_version != tip.entry.version:
+                refreshed = await self._storage.get_checkpoint(
+                    app_id, ledger_id, stream_key, cursor.last_version
+                )
+                if refreshed is None:
+                    raise StorageUnavailableError("WORM checkpoint vanished during fast-forward")
+                tip = refreshed
+
+        return _ResolvedStreamState("active", cursor=cursor, etag=etag, tip=tip)
 
     async def _apply_state_machine(
         self, raw_event: dict[str, Any], event: LedgerEntryAppendedEvent
     ) -> ProcessResult:
         entry = event.entry
-        cursor, etag = await self._storage.get_cursor(
-            entry.app_id, entry.ledger_id, entry.stream_key
-        )
-        cursor, etag, healed_inc = await self._enforce_worm_halt(
-            entry.app_id, entry.ledger_id, entry.stream_key, cursor, etag
-        )
-        if healed_inc is not None and healed_inc.event_id == _cap_str(event.event_id):
-            return ProcessResult(action="DROP", detail=healed_inc.reason, incident=healed_inc)
-
-        if cursor is not None and cursor.status == "halted":
-            return await self._drop_with_incident(
-                reason=f"stream_halted:{cursor.halted_reason}",
-                raw_event=raw_event,
-                entry=entry,
-                key_id=event.key_id,
-                event_id=event.event_id,
-                halt_stream=False,
-            )
-
         pinned = self._policy.expected_start_version(
             entry.app_id, entry.ledger_id, entry.stream_key
         )
-        if cursor is None and (entry.version > 1 or pinned != 1):
+        probes: list[int] = []
+        if entry.version > 1 or pinned != 1:
             probes = [1, entry.version - 1, entry.version]
             if pinned is not None and pinned > 1:
                 probes.append(pinned)
-            cursor, etag = await self._recover_cursor_if_worm_exists(
-                entry.app_id, entry.ledger_id, entry.stream_key, probe_versions=probes, etag=etag
+
+        state = await self._resolve_stream_state(
+            entry.app_id,
+            entry.ledger_id,
+            entry.stream_key,
+            probe_versions=probes,
+            fast_forward_if_above=entry.version,
+        )
+        if state.status == "halted":
+            healed_inc = state.healed_halt_incident
+            if healed_inc is not None and healed_inc.event_id == _cap_str(event.event_id):
+                return ProcessResult(action="DROP", detail=healed_inc.reason, incident=healed_inc)
+            halted_reason = state.cursor.halted_reason if state.cursor is not None else ""
+            return await self._drop_with_incident(
+                reason=f"stream_halted:{halted_reason}",
+                raw_event=raw_event,
+                event=event,
+                halt_stream=False,
             )
+        if state.status == "empty" or state.cursor is None or state.tip is None:
+            return await self._handle_empty_stream(raw_event, event, etag=state.etag)
 
-        prev_cp: CheckpointRecord | None = None
-        if cursor is not None:
-            cursor, etag, prev_cp = await self._verify_or_heal_cursor(
-                entry.app_id, entry.ledger_id, entry.stream_key, cursor, etag
-            )
-            if cursor is not None and cursor.status == "halted":
-                return await self._drop_with_incident(
-                    reason=f"stream_halted:{cursor.halted_reason}",
-                    raw_event=raw_event,
-                    entry=entry,
-                    key_id=event.key_id,
-                    event_id=event.event_id,
-                    halt_stream=False,
-                )
-
-        if cursor is None or prev_cp is None:
-            return await self._handle_empty_stream(raw_event, event, etag=etag)
-
-        if entry.version > cursor.last_version + 1:
-            cursor, etag = await self._fast_forward_stale_cursor(cursor, etag)
-            if cursor.status == "halted":
-                return await self._drop_with_incident(
-                    reason=f"stream_halted:{cursor.halted_reason}",
-                    raw_event=raw_event,
-                    entry=entry,
-                    key_id=event.key_id,
-                    event_id=event.event_id,
-                    halt_stream=False,
-                )
-            if cursor.last_version != prev_cp.entry.version:
-                refreshed = await self._storage.get_checkpoint(
-                    entry.app_id, entry.ledger_id, entry.stream_key, cursor.last_version
-                )
-                if refreshed is None:
-                    raise StorageUnavailableError("WORM checkpoint vanished during fast-forward")
-                prev_cp = refreshed
+        can_reset = await self._resolve_ledger_chain_reset(
+            entry.app_id,
+            entry.ledger_id,
+            entry_allows=entry.allow_chain_reset,
+            is_empty_stream_v1=False,
+        )
+        cursor, etag, prev_cp = state.cursor, state.etag, state.tip
 
         if entry.version < prev_cp.start_version:
             return await self._drop_with_incident(
                 reason=f"version_before_start:{entry.version}<{prev_cp.start_version}",
                 raw_event=raw_event,
-                entry=entry,
-                key_id=event.key_id,
-                event_id=event.event_id,
+                event=event,
             )
 
         if entry.version <= cursor.last_version:
             existing = await self._storage.get_checkpoint(
                 entry.app_id, entry.ledger_id, entry.stream_key, entry.version
             )
-            if existing is not None and _entries_equivalent(existing, event):
+            if existing is not None and checkpoint_matches_event(existing, event):
                 self._duplicates_accepted += 1
                 self._emit_counter("dapr_ledger.duplicates_accepted")
                 return ProcessResult(action="SUCCESS", detail="duplicate_accepted")
@@ -1039,9 +833,7 @@ class CheckpointReceiver:
                     else f"checkpoint_missing_for_known_version:v{entry.version}"
                 ),
                 raw_event=raw_event,
-                entry=entry,
-                key_id=event.key_id,
-                event_id=event.event_id,
+                event=event,
             )
 
         if entry.version > cursor.last_version + 1:
@@ -1052,20 +844,31 @@ class CheckpointReceiver:
                 detail=f"version_gap:expected_{cursor.last_version + 1}_got_{entry.version}",
             )
 
+        is_chain_reset = False
         if entry.prev_hash != prev_cp.entry_hash:
-            return await self._drop_with_incident(
-                reason="prev_hash_mismatch",
-                raw_event=raw_event,
-                entry=entry,
-                key_id=event.key_id,
-                event_id=event.event_id,
-            )
+            if can_reset and entry.allow_chain_reset and entry.prev_hash is None:
+                is_chain_reset = True
+                await self._record_incident(
+                    reason=f"chain_reset_detected:v{entry.version}_after_v{cursor.last_version}",
+                    raw_event=raw_event,
+                    entry=entry,
+                    key_id=event.key_id,
+                    event_id=event.event_id,
+                    halt_stream=False,
+                )
+            else:
+                return await self._drop_with_incident(
+                    reason="prev_hash_mismatch",
+                    raw_event=raw_event,
+                    event=event,
+                )
 
         return await self._persist_checkpoint_and_cursor(
             raw_event=raw_event,
             event=event,
             start_version=prev_cp.start_version,
             prev_checkpoint_hash=prev_cp.checkpoint_hash,
+            chain_reset=is_chain_reset,
             etag=etag,
         )
 
@@ -1091,29 +894,29 @@ class CheckpointReceiver:
             return await self._drop_with_incident(
                 reason=f"start_version_below_pin:{entry.version}<{pinned}",
                 raw_event=raw_event,
-                entry=entry,
-                key_id=event.key_id,
-                event_id=event.event_id,
+                event=event,
             )
 
         if entry.version == 1 and entry.prev_hash is not None:
             return await self._drop_with_incident(
                 reason="invalid_genesis_prev_hash",
                 raw_event=raw_event,
-                entry=entry,
-                key_id=event.key_id,
-                event_id=event.event_id,
+                event=event,
             )
 
         if entry.version > 1 and entry.prev_hash is None:
             return await self._drop_with_incident(
                 reason="invalid_non_genesis_prev_hash",
                 raw_event=raw_event,
-                entry=entry,
-                key_id=event.key_id,
-                event_id=event.event_id,
+                event=event,
             )
 
+        await self._resolve_ledger_chain_reset(
+            entry.app_id,
+            entry.ledger_id,
+            entry_allows=entry.allow_chain_reset,
+            is_empty_stream_v1=(entry.version == 1),
+        )
         return await self._persist_checkpoint_and_cursor(
             raw_event=raw_event,
             event=event,
@@ -1129,17 +932,19 @@ class CheckpointReceiver:
         event: LedgerEntryAppendedEvent,
         start_version: int,
         prev_checkpoint_hash: str | None,
+        chain_reset: bool = False,
         etag: str | None,
     ) -> ProcessResult:
         entry = event.entry
         now = utc_now_iso()
-        checkpoint_hash = _compute_checkpoint_hash(
+        checkpoint_hash = compute_checkpoint_hash(
             entry_hash=event.entry_hash,
             prev_checkpoint_hash=prev_checkpoint_hash,
             start_version=start_version,
             key_id=event.key_id,
             algorithm=event.algorithm,
             signature=event.signature,
+            chain_reset=chain_reset,
         )
         record = CheckpointRecord(
             format_version=1,
@@ -1148,6 +953,7 @@ class CheckpointReceiver:
             checkpoint_hash=checkpoint_hash,
             prev_checkpoint_hash=prev_checkpoint_hash,
             start_version=start_version,
+            chain_reset=chain_reset,
             key_id=event.key_id,
             algorithm=event.algorithm,
             signature=event.signature,
@@ -1166,20 +972,16 @@ class CheckpointReceiver:
                 return await self._drop_with_incident(
                     reason=f"checkpoint_missing_for_known_version:v{entry.version}",
                     raw_event=raw_event,
-                    entry=entry,
-                    key_id=event.key_id,
-                    event_id=event.event_id,
+                    event=event,
                 )
             tip = await self._scan_worm_tip(existing)
-            if not _entries_equivalent(existing, event):
+            if not checkpoint_matches_event(existing, event):
                 if etag is None or tip.entry.version > entry.version:
                     await self._advance_cursor_to_checkpoint(tip, etag)
                 return await self._drop_with_incident(
                     reason=f"fork_detected:v{entry.version}",
                     raw_event=raw_event,
-                    entry=entry,
-                    key_id=event.key_id,
-                    event_id=event.event_id,
+                    event=event,
                 )
             record = tip
 
@@ -1215,171 +1017,118 @@ class CheckpointReceiver:
         checkpointed (`rollback_detected`) or a different hash at a checkpointed version
         (`fork_detected`) records an incident and halts that stream.
         """
-        try:
-            try:
-                event = HeadAttestationEvent.model_validate(raw_event)
-            except ValidationError as exc:
-                return await self._drop_with_incident(
-                    reason=f"invalid_attestation_schema:{exc.error_count()}",
-                    raw_event=raw_event,
-                    event_id=raw_event.get("event_id"),
-                    halt_stream=False,
+        return await self._run_incoming(
+            verify_incoming_attestation(
+                raw_event, key_resolver=self._key_resolver, policy=self._policy
+            )
+        )
+
+    async def _apply_verified_attestation(self, verified: VerifiedHeadAttestation) -> ProcessResult:
+        await self._sync_policy_seals()
+        event = verified.event
+        raw_event = verified.raw_event
+        data = event.attestation
+        attested_at_iso = verified.attested_at_iso
+        attested_at_dt = verified.attested_at
+
+        self._attestations_verified += 1
+        self._emit_counter("dapr_ledger.attestations_verified")
+        self._last_attestation_at = utc_now_iso()
+        counts: dict[str, int] = {}
+        incidents: list[SecurityIncident] = []
+        for head in data.heads:
+            async with self._stream_locks.acquire((data.app_id, data.ledger_id, head.stream_key)):
+                outcome = await self._check_attested_head(
+                    raw_event, event, head, attested_at=attested_at_dt
                 )
-            data = event.attestation
-            reject: str | None = None
-            attested_at_dt: datetime | None = None
-            attested_at_iso = ""
-            if event.event_version != 1 or event.algorithm != "ES256":
-                reject = "unsupported_attestation_version_or_algorithm"
-            elif (
-                (data.chunk_index is None) != (data.total_chunks is None)
-                or (
-                    data.chunk_index is not None
-                    and data.total_chunks is not None
-                    and data.chunk_index >= data.total_chunks
-                )
-                or (data.total_chunks is not None and data.total_chunks > 1 and not data.batch_id)
+            if isinstance(outcome, SecurityIncident):
+                incidents.append(outcome)
+                outcome = "incident"
+            counts[outcome] = counts.get(outcome, 0) + 1
+
+        eff_index = data.chunk_index if data.chunk_index is not None else 0
+        eff_total = data.total_chunks if data.total_chunks is not None else 1
+        chunk_keys = {h.stream_key for h in data.heads}
+        batch_key: tuple[str, str, str, str, int] | None = None
+        complete_keys: set[str] | None
+        if eff_total == 1:
+            complete_keys = chunk_keys
+        else:
+            batch_key = (
+                data.app_id,
+                data.ledger_id,
+                data.batch_id or "",
+                attested_at_iso,
+                eff_total,
+            )
+            if (
+                batch_key not in self._attestation_chunks
+                and len(self._attestation_chunks) >= _MAX_INFLIGHT_ATTESTATION_CHUNKS
             ):
-                reject = "invalid_attestation_chunks"
-            else:
-                try:
-                    attested_at_iso = normalize_timestamp(data.attested_at)
-                    attested_at_dt = _parse_utc(attested_at_iso)
-                except (TypeError, ValueError):
-                    reject = "invalid_attested_at"
+                self._attestation_chunks.pop(next(iter(self._attestation_chunks)), None)
+            chunk_map = self._attestation_chunks.setdefault(batch_key, {})
+            chunk_map[eff_index] = chunk_keys
+            complete_keys = (
+                set().union(*chunk_map.values()) if len(chunk_map) == eff_total else None
+            )
 
-            if reject is None:
-                authorized, auth_reason = self._policy.is_authorized(
-                    data.app_id, data.ledger_id, event.key_id
-                )
-                if not authorized:
-                    reject = auth_reason or "unauthorized_producer"
-                else:
-                    check = await verify_head_attestation(
-                        data,
-                        attestation_hash=event.attestation_hash,
-                        key_id=event.key_id,
-                        algorithm=event.algorithm,
-                        signature=event.signature,
-                        key_resolver=self._key_resolver,
-                    )
-                    if not check.is_valid:
-                        reject = check.tamper_reasons[0]
-            if reject is not None or attested_at_dt is None:
-                return await self._drop_with_incident(
-                    reason=f"attestation_rejected:{reject or 'invalid_attested_at'}",
-                    raw_event=raw_event,
-                    key_id=event.key_id,
-                    event_id=event.event_id,
-                    halt_stream=False,
-                )
-
-            self._attestations_verified += 1
-            self._emit_counter("dapr_ledger.attestations_verified")
-            self._last_attestation_at = utc_now_iso()
-            counts: dict[str, int] = {}
-            incidents: list[SecurityIncident] = []
-            for head in data.heads:
-                async with self._acquire_stream_lock(data.app_id, data.ledger_id, head.stream_key):
-                    outcome = await self._check_attested_head(raw_event, event, head)
-                if isinstance(outcome, SecurityIncident):
-                    incidents.append(outcome)
-                    outcome = "incident"
-                counts[outcome] = counts.get(outcome, 0) + 1
-
-            eff_index = data.chunk_index if data.chunk_index is not None else 0
-            eff_total = data.total_chunks if data.total_chunks is not None else 1
-            chunk_keys = {h.stream_key for h in data.heads}
-            batch_key: tuple[str, str, str, str, int] | None = None
-            complete_keys: set[str] | None
-            if eff_total == 1:
-                complete_keys = chunk_keys
-            else:
-                batch_key = (
-                    data.app_id,
-                    data.ledger_id,
-                    data.batch_id or "",
-                    attested_at_iso,
-                    eff_total,
-                )
+        if complete_keys is not None:
+            cursors = await self._authoritative_cursors()
+            for cur in cursors:
                 if (
-                    batch_key not in self._attestation_chunks
-                    and len(self._attestation_chunks) >= _MAX_INFLIGHT_ATTESTATION_CHUNKS
+                    cur.app_id == data.app_id
+                    and cur.ledger_id == data.ledger_id
+                    and cur.status == "active"
+                    and cur.stream_key not in complete_keys
                 ):
-                    self._attestation_chunks.pop(next(iter(self._attestation_chunks)), None)
-                chunk_map = self._attestation_chunks.setdefault(batch_key, {})
-                chunk_map[eff_index] = chunk_keys
-                complete_keys = (
-                    set().union(*chunk_map.values()) if len(chunk_map) == eff_total else None
-                )
-
-            if complete_keys is not None:
-                cursors = await self._storage.list_cursors()
-                for cur in cursors:
-                    if (
-                        cur.app_id == data.app_id
-                        and cur.ledger_id == data.ledger_id
-                        and cur.status == "active"
-                        and cur.stream_key not in complete_keys
+                    async with self._stream_locks.acquire(
+                        (data.app_id, data.ledger_id, cur.stream_key)
                     ):
-                        async with self._acquire_stream_lock(
-                            data.app_id, data.ledger_id, cur.stream_key
-                        ):
-                            outcome = await self._check_missing_attested_stream(
-                                raw_event, event, cur.stream_key, attested_at=attested_at_dt
-                            )
-                        if isinstance(outcome, SecurityIncident):
-                            incidents.append(outcome)
-                            outcome = "incident"
-                        counts[outcome] = counts.get(outcome, 0) + 1
-                if batch_key is not None:
-                    self._attestation_chunks.pop(batch_key, None)
+                        outcome = await self._check_missing_attested_stream(
+                            raw_event, event, cur.stream_key, attested_at=attested_at_dt
+                        )
+                    if isinstance(outcome, SecurityIncident):
+                        incidents.append(outcome)
+                        outcome = "incident"
+                    counts[outcome] = counts.get(outcome, 0) + 1
+            if batch_key is not None:
+                self._attestation_chunks.pop(batch_key, None)
 
-            summary = ",".join(f"{k}={v}" for k, v in sorted(counts.items())) or "empty"
-            if incidents:
-                return ProcessResult(
-                    action="DROP",
-                    detail=f"attestation_incidents:{len(incidents)}:{summary}",
-                    incident=incidents[0],
-                )
-            return ProcessResult(action="SUCCESS", detail=f"attestation_checked:{summary}")
-        except (
-            StorageUnavailableError,
-            PreconditionFailedError,
-            KeyResolutionTransientError,
-        ) as exc:
-            return ProcessResult(action="RETRY", detail=str(exc))
+        summary = ",".join(f"{k}={v}" for k, v in sorted(counts.items())) or "empty"
+        if incidents:
+            return ProcessResult(
+                action="DROP",
+                detail=f"attestation_incidents:{len(incidents)}:{summary}",
+                incident=incidents[0],
+            )
+        return ProcessResult(action="SUCCESS", detail=f"attestation_checked:{summary}")
 
     async def _check_attested_head(
-        self, raw_event: dict[str, Any], event: HeadAttestationEvent, head: StreamHead
+        self,
+        raw_event: dict[str, Any],
+        event: HeadAttestationEvent,
+        head: StreamHead,
+        *,
+        attested_at: datetime,
     ) -> str | SecurityIncident:
         data = event.attestation
         stream_id = (data.app_id, data.ledger_id, head.stream_key)
-        cursor, etag = await self._storage.get_cursor(data.app_id, data.ledger_id, head.stream_key)
-        cursor, etag, _ = await self._enforce_worm_halt(
-            data.app_id, data.ledger_id, head.stream_key, cursor, etag
+        pinned = self._policy.expected_start_version(data.app_id, data.ledger_id, head.stream_key)
+        probes = [1, head.version]
+        if pinned is not None and pinned > 1:
+            probes.append(pinned)
+
+        state = await self._resolve_stream_state(
+            data.app_id,
+            data.ledger_id,
+            head.stream_key,
+            probe_versions=probes,
+            fast_forward=True,
         )
-        if cursor is not None and cursor.status == "halted":
+        if state.status == "halted":
             self._gap_states.pop(stream_id, None)
             return "skipped"
-        if cursor is None:
-            pinned = self._policy.expected_start_version(
-                data.app_id, data.ledger_id, head.stream_key
-            )
-            probes = [1, head.version]
-            if pinned is not None and pinned > 1:
-                probes.append(pinned)
-            cursor, etag = await self._recover_cursor_if_worm_exists(
-                data.app_id, data.ledger_id, head.stream_key, probe_versions=probes, etag=etag
-            )
-        if cursor is not None:
-            cursor, etag, _ = await self._verify_or_heal_cursor(
-                data.app_id, data.ledger_id, head.stream_key, cursor, etag
-            )
-        if cursor is None:
-            pinned = self._policy.expected_start_version(
-                data.app_id, data.ledger_id, head.stream_key
-            )
+        if state.status == "empty" or state.cursor is None:
             if pinned is not None and head.version < pinned:
                 return "skipped"
             expected_v = pinned if pinned is not None else 0
@@ -1394,20 +1143,13 @@ class CheckpointReceiver:
                 event_id=event.event_id,
             )
             return incident if incident is not None else "unknown_stream"
-        if cursor.status != "halted":
-            cursor, etag = await self._fast_forward_stale_cursor(cursor, etag)
-        if cursor.status == "halted":
-            self._gap_states.pop(stream_id, None)
-            return "skipped"
+
+        cursor = state.cursor
         if head.version < cursor.start_version:
             first_cp = await self._storage.get_checkpoint(
                 data.app_id, data.ledger_id, head.stream_key, cursor.start_version
             )
             if first_cp is None:
-                return "skipped"
-            try:
-                attested_at = _parse_utc(data.attested_at)
-            except (TypeError, ValueError):
                 return "skipped"
             return await self._check_rollback_skew(
                 raw_event=raw_event,
@@ -1436,12 +1178,16 @@ class CheckpointReceiver:
         if checkpoint is None:
             return "skipped"
         if checkpoint.entry_hash != head.entry_hash:
+            can_reset = await self._resolve_ledger_chain_reset(
+                data.app_id, data.ledger_id, entry_allows=None, is_empty_stream_v1=False
+            )
             return await self._record_incident(
                 reason=f"fork_detected:attested_v{head.version}_hash_differs",
                 raw_event=raw_event,
                 entry=checkpoint.entry,
                 key_id=event.key_id,
                 event_id=event.event_id,
+                halt_stream=not can_reset,
             )
         if head.version == cursor.last_version:
             self._gap_states.pop(stream_id, None)
@@ -1451,10 +1197,6 @@ class CheckpointReceiver:
             data.app_id, data.ledger_id, head.stream_key, head.version + 1
         )
         if next_cp is None:
-            return "skipped"
-        try:
-            attested_at = _parse_utc(data.attested_at)
-        except (TypeError, ValueError):
             return "skipped"
         return await self._check_rollback_skew(
             raw_event=raw_event,
@@ -1493,12 +1235,19 @@ class CheckpointReceiver:
                 else lost_cp
             )
             ref_entry = (latest_cp or lost_cp).entry
+        can_reset = await self._resolve_ledger_chain_reset(
+            event.attestation.app_id,
+            event.attestation.ledger_id,
+            entry_allows=None,
+            is_empty_stream_v1=False,
+        )
         return await self._record_incident(
             reason=reason,
             raw_event=raw_event,
             entry=ref_entry,
             key_id=event.key_id,
             event_id=event.event_id,
+            halt_stream=not can_reset,
         )
 
     async def _check_missing_attested_stream(
@@ -1511,21 +1260,14 @@ class CheckpointReceiver:
     ) -> str | SecurityIncident:
         data = event.attestation
         stream_id = (data.app_id, data.ledger_id, stream_key)
-        cursor, etag = await self._storage.get_cursor(data.app_id, data.ledger_id, stream_key)
-        cursor, etag, _ = await self._enforce_worm_halt(
-            data.app_id, data.ledger_id, stream_key, cursor, etag
+        state = await self._resolve_stream_state(
+            data.app_id, data.ledger_id, stream_key, fast_forward=True
         )
-        if cursor is None or cursor.status == "halted":
+        if state.status != "active" or state.cursor is None:
+            if state.status == "halted":
+                self._gap_states.pop(stream_id, None)
             return "skipped"
-        cursor, etag, _ = await self._verify_or_heal_cursor(
-            data.app_id, data.ledger_id, stream_key, cursor, etag
-        )
-        if cursor is None or cursor.status == "halted":
-            return "skipped"
-        cursor, etag = await self._fast_forward_stale_cursor(cursor, etag)
-        if cursor.status == "halted":
-            self._gap_states.pop(stream_id, None)
-            return "skipped"
+        cursor = state.cursor
         first_cp = await self._storage.get_checkpoint(
             data.app_id, data.ledger_id, stream_key, cursor.start_version
         )
@@ -1542,52 +1284,57 @@ class CheckpointReceiver:
 
     @staticmethod
     def _overlay_worm_halt(cursor: StreamCursor | None, h: SecurityIncident) -> StreamCursor:
-        if cursor is None:
-            return StreamCursor(
-                app_id=h.app_id or "",
-                ledger_id=h.ledger_id or "",
-                stream_key=h.stream_key or "",
-                start_version=h.version or 1,
-                last_version=0,
-                last_entry_hash="",
-                last_checkpoint_hash="",
-                status="halted",
-                halted_reason=h.reason,
-                halted_at=h.detected_at,
-                updated_at=h.detected_at,
-            )
-        if cursor.status == "halted":
-            return cursor
-        return cursor.model_copy(
-            update={
-                "status": "halted",
-                "halted_reason": cursor.halted_reason or h.reason,
-                "halted_at": cursor.halted_at or h.detected_at,
-            }
+        return _build_halted_cursor(
+            cursor,
+            app_id=h.app_id or "",
+            ledger_id=h.ledger_id or "",
+            stream_key=h.stream_key or "",
+            start_version=h.version or 1,
+            reason=h.reason,
+            halted_at=h.detected_at,
         )
 
     async def get_cursor(self, app_id: str, ledger_id: str, stream_key: str) -> StreamCursor | None:
         cursor, _ = await self._storage.get_cursor(app_id, ledger_id, stream_key)
+        halt_inc = await self._storage.get_halt(app_id, ledger_id, stream_key)
+        if halt_inc is not None and halt_inc.halted:
+            return (
+                cursor
+                if (cursor is not None and cursor.status == "halted")
+                else self._overlay_worm_halt(cursor, halt_inc)
+            )
         if cursor is not None and cursor.status == "halted":
-            return cursor
-        get_halt = getattr(self._storage, "get_halt", None)
-        if callable(get_halt):
-            halt_inc = await get_halt(app_id, ledger_id, stream_key)
-            if halt_inc is not None and halt_inc.halted:
-                return self._overlay_worm_halt(cursor, halt_inc)
+            return await self._recover_active_cursor_readonly(
+                app_id,
+                ledger_id,
+                stream_key,
+                probe_versions=(1, cursor.start_version, cursor.last_version),
+            )
         return cursor
 
     async def _authoritative_cursors(self) -> list[StreamCursor]:
         cursors = await self._storage.list_cursors()
-        list_halts = getattr(self._storage, "list_halts", None)
-        if not callable(list_halts):
-            return cursors
-        halts = await list_halts()
-        by_sid = {(c.app_id, c.ledger_id, c.stream_key): c for c in cursors}
-        for h in halts:
-            if not (h.halted and h.app_id and h.ledger_id and h.stream_key):
-                continue
-            sid = (h.app_id, h.ledger_id, h.stream_key)
+        halts = await self._storage.list_halts()
+        halt_by_sid = {
+            (h.app_id, h.ledger_id, h.stream_key): h
+            for h in halts
+            if h.halted and h.app_id and h.ledger_id and h.stream_key
+        }
+        by_sid: dict[tuple[str, str, str], StreamCursor] = {}
+        for c in cursors:
+            sid = (c.app_id, c.ledger_id, c.stream_key)
+            if c.status == "halted" and sid not in halt_by_sid:
+                active_c = await self._recover_active_cursor_readonly(
+                    c.app_id,
+                    c.ledger_id,
+                    c.stream_key,
+                    probe_versions=(1, c.start_version, c.last_version),
+                )
+                if active_c is not None:
+                    by_sid[sid] = active_c
+            else:
+                by_sid[sid] = c
+        for sid, h in halt_by_sid.items():
             by_sid[sid] = self._overlay_worm_halt(by_sid.get(sid), h)
         return [by_sid[sid] for sid in sorted(by_sid)]
 
@@ -1612,6 +1359,7 @@ class CheckpointReceiver:
         if offset < 0:
             raise ValueError("offset must be >= 0")
 
+        await self._sync_policy_seals()
         cursors = await self._authoritative_cursors()
         filtered = [
             c
@@ -1643,6 +1391,7 @@ class CheckpointReceiver:
         return await self._storage.list_incidents(limit=limit)
 
     async def get_metrics(self) -> MetricsSummary:
+        await self._sync_policy_seals()
         cursors = await self._authoritative_cursors()
         halted = sum(1 for c in cursors if c.status == "halted")
         return MetricsSummary(

@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="270" viewBox="0 0 880 270">
+  <title>Failure mode 2: Message bus delay or lost messages</title>
+  <desc>When messages 4955 to 4999 are delayed or lost, the receiver waits at 4954 and returns RETRY until outbox or reconcile re-sends them.</desc>
+  <defs>
+    <marker id="arrow-blue" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#2563eb"/></marker>
+    <marker id="arrow-slate" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#475569"/></marker>
+    <marker id="arrow-green" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#059669"/></marker>
+    <marker id="arrow-amber" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#d97706"/></marker>
+    <marker id="arrow-red" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#dc2626"/></marker>
+    <marker id="arrow-purple" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#7c3aed"/></marker>
+  </defs>
+  <rect x="1" y="1" width="878" height="268" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="24" y="34" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="18" font-weight="700" fill="#0f172a">FM2: Message bus delay or lost messages</text>
+  <text x="24" y="54" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#475569">Receiver waits for missing version 4955 without locking the stream</text>
+  <rect x="24" y="78" width="240" height="106" rx="8" fill="#ffffff" stroke="#3b82f6" stroke-width="1.5"/>
+  <text x="34" y="101" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#1e40af">Producer Working DB</text>
+  <text x="34" y="118" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Holds v1..v4954 and v4955..v5000</text>
+  <text x="34" y="133" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Writes continue normally</text>
+  <text x="34" y="148" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Status: producer_ahead</text>
+  <rect x="312" y="78" width="232" height="106" rx="8" fill="#ffffff" stroke="#f59e0b" stroke-width="1.5"/>
+  <text x="322" y="101" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#92400e">Dapr Message Bus</text>
+  <text x="322" y="118" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">v4955..v4999 delayed or lost</text>
+  <text x="322" y="133" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">v5000 arrives out of order</text>
+  <rect x="592" y="78" width="264" height="106" rx="8" fill="#ffffff" stroke="#f59e0b" stroke-width="1.5"/>
+  <text x="602" y="101" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#92400e">Receiver + WORM (at v4954)</text>
+  <text x="602" y="118" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Waits for v4955, returns RETRY</text>
+  <text x="602" y="133" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Logs version_gap_timeout</text>
+  <text x="602" y="148" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">halted=False (not locked)</text>
+  <line x1="264" y1="130" x2="312" y2="130" stroke="#2563eb" stroke-width="2.0" marker-end="url(#arrow-blue)"/>
+  <line x1="544" y1="130" x2="592" y2="130" stroke="#d97706" stroke-width="2.0" marker-end="url(#arrow-amber)"/>
+  <rect x="130" y="204" width="620" height="54" rx="8" fill="#ffffff" stroke="#10b981" stroke-width="1.5"/>
+  <text x="440.0" y="227" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#065f46">Automatic or Pre-Start Recovery</text>
+  <text x="440.0" y="244" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Outbox timer (every 5s) or dapr-ledger-reconcile re-sends v4955..v5000 to close the gap</text>
+</svg>

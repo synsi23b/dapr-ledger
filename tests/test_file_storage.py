@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -256,6 +257,173 @@ class TestFileCheckpointStorage(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await storage.get_cursor("svc", "cfg", "k1"))[0], cur)
             finally:
                 os.chmod(worm_dir, 0o755)
+
+
+class TestFileCheckpointStorageErrorPaths(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def _cp(version: int = 1, stream_key: str = "s1") -> CheckpointRecord:
+        return CheckpointRecord(
+            entry=LedgerEntryData(
+                app_id="svc",
+                ledger_id="cfg",
+                ledger_module_version="0.1.0",
+                stream_key=stream_key,
+                version=version,
+                actor="alice",
+                notes="init",
+                timestamp="2026-12-12T12:00:00Z",
+                prev_hash=None if version == 1 else "0" * 64,
+                payload={"v": version},
+            ),
+            entry_hash="a" * 64,
+            checkpoint_hash="b" * 64,
+            prev_checkpoint_hash=None,
+            start_version=1,
+            key_id="kid-1",
+            algorithm="ES256",
+            signature="c" * 88,
+            accepted_at="2026-12-12T12:00:00Z",
+        )
+
+    async def test_short_write_eof_disappeared_log_and_restart_halts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "cp"
+            storage = FileCheckpointStorage(root)
+            await storage.ensure_containers()
+            self.assertEqual(await storage.list_cursors(), [])
+            self.assertEqual(await storage.list_incidents(limit=0), [])
+
+            cp1 = self._cp(1)
+            await storage.put_checkpoint_if_absent(cp1)
+            inc = SecurityIncident(
+                incident_id="inc-halt",
+                detected_at="2026-12-12T12:05:00Z",
+                reason="fork_detected:v1",
+                halted=True,
+                app_id="svc",
+                ledger_id="cfg",
+                stream_key="s1",
+                raw_event={"fork": True},
+            )
+            await storage.put_incident(inc)
+
+            # Restart indexes halted incident into _halt_offsets
+            restarted = FileCheckpointStorage(root)
+            self.assertEqual(await restarted.get_halt("svc", "cfg", "s1"), inc)
+            self.assertEqual(await restarted.list_halts(), [inc])
+
+            # Short write -> StorageUnavailableError
+            with patch("dapr_ledger.file_storage.os.write", return_value=0):
+                with self.assertRaisesRegex(StorageUnavailableError, "Failed writing checkpoint"):
+                    await restarted.put_checkpoint_if_absent(self._cp(2))
+
+            # Short read EOF in _read_slice -> StorageUnavailableError
+            with patch("dapr_ledger.file_storage.os.read", return_value=b""):
+                with self.assertRaisesRegex(StorageUnavailableError, "Unexpected EOF"):
+                    await restarted.get_checkpoint("svc", "cfg", "s1", 1)
+
+            # Disappeared WORM log -> StorageUnavailableError
+            restarted.checkpoints_path.unlink()
+            with self.assertRaisesRegex(StorageUnavailableError, "WORM log disappeared"):
+                await restarted.get_latest_checkpoint("svc", "cfg", "s1")
+
+            await restarted.close()
+
+    async def test_oserror_wrapping_cursor_cleanup_and_corrupted_halts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "cp"
+            storage = FileCheckpointStorage(root)
+            await storage.ensure_containers()
+
+            # Subdir inside cursors_dir is skipped; vanished cursor file is skipped
+            sub = storage.cursors_dir / "nested.json"
+            sub.mkdir(parents=True, exist_ok=True)
+            cur = StreamCursor(
+                app_id="svc",
+                ledger_id="cfg",
+                stream_key="s1",
+                start_version=1,
+                last_version=1,
+                last_entry_hash="a" * 64,
+                last_checkpoint_hash="b" * 64,
+                updated_at="2026-12-12T12:00:00Z",
+            )
+            await storage.put_cursor(cur, None)
+
+            orig_read_bytes = Path.read_bytes
+
+            def _vanishing_read(self_path: Path) -> bytes:
+                if self_path.name == "s1.json":
+                    raise FileNotFoundError(self_path)
+                return orig_read_bytes(self_path)
+
+            with patch.object(Path, "read_bytes", _vanishing_read):
+                self.assertEqual(await storage.list_cursors(), [])
+
+            # Failed os.replace in _put_cursor_sync unlinks temp file and wraps OSError
+            with patch("dapr_ledger.file_storage.os.replace", side_effect=OSError("disk full")):
+                with self.assertRaisesRegex(StorageUnavailableError, "Failed writing cursor"):
+                    await storage.put_cursor(
+                        cur.model_copy(update={"last_version": 2}),
+                        (await storage.get_cursor("svc", "cfg", "s1"))[1],
+                    )
+            self.assertEqual(list((storage.cursors_dir / "svc" / "cfg").glob("*.tmp")), [])
+
+            # OSError wrappers across methods
+            with patch.object(Path, "mkdir", side_effect=OSError("mkdir fail")):
+                with self.assertRaisesRegex(StorageUnavailableError, "Failed initializing"):
+                    await storage.ensure_containers()
+            with patch.object(storage, "_get_checkpoint_sync", side_effect=OSError("cp read fail")):
+                with self.assertRaisesRegex(StorageUnavailableError, "Failed reading checkpoint"):
+                    await storage.get_checkpoint("svc", "cfg", "s1", 1)
+            with patch.object(
+                storage, "_get_latest_checkpoint_sync", side_effect=OSError("latest fail")
+            ):
+                with self.assertRaisesRegex(
+                    StorageUnavailableError, "Failed reading latest checkpoint"
+                ):
+                    await storage.get_latest_checkpoint("svc", "cfg", "s1")
+            with patch.object(storage, "_get_cursor_sync", side_effect=OSError("cur read fail")):
+                with self.assertRaisesRegex(StorageUnavailableError, "Failed reading cursor"):
+                    await storage.get_cursor("svc", "cfg", "s1")
+            with patch.object(storage, "_list_cursors_sync", side_effect=OSError("list cur fail")):
+                with self.assertRaisesRegex(StorageUnavailableError, "Failed listing cursors"):
+                    await storage.list_cursors()
+            with patch.object(storage, "_put_incident_sync", side_effect=OSError("inc write")):
+                with self.assertRaisesRegex(StorageUnavailableError, "Failed writing incident"):
+                    await storage.put_incident(
+                        SecurityIncident(
+                            incident_id="i1",
+                            detected_at="2026-12-12T12:00:00Z",
+                            reason="bad",
+                            raw_event={},
+                        )
+                    )
+            with patch.object(storage, "_list_incidents_sync", side_effect=OSError("inc list")):
+                with self.assertRaisesRegex(StorageUnavailableError, "Failed listing incidents"):
+                    await storage.list_incidents()
+            with patch.object(storage, "_get_halt_sync", side_effect=OSError("halt read")):
+                with self.assertRaisesRegex(StorageUnavailableError, "Failed reading halt marker"):
+                    await storage.get_halt("svc", "cfg", "s1")
+            with patch.object(storage, "_list_halts_sync", side_effect=OSError("halt list")):
+                with self.assertRaisesRegex(StorageUnavailableError, "Failed listing halt markers"):
+                    await storage.list_halts()
+
+            # list_halts skips corrupted halt slices cleanly
+            halt_inc = SecurityIncident(
+                incident_id="inc-h2",
+                detected_at="2026-12-12T12:06:00Z",
+                reason="fork_detected:v1",
+                halted=True,
+                app_id="svc",
+                ledger_id="cfg",
+                stream_key="s2",
+                raw_event={},
+            )
+            await storage.put_incident(halt_inc)
+            with patch("dapr_ledger.file_storage._read_slice", return_value=b"{corrupt"):
+                with self.assertLogs("dapr_ledger.file_storage", level="WARNING"):
+                    self.assertEqual(await storage.list_halts(), [])
 
 
 if __name__ == "__main__":

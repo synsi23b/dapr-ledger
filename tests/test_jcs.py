@@ -59,6 +59,14 @@ class TestJcs(unittest.TestCase):
         with self.assertRaises(ValueError):
             canonicalize(too_deep)
 
+    def test_string_escapes_and_type_errors(self) -> None:
+        raw = 'q"w\\e\bb\ff\rr\tt\n'
+        self.assertEqual(canonicalize(raw), b'"q\\"w\\\\e\\bb\\ff\\rr\\tt\\n"')
+        with self.assertRaisesRegex(TypeError, "JSON object keys must be strings"):
+            canonicalize({1: "x"})
+        with self.assertRaisesRegex(TypeError, "Unsupported type for JCS canonicalization"):
+            canonicalize(object())
+
 
 if __name__ == "__main__":
     unittest.main()

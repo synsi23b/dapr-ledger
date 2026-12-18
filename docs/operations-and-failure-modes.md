@@ -1,0 +1,265 @@
+# Operations and failure modes
+
+`dapr-ledger` records business changes so that nobody can alter or erase history without leaving proof. Each application service acts as a producer that writes records to its own working database and sends copies to one independent receiver. The receiver saves permanent receipts in WORM storage, which is write-once storage where nobody can edit or delete saved files. You can read any section of this guide on its own when an alarm fires or when you plan maintenance.
+
+## Why this system exists
+
+A standard database lets an administrator edit or delete any row in place. If an attacker steals database administrator credentials, or if an operator edits a table by mistake, the original numbers disappear. Normal application logs also fail as legal or financial proof because the same administrator can delete or rewrite log files. Auditors and security teams need independent proof that the history in the database matches what the application originally wrote.
+
+`dapr-ledger` solves this problem by splitting daily work across two separate security zones. In the producer zone, each application signs every record with a private key (a secret mathematical stamp held in Key Vault). Each new record also embeds a hash (a unique digital fingerprint) of the previous record to form a chain. In the receiver zone, one independent `CheckpointReceiver` inspects those stamps and fingerprints and writes receipts into locked WORM storage. Even if someone gains full control over the producer database, they cannot rewrite the locked WORM receipts in the receiver zone.
+
+## How normal operations work
+
+A business history is organized by ledger (one category, such as `orders`) and stream (the numbered history for one item, such as `alice`). Every write passes through five stages from the producer to WORM storage:
+
+![Producers sign entries locally, then send them over the message bus to CheckpointReceiver and locked WORM storage.](images/01-normal-operations.svg)
+
+- The producer service creates the next numbered entry (for example version 5) on the stream for `alice`.
+- The producer computes the entry fingerprint (including the version 4 fingerprint) and signs it with its private key.
+- The producer inserts the signed entry into its database and adds a pointer to its outbox (a local send queue).
+- The producer publishes the signed entry over Dapr Pub/Sub (the message bus) to `CheckpointReceiver` and clears the outbox pointer.
+- `CheckpointReceiver` makes sure that the signature and version 4 fingerprint match, then writes a permanent checkpoint (receipt) into WORM storage.
+
+Producers never wait for `CheckpointReceiver` during a write. If the message bus or receiver is busy, the entry stays in the producer outbox and a background timer sends it later. Every five minutes by default, each producer also sends a signed head attestation (a summary of the newest version per stream). `CheckpointReceiver` compares that summary against WORM storage so that it can detect deleted database rows even on quiet streams.
+
+## Guarantees and limits
+
+When the database uses append-only permissions and WORM storage is locked, the system provides four integrity guarantees:
+
+![Four integrity guarantees compared with four explicit limits of dapr-ledger.](images/02-guarantees-and-limits.svg)
+
+- Content integrity: Any change to a saved entry breaks its digital fingerprint and signature during safe reads (`get_latest` and `get_history`).
+- Rollback detection: Deleting the newest entries from the producer database triggers alarms in pod memory, on the next write, or during head attestation.
+- Application isolation: Each producer application holds its own signing key, so one compromised application cannot sign entries for another application.
+- Independent auditability: Auditors can inspect WORM receipts offline with public keys alone without trusting the producer database or the live receiver.
+
+The system also has four explicit limits that operators and product owners must plan around:
+
+- Unverified fast reads (`get_latest_unverified` and `get_history_unverified`) skip fingerprint replay for speed and do not detect altered database rows.
+- A signature proves which service wrote an entry, not whether business logic calculated the right price or trusted the right user.
+- If an attacker deletes both a brand-new database row and its outbox row before delivery to WORM, WORM has no copy.
+- When a stream fails an integrity test, that stream stops accepting writes until an operator repairs it or cuts over.
+
+## Day-to-day operations
+
+Daily operation of `dapr-ledger` requires no manual database edits or receiver maintenance. Teams handle business corrections with new entries, run an automated pre-start gate on each deploy, and keep historical public keys readable during key rotation. Database permissions and two health metrics protect the system between deployments.
+
+![Four routine practices: compensating entries, pre-start deploy gate, key rotation, and append-only database permissions.](images/03-day-to-day-overview.svg)
+
+### Fixing a wrong business number with a compensating entry
+
+People and applications sometimes record a wrong business number, such as 500 hours instead of 50 hours. In an append-only ledger, you never edit or delete the old entry in the database. Instead, the application appends a new compensating entry (sometimes called a storno booking) on the same stream with the corrected state or reversal. Tamper detection never fires on a compensating entry because both the original entry and the correction carry valid signatures and fingerprints.
+
+![Editing a row breaks the fingerprint chain, while appending a compensating entry keeps WORM intact.](images/04-compensating-entry.svg)
+
+### Routine deployments and the pre-start gate
+
+Hands-off environments run `python -m dapr_ledger.reconcile` (or `dapr-ledger-reconcile`) from the producer container image before new producer pods start. In default `RECONCILE_MODE=verify` mode, this pre-start container compares the newest versions in the producer database against the receiver over `RECEIVER_URL`. If the producer database holds valid newer entries that never reached WORM, the gate publishes them to Dapr Pub/Sub automatically. If the producer database is missing entries that WORM already holds, the gate exits with an error and blocks pod startup. Blocking pod startup prevents a live pod from sending an incomplete startup summary that permanently locks streams in WORM.
+
+![The pre-start gate compares producer database heads against CheckpointReceiver and blocks startup on missing rows.](images/05-pre-start-gate.svg)
+
+### Rotating signing keys
+
+Security teams rotate signing keys on a regular schedule in Key Vault or local key directories. Historical entries still carry signatures from older key versions, so readers and the receiver must keep read access to old public keys. Follow these steps in order when you rotate a producer signing key:
+
+![Five ordered steps for rotating producer signing keys without deleting older key versions.](images/06-key-rotation.svg)
+
+1. Create the new key version in Key Vault or your public-key directory.
+2. Add the new key identifier to the receiver allowlist file while keeping all historical key identifiers in that list.
+3. Wait five seconds for the receiver allowlist hot-reload, or restart the receiver.
+4. Deploy the producer pods configured to sign new entries with the new key version.
+5. Set retired Key Vault key versions to disabled rather than deleted so that historical public keys remain readable.
+
+### Database roles and daily monitoring
+
+Producer services never update or delete ledger rows during normal operation. Database administrators must create the runtime database account with `SELECT` and `INSERT` (or MongoDB `find` and `insert`) permissions only. Removing `UPDATE` and `DELETE` permissions stops application bugs and stolen application credentials from corrupting existing entries. Operations teams monitor `GET /readyz` and `GET /metrics/prometheus` on `CheckpointReceiver` and alert on any increase in `halted_streams` or `incidents_recorded`.
+
+![Producer database accounts allow only SELECT and INSERT while operations monitor receiver health and incident metrics.](images/07-roles-and-monitoring.svg)
+
+## Migrations and database replacements
+
+Teams occasionally replace a producer database during cloud migrations, disaster recovery, test-environment refreshes, or major version upgrades. Before you start pods against a replacement database, you must decide whether WORM history or the replacement database holds the desired state. Each choice uses a different procedure because WORM storage never allows files to be overwritten or deleted.
+
+![Scale producer pods to zero first, then either restore from WORM or start a new WORM generation.](images/08-migration-decision.svg)
+
+### Restoring a replaced database from WORM (WORM holds the truth)
+
+Use this procedure when a producer database fails or loses disk data and you want to recover every entry from WORM. Do not start live producer pods against the empty or older database before the restore completes. Live pods send a head attestation that locks every missing stream in WORM. Run these steps in your deployment pipeline to hydrate the database from WORM:
+
+![With pods at zero, RECONCILE_MODE=restore downloads WORM receipts and writes them into the replacement database.](images/09-restore-from-worm.svg)
+
+1. Scale all live producer pods for the application to zero replicas.
+2. Make sure that `CheckpointReceiver` is running and healthy (or select raw WORM access via `WORM_SOURCE=azure` or `WORM_SOURCE=jsonl`).
+3. Run the pre-start container with `RECONCILE_MODE=restore` (or `--restore`) so that it downloads, inspects, and inserts all missing entries.
+4. Switch the pre-start container back to `RECONCILE_MODE=verify`.
+5. Start the producer pods.
+
+### Resetting or rolling back a database on purpose (replacement database holds the truth)
+
+Use this procedure when you wipe a staging database or intentionally restore an older backup and discard newer WORM entries. Existing WORM receipts cannot be overwritten. Reusing the old WORM container causes version collisions and immediate stream halts. Instead, you start a new WORM generation while leaving the previous WORM container locked as a permanent historical archive:
+
+![Keep the first WORM generation sealed and point CheckpointReceiver at a new WORM generation.](images/10-new-worm-generation.svg)
+
+1. Scale all producer pods for the application to zero replicas.
+2. Point `CheckpointReceiver` at new WORM storage locations (`CHECKPOINTS_CONTAINER`, `INCIDENTS_CONTAINER`, and `RECEIVER_STATE_CONTAINER`, or new JSONL file paths).
+3. If the replacement database is a non-empty backup, set `expected_start_versions` to `"any"` in the receiver allowlist.
+4. Restart `CheckpointReceiver`.
+5. Start the producer pods against the replacement database.
+
+## Keeping critical writes open during tampering
+
+When a producer detects tampering or missing rows on stream `alice`, `Ledger.append` raises `LedgerTamperedError` and blocks writes to `alice`. First, note that tampering on `alice` blocks only `alice`, while `bob`, `carol`, and every other stream in the ledger keep working. Second, if you force the producer to ignore the error and write version 6 onto a damaged `alice` stream, the write still fails. `CheckpointReceiver` detects the broken fingerprint chain on `alice`, locks `alice` in WORM, and drops version 6 and every later entry. Appending onto a damaged stream also signs altered data with your real key and prevents clean restoration from WORM.
+
+![Healthy streams keep running while writes for damaged stream alice route to a separate quarantine ledger.](images/11-quarantine-ledger.svg)
+
+If your application runs live queries or aggregation pipelines on one new collection, configure `on_tamper="continue"` on that `Ledger` and list its `ledger_id` in `chain_reset_ledgers` inside `AllowlistConfig` on `CheckpointReceiver`. When tampering or row loss occurs on an active stream `alice`, the producer writes the next highest version in place with `prev_hash=null` and `allow_chain_reset=true`. The receiver logs a non-halting `chain_reset_detected` security incident in WORM and keeps saving every new receipt in WORM under `alice`. Switching a ledger from allowed back to disallowed (`on_tamper="halt"` or removing it from `chain_reset_ledgers`) writes an irreversible seal, so historical resets remain verifiable while future resets are permanently blocked.
+
+If you evaluate `dapr-ledger` in shadow mode without `on_tamper="continue"`, call `best_effort_append` as a drop-in replacement for `append`. It logs `LedgerError` or storage and signer failures, runs an optional `on_error` callback, and returns `None` without writing onto a damaged stream.
+
+If a user-facing action for `alice` must never fail and must still leave a WORM receipt during an investigation, use a separate quarantine ledger. Because each quarantine stream starts cleanly at version 1, `CheckpointReceiver` accepts it and writes a permanent WORM receipt. A quarantine ledger records the pending business action in WORM without touching the damaged stream:
+
+1. Catch `LedgerTamperedError` around the append call in your service endpoint.
+2. Append the pending request as version 1 of a fresh incident stream in a dedicated quarantine ledger.
+3. Return an accepted response to the user.
+4. Alert the security team about the stream halt.
+5. After operators repair or cut over `alice` on the main ledger, replay the quarantined items onto the healthy stream.
+
+## Failure modes
+
+Every section below describes one failure mode on its own. You do not need to read earlier chapters to diagnose an incident here. Remember only the three parts of the system: producer services write to a working database, one receiver inspects messages, and WORM storage holds permanent receipts.
+
+![The three system parts and three severity levels across all nine failure modes.](images/12-failure-modes-map.svg)
+
+### Failure mode 1: Unauthenticated or forged message on the message bus
+
+`CheckpointReceiver` records a warning `SecurityIncident` (such as `invalid_signature`, `unauthorized_app_id`, `unauthorized_key_id`, or malformed JSON) with `halted=False` and drops the message. Every real producer signs messages with a private key, and the receiver accepts only keys listed on its allowlist (permitted apps and keys). This alarm means a message arrived on the bus without a valid signature from a permitted key for that application. Two causes produce this alarm: an unauthorized actor sent fake messages to the bus, or an operator rotated keys before updating the allowlist.
+
+![CheckpointReceiver drops forged or unlisted-key messages with a 4 KB warning incident without locking any stream.](images/13-fm1-unauthenticated-message.svg)
+
+No stream locks in WORM, and normal producer services do not stop writing. The receiver caps untrusted incident payloads at 4 KB so that junk traffic cannot fill WORM storage. If a real key rotation caused the drop, the producer entry still sits safely in the producer database.
+
+Take these steps when an unauthenticated or unauthorized incident appears:
+
+1. If you recently rotated a signing key, add the new key identifier to the receiver allowlist file.
+2. If a key rotation caused the drop, run `python -m dapr_ledger.reconcile` in `RECONCILE_MODE=verify` mode to re-send unsent entries.
+3. If no key rotation occurred, inspect Dapr Pub/Sub permissions and `APP_API_TOKEN` on the receiver.
+
+### Failure mode 2: Message bus delay or lost messages between producer and receiver
+
+`CheckpointReceiver` logs a warning `version_gap_timeout` incident (`halted=False`) and returns `RETRY`, or reconciliation reports `producer_ahead`. In this state, the producer working database holds newer numbered entries (for example up to version 5000) while WORM stops at version 4954. Because WORM receipts form an unbroken chain, the receiver waits for version 4955 before it accepts version 4956 or version 5000. This gap happens when the message bus delays or reorders messages, or when the bus acknowledges messages 4955 to 5000 and crashes before delivery.
+
+![When messages 4955 to 4999 lag or disappear, the receiver requests RETRY until the outbox or pre-start gate re-sends them.](images/14-fm2-message-bus-gap.svg)
+
+Producer services keep accepting new writes normally, and the receiver does not lock the stream in WORM. WORM storage lags behind the producer database until the missing middle versions arrive. If entries failed before reaching the bus, the producer outbox (local send queue) retries them automatically every five seconds.
+
+If the gap remains after one minute, close the gap with these steps:
+
+1. Make sure that the Dapr Pub/Sub broker and `CheckpointReceiver` are running and reachable.
+2. Wait one minute for the producer background worker to drain unsent entries from the producer outbox.
+3. If the outbox is empty because the broker lost acknowledged messages, run `python -m dapr_ledger.reconcile` to re-publish missing versions.
+
+### Failure mode 3: Recent rows deleted from the producer database before WORM halts
+
+A producer pod raises `LedgerRollbackError`, or the pre-start gate fails with `rollback_detected` while the receiver stream status is still `active`. A stream is the numbered history for one item (such as `alice`), and active pods remember the newest version that they saw. This error means the producer database now ends at an older version (such as version 3) when version 5 already existed. Common causes include an administrator deleting recent database rows, an uncoordinated backup restore, or database reads hitting a lagging replica.
+
+![Pod memory catches missing rows before WORM halts so operators can restore the same stream.](images/15-fm3-unhalted-rollback.svg)
+
+Pods that remember version 5 refuse new writes to `alice` so that they do not create a conflicting version 4. Other streams in the producer database continue working unless the entire database rolled back. Because the receiver has not locked `alice` in WORM yet, you can restore the missing rows cleanly under the same stream name.
+
+Do not start fresh producer pods before restoring, or their startup summary will permanently lock the stream in WORM. Recover the missing rows with these steps:
+
+1. Scale all producer pods for the application to zero replicas immediately.
+2. Make sure that the producer database connection reads from the primary node rather than a read replica.
+3. Run `python -m dapr_ledger.reconcile` with `RECONCILE_MODE=restore` to copy the missing signed entries from WORM into the producer database.
+4. Set the pre-start container back to `RECONCILE_MODE=verify`.
+5. Start the producer pods.
+6. Audit database administrator logs to find why rows disappeared.
+
+### Failure mode 4: Deleted database rows locked by the receiver (`rollback_detected` halt)
+
+`CheckpointReceiver` logs a critical `rollback_detected` incident (`halted=True`) and writes a halt marker (a permanent lock file) in WORM storage. Every few minutes, live producers send the receiver a signed summary of the newest version stored in the producer database for each stream. The receiver compares that summary against WORM and sees that versions already saved in WORM are now missing from the producer database. This lock fires when someone deletes rows or restores an older database backup while live producer pods are still running.
+
+![A head summary missing saved WORM versions triggers a permanent halt marker in WORM storage.](images/16-fm4-halted-rollback.svg)
+
+The receiver permanently locks that stream name in the current WORM container and drops all future messages for that stream name. Even if you copy the missing rows back into the producer database later, WORM will never unlock a halted stream in place. Other streams that did not lose rows keep working normally.
+
+Recover either the single halted stream or the whole database depending on what rolled back:
+
+1. If an entire database backup was restored, scale all producer pods to zero replicas.
+2. Inspect database audit logs to find who deleted rows or restored an older backup.
+3. If only one stream halted, run `cutover_stream_epoch` to start a new stream name anchored to the last WORM receipt.
+4. If you intentionally restored a whole-database backup, rotate `CheckpointReceiver` to new WORM containers with `expected_start_versions` set to `"any"`.
+
+### Failure mode 5: Two different entries exist for the same version (`fork_detected`)
+
+`CheckpointReceiver` logs a critical `fork_detected` incident (`halted=True`) and writes a permanent lock file in WORM, or a producer raises `LedgerRollbackError`. In an intact history, version 4 of stream `alice` can have only one exact content and one digital fingerprint. A fork means WORM holds one valid signed version 4, and a producer signed a different valid version 4 for `alice`. This split happens when rows are deleted from the producer database and a restarted pod writes a new entry reusing the old version. It also happens if two separate deployments share the same application name, stream name, and signing key against one receiver.
+
+![Conflicting entries at version 4 trigger a permanent fork halt and require cutting over to alice-v2.](images/17-fm5-fork-detected.svg)
+
+The receiver permanently locks `alice` in WORM and drops the conflicting entry and every future entry on `alice`. Automated WORM restoration refuses to run on `alice` because overwriting the conflicting database row destroys evidence of the second branch. All other streams in the ledger continue operating without interruption.
+
+Resolve a forked stream by retiring the conflicted stream name and anchoring a new one:
+
+1. If a duplicate deployment shares your production signing key, stop that duplicate deployment immediately.
+2. Run `reconcile_stream` (or `dapr-ledger-cli reconcile`) to compare the database entry against the WORM receipt at the forked version.
+3. Run `cutover_stream_epoch` to start a fresh stream name (such as `alice-v2`) anchored to the last accepted WORM receipt.
+4. Point application lookups for `alice` to `alice-v2`.
+5. Append any needed compensating entries on `alice-v2`.
+
+### Failure mode 6: Existing database row edited in place (`LedgerTamperedError` or `prev_hash_mismatch`)
+
+Safe reads (`get_latest` and `get_history`) or writes (`append`) raise `LedgerTamperedError`, or `CheckpointReceiver` halts the stream with `prev_hash_mismatch`. Every saved entry in the producer database carries a signature and a fingerprint chain linking back to version 1. This error means stored bytes inside the producer database no longer match the signature that the producer originally created. Because the application runtime role has no `UPDATE` permission, this indicates either a privileged administrator edit or storage corruption.
+
+![An edited row in the producer database fails verification while the original receipt stays intact in WORM.](images/18-fm6-edited-row.svg)
+
+The producer refuses safe reads and new writes on that single damaged stream so that it never trusts altered state. All other streams in the database continue serving reads and writes normally. The original, unmodified receipt for that entry remains intact inside WORM storage on the receiver.
+
+Treat in-place database modification as a security or hardware-corruption incident and follow these steps:
+
+1. Revoke all `UPDATE` and `DELETE` permissions on ledger tables so that the runtime role holds only `SELECT` and `INSERT`.
+2. Run `reconcile_stream` against WORM to identify the exact version and payload fields that changed in the database.
+3. If the receiver stream is halted, run `cutover_stream_epoch` to move that record to a new stream name.
+4. If the receiver stream is still active, scale pods to zero and restore a clean database instance with `RECONCILE_MODE=restore`.
+
+### Failure mode 7: False tamper alarm after key rotation or data-model change
+
+Producer reads or writes raise `LedgerTamperedError` with `unknown_signing_key` or `invalid_payload_schema`, while WORM shows zero tampering incidents. When a producer performs a safe read, it inspects every historical signature with public keys and parses entries against its data schema. `unknown_signing_key` happens when a key rotated (or was deleted in Key Vault) and the producer lacks a multi-version key resolver. By default, `SignerKeyResolver` knows only the newest signing key, so pods forget the previous key after a restart. `invalid_payload_schema` happens when a new code release adds a required field to the Pydantic model that older saved entries do not have.
+
+![Missing old key resolvers or strict schema changes trigger false tamper alarms even when both databases are intact.](images/19-fm7-false-positive-config.svg)
+
+Neither the producer database nor WORM storage suffered any corruption or data loss, and no stream halted in WORM. Producer pods fail to read or extend older streams until you deploy the missing key resolver or compatible model. Appending new streams that use only the newest key and newest model can still succeed during this misconfiguration.
+
+Do not wipe the database or cut over stream names. Fix the deployment configuration with these steps:
+
+1. For `unknown_signing_key`, pass `AzureKeyVaultKeyResolver` or `LocalPemKeyResolver` to `dapr_ledger.configure()`.
+2. If an old Key Vault key was soft-deleted, recover it and set it to disabled instead of deleted.
+3. For `invalid_payload_schema`, make new fields optional with defaults on the Pydantic model so that historical entries parse cleanly.
+4. Redeploy the producer pods.
+
+### Failure mode 8: Receiver offline or WORM storage temporarily unreachable
+
+`CheckpointReceiver` returns HTTP 503 on `GET /readyz`, logs `StorageUnavailableError`, and tells Dapr Pub/Sub to `RETRY` incoming messages. The receiver saves permanent receipts in cloud blob storage or locked disk files and fetches public keys to inspect signatures. This outage happens when the receiver restarts, loses network access to WORM storage, or cannot reach Key Vault during a key lookup.
+
+![Producers stay available and queue events in their outbox and message bus while CheckpointReceiver is offline.](images/20-fm8-receiver-offline.svg)
+
+Producer services do not fail, slow down, or block user requests when the receiver is offline. Producers keep signing entries into their own working database and queuing events on the message bus or in their local outbox. No stream halts in WORM because transient storage and key-lookup errors always request a later retry rather than dropping events.
+
+Restore receiver checkpointing without stopping producer traffic:
+
+1. Inspect receiver container logs for cloud storage, filesystem mount, or Key Vault network errors.
+2. Restore network or storage access until `GET /readyz` on `CheckpointReceiver` returns HTTP 200.
+3. Watch `dapr_ledger_checkpoints_written_total` increase as Dapr Pub/Sub and producer outboxes deliver the queued backlog.
+
+### Failure mode 9: Receiver cursor cache lost or WORM storage altered
+
+Either the receiver loses its mutable cursor folder (`receiver-state`), or offline WORM auditing (`dapr-ledger-cli verify-worm`) reports `valid=False`. The receiver keeps two kinds of data: locked WORM receipts (checkpoints and incidents) and a fast mutable cursor bookmark per stream. Losing the mutable cursor folder is a harmless cache loss as long as the locked WORM receipts survive. By contrast, `valid=False` during `verify-worm` means a saved WORM receipt itself was modified or truncated after the receiver wrote it. WORM alteration can happen only if write-once storage locks (Azure immutability policy or Linux `chattr +a`) were never enabled.
+
+![Offline `verify-worm` separates harmless cursor cache loss from missing write-once storage locks.](images/21-fm9-cursors-vs-worm.svg)
+
+When only mutable cursors disappear, `CheckpointReceiver` automatically rebuilds each stream cursor from WORM the next time an event arrives for that stream. If both the producer database and mutable cursors disappear together, HTTP cursor listings look empty even though WORM receipts still exist. If WORM receipts themselves fail signature inspection, auditors can no longer trust the damaged WORM container as intact legal evidence.
+
+Separate a harmless cursor-cache loss from real WORM corruption with these steps:
+
+1. Run `dapr-ledger-cli verify-worm` directly against the WORM blob container or JSONL file using public keys.
+2. If `verify-worm` passes and both producer storage and cursors were lost, run reconciliation with `WORM_SOURCE=azure` or `WORM_SOURCE=jsonl`.
+3. If `verify-worm` fails, enable write-once retention on new WORM containers and rotate `CheckpointReceiver` to the new generation.

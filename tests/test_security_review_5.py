@@ -233,8 +233,8 @@ class TestSecurityReview5(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(m_etag, "8")
 
     async def test_f2_timestamp_overflow_and_deeply_nested_raw_events_do_not_crash(self) -> None:
+        from dapr_ledger._internal import normalize_timestamp
         from dapr_ledger.storage import deserialize_stored_entry
-        from dapr_ledger.verification import normalize_timestamp
 
         with tempfile.TemporaryDirectory() as tmp:
             pub_path = Path(tmp) / "k.pub.pem"
@@ -345,15 +345,15 @@ class TestSecurityReview5(unittest.IsolatedAsyncioTestCase):
                 await ledger.append({"sk": STREAM, "n": i}, actor="a", notes=f"v{i}")
 
             # 1. Coerced bool/str/float version on stored entry cannot pass verify_chain
-            storage._docs[LEDGER][0]["version"] = True
+            storage.docs[LEDGER][0]["version"] = True
             self.assertEqual((await ledger.verify_stream(STREAM))[0].status, "tampered")
             with self.assertRaises(LedgerTamperedError):
                 await ledger.get_history(STREAM)
-            storage._docs[LEDGER][0]["version"] = "1"
+            storage.docs[LEDGER][0]["version"] = "1"
             self.assertEqual((await ledger.verify_stream(STREAM))[0].status, "tampered")
             with self.assertRaises(LedgerTamperedError):
                 await ledger.get_history(STREAM)
-            storage._docs[LEDGER][0]["version"] = 1
+            storage.docs[LEDGER][0]["version"] = 1
 
             # 2. Cold iter_history detects deleted v5 at page boundary (page_size=5)
             cold = Ledger(
@@ -365,12 +365,12 @@ class TestSecurityReview5(unittest.IsolatedAsyncioTestCase):
                 publisher=pub,
                 key_resolver=resolver,
             )
-            saved_v5 = storage._docs[LEDGER].pop(4)
+            saved_v5 = storage.docs[LEDGER].pop(4)
             with self.assertRaises(LedgerTamperedError) as gap_ctx:
                 async for _ in cold.iter_history(STREAM, page_size=5):
                     pass
             self.assertIn("version_gap", " ".join(gap_ctx.exception.reasons))
-            storage._docs[LEDGER].insert(4, saved_v5)
+            storage.docs[LEDGER].insert(4, saved_v5)
 
             # 3. Warm iter_history(min_version=4) catches forked tail when known_heads holds v3
             warm = Ledger(
@@ -386,7 +386,7 @@ class TestSecurityReview5(unittest.IsolatedAsyncioTestCase):
                 if entry.version == 3:
                     break
             # Simulate reading v1..v3 first so _known_heads has v3
-            storage._docs[LEDGER][3:] = []
+            storage.docs[LEDGER][3:] = []
             async for _ in warm.iter_history(STREAM):
                 pass
             # Now replace entire stream with forked entries at same length
@@ -401,7 +401,7 @@ class TestSecurityReview5(unittest.IsolatedAsyncioTestCase):
             )
             for i in range(1, 6):
                 await fork_led.append({"sk": STREAM, "fork": i}, actor="b", notes=f"f{i}")
-            storage._docs[LEDGER] = list(fork_st._docs[LEDGER])
+            storage.docs[LEDGER] = list(fork_st.docs[LEDGER])
             with self.assertRaises(LedgerRollbackError):
                 async for _ in warm.iter_history(STREAM, min_version=4):
                     pass
@@ -444,12 +444,13 @@ class TestSecurityReview5ReconcileAndWorm(unittest.IsolatedAsyncioTestCase):
             await strict_led.append(StrictPayload(sk="s-old", val=1), actor="a", notes="n1")
             await receiver.handle_event(pub.events[-1].model_dump(mode="json"))
 
-            worm, _, halt = await load_worm_checkpoints_for_stream(
-                checkpoint_storage=cp_store,
+            loaded = await load_worm_checkpoints_for_stream(
+                reader=cp_store,
                 app_id=APP,
                 ledger_id=LEDGER,
                 stream_key="s-old",
             )
+            worm, halt = loaded.records, loaded.halt_incident
             with self.assertRaisesRegex(ValueError, "epoch_cutover"):
                 await cutover_stream_epoch(
                     ledger=strict_led,
@@ -540,13 +541,15 @@ class TestSecurityReview5ReconcileAndWorm(unittest.IsolatedAsyncioTestCase):
                 return await orig_get_cp(a, l_id, s, v)
 
             cp_store.get_checkpoint = _counted_get_cp  # type: ignore[method-assign]
-            worm, _, _ = await load_worm_checkpoints_for_stream(
-                checkpoint_storage=cp_store,
+            loaded_inf = await load_worm_checkpoints_for_stream(
+                reader=cp_store,
                 app_id=APP,
                 ledger_id=LEDGER,
                 stream_key=STREAM,
             )
+            worm = loaded_inf.records
             self.assertEqual([r.entry.version for r in worm], [1])
+            self.assertEqual(loaded_inf.missing_versions, [1_000_000_000])
             self.assertLess(get_calls, 10)
 
             # Trigger fork halt at v1 via legitimately signed conflicting v1
@@ -568,12 +571,13 @@ class TestSecurityReview5ReconcileAndWorm(unittest.IsolatedAsyncioTestCase):
                 halt_cur.model_copy(update={"status": "active", "halted_reason": None}),
                 halt_etag,
             )
-            worm2, cur2, halt2 = await load_worm_checkpoints_for_stream(
-                checkpoint_storage=cp_store,
+            loaded2 = await load_worm_checkpoints_for_stream(
+                reader=cp_store,
                 app_id=APP,
                 ledger_id=LEDGER,
                 stream_key=STREAM,
             )
+            worm2, cur2, halt2 = loaded2.records, loaded2.cursor, loaded2.halt_incident
             rep = await reconcile_stream(
                 app_id=APP,
                 ledger_id=LEDGER,
@@ -632,12 +636,17 @@ class TestSecurityReview5ReconcileAndWorm(unittest.IsolatedAsyncioTestCase):
                 await led_mid.append({"sk": "mid", "i": idx}, actor="a", notes=f"n{idx}")
             for ev in pub_mid.events[2:]:
                 await mid_rec.handle_event(ev.model_dump(mode="json"))
-            prod_mid._docs[LEDGER].clear()
-            mid_worm, mid_cur, mid_halt = await load_worm_checkpoints_for_stream(
-                checkpoint_storage=cp_store,
+            prod_mid.docs[LEDGER].clear()
+            mid_loaded = await load_worm_checkpoints_for_stream(
+                reader=cp_store,
                 app_id=APP,
                 ledger_id=LEDGER,
                 stream_key="mid",
+            )
+            mid_worm, mid_cur, mid_halt = (
+                mid_loaded.records,
+                mid_loaded.cursor,
+                mid_loaded.halt_incident,
             )
             mid_rep = await reconcile_stream(
                 app_id=APP,
@@ -744,7 +753,7 @@ class TestSecurityReview5Medium(unittest.IsolatedAsyncioTestCase):
             e2 = await led.append({"sk": "z-valid-2", "v": 2}, actor="a", notes="v2")
 
             db = _FakeAsyncDatabase()
-            for raw in mem._docs[LEDGER]:
+            for raw in mem.docs[LEDGER]:
                 db[LEDGER].docs.append(dict(raw))
 
             outbox = db["dapr_ledger_outbox"]
@@ -884,7 +893,7 @@ class TestSecurityReview5Medium(unittest.IsolatedAsyncioTestCase):
     async def test_f8_dapr_http_url_path_segment_and_bulk_decode_guards(self) -> None:
         import httpx2
 
-        from dapr_ledger._dapr_http import DaprHttpClient, _validate_dapr_url
+        from dapr_ledger.dapr_http import DaprHttpClient, validate_dapr_url
         from dapr_ledger.errors import StorageUnavailableError
 
         for bad_url in (
@@ -894,7 +903,7 @@ class TestSecurityReview5Medium(unittest.IsolatedAsyncioTestCase):
             "http://localhost:3500/\x00",
         ):
             with self.assertRaises(ValueError):
-                _validate_dapr_url(bad_url)
+                validate_dapr_url(bad_url)
 
         seen_paths: list[str] = []
 
@@ -980,7 +989,7 @@ class TestSecurityReview5Medium(unittest.IsolatedAsyncioTestCase):
 
     async def test_f9_reference_app_lifespan_closes_on_error(self) -> None:
         try:
-            from dapr_ledger.reference.app import create_checkpoint_app
+            from dapr_ledger.reference.app import create_app
         except ImportError:
             self.skipTest("reference app optional deps (fastapi/pyjwt) not installed")
 
@@ -998,6 +1007,8 @@ class TestSecurityReview5Medium(unittest.IsolatedAsyncioTestCase):
                 closed.append("resolver")
                 raise RuntimeError("resolver close failure")
 
+        from unittest.mock import patch
+
         from dapr_ledger.models import AllowlistConfig
         from dapr_ledger.reference.auth import Authenticator
         from dapr_ledger.reference.config import ReferenceConfig
@@ -1007,25 +1018,31 @@ class TestSecurityReview5Medium(unittest.IsolatedAsyncioTestCase):
             allow_p.write_text(
                 AllowlistConfig(allow_all_local=True).model_dump_json(), encoding="utf-8"
             )
-            cfg = ReferenceConfig(
-                storage_backend="file",
-                file_storage_dir=Path(tmp) / "cp",
-                key_resolver="local-pem",
-                allowlist_path=allow_p,
-                auth_mode="insecure-headers",
-                insecure_dev=True,
-                startup_retry_attempts=1,
+            cfg = ReferenceConfig.from_env(
+                {
+                    "CHECKPOINT_STORAGE_BACKEND": "file",
+                    "CHECKPOINT_DIR": str(Path(tmp) / "cp"),
+                    "KEY_RESOLVER_BACKEND": "local",
+                    "ALLOWLIST_PATH": str(allow_p),
+                    "AUTH_MODE": "insecure-headers",
+                    "DAPR_LEDGER_INSECURE_DEV": "1",
+                    "STARTUP_RETRY_ATTEMPTS": "1",
+                }
             )
-            cfg.build_storage = lambda: _OwnedStorage()  # type: ignore[method-assign]
-            cfg.build_key_resolver = lambda: _FailingCloseResolver()  # type: ignore[method-assign]
-            app = create_checkpoint_app(
-                cfg,
-                authenticator=Authenticator(mode="insecure-headers"),
-            )
-            with self.assertRaisesRegex(RuntimeError, "resolver close failure"):
-                async with app.router.lifespan_context(app):
-                    pass
-            self.assertEqual(set(closed), {"storage", "resolver"})
+            with (
+                patch.object(ReferenceConfig, "build_storage", lambda _self: _OwnedStorage()),
+                patch.object(
+                    ReferenceConfig, "build_key_resolver", lambda _self: _FailingCloseResolver()
+                ),
+            ):
+                app = create_app(
+                    config=cfg,
+                    authenticator=Authenticator(mode="insecure-headers"),
+                )
+                with self.assertRaisesRegex(RuntimeError, "resolver close failure"):
+                    async with app.router.lifespan_context(app):
+                        pass
+                self.assertEqual(set(closed), {"storage", "resolver"})
 
     async def test_f11_resolver_limits_azure_parsers_and_file_log_offset(self) -> None:
         from dapr_ledger.azure import AzureBlobCheckpointStorage, AzureKeyVaultKeyResolver

@@ -34,12 +34,12 @@ from dapr_ledger import (  # noqa: E402
     LocalSigner,
     NullPublisher,
 )
-from dapr_ledger._dapr_http import DaprHttpClient  # noqa: E402
 from dapr_ledger.azure import (  # noqa: E402
     AzureBlobCheckpointStorage,
     AzureKeyVaultKeyResolver,
     _jwk_to_ec_public_key,
 )
+from dapr_ledger.dapr_http import DaprHttpClient  # noqa: E402
 from dapr_ledger.errors import (  # noqa: E402
     KeyNotFoundError,
     StorageUnavailableError,
@@ -237,7 +237,7 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
         await warm.append({"n": 1}, actor="a", notes="v1", stream_key=STREAM)
 
         # Tampered head entry_hash on cold pod -> LedgerTamperedError before signing
-        self.storage._docs[LEDGER][0]["entry_hash"] = "0" * 64
+        self.storage.docs[LEDGER][0]["entry_hash"] = "0" * 64
         cold = Ledger(
             app_id=APP,
             ledger_id=LEDGER,
@@ -248,11 +248,11 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
         )
         with self.assertRaises(LedgerTamperedError):
             await cold.append({"n": 2}, actor="a", notes="v2", stream_key=STREAM)
-        self.assertEqual(len(self.storage._docs[LEDGER]), 1)
+        self.assertEqual(len(self.storage.docs[LEDGER]), 1)
 
         # Restore v1 and inject an unsigned fake v2 -> warm pod rejects before signing v3
         await warm.append({"n": 1}, actor="a", notes="v1", stream_key="clean")
-        self.storage._docs[LEDGER].append(
+        self.storage.docs[LEDGER].append(
             {
                 "app_id": APP,
                 "ledger_id": LEDGER,
@@ -262,7 +262,7 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
                 "actor": "eve",
                 "notes": "fake",
                 "timestamp": "2026-12-12T12:00:00Z",
-                "prev_hash": self.storage._docs[LEDGER][-1]["entry_hash"],
+                "prev_hash": self.storage.docs[LEDGER][-1]["entry_hash"],
                 "payload": {"n": 99},
                 "entry_hash": "f" * 64,
                 "key_id": self.signer.key_id,
@@ -275,7 +275,7 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
             await warm.append({"n": 3}, actor="a", notes="v3", stream_key="clean")
 
         # Corrupted head version=0 / non-int raises LedgerTamperedError
-        self.storage._docs[LEDGER].append({"stream_key": "bad0", "version": 0, "entry_hash": "a"})
+        self.storage.docs[LEDGER].append({"stream_key": "bad0", "version": 0, "entry_hash": "a"})
         with self.assertRaises(LedgerTamperedError):
             await cold.append({"n": 1}, actor="a", notes="v1", stream_key="bad0")
 
@@ -583,9 +583,7 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await rcv.get_cursor(APP, LEDGER, "b")).status, "active")
 
         # Transient error during list_cursors on final chunk keeps chunks for retry
-        self.storage._docs[LEDGER] = [
-            d for d in self.storage._docs[LEDGER] if d["stream_key"] != "a"
-        ]
+        self.storage.docs[LEDGER] = [d for d in self.storage.docs[LEDGER] if d["stream_key"] != "a"]
         self.pub.records.clear()
         with patch("dapr_ledger.ledger.utc_now_iso", return_value="2026-12-12T12:05:00Z"):
             with self.assertRaises(LedgerRollbackError):
@@ -621,11 +619,12 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
 
         sparse = _SparseLargeStorage(25_000)
         rcv_large = self._receiver(sparse)
-        cur, _ = await rcv_large._recover_cursor_if_worm_exists(
+        state = await rcv_large._resolve_stream_state(
             APP, LEDGER, STREAM, probe_versions=[1, 25_005]
         )
-        assert cur is not None
-        self.assertEqual(cur.last_version, 25_000)
+        self.assertEqual(state.status, "active")
+        assert state.cursor is not None
+        self.assertEqual(state.cursor.last_version, 25_000)
         self.assertLess(sparse.get_calls, 50)
 
         # "any"-pinned mid-history stream (v50..v52) with deleted cursor blocks re-genesis on v54
@@ -688,7 +687,7 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
             (await rcv.handle_event(self.pub.events[0].model_dump(mode="json"))).action, "SUCCESS"
         )
         self.assertEqual([c.stream_key for c in await fst.list_cursors()], [".config"])
-        self.storage._docs[LEDGER].clear()
+        self.storage.docs[LEDGER].clear()
         self.pub.records.clear()
         fresh = Ledger(
             app_id=APP,
@@ -715,7 +714,7 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
         )
         await warm.append({"n": 1}, actor="a", notes="v1", stream_key="fk")
         await warm.append({"n": 2}, actor="a", notes="v2", stream_key="fk")
-        v2_entry = adv_storage._docs[LEDGER].pop()
+        v2_entry = adv_storage.docs[LEDGER].pop()
         forker = Ledger(
             app_id=APP,
             ledger_id=LEDGER,
@@ -750,7 +749,7 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
             publisher=att_pub,
         )
         await att_led.append({"n": 1}, actor="a", notes="v1", stream_key="healthy")
-        bad_storage._docs[LEDGER].append(
+        bad_storage.docs[LEDGER].append(
             {"stream_key": "corrupt-v0", "version": 0, "entry_hash": "abc"}
         )
         self.assertEqual(await att_led.publish_head_attestation(), 1)

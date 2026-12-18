@@ -18,3 +18,5 @@ __pycache__
 handoff.md
 NICE_TO_HAVE.md
 security_review*.md
+.worktrees
+sec_reviews

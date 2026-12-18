@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="230" viewBox="0 0 880 230">
+  <title>Restoring a replaced database from WORM</title>
+  <desc>With pods at zero, RECONCILE_MODE=restore reads WORM receipts, verifies signatures, and writes them into the new DB.</desc>
+  <defs>
+    <marker id="arrow-blue" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#2563eb"/></marker>
+    <marker id="arrow-slate" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#475569"/></marker>
+    <marker id="arrow-green" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#059669"/></marker>
+    <marker id="arrow-amber" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#d97706"/></marker>
+    <marker id="arrow-red" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#dc2626"/></marker>
+    <marker id="arrow-purple" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#7c3aed"/></marker>
+  </defs>
+  <rect x="1" y="1" width="878" height="228" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="24" y="34" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="18" font-weight="700" fill="#0f172a">Restore database from WORM</text>
+  <text x="24" y="54" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#475569">Recover all signed entries into an empty or older replacement database</text>
+  <rect x="24" y="92" width="140" height="88" rx="8" fill="#ffffff" stroke="#f59e0b" stroke-width="1.5"/>
+  <text x="94.0" y="115" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#92400e">1. Pods at 0</text>
+  <text x="94.0" y="132" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">All producer</text>
+  <text x="94.0" y="147" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">pods stopped</text>
+  <rect x="192" y="92" width="164" height="88" rx="8" fill="#ffffff" stroke="#10b981" stroke-width="1.5"/>
+  <text x="274.0" y="115" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#065f46">2. Locked WORM</text>
+  <text x="274.0" y="132" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Holds v1..v50</text>
+  <text x="274.0" y="147" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">signed receipts</text>
+  <rect x="384" y="82" width="244" height="108" rx="8" fill="#ffffff" stroke="#8b5cf6" stroke-width="1.5"/>
+  <text x="506.0" y="105" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#5b21b6">3. Pre-Start Restore</text>
+  <text x="506.0" y="122" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">RECONCILE_MODE=restore</text>
+  <text x="506.0" y="137" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Verifies every signature</text>
+  <text x="506.0" y="152" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Inserts v1..v50 into DB</text>
+  <rect x="656" y="82" width="200" height="108" rx="8" fill="#ffffff" stroke="#3b82f6" stroke-width="1.5"/>
+  <text x="756.0" y="105" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#1e40af">4. Resume Pods</text>
+  <text x="756.0" y="122" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Switch to verify mode</text>
+  <text x="756.0" y="137" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Start producer pods</text>
+  <text x="756.0" y="152" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Continue at v51</text>
+  <line x1="164" y1="136" x2="192" y2="136" stroke="#d97706" stroke-width="2.0" marker-end="url(#arrow-amber)"/>
+  <line x1="356" y1="136" x2="384" y2="136" stroke="#059669" stroke-width="2.0" marker-end="url(#arrow-green)"/>
+  <line x1="628" y1="136" x2="656" y2="136" stroke="#2563eb" stroke-width="2.0" marker-end="url(#arrow-blue)"/>
+</svg>

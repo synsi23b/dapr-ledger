@@ -6,11 +6,14 @@ import re
 from types import TracebackType
 from typing import Any, Self
 
-from pydantic import ValidationError
-
-from dapr_ledger.errors import ConcurrentWriteError, LedgerTamperedError
+from dapr_ledger.errors import ConcurrentWriteError
 from dapr_ledger.models import StoredLedgerEntry, StreamSnapshot, validate_identifier
-from dapr_ledger.storage import StoredEntry, deserialize_stored_entry
+from dapr_ledger.storage import (
+    StoredEntry,
+    deserialize_stored_entry,
+    deserialize_stream_snapshot,
+    validate_append_continuity,
+)
 
 _PG_IDENT_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]{0,62}\Z")
 
@@ -20,6 +23,8 @@ _ENTRY_COLUMNS = (
     "ledger_module_version",
     "stream_key",
     "version",
+    "schema_version",
+    "allow_chain_reset",
     "actor",
     "notes",
     "timestamp",
@@ -124,6 +129,8 @@ class PostgresLedgerStorage:
             "  ledger_id TEXT NOT NULL,\n"
             "  stream_key TEXT NOT NULL,\n"
             "  version INTEGER NOT NULL CHECK (version >= 1),\n"
+            "  schema_version INTEGER NOT NULL DEFAULT 0 CHECK (schema_version >= 0),\n"
+            "  allow_chain_reset BOOLEAN NOT NULL DEFAULT FALSE,\n"
             "  app_id TEXT NOT NULL,\n"
             "  ledger_module_version TEXT NOT NULL,\n"
             "  actor TEXT NOT NULL,\n"
@@ -245,9 +252,10 @@ class PostgresLedgerStorage:
         ).format(tbl=entries_tbl)
         insert_entry = sql.SQL(
             "INSERT INTO {tbl} ("
-            "ledger_id, stream_key, version, app_id, ledger_module_version, "
+            "ledger_id, stream_key, version, schema_version, allow_chain_reset, "
+            "app_id, ledger_module_version, "
             "actor, notes, timestamp, prev_hash, payload, entry_hash, key_id, algorithm, signature"
-            ") VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s)"
+            ") VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s)"
         ).format(tbl=entries_tbl)
 
         pool = await self._get_pool()
@@ -259,26 +267,8 @@ class PostgresLedgerStorage:
                 )
                 cur = await conn.execute(select_head, (ledger_id, stream_key))
                 latest = await cur.fetchone()
-                if latest is None:
-                    expected_version = 1
-                    expected_prev_hash: str | None = None
-                else:
-                    ver, eh = latest[0], latest[1]
-                    if (
-                        not isinstance(ver, int)
-                        or isinstance(ver, bool)
-                        or ver < 1
-                        or not isinstance(eh, str)
-                        or not eh
-                    ):
-                        raise LedgerTamperedError(stream_key, ["corrupted_head"])
-                    expected_version = ver + 1
-                    expected_prev_hash = eh
-
-                if record.version != expected_version or record.prev_hash != expected_prev_hash:
-                    raise ConcurrentWriteError(
-                        f"Concurrent update detected for stream {stream_key!r}; retry."
-                    )
+                current_head = None if latest is None else (latest[0], latest[1])
+                validate_append_continuity(stream_key, record, current_head)
 
                 try:
                     await conn.execute(
@@ -287,6 +277,8 @@ class PostgresLedgerStorage:
                             ledger_id,
                             stream_key,
                             record.version,
+                            record.schema_version,
+                            record.allow_chain_reset,
                             record.app_id,
                             record.ledger_module_version,
                             record.actor,
@@ -325,7 +317,8 @@ class PostgresLedgerStorage:
     def _select_entries(self, sql: Any, *, join_unpublished: bool = False) -> Any:
         query = sql.SQL(
             "SELECT e.app_id, e.ledger_id, e.ledger_module_version, e.stream_key, "
-            "e.version, e.actor, e.notes, e.timestamp, e.prev_hash, e.payload, "
+            "e.version, e.schema_version, e.allow_chain_reset, e.actor, e.notes, "
+            "e.timestamp, e.prev_hash, e.payload, "
             "e.entry_hash, e.key_id, e.algorithm, e.signature FROM {entries} e "
         ).format(entries=self._tbl(sql, self.entries_table))
         if not join_unpublished:
@@ -440,23 +433,9 @@ class PostgresLedgerStorage:
             row = await cur.fetchone()
         if row is None:
             return None
-        row_version, raw = row[0], row[1]
-        if isinstance(raw, str):
-            try:
-                raw = json.loads(raw)
-            except ValueError as exc:
-                raise LedgerTamperedError(stream_key, ["corrupted_snapshot"]) from exc
-        try:
-            snap = StreamSnapshot.model_validate(raw)
-        except ValidationError as exc:
-            raise LedgerTamperedError(stream_key, ["corrupted_snapshot"]) from exc
-        if (
-            snap.snapshot.version != row_version
-            or snap.snapshot.ledger_id != ledger_id
-            or snap.snapshot.stream_key != stream_key
-        ):
-            raise LedgerTamperedError(stream_key, ["corrupted_snapshot"])
-        return snap
+        return deserialize_stream_snapshot(
+            row[1], ledger_id=ledger_id, stream_key=stream_key, expected_version=row[0]
+        )
 
     async def list_stream_keys(self, ledger_id: str) -> list[str]:
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)

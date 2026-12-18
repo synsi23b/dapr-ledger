@@ -1,0 +1,765 @@
+# Library classes and usage
+
+`dapr-ledger` provides producer, subscriber, receiver, storage, key, and audit classes for Python microservices. A ledger is a named group of streams for one app. A stream is one ordered sequence of entries under a key. An entry is one versioned and signed record in a stream.
+
+An outbox is a local queue of entries waiting to publish. A checkpoint is an immutable write-once record of one inspected entry. WORM means storage that prevents edits or deletes after a write. An allowlist is a policy that lists permitted apps, ledgers, and keys.
+
+Part 1 lists all user classes and their public methods like a table of contents. Part 2 explains each class in the same order with Python usage examples. Read [Operations and failure modes](operations-and-failure-modes.md) for deployment steps and incident response. Read [GLOSSARY.md](../GLOSSARY.md) for domain terms.
+
+## Class and method overview
+
+The library splits its classes across core modules, optional integration modules, and test doubles. Core classes live in `dapr_ledger`. Optional adapters live in `dapr_ledger.mongo`, `dapr_ledger.postgres`, `dapr_ledger.azure`, and `dapr_ledger.fastapi`. In-memory test doubles live in `dapr_ledger.testing`.
+
+### Class directory
+
+Use this table as a table of contents for the library classes. Each row links to the detailed guide and usage example in Part 2. Select any class name to jump to its section.
+
+| Class | Import path | Summary |
+|---|---|---|
+| [LedgerRuntime](#ledgerruntime-and-module-functions) | `dapr_ledger.LedgerRuntime` | Holds producer configuration, cached ledgers, and the background worker. |
+| [Ledger](#ledger) | `dapr_ledger.Ledger` | Appends signed entries, replays hash chains on safe reads, and manages snapshots. |
+| [BackgroundWorker](#backgroundworker-and-backgroundworkerstats) | `dapr_ledger.BackgroundWorker` | Runs periodic asyncio tasks for outbox retries and head attestations. |
+| [BackgroundWorkerStats](#backgroundworker-and-backgroundworkerstats) | `dapr_ledger.BackgroundWorkerStats` | Counts outbox ticks, retried entries, attestation ticks, published attestations, and errors. |
+| [LedgerStorage](#producer-storage-protocol-and-daprstateledgerstorage) | `dapr_ledger.storage.LedgerStorage` | Structural protocol implemented by all transactional producer storage adapters. |
+| [DaprStateLedgerStorage](#producer-storage-protocol-and-daprstateledgerstorage) | `dapr_ledger.DaprStateLedgerStorage` | Stores producer entries and snapshots in a transactional Dapr State Store. |
+| [MongoLedgerStorage](#mongoledgerstorage) | `dapr_ledger.mongo.MongoLedgerStorage` | Stores append-only producer entries, snapshots, and outbox pointers in MongoDB (`dapr-ledger[mongo]`). |
+| [PostgresLedgerStorage](#postgresledgerstorage) | `dapr_ledger.postgres.PostgresLedgerStorage` | Stores producer entries, publication markers, and snapshots in PostgreSQL (`dapr-ledger[postgres]`). |
+| [DaprEventPublisher](#dapreventpublisher-and-nullpublisher) | `dapr_ledger.DaprEventPublisher` | Publishes entry and head-attestation events over HTTP to a Dapr sidecar. |
+| [NullPublisher](#dapreventpublisher-and-nullpublisher) | `dapr_ledger.NullPublisher` | Drops outbound publish calls for standalone or local ledgers without Dapr Pub/Sub. |
+| [LocalSigner](#localsigner-and-localpemkeyresolver) | `dapr_ledger.LocalSigner` | Signs digests with ES256 using a local P-256 PEM private key file. |
+| [LocalPemKeyResolver](#localsigner-and-localpemkeyresolver) | `dapr_ledger.LocalPemKeyResolver` | Loads ES256 public keys from local PEM files, directories, or inline bytes. |
+| [SignerKeyResolver](#localsigner-and-localpemkeyresolver) | `dapr_ledger.signing.SignerKeyResolver` | Resolves only the active public key held by one `Signer` instance. |
+| [AzureKeyVaultSigner](#azurekeyvaultsigner-and-azurekeyvaultkeyresolver) | `dapr_ledger.azure.AzureKeyVaultSigner` | Signs digests with ES256 through Azure Key Vault (`dapr-ledger[azure]`). |
+| [AzureKeyVaultKeyResolver](#azurekeyvaultsigner-and-azurekeyvaultkeyresolver) | `dapr_ledger.azure.AzureKeyVaultKeyResolver` | Resolves versioned ES256 public keys from allowlisted Azure Key Vault hosts (`dapr-ledger[azure]`). |
+| [LedgerSubscriber](#ledgersubscriber-and-daprpubsubroute) | `dapr_ledger.LedgerSubscriber` | Consumes ledger topic events using public keys and dispatches typed payloads. |
+| [DaprPubSubRoute](#ledgersubscriber-and-daprpubsubroute) | `dapr_ledger.fastapi.DaprPubSubRoute` | Binds a Dapr Pub/Sub topic route to a `LedgerSubscriber` or `CheckpointReceiver` (`dapr-ledger[fastapi]`). |
+| [AllowlistPolicy](#allowlistpolicy-and-allowlistconfig) | `dapr_ledger.AllowlistPolicy` | Authorizes apps, ledgers, signing keys, and stream start-version pins. |
+| [AllowlistDecision](#allowlistpolicy-and-allowlistconfig) | `dapr_ledger.AllowlistDecision` | Reports whether an allowlist lookup succeeded or failed with an `AllowlistDenialReason`. |
+| [CheckpointReceiver](#checkpointreceiver) | `dapr_ledger.CheckpointReceiver` | Inspects incoming entry and attestation events and writes immutable WORM checkpoints. |
+| [CheckpointStorage](#checkpoint-storage-adapters) | `dapr_ledger.storage.CheckpointStorage` | Structural protocol implemented by all checkpoint, cursor, and incident storage adapters. |
+| [AzureBlobCheckpointStorage](#checkpoint-storage-adapters) | `dapr_ledger.azure.AzureBlobCheckpointStorage` | Stores checkpoints, incidents, and mutable cursors across three Azure Blob containers (`dapr-ledger[azure]`). |
+| [FileCheckpointStorage](#checkpoint-storage-adapters) | `dapr_ledger.FileCheckpointStorage` | Appends checkpoints and incidents to local JSONL files and writes atomic cursor files. |
+| [DaprStateCheckpointStorage](#checkpoint-storage-adapters) | `dapr_ledger.DaprStateCheckpointStorage` | Stores checkpoints, incidents, and cursors in a Dapr State Store with ETag concurrency. |
+| [InMemoryLedgerStorage](#in-memory-testing-classes) | `dapr_ledger.testing.InMemoryLedgerStorage` | Provides an in-memory `LedgerStorage` double for unit tests. |
+| [InMemoryCheckpointStorage](#in-memory-testing-classes) | `dapr_ledger.testing.InMemoryCheckpointStorage` | Provides an in-memory `CheckpointStorage` double for unit tests. |
+| [InMemoryEventPublisher](#in-memory-testing-classes) | `dapr_ledger.testing.InMemoryEventPublisher` | Records published entry and head-attestation events in memory for unit tests. |
+| [Models, WORM audit, reconciliation, and errors](#offline-worm-auditing-reconciliation-models-and-errors) | `dapr_ledger` | Provides offline WORM audit functions, stream reconciliation helpers, Pydantic models, and `LedgerError` classes. |
+
+### Runtime, ledger, and worker methods
+
+`LedgerRuntime` manages producer configuration, registered `Ledger` objects, and the `BackgroundWorker`. Top-level functions `dapr_ledger.configure`, `get_ledger`, `start_background_worker`, `stop_background_worker`, `get_background_worker`, `close`, and `reset` delegate to one default `LedgerRuntime`. Use this table to look up every public method and property on these classes.
+
+| Class | Method or property | Description |
+|---|---|---|
+| `LedgerRuntime` | `create(*, storage, signer, ...)` | Create and configure an isolated runtime instance. |
+| `LedgerRuntime` | `configure(*, storage, signer, ...)` | Set storage, signer, publisher, and worker parameters on this runtime. |
+| `LedgerRuntime` | `get_ledger(ledger_id, schema=None, *, schema_version=None, stream_key=None, topic=None)` | Return a cached `Ledger` or register a new one. |
+| `LedgerRuntime` | `start_background_worker(*, outbox_interval=5.0, attest_interval=300.0, ...)` | Start background outbox retry and head attestation loops. |
+| `LedgerRuntime` | `stop_background_worker()` | Stop the active background worker and await task shutdown. |
+| `LedgerRuntime` | `close()` | Stop the worker, close runtime-owned publishers, and reset state. |
+| `LedgerRuntime` | `reset()` | Cancel worker tasks and clear configuration and cached ledgers. |
+| `LedgerRuntime` | `ledgers` | Read-only mapping of registered `Ledger` objects on this runtime. |
+| `LedgerRuntime` | `background_worker` | Active `BackgroundWorker` on this runtime, or `None`. |
+| `Ledger` | `append(payload, *, actor, notes, stream_key=None, require_empty=False)` | Sign and append an entry, then publish to Dapr Pub/Sub. |
+| `Ledger` | `best_effort_append(payload, *, actor, notes, ..., on_error=None)` | Attempt `append`, log `LedgerError` or I/O errors, and return `None`. |
+| `Ledger` | `get_latest(stream_key)` | Replay the stream chain and return the newest entry or `None`. |
+| `Ledger` | `get_latest_unverified(stream_key)` | Return the newest stored entry without replaying the hash chain. |
+| `Ledger` | `get_history(stream_key)` | Replay and return the full entry list for one stream. |
+| `Ledger` | `get_history_unverified(stream_key)` | Return all stored entries for one stream without chain replay. |
+| `Ledger` | `iter_history(stream_key, *, min_version=1, page_size=500)` | Async iterator that replays pages and cross-page links. |
+| `Ledger` | `iter_history_unverified(stream_key, *, min_version=1, page_size=500)` | Async iterator that yields stored pages without chain replay. |
+| `Ledger` | `create_snapshot(stream_key)` | Replay a stream and save a signed `StreamSnapshot` anchor. |
+| `Ledger` | `retry_unpublished(*, batch_size=200)` | Publish queued outbox entries and clear their outbox markers. |
+| `Ledger` | `publish_head_attestation(*, max_streams_per_event=500)` | Publish signed stream head summaries for rollback detection. |
+| `Ledger` | `verify_stream(stream_key)` | Inspect one stream and return per-entry `VerifiedLedgerEntry` results. |
+| `Ledger` | `verify_all()` | Inspect every stream in the ledger and return `StreamSummary` items. |
+| `Ledger` | `list_streams()` | List unverified `StreamSummary` items for all streams in storage. |
+| `Ledger` | `ensure_indexes()` | Ask the storage backend to create indexes or tables. |
+| `Ledger` | `validate_payload(payload)` | Parse a payload against `schema` and return a model and dictionary. |
+| `Ledger` | `reconcile_registration(*, topic=None, schema=None, schema_version=None, stream_key=None)` | Make sure that repeated `get_ledger` calls match existing registration. |
+| `Ledger` | `schema` | Active Pydantic model class registered with this ledger, or `None`. |
+| `Ledger` | `schema_table` | Flattened `O(1)` lookup tuple mapping `schema_version` to model class, or `None`. |
+| `Ledger` | `schema_version` | Integer schema version stamped onto newly appended entries. |
+| `Ledger` | `schema_for_version(schema_version)` | Return the registered payload model class for `schema_version`. |
+| `Ledger` | `allowed_key_ids` | Frozenset of accepted signing key IDs, or `None`. |
+| `Ledger` | `on_tamper` | Policy on tampering or rollback (`"halt"` or `"continue"`, new ledgers only). |
+| `BackgroundWorker` | `start()` | Start the configured outbox and attestation asyncio tasks. |
+| `BackgroundWorker` | `stop()` | Stop the loops and await clean task termination. |
+| `BackgroundWorker` | `cancel_nowait()` | Set the stop event and cancel running tasks immediately. |
+| `BackgroundWorker` | `notify_ledger_registered(ledger)` | Run startup drain and attestation once for a newly registered ledger. |
+| `BackgroundWorker` | `is_running` | `True` when any worker or startup task is active. |
+| `BackgroundWorker` | `stats` | `BackgroundWorkerStats` counters for this worker. |
+| `BackgroundWorkerStats` | `outbox_ticks` | Number of completed outbox retry ticks. |
+| `BackgroundWorkerStats` | `retried_published` | Total unpublished entries published by the worker. |
+| `BackgroundWorkerStats` | `attest_ticks` | Number of completed head attestation ticks. |
+| `BackgroundWorkerStats` | `attestations_published` | Total head attestation events published by the worker. |
+| `BackgroundWorkerStats` | `errors` | Count of errors caught during background worker ticks. |
+
+### Producer storage and publisher methods
+
+Every producer storage adapter implements the `LedgerStorage` protocol. `DaprStateLedgerStorage`, `MongoLedgerStorage`, and `PostgresLedgerStorage` add backend-specific lifecycle or database-role methods. `DaprEventPublisher` and `NullPublisher` implement the `EventPublisher` protocol.
+
+| Class | Method or property | Description |
+|---|---|---|
+| `LedgerStorage` | `ensure_indexes(ledger_id)` | Create required indexes or tables for `ledger_id`. |
+| `LedgerStorage` | `append_entry(ledger_id, record)` | Atomically persist one entry and queue it in the outbox. |
+| `LedgerStorage` | `mark_published(ledger_id, stream_key, version)` | Clear the outbox marker after Dapr Pub/Sub accepts the event. |
+| `LedgerStorage` | `list_unpublished(ledger_id, *, limit=None)` | Return stored entries still waiting in the outbox. |
+| `LedgerStorage` | `get_latest(ledger_id, stream_key)` | Return the newest stored entry for one stream, or `None`. |
+| `LedgerStorage` | `get_history(ledger_id, stream_key, *, min_version=1, max_version=None, limit=None)` | Return ordered entries for one stream within optional bounds. |
+| `LedgerStorage` | `put_snapshot(ledger_id, snapshot)` | Persist a signed `StreamSnapshot` for cold-start reads. |
+| `LedgerStorage` | `get_latest_snapshot(ledger_id, stream_key)` | Return the newest `StreamSnapshot` for one stream, or `None`. |
+| `LedgerStorage` | `list_stream_keys(ledger_id)` | Return sorted stream keys stored in `ledger_id`. |
+| `DaprStateLedgerStorage` | `close()` | Close the internally owned `httpx2.AsyncClient`. |
+| `DaprStateLedgerStorage` | `close_nowait()` | Schedule client closure without awaiting. |
+| `MongoLedgerStorage` | `grant_append_only_role_js(role_name, *, database, ledger_ids, ...)` | Return a `mongosh` script for a `find` and `insert` role. |
+| `PostgresLedgerStorage` | `schema_ddl(*, schema="public", table_prefix="dapr_ledger")` | Return idempotent SQL DDL for entries, published, and snapshots tables. |
+| `PostgresLedgerStorage` | `grant_append_only_role_sql(role_name, *, schema="public", table_prefix="dapr_ledger")` | Return SQL granting only `SELECT` and `INSERT` to `role_name`. |
+| `PostgresLedgerStorage` | `close()` | Close the internally owned connection pool. |
+| `DaprEventPublisher` | `publish(topic, event)` | Publish an entry or head-attestation event to Dapr Pub/Sub. |
+| `DaprEventPublisher` | `close()` | Close the internally owned `httpx2.AsyncClient`. |
+| `DaprEventPublisher` | `close_nowait()` | Schedule client closure without awaiting. |
+| `NullPublisher` | `publish(topic, event)` | Accept and discard an event without network calls. |
+
+### Signer and key resolver methods
+
+Signers implement the `Signer` protocol to produce 64-byte ES256 (`IEEE P1363`) signatures. Key resolvers implement the `KeyResolver` protocol to fetch ECDSA P-256 public keys by `key_id`. Separate your signing key from your key resolver in production so old key versions stay readable after rotation.
+
+| Class | Method or property | Description |
+|---|---|---|
+| `LocalSigner` | `sign(digest)` | Sign a 32-byte SHA-256 digest using the local P-256 key. |
+| `LocalSigner` | `key_id` | Deterministic `local-es256-<sha256>` key identifier. |
+| `LocalSigner` | `algorithm` | Signature algorithm string (`"ES256"`). |
+| `LocalSigner` | `public_key` | Loaded `EllipticCurvePublicKey` instance. |
+| `LocalSigner` | `public_pem` | SubjectPublicKeyInfo PEM bytes for export or distribution. |
+| `LocalPemKeyResolver` | `get_public_key(key_id)` | Return the P-256 public key for `key_id` or raise `KeyNotFoundError`. |
+| `LocalPemKeyResolver` | `reload(*, force=False)` | Reload PEM files from disk and fail closed on errors. |
+| `SignerKeyResolver` | `get_public_key(key_id)` | Return the active key of one `Signer` if `key_id` matches. |
+| `AzureKeyVaultSigner` | `sign(digest)` | Sign a 32-byte SHA-256 digest via Azure Key Vault. |
+| `AzureKeyVaultSigner` | `close()` | Close owned Azure Key Vault clients and credentials. |
+| `AzureKeyVaultSigner` | `key_id` | Full versioned Azure Key Vault key URL. |
+| `AzureKeyVaultSigner` | `algorithm` | Signature algorithm string (`"ES256"`). |
+| `AzureKeyVaultSigner` | `public_key` | Public P-256 key retrieved from Azure Key Vault. |
+| `AzureKeyVaultKeyResolver` | `get_public_key(key_id)` | Fetch and cache a P-256 public key from an allowlisted vault. |
+| `AzureKeyVaultKeyResolver` | `create_unsafe(*, key_client_factory=None, allowed_key_names=None)` | Build a resolver that accepts any HTTPS host (tests only). |
+| `AzureKeyVaultKeyResolver` | `close()` | Close cached Key Vault clients and credentials. |
+
+### Subscriber, allowlist, receiver, and FastAPI methods
+
+`LedgerSubscriber` consumes ledger events in downstream microservices. `CheckpointReceiver` enforces `AllowlistPolicy` rules and writes immutable WORM checkpoints. `DaprPubSubRoute` and `mount_dapr_pubsub` connect either handler to FastAPI.
+
+| Class | Method or property | Description |
+|---|---|---|
+| `LedgerSubscriber` | `handle_bytes(raw)` | Decode raw JSON bytes and dispatch a `LedgerEntryAppendedEvent`. |
+| `LedgerSubscriber` | `handle_event(payload)` | Process a CloudEvent envelope or unwrapped event dictionary. |
+| `LedgerSubscriber` | `process_raw_event(raw_event)` | Inspect and dispatch an unwrapped `LedgerEntryAppendedEvent` dictionary. |
+| `LedgerSubscriber` | `policy` | Optional `AllowlistPolicy` bound to this subscriber. |
+| `LedgerSubscriber` | `schema_table` | Flattened `O(1)` lookup tuple mapping `schema_version` to model class, or `None`. |
+| `LedgerSubscriber` | `schema_for_version(schema_version)` | Return the registered payload model class for `schema_version`. |
+| `DaprPubSubRoute` | `subscription_config()` | Return the Dapr `/dapr/subscribe` dictionary for this route. |
+| `AllowlistPolicy` | `from_env(environ=None, *, reload_interval_seconds=None, clock=...)` | Load policy from `ALLOWLIST_JSON` or `ALLOWLIST_PATH` (fail-closed). |
+| `AllowlistPolicy` | `from_env_insecure_dev(environ=None, *, reload_interval_seconds=None, clock=...)` | Accept any producer when no allowlist is set (local dev only). |
+| `AllowlistPolicy` | `is_authorized(app_id, ledger_id, key_id)` | Return an `AllowlistDecision` for one producer and key. |
+| `AllowlistPolicy` | `expected_start_version(app_id, ledger_id, stream_key)` | Return the configured start version pin or `None` for `"any"`. |
+| `AllowlistPolicy` | `reload(*, force=False)` | Reload allowlist JSON from disk and fail closed on errors. |
+| `AllowlistPolicy` | `allows_chain_reset(app_id, ledger_id)` | Return whether `chain_reset_ledgers` permits chain resets for this ledger. |
+| `AllowlistPolicy` | `active_config()` | Return the active `AllowlistConfig`, triggering hot-reload if due. |
+| `AllowlistDecision` | `allow()` | Construct an allowed `AllowlistDecision`. |
+| `AllowlistDecision` | `deny(reason, detail)` | Construct a denied `AllowlistDecision` with reason and detail. |
+| `CheckpointReceiver` | `handle_bytes(raw)` | Decode raw JSON bytes and route entry or attestation events. |
+| `CheckpointReceiver` | `handle_event(payload)` | Process a CloudEvent envelope or unwrapped event dictionary. |
+| `CheckpointReceiver` | `process_raw_event(raw_event)` | Process an unwrapped `LedgerEntryAppendedEvent` dictionary. |
+| `CheckpointReceiver` | `process_head_attestation(raw_event)` | Compare a signed head attestation against stored checkpoints. |
+| `CheckpointReceiver` | `get_checkpoint(app_id, ledger_id, stream_key, version)` | Return one `CheckpointRecord` from WORM storage, or `None`. |
+| `CheckpointReceiver` | `get_cursor(app_id, ledger_id, stream_key)` | Return the `StreamCursor` with WORM halt markers applied. |
+| `CheckpointReceiver` | `list_cursors(*, app_id=None, ledger_id=None, status=None, limit=100, offset=0)` | Return a paginated `StreamCursorPage` of stream cursors. |
+| `CheckpointReceiver` | `list_incidents(limit=100)` | Return recent `SecurityIncident` records. |
+| `CheckpointReceiver` | `get_metrics()` | Return a `MetricsSummary` snapshot of stream and event counters. |
+
+### Checkpoint storage, testing, audit, and reconciliation methods
+
+Every checkpoint storage adapter implements the `CheckpointStorage` protocol. In-memory test doubles in `dapr_ledger.testing` mirror the same protocols. Top-level functions in `dapr_ledger` support offline WORM audits, JCS canonicalization, and stream reconciliation.
+
+| Class or function | Method or property | Description |
+|---|---|---|
+| `CheckpointStorage` | `ensure_containers()` | Initialize target containers, directories, or append-only logs. |
+| `CheckpointStorage` | `get_checkpoint(app_id, ledger_id, stream_key, version)` | Return one `CheckpointRecord` or `None`. |
+| `CheckpointStorage` | `get_latest_checkpoint(app_id, ledger_id, stream_key)` | Return the newest `CheckpointRecord` for one stream, or `None`. |
+| `CheckpointStorage` | `put_checkpoint_if_absent(record)` | Write a `CheckpointRecord` once, and raise `BlobAlreadyExistsError` if present. |
+| `CheckpointStorage` | `get_cursor(app_id, ledger_id, stream_key)` | Return `(StreamCursor, etag)` or `(None, None)`. |
+| `CheckpointStorage` | `put_cursor(cursor, etag)` | Write or update a `StreamCursor` using conditional ETag comparisons. |
+| `CheckpointStorage` | `list_cursors()` | Return all stored `StreamCursor` records. |
+| `CheckpointStorage` | `put_incident(incident)` | Persist a `SecurityIncident` and a halt marker when `halted=True`. |
+| `CheckpointStorage` | `list_incidents(limit=100)` | Return newest `SecurityIncident` records up to `limit`. |
+| `CheckpointStorage` | `get_halt(app_id, ledger_id, stream_key)` | Return the WORM halt `SecurityIncident` for a stream, or `None`. |
+| `CheckpointStorage` | `list_halts()` | Return all WORM halt `SecurityIncident` records. |
+| `AzureBlobCheckpointStorage` | `close()` | Close owned Azure Blob clients and credentials. |
+| `FileCheckpointStorage` | `close()` | Async close hook for interface compatibility. |
+| `DaprStateCheckpointStorage` | `close()` | Close the internally owned `httpx2.AsyncClient`. |
+| `DaprStateCheckpointStorage` | `close_nowait()` | Schedule client closure without awaiting. |
+| `InMemoryEventPublisher` | `publish(topic, event)` | Append `(topic, event)` to `records`. |
+| `InMemoryEventPublisher` | `clear()` | Clear all recorded events and attestations. |
+| `InMemoryEventPublisher` | `events` | List of published `LedgerEntryAppendedEvent` objects. |
+| `InMemoryEventPublisher` | `attestations` | List of published `HeadAttestationEvent` objects. |
+| `canonicalize(value)` | Function | Serialize JSON-compatible data to RFC 8785 JCS UTF-8 bytes. |
+| `verify_worm_jsonl(path, ...)` | Function | Audit a `FileCheckpointStorage` JSONL log offline with public keys. |
+| `verify_worm_azure_blob(...)` | Function | Audit an Azure Blob checkpoints container offline with public keys. |
+| `verify_checkpoint_chain(records, ...)` | Function | Audit an in-memory sequence of `CheckpointRecord` items. |
+| `verify_stream_checkpoints(records, ...)` | Function | Audit all WORM checkpoints for a single stream. |
+| `load_worm_checkpoints_for_stream(...)` | Function | Load WORM checkpoints, cursor, and halt marker for one stream. |
+| `reconcile_stream(...)` | Function | Compare producer storage against WORM checkpoints and classify differences. |
+| `restore_stream_from_worm(...)` | Function | Restore missing rolled-back producer entries from inspected WORM checkpoints. |
+| `cutover_stream_epoch(...)` | Function | Start a fresh stream anchored to the last valid WORM checkpoint. |
+
+## Detailed class guides and usage examples
+
+Each section below matches one row or group in the class directory above. Read each section on its own to see constructor arguments, lifecycle rules, and runnable Python examples. Every async example assumes an `async def` context.
+
+### LedgerRuntime and module functions
+
+`LedgerRuntime` owns producer configuration, registered `Ledger` instances, and the `BackgroundWorker`. Call `dapr_ledger.configure(...)` once at startup to configure the global default runtime, or call `LedgerRuntime.create(...)` for an isolated runtime per test or tenant. Both support `app_id` (falling back to `DAPR_APP_ID` or `APP_ID`), `storage`, `signer`, `key_resolver`, `allowed_key_ids`, `pubsub`, `topic`, `snapshot_interval`, and `on_tamper` (which can also be overridden per ledger on `get_ledger(..., on_tamper=...)`).
+
+Call `await runtime.close()` (or `await dapr_ledger.close()`) during shutdown to stop the background worker and close runtime-owned publishers. Calling `configure()` again also cancels the previous background worker and closes the previous owned publisher.
+
+```python
+import dapr_ledger
+from dapr_ledger import LedgerRuntime, LocalPemKeyResolver, LocalSigner
+from dapr_ledger.testing import InMemoryEventPublisher, InMemoryLedgerStorage
+from pydantic import BaseModel
+
+
+class OrderEvent(BaseModel):
+    order_id: str
+    total_cents: int
+
+
+signer = LocalSigner("/tmp/order-key.pem", "/tmp/order-key.pub.pem")
+resolver = LocalPemKeyResolver("/tmp/order-key.pub.pem")
+
+# Isolated runtime (recommended when you avoid process-global state)
+async with LedgerRuntime.create(
+    app_id="orders-service",
+    storage=InMemoryLedgerStorage(),
+    signer=signer,
+    key_resolver=resolver,
+    publisher=InMemoryEventPublisher(),
+    snapshot_interval=100,
+) as runtime:
+    orders = runtime.get_ledger("orders", schema=OrderEvent, stream_key="order_id")
+    await orders.append(
+        OrderEvent(order_id="ord-101", total_cents=4200),
+        actor="checkout@example.com",
+        notes="create order",
+    )
+
+# Process-global runtime alternative
+dapr_ledger.configure(
+    app_id="orders-service",
+    storage=InMemoryLedgerStorage(),
+    signer=signer,
+    key_resolver=resolver,
+)
+await dapr_ledger.close()
+```
+
+### Ledger
+
+`Ledger` appends entries signed with ES256 (an elliptic-curve digital signature algorithm). It signs digests built with RFC 8785 JCS (a formatter that turns JSON into one exact byte sequence). Pass `schema=MyModel` for a single schema, `schema=[(5, ModelV2), (0, ModelV1)]` (plus optional `schema_version=N`) for versioned schema evolution, or omit `schema` to use raw dictionaries. Pass `stream_key` when registering the ledger so `append()` extracts the stream key from each payload automatically.
+
+Safe reads (`get_latest()`, `get_history()`, `iter_history()`) replay the hash chain and raise `LedgerTamperedError` or `LedgerRollbackError` on tampering. A high-water mark is the newest version and hash that a process remembers in memory. Fast reads (`get_latest_unverified()`, `get_history_unverified()`, `iter_history_unverified()`) return stored entries without chain replay. A stream snapshot is a signed anchor at one stream version that speeds up cold-start reads. Use `best_effort_append()` when audit failures must not block business requests, and use `verify_stream()` or `verify_all()` to inspect streams without raising.
+
+```python
+from dapr_ledger import LedgerRuntime, LocalPemKeyResolver, LocalSigner
+from dapr_ledger.testing import InMemoryEventPublisher, InMemoryLedgerStorage
+from pydantic import BaseModel
+
+
+class AuditPayload(BaseModel):
+    account_id: str
+    delta: int
+
+
+signer = LocalSigner("/tmp/ledger-key.pem", "/tmp/ledger-key.pub.pem")
+resolver = LocalPemKeyResolver("/tmp/ledger-key.pub.pem")
+
+async with LedgerRuntime.create(
+    app_id="billing",
+    storage=InMemoryLedgerStorage(),
+    signer=signer,
+    key_resolver=resolver,
+    publisher=InMemoryEventPublisher(),
+) as runtime:
+    ledger = runtime.get_ledger("balances", schema=AuditPayload, stream_key="account_id")
+
+    # Strict append (raises on tampering, rollback, or storage failure)
+    await ledger.append(
+        AuditPayload(account_id="acct-1", delta=100),
+        actor="billing@example.com",
+        notes="initial credit",
+    )
+
+    # Best-effort append (logs LedgerError or I/O failure and returns None)
+    await ledger.best_effort_append(
+        AuditPayload(account_id="acct-1", delta=-25),
+        actor="billing@example.com",
+        notes="debit fee",
+        on_error=lambda exc: print("audit failed:", exc),
+    )
+
+    latest = await ledger.get_latest("acct-1")
+    fast = await ledger.get_latest_unverified("acct-1")
+    snap = await ledger.create_snapshot("acct-1")
+
+    # Bounded paginated replay for large streams
+    async for entry in ledger.iter_history("acct-1", min_version=1, page_size=100):
+        print(entry.version, entry.payload.delta)
+
+    stream_report = await ledger.verify_stream("acct-1")
+    all_summaries = await ledger.verify_all()
+    retried = await ledger.retry_unpublished(batch_size=200)
+```
+
+### BackgroundWorker and BackgroundWorkerStats
+
+A head attestation is a signed summary of the newest entry per stream. `LedgerRuntime` starts `BackgroundWorker` automatically when `background_worker=True` (the default) inside a running asyncio event loop. On startup or on the first async ledger call, the worker runs `retry_unpublished()` and `publish_head_attestation()` once per ledger when `run_on_start=True`.
+
+Read `worker.stats` (`BackgroundWorkerStats`) to monitor `outbox_ticks`, `retried_published`, `attest_ticks`, `attestations_published`, and `errors`. Pass `background_worker=False` (or pass `None` for intervals) if you prefer to call `start_background_worker(...)` and `await stop_background_worker()` manually.
+
+```python
+import dapr_ledger
+from dapr_ledger import LocalPemKeyResolver, LocalSigner
+from dapr_ledger.testing import InMemoryEventPublisher, InMemoryLedgerStorage
+
+signer = LocalSigner("/tmp/worker-key.pem", "/tmp/worker-key.pub.pem")
+
+dapr_ledger.configure(
+    app_id="worker-demo",
+    storage=InMemoryLedgerStorage(),
+    signer=signer,
+    key_resolver=LocalPemKeyResolver("/tmp/worker-key.pub.pem"),
+    publisher=InMemoryEventPublisher(),
+    outbox_interval=5.0,
+    attest_interval=300.0,
+    run_on_start=True,
+    worker_on_error=lambda op, lid, exc: print(op, lid, exc),
+)
+
+events = dapr_ledger.get_ledger("events", stream_key="id")
+await events.append({"id": "s1", "ok": True}, actor="svc@example.com", notes="boot")
+
+worker = dapr_ledger.get_background_worker()
+if worker is not None:
+    print("running:", worker.is_running, "ticks:", worker.stats.outbox_ticks)
+
+await dapr_ledger.close()
+```
+
+### Producer storage protocol and DaprStateLedgerStorage
+
+All producer storage backends implement the `LedgerStorage` protocol with atomic `first-write` entry commits. `DaprStateLedgerStorage` ships in the base `dapr-ledger` package and uses the Dapr `/v1.0/state/{store}/transaction` and ETag APIs. Use a transaction-capable Dapr State Store such as Postgres or Cosmos DB.
+
+Do not use `state.redis`. It ignores `first-write` without an ETag inside `/transaction`. Close `DaprStateLedgerStorage` with `async with storage:` or `await storage.close()` when your app shuts down.
+
+```python
+import dapr_ledger
+from dapr_ledger import DaprStateLedgerStorage, LocalSigner
+
+signer = LocalSigner("/tmp/dapr-state-key.pem")
+
+async with DaprStateLedgerStorage(
+    store_name="statestore",
+    dapr_http_url="http://localhost:3500",
+    key_prefix="dapr-ledger",
+) as storage:
+    dapr_ledger.configure(
+        app_id="state-producer",
+        storage=storage,
+        signer=signer,
+    )
+    items = dapr_ledger.get_ledger("items", stream_key="item_id")
+    await items.append({"item_id": "i-1", "qty": 3}, actor="api@example.com", notes="add item")
+    await dapr_ledger.close()
+```
+
+### MongoLedgerStorage
+
+Install `dapr-ledger[mongo]` to use `MongoLedgerStorage` from `dapr_ledger.mongo`. It writes immutable entries to `{ledger_id}` and snapshots to `{ledger_id}__snapshots` using `insert_one` only. It tracks unpublished entries in `outbox_collection` (default `dapr_ledger_outbox`) keyed by `(ledger_id, stream_key, version, entry_hash)` so concurrent writes stay race-safe without multi-document transactions.
+
+Use `MongoLedgerStorage.grant_append_only_role_js(...)` to generate a custom `mongosh` role with `find` and `insert` on ledger collections and `find`, `insert`, and `remove` on the outbox collection. Run `await storage.ensure_indexes(...)` with an admin account, then set `auto_create_indexes=False` for the runtime role.
+
+```python
+from pymongo import AsyncMongoClient
+from dapr_ledger.mongo import MongoLedgerStorage
+
+admin_client = AsyncMongoClient("mongodb://admin:pass@localhost:27017")
+admin_db = admin_client["time_tracker_db"]
+await MongoLedgerStorage(admin_db).ensure_indexes("work_types")
+await MongoLedgerStorage(admin_db).ensure_indexes("verified_days")
+
+role_js = MongoLedgerStorage.grant_append_only_role_js(
+    "ledger_app",
+    database="time_tracker_db",
+    ledger_ids=["work_types", "verified_days"],
+)
+print(role_js)
+
+app_client = AsyncMongoClient("mongodb://ledger_app:pass@localhost:27017")
+storage = MongoLedgerStorage(app_client["time_tracker_db"], auto_create_indexes=False)
+```
+
+### PostgresLedgerStorage
+
+Install `dapr-ledger[postgres]` to use `PostgresLedgerStorage` from `dapr_ledger.postgres`. It writes to `{schema}.{table_prefix}_entries`, `{table_prefix}_published`, and `{table_prefix}_snapshots` using `INSERT` statements only and never runs `UPDATE` or `DELETE`. Because it never updates or deletes rows, the runtime database role needs only `SELECT` and `INSERT`.
+
+Run `PostgresLedgerStorage.schema_ddl(...)` and `PostgresLedgerStorage.grant_append_only_role_sql(...)` as a database administrator, then set `auto_create_tables=False` for the runtime role. Pass `pool=...` to reuse an existing pool, or use `async with PostgresLedgerStorage(...) as storage:` to manage its internal pool.
+
+```python
+from dapr_ledger.postgres import PostgresLedgerStorage
+
+admin_ddl = PostgresLedgerStorage.schema_ddl(schema="public", table_prefix="dapr_ledger")
+role_sql = PostgresLedgerStorage.grant_append_only_role_sql(
+    "ledger_app", schema="public", table_prefix="dapr_ledger"
+)
+print(admin_ddl)
+print(role_sql)
+
+async with PostgresLedgerStorage(
+    "postgresql://ledger_app@db.example.com:5432/time_tracker_db",
+    auto_create_tables=False,
+) as storage:
+    print("Postgres storage ready:", storage.entries_table)
+```
+
+### DaprEventPublisher and NullPublisher
+
+`DaprEventPublisher` publishes `LedgerEntryAppendedEvent` and `HeadAttestationEvent` messages to a Dapr sidecar over HTTP. A sidecar is a helper process that runs beside your app. It pools one `httpx2.AsyncClient` per event loop, sends `dapr-api-token` when configured, and injects OpenTelemetry W3C `traceparent` and `tracestate` headers when `opentelemetry` is loaded.
+
+Pass `ordering_metadata_key="SessionId"` for session-enabled Azure Service Bus or `ordering_metadata_key="partitionKey"` for Kafka so all events for one stream or attestation batch keep order. Use `NullPublisher` when you run `Ledger` locally or offline without a Dapr sidecar.
+
+```python
+from dapr_ledger import DaprEventPublisher, LedgerRuntime, LocalSigner, NullPublisher
+from dapr_ledger.testing import InMemoryLedgerStorage
+
+# Production Dapr publisher with broker ordering metadata
+publisher = DaprEventPublisher(
+    dapr_http_url="http://localhost:3500",
+    pubsub_name="pubsub",
+    api_token="my-dapr-token",
+    ordering_metadata_key="SessionId",
+)
+await publisher.close()
+
+# Local offline runtime without Dapr Pub/Sub
+async with LedgerRuntime.create(
+    app_id="offline-audit",
+    storage=InMemoryLedgerStorage(),
+    signer=LocalSigner("/tmp/offline-key.pem"),
+    publisher=NullPublisher(),
+) as runtime:
+    audit = runtime.get_ledger("audit", stream_key="id")
+    await audit.append({"id": "rec-1"}, actor="batch@example.com", notes="local write")
+```
+
+### LocalSigner and LocalPemKeyResolver
+
+`LocalSigner` loads an ECDSA P-256 private key from `key_path` or creates a new `0600` PKCS8 PEM file if missing. It computes a deterministic `local-es256-<sha256>` identifier and can export the public key PEM to `public_key_export_path`. `LocalPemKeyResolver` loads public keys from a file, a directory of `*.pem` files, a `keys_by_id` map, or `inline_pems`.
+
+Pass `reload_interval_seconds=5.0` (or set `LOCAL_PUBLIC_KEY_RELOAD_INTERVAL_SECONDS`) to hot-reload changed public keys from disk without restarting. If a reloaded file fails to parse, `LocalPemKeyResolver` keeps the last known-good keys. Do not rely on the default `SignerKeyResolver` in production because it only knows the active signing key and fails safe reads after key rotation.
+
+```python
+from dapr_ledger import LocalPemKeyResolver, LocalSigner
+
+signer = LocalSigner(
+    "/tmp/keys/producer-private.pem",
+    public_key_export_path="/tmp/keys/public/producer.pem",
+)
+resolver = LocalPemKeyResolver(
+    key_path="/tmp/keys/public",
+    reload_interval_seconds=5.0,
+)
+
+pub_key = await resolver.get_public_key(signer.key_id)
+reloaded = resolver.reload(force=True)
+print("key_id:", signer.key_id, "reloaded:", reloaded, "curve:", pub_key.curve.name)
+```
+
+### AzureKeyVaultSigner and AzureKeyVaultKeyResolver
+
+Install `dapr-ledger[azure]` to sign and resolve keys through Azure Key Vault. `AzureKeyVaultSigner` reads the active key version at startup and calls `CryptographyClient.sign` in a worker thread. `AzureKeyVaultKeyResolver` resolves versioned key URLs and caches public keys in memory.
+
+Pass `allowed_vault_hosts` (hostnames without `https://`) and `allowed_key_names` to `AzureKeyVaultKeyResolver` so untrusted events cannot redirect key lookups to arbitrary hosts. Use `create_unsafe()` only in local tests. Always disable retired key versions in Key Vault rather than deleting them so old entries remain readable, and call `await signer.close()` and `await resolver.close()` on shutdown.
+
+```python
+from dapr_ledger.azure import AzureKeyVaultKeyResolver, AzureKeyVaultSigner
+
+signer = AzureKeyVaultSigner(
+    vault_url="https://my-vault.vault.azure.net/",
+    key_name="time-tracker-signing",
+)
+resolver = AzureKeyVaultKeyResolver(
+    allowed_vault_hosts=["my-vault.vault.azure.net"],
+    allowed_key_names=["time-tracker-signing"],
+)
+
+pub_key = await resolver.get_public_key(signer.key_id)
+print("resolved Key Vault key:", signer.key_id, pub_key.curve.name)
+
+await signer.close()
+await resolver.close()
+```
+
+### LedgerSubscriber and DaprPubSubRoute
+
+Use `LedgerSubscriber` in any Python app to consume a ledger topic using public keys only. It inspects each incoming event, filters by `ledger_id`, enforces `policy` or `expected_app_id` and `allowed_key_ids`, and builds your Pydantic `schema` before calling `on_entry`. Events that fail these rules call your optional `on_drop` handler with a `DroppedEvent` (`DropReason`) and return `DeliveryResult(action="DROP", ...)`.
+
+Feed raw bytes to `await subscriber.handle_bytes(raw)` or decoded dictionaries to `await subscriber.handle_event(payload)`. With `dapr-ledger[fastapi]`, wrap one or more handlers in `DaprPubSubRoute` and mount them with `mount_dapr_pubsub(app, ..., app_api_token=...)`. To embed or customize the reference checkpoint receiver FastAPI server itself, import `create_app` from `dapr_ledger.reference.app`.
+
+```python
+from dapr_ledger import DropReason, LedgerSubscriber, LocalPemKeyResolver
+from dapr_ledger.fastapi import DaprPubSubRoute, mount_dapr_pubsub
+from fastapi import FastAPI
+from pydantic import BaseModel
+
+
+class WorkType(BaseModel):
+    type: str
+    label: str
+    color: str
+
+
+def handle_entry(event, work_type: WorkType) -> None:
+    print(event.entry.stream_key, event.entry.version, work_type.label)
+
+
+def handle_drop(dropped) -> None:
+    if dropped.reason == DropReason.SIGNATURE_INVALID:
+        print("bad proof:", dropped.event_id)
+
+
+subscriber = LedgerSubscriber(
+    key_resolver=LocalPemKeyResolver("/etc/dapr-ledger/keys"),
+    schema=WorkType,
+    expected_app_id="time-tracker",
+    ledger_id="work_types",
+    on_entry=handle_entry,
+    on_drop=handle_drop,
+)
+
+app = FastAPI()
+mount_dapr_pubsub(
+    app,
+    DaprPubSubRoute(handler=subscriber, topic="ledger-entries"),
+    app_api_token="dapr-token",
+)
+```
+
+### AllowlistPolicy and AllowlistConfig
+
+`AllowlistPolicy` enforces which `app_id`, `ledger_id`, and `key_id` values a receiver or subscriber accepts. `AllowlistConfig` maps each app in `apps` to an `AppAllowlistEntry` (`ledgers` and `key_ids`) and supports `expected_start_versions` pins such as `"app/ledger/stream"`, `"app/ledger/*"`, or `"any"`.
+
+Call `AllowlistPolicy.from_env(reload_interval_seconds=5.0)` to load `ALLOWLIST_JSON` or `ALLOWLIST_PATH` with automatic hot-reload and fail-closed fallback on parse errors. `AllowlistPolicy.is_authorized(...)` returns an `AllowlistDecision` with `allowed`, `reason` (`AllowlistDenialReason`), and `detail`. Use `AllowlistPolicy.from_env_insecure_dev()` only in local development because it accepts any producer.
+
+```python
+from dapr_ledger import AllowlistPolicy
+from dapr_ledger.models import AllowlistConfig, AppAllowlistEntry
+
+config = AllowlistConfig(
+    apps={
+        "time-tracker": AppAllowlistEntry(
+            ledgers=["work_types", "verified_days"],
+            key_ids=["local-es256-abc123"],
+        )
+    },
+    expected_start_versions={"time-tracker/verified_days/*": 1},
+)
+policy = AllowlistPolicy(config)
+
+decision = policy.is_authorized("time-tracker", "verified_days", "local-es256-abc123")
+assert bool(decision) is True
+start_pin = policy.expected_start_version("time-tracker", "verified_days", "alice")
+print("allowed:", decision.allowed, "start_pin:", start_pin)
+```
+
+### CheckpointReceiver
+
+`CheckpointReceiver` inspects incoming entry events and head attestations against `AllowlistPolicy` and `KeyResolver`, then writes immutable checkpoints to `CheckpointStorage`. A stream cursor is the mutable receiver record of the newest accepted version for one stream. A fork is two different entries that share one version. A rollback is deleting the newest entries from producer storage.
+
+Pass `handle_bytes(raw)` or `handle_event(payload)` to receive a `ProcessResult` with `action` (`"SUCCESS"`, `"RETRY"`, or `"DROP"`), `detail`, and an optional `SecurityIncident`. Query receiver state with `get_checkpoint`, `get_cursor`, `list_cursors` (returning a paginated `StreamCursorPage`), `list_incidents`, and `get_metrics` (returning `MetricsSummary`).
+
+```python
+from dapr_ledger import (
+    AllowlistPolicy,
+    CheckpointReceiver,
+    FileCheckpointStorage,
+    LocalPemKeyResolver,
+)
+
+receiver = CheckpointReceiver(
+    storage=FileCheckpointStorage("/var/lib/dapr-ledger"),
+    key_resolver=LocalPemKeyResolver(key_path="/etc/dapr-ledger/keys"),
+    policy=AllowlistPolicy.from_env(),
+    attestation_clock_skew_seconds=60.0,
+    gap_timeout_seconds=60.0,
+)
+
+# Pass a Dapr CloudEvent or unwrapped event dict (entry or head attestation)
+result = await receiver.handle_event(cloudevent_body)
+print(result.action, result.detail)
+
+page = await receiver.list_cursors(app_id="time-tracker", status="active", limit=50, offset=0)
+incidents = await receiver.list_incidents(limit=20)
+metrics = await receiver.get_metrics()
+print("streams:", metrics.total_streams, "halted:", metrics.halted_streams)
+```
+
+### Checkpoint storage adapters
+
+All checkpoint storage adapters implement the `CheckpointStorage` protocol. `AzureBlobCheckpointStorage` (`dapr-ledger[azure]`) uses three distinct containers (`checkpoints`, `incidents`, and `receiver-state`) and supports immutable time-based WORM policies. `FileCheckpointStorage` appends checkpoints and incidents to local JSONL files (`O_WRONLY | O_APPEND` with `fsync`) and writes atomic cursor files.
+
+`DaprStateCheckpointStorage` uses application-level `first-write` and ETag comparisons in a Dapr State Store rather than hardware or cloud WORM locks. Close `AzureBlobCheckpointStorage` and `DaprStateCheckpointStorage` on shutdown with `await storage.close()`.
+
+```python
+from dapr_ledger import DaprStateCheckpointStorage, FileCheckpointStorage
+from dapr_ledger.azure import AzureBlobCheckpointStorage
+
+# 1. Production cloud WORM storage (Azure Blob)
+azure_cp = AzureBlobCheckpointStorage(
+    account_url="https://mywormaccount.blob.core.windows.net",
+    checkpoints_container="checkpoints",
+    incidents_container="incidents",
+    state_container="receiver-state",
+)
+await azure_cp.ensure_containers()
+await azure_cp.close()
+
+# 2. Standalone Linux host with chattr +a append-only JSONL files
+file_cp = FileCheckpointStorage(
+    root_dir="/var/lib/dapr-ledger/state",
+    checkpoints_path="/var/lib/dapr-ledger/worm/checkpoints.jsonl",
+    incidents_path="/var/lib/dapr-ledger/worm/incidents.jsonl",
+)
+await file_cp.ensure_containers()
+
+# 3. Dapr State Store (application-level ETag immutability only)
+dapr_cp = DaprStateCheckpointStorage(store_name="statestore")
+await dapr_cp.close()
+```
+
+### In-memory testing classes
+
+`InMemoryLedgerStorage`, `InMemoryCheckpointStorage`, and `InMemoryEventPublisher` in `dapr_ledger.testing` run full producer-to-receiver tests without databases or Dapr sidecars. `InMemoryEventPublisher` exposes `events`, `attestations`, `records`, and `clear()`. `InMemoryLedgerStorage` and `InMemoryCheckpointStorage` enforce the same concurrency and ETag rules as production backends.
+
+```python
+from dapr_ledger import (
+    AllowlistPolicy,
+    CheckpointReceiver,
+    LedgerRuntime,
+    LocalPemKeyResolver,
+    LocalSigner,
+)
+from dapr_ledger.models import AllowlistConfig, AppAllowlistEntry
+from dapr_ledger.testing import (
+    InMemoryCheckpointStorage,
+    InMemoryEventPublisher,
+    InMemoryLedgerStorage,
+)
+
+signer = LocalSigner("/tmp/test-key.pem")
+resolver = LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
+publisher = InMemoryEventPublisher()
+cp_storage = InMemoryCheckpointStorage()
+
+policy = AllowlistPolicy(
+    AllowlistConfig(
+        apps={"test-app": AppAllowlistEntry(ledgers=["orders"], key_ids=[signer.key_id])}
+    )
+)
+receiver = CheckpointReceiver(storage=cp_storage, key_resolver=resolver, policy=policy)
+
+async with LedgerRuntime.create(
+    app_id="test-app",
+    storage=InMemoryLedgerStorage(),
+    signer=signer,
+    key_resolver=resolver,
+    publisher=publisher,
+) as runtime:
+    orders = runtime.get_ledger("orders", stream_key="order_id")
+    await orders.append({"order_id": "o-1", "amount": 10}, actor="test", notes="create")
+
+result = await receiver.handle_event(publisher.events[0].model_dump(mode="json"))
+assert result.action == "SUCCESS"
+```
+
+### Offline WORM auditing, reconciliation, models, and errors
+
+Use `verify_checkpoint_chain`, `verify_stream_checkpoints`, `verify_worm_jsonl`, and `verify_worm_azure_blob` to audit WORM checkpoints offline with public keys only. They ignore mutable cursors and return a `WormVerificationReport` with `valid`, `total_records`, `total_streams`, `corrupted_records`, `streams`, and `global_issues`. Use `canonicalize(value)` when external tools must compute matching RFC 8785 JCS bytes.
+
+Reconciliation compares producer storage against WORM checkpoints to detect rollbacks, forks, or tampering. Use `load_worm_checkpoints_for_stream` and `reconcile_stream` to get a `ReconcileReport`. Call `restore_stream_from_worm` to restore missing rolled-back entries, or call `cutover_stream_epoch` to perform an epoch cutover (starting a new `v1` stream anchored to WORM). All library exceptions inherit from `LedgerError`. These classes include `LedgerNotConfiguredError`, `ConcurrentWriteError`, `LedgerTamperedError`, `LedgerRollbackError`, `KeyNotFoundError`, `KeyResolutionTransientError`, `StorageUnavailableError`, `BlobAlreadyExistsError`, and `PreconditionFailedError`.
+
+```python
+from dapr_ledger import (
+    AllowlistPolicy,
+    LedgerRollbackError,
+    LedgerTamperedError,
+    LocalPemKeyResolver,
+    canonicalize,
+    cutover_stream_epoch,
+    load_worm_checkpoints_for_stream,
+    reconcile_stream,
+    restore_stream_from_worm,
+    verify_worm_jsonl,
+)
+
+raw_jcs = canonicalize({"b": 2, "a": 1})
+
+report = await verify_worm_jsonl(
+    "/var/lib/dapr-ledger/worm/checkpoints.jsonl",
+    key_resolver=LocalPemKeyResolver("/etc/dapr-ledger/keys"),
+    policy=AllowlistPolicy.from_env(),
+)
+print("worm valid:", report.valid, "streams:", report.total_streams)
+
+loaded = await load_worm_checkpoints_for_stream(
+    reader=cp_storage,
+    app_id="time-tracker",
+    ledger_id="verified_days",
+    stream_key="alice",
+)
+diff = await reconcile_stream(
+    app_id="time-tracker",
+    ledger_id="verified_days",
+    stream_key="alice",
+    producer_storage=prod_storage,
+    worm_checkpoints=loaded.records,
+    key_resolver=resolver,
+    cursor=loaded.cursor,
+    halt_incident=loaded.halt_incident,
+)
+if diff.recommended_action == "restore_from_worm":
+    await restore_stream_from_worm(
+        ledger_id="verified_days",
+        stream_key="alice",
+        producer_storage=prod_storage,
+        worm_checkpoints=loaded.records,
+        key_resolver=resolver,
+        app_id="time-tracker",
+    )
+elif diff.recommended_action == "cutover_new_epoch":
+    await cutover_stream_epoch(
+        ledger=verified_days,
+        old_stream_key="alice",
+        new_stream_key="alice-v2",
+        worm_checkpoints=loaded.records,
+        key_resolver=resolver,
+        actor="ops@example.com",
+        notes="recover halted stream",
+        halt_incident=loaded.halt_incident,
+    )
+
+try:
+    await verified_days.get_latest("alice")
+except LedgerRollbackError as exc:
+    print("rollback detected:", exc.reasons)
+except LedgerTamperedError as exc:
+    print("tamper detected:", exc.reasons)
+```

@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 try:
     from pymongo import ReadPreference
@@ -76,16 +77,27 @@ class _FakeAsyncCollection:
 
     @staticmethod
     def _matches_field(doc_val: Any, cond: Any) -> bool:
-        if isinstance(cond, dict) and "$gte" in cond:
-            return (
-                isinstance(doc_val, int)
-                and not isinstance(doc_val, bool)
-                and doc_val >= cond["$gte"]
-            )
+        if isinstance(cond, dict) and ("$gte" in cond or "$lte" in cond):
+            if not isinstance(doc_val, int) or isinstance(doc_val, bool):
+                return False
+            if "$gte" in cond and doc_val < cond["$gte"]:
+                return False
+            if "$lte" in cond and doc_val > cond["$lte"]:
+                return False
+            return True
         return doc_val == cond
 
+    @staticmethod
+    def _get_field(doc: dict[str, Any], key: str) -> Any:
+        cur: Any = doc
+        for part in key.split("."):
+            if not isinstance(cur, dict):
+                return None
+            cur = cur.get(part)
+        return cur
+
     def _matches(self, doc: dict[str, Any], filt: dict[str, Any]) -> bool:
-        return all(self._matches_field(doc.get(k), v) for k, v in filt.items())
+        return all(self._matches_field(self._get_field(doc, k), v) for k, v in filt.items())
 
     async def find_one(
         self,
@@ -99,7 +111,7 @@ class _FakeAsyncCollection:
             return None
         if sort:
             for field, direction in reversed(sort):
-                matches.sort(key=lambda d: d.get(field), reverse=(direction < 0))
+                matches.sort(key=lambda d: self._get_field(d, field), reverse=(direction < 0))
         chosen = copy.deepcopy(matches[0])
         if projection:
             chosen = {k: v for k, v in chosen.items() if projection.get(k)}
@@ -451,6 +463,120 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
                 )
             with self.assertRaises(ValueError):
                 MongoLedgerStorage(backing, outbox_collection="system.outbox")
+
+    async def test_mongo_validation_snapshot_and_outbox_error_edge_cases(self) -> None:
+        with patch.dict(sys.modules, {"pymongo": None, "pymongo.errors": None}):
+            with self.assertRaisesRegex(ImportError, r"dapr-ledger\[mongo\]"):
+                from dapr_ledger.mongo import _require_duplicate_key_error
+
+                _require_duplicate_key_error()
+
+        db = _FakeAsyncDatabase()
+        with self.assertRaisesRegex(ValueError, "orphan_grace_seconds"):
+            MongoLedgerStorage(db, orphan_grace_seconds=-1.0)
+        with self.assertRaisesRegex(ValueError, "role_name"):
+            MongoLedgerStorage.grant_append_only_role_js(
+                "bad\nrole", database="app_db", ledger_ids=["orders"]
+            )
+
+        storage = MongoLedgerStorage(db, auto_create_indexes=False)
+        with self.assertRaisesRegex(ValueError, "limit must be >= 1"):
+            await storage.list_unpublished("orders", limit=0)
+        with self.assertRaisesRegex(ValueError, "limit must be >= 1"):
+            await storage.get_history("orders", "s1", limit=0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            signer = LocalSigner(Path(tmp) / "k.pem")
+            rt = LedgerRuntime.create(
+                app_id="app",
+                storage=storage,
+                signer=signer,
+                publisher=_FailingPublisher(),
+            )
+            led = rt.get_ledger("orders", stream_key="stream_key")
+            await led.append({"step": 1}, actor="alice", notes="v1", stream_key="s1")
+            await led.append({"step": 2}, actor="alice", notes="v2", stream_key="s1")
+            self.assertEqual(
+                [e.version for e in await storage.get_history("orders", "s1", max_version=1)],
+                [1],
+            )
+
+            # Duplicate outbox pointer insert is ignored cleanly
+            rec1, rec2 = await storage.get_history("orders", "s1")
+            assert isinstance(rec1, StoredLedgerEntry) and isinstance(rec2, StoredLedgerEntry)
+
+            # Losing outbox delete error is logged as warning and ConcurrentWriteError still raised
+            outbox_col = db["dapr_ledger_outbox"]
+            orig_delete_one = outbox_col.delete_one
+
+            async def _fail_delete(*_args: Any, **_kwargs: Any) -> None:
+                raise RuntimeError("delete denied")
+
+            loser_rec = rec2.model_copy(
+                update={"version": 3, "prev_hash": rec2.entry_hash, "entry_hash": "e" * 64}
+            )
+            db["orders"].inject_duplicate_on_next_insert = True
+            with (
+                patch.object(outbox_col, "delete_one", _fail_delete),
+                self.assertLogs("dapr_ledger.mongo", level="WARNING"),
+                self.assertRaises(ConcurrentWriteError),
+            ):
+                await storage.append_entry("orders", loser_rec)
+            outbox_col.delete_one = orig_delete_one  # type: ignore[method-assign]
+
+            # DuplicateKeyError on outbox insert_one is ignored
+            orig_outbox_insert = outbox_col.insert_one
+
+            async def _dup_outbox_insert(doc: dict[str, Any]) -> None:
+                assert DuplicateKeyError is not None
+                raise DuplicateKeyError("dup outbox")
+
+            with patch.object(outbox_col, "insert_one", _dup_outbox_insert):
+                v3 = await led.append({"step": 3}, actor="alice", notes="v3", stream_key="s1")
+                self.assertEqual(v3.version, 3)
+            outbox_col.insert_one = orig_outbox_insert  # type: ignore[method-assign]
+
+            # Snapshot checks: ledger mismatch, auto ensure_indexes, DuplicateKeyError, corrupt doc
+            snap = await led.create_snapshot("s1")
+            assert snap is not None
+            with self.assertRaisesRegex(ValueError, "Snapshot ledger_id"):
+                await storage.put_snapshot("other-ledger", snap)
+
+            auto_idx_storage = MongoLedgerStorage(db, auto_create_indexes=True)
+            await auto_idx_storage.put_snapshot("orders", snap)
+            # DuplicateKeyError on snapshot insert is ignored
+            snap_col = db["orders__snapshots"]
+            snap_col.inject_duplicate_on_next_insert = True
+            await auto_idx_storage.put_snapshot("orders", snap)
+
+            # Corrupted snapshot doc & mismatched stream_key -> LedgerTamperedError
+            snap_col.docs.append(
+                {
+                    "snapshot": {**snap.snapshot.model_dump(mode="json"), "version": 99},
+                    "bad": True,
+                }
+            )
+            with self.assertRaisesRegex(LedgerTamperedError, "corrupted_snapshot"):
+                await auto_idx_storage.get_latest_snapshot("orders", "s1")
+            snap_col.docs.pop()
+            snap_col.docs[-1]["snapshot"]["ledger_id"] = "wrong"
+            with self.assertRaisesRegex(LedgerTamperedError, "corrupted_snapshot"):
+                await auto_idx_storage.get_latest_snapshot("orders", "s1")
+
+            # Duplicate outbox pointer for same (stream_key, version) is deduplicated
+            outbox_col.docs.append(
+                {
+                    "ledger_id": "orders",
+                    "stream_key": rec1.stream_key,
+                    "version": rec1.version,
+                    "entry_hash": rec1.entry_hash,
+                }
+            )
+            unpub = await storage.list_unpublished("orders")
+            self.assertEqual(
+                sum(1 for e in unpub if e.stream_key == "s1" and e.version == 1),
+                1,
+            )
 
 
 if __name__ == "__main__":

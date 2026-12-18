@@ -36,6 +36,7 @@ from dapr_ledger.reference.app import (  # noqa: E402
     build_log_config,
     create_app,
 )
+from dapr_ledger.reference.app import main as app_main  # noqa: E402
 from dapr_ledger.reference.auth import AuthenticationError, Authenticator  # noqa: E402
 from dapr_ledger.reference.config import ReferenceConfig  # noqa: E402
 from dapr_ledger.testing import (  # noqa: E402
@@ -527,8 +528,8 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 encoding="utf-8",
             )
             strict_policy = AllowlistPolicy.from_env({"ALLOWLIST_PATH": str(allow_path)})
-            self.assertTrue(strict_policy.is_authorized("orders", "orders_ledger", "k1")[0])
-            self.assertFalse(strict_policy.is_authorized("orders", "orders_ledger", "k2")[0])
+            self.assertTrue(strict_policy.is_authorized("orders", "orders_ledger", "k1"))
+            self.assertFalse(strict_policy.is_authorized("orders", "orders_ledger", "k2"))
 
         # KEY_RESOLVER_BACKEND=azure enforces strict allowlist via ReferenceConfig.build_policy()
         cfg_azure_no_allow = ReferenceConfig.from_env(
@@ -549,7 +550,7 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 ),
             }
         )
-        self.assertTrue(cfg_azure_with_allow.build_policy().is_authorized("cfg", "l1", "kv-v1")[0])
+        self.assertTrue(cfg_azure_with_allow.build_policy().is_authorized("cfg", "l1", "kv-v1"))
 
         with self.assertRaises(ValueError):
             ReferenceConfig.from_env({"CHECKPOINT_STORAGE_BACKEND": "sqlite"})
@@ -1111,6 +1112,305 @@ class TestReferenceFastApiApp(unittest.TestCase):
                     ).status_code,
                     422,
                 )
+
+                # ledger_id filter: valid 200 and invalid 422
+                r_ledger = client.get("/checkpoints", params={"ledger_id": "l1"}, headers=hdrs)
+                self.assertEqual(r_ledger.status_code, 200)
+                self.assertEqual(r_ledger.json()["total"], 2)
+                self.assertEqual(
+                    client.get(
+                        "/checkpoints", params={"ledger_id": "../bad"}, headers=hdrs
+                    ).status_code,
+                    422,
+                )
+
+                # GET /checkpoints/{app_id}/{ledger_id}/{stream_key} -> 200, 404, 422
+                r_cur = client.get("/checkpoints/app-a/l1/s1", headers=hdrs)
+                self.assertEqual(r_cur.status_code, 200)
+                self.assertEqual(r_cur.json()["stream_key"], "s1")
+                self.assertEqual(
+                    client.get("/checkpoints/app-a/l1/missing", headers=hdrs).status_code, 404
+                )
+                self.assertEqual(
+                    client.get("/checkpoints/app-a/bad!ledger/s1", headers=hdrs).status_code, 422
+                )
+
+                # GET /checkpoints/{app_id}/{ledger_id}/{stream_key}/{version} -> 404, 422
+                self.assertEqual(
+                    client.get("/checkpoints/app-a/l1/s1/99", headers=hdrs).status_code, 404
+                )
+                self.assertEqual(
+                    client.get("/checkpoints/app-a/bad!ledger/s1/1", headers=hdrs).status_code, 422
+                )
+
+    def test_json_log_formatter_with_exception_and_main_entrypoint(self) -> None:
+        formatter = JsonLogFormatter()
+        try:
+            raise ValueError("boom")
+        except ValueError:
+            record = logging.LogRecord(
+                name="dapr_ledger.test",
+                level=logging.ERROR,
+                pathname=__file__,
+                lineno=1,
+                msg="failed %s",
+                args=("step",),
+                exc_info=sys.exc_info(),
+            )
+        parsed = json.loads(formatter.format(record))
+        self.assertEqual(parsed["message"], "failed step")
+        self.assertIn("ValueError: boom", parsed["exception"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            allow_p = Path(tmp) / "allow.json"
+            allow_p.write_text(
+                AllowlistConfig(allow_all_local=True).model_dump_json(), encoding="utf-8"
+            )
+            base_env = {
+                "CHECKPOINT_STORAGE_BACKEND": "memory",
+                "ALLOWLIST_PATH": str(allow_p),
+                "AUTH_MODE": "insecure-headers",
+                "DAPR_LEDGER_INSECURE_DEV": "1",
+            }
+            for fmt, expect_log_cfg in (("json", True), ("text", False)):
+                cfg = ReferenceConfig.from_env({**base_env, "LOG_FORMAT": fmt})
+                with (
+                    patch("dapr_ledger.reference.app.ReferenceConfig.from_env", return_value=cfg),
+                    patch("dapr_ledger.reference.app.logging.config.dictConfig") as mock_dict_cfg,
+                    patch("uvicorn.run") as mock_uvicorn_run,
+                ):
+                    app_main()
+                if expect_log_cfg:
+                    mock_dict_cfg.assert_called_once()
+                    self.assertIn("log_config", mock_uvicorn_run.call_args.kwargs)
+                else:
+                    mock_dict_cfg.assert_not_called()
+                    self.assertNotIn("log_config", mock_uvicorn_run.call_args.kwargs)
+
+    def test_lifespan_startup_retries_and_sync_or_no_close_resources(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                allow_p = Path(tmp) / "allow.json"
+                allow_p.write_text(
+                    AllowlistConfig(allow_all_local=True).model_dump_json(), encoding="utf-8"
+                )
+                cfg = ReferenceConfig.from_env(
+                    {
+                        "CHECKPOINT_STORAGE_BACKEND": "file",
+                        "CHECKPOINT_DIR": str(Path(tmp) / "cp"),
+                        "ALLOWLIST_PATH": str(allow_p),
+                        "AUTH_MODE": "insecure-headers",
+                        "DAPR_LEDGER_INSECURE_DEV": "1",
+                        "STARTUP_RETRY_ATTEMPTS": "2",
+                        "STARTUP_RETRY_DELAY_SECONDS": "0",
+                    }
+                )
+                events: list[str] = []
+
+                class _FlakyThenSyncCloseStorage:
+                    def __init__(self) -> None:
+                        self.attempts = 0
+
+                    async def ensure_containers(self) -> None:
+                        self.attempts += 1
+                        if self.attempts == 1:
+                            raise RuntimeError("transient startup failure")
+
+                    def close(self) -> None:
+                        events.append("sync-storage-closed")
+
+                class _NoCloseResolver:
+                    pass
+
+                storage_instance = _FlakyThenSyncCloseStorage()
+                with (
+                    patch.object(ReferenceConfig, "build_storage", lambda _s: storage_instance),
+                    patch.object(
+                        ReferenceConfig, "build_key_resolver", lambda _s: _NoCloseResolver()
+                    ),
+                ):
+                    app = create_app(
+                        config=cfg, authenticator=Authenticator(mode="insecure-headers")
+                    )
+                    async with app.router.lifespan_context(app):
+                        self.assertEqual(storage_instance.attempts, 2)
+                self.assertEqual(events, ["sync-storage-closed"])
+
+                # Exhausted retries re-raise and still close owned storage
+                events.clear()
+
+                class _AlwaysFailingStorage:
+                    async def ensure_containers(self) -> None:
+                        raise RuntimeError("permanent startup failure")
+
+                    def close(self) -> None:
+                        events.append("failed-storage-closed")
+
+                with patch.object(
+                    ReferenceConfig, "build_storage", lambda _s: _AlwaysFailingStorage()
+                ):
+                    app2 = create_app(
+                        config=cfg, authenticator=Authenticator(mode="insecure-headers")
+                    )
+                    with self.assertRaisesRegex(RuntimeError, "permanent startup failure"):
+                        async with app2.router.lifespan_context(app2):
+                            pass
+                self.assertEqual(events, ["failed-storage-closed"])
+
+        asyncio.run(_run())
+
+    def test_authenticator_and_reference_config_edge_cases(self) -> None:
+        # Authenticator.from_env Entra validation
+        with self.assertRaisesRegex(ValueError, "ENTRA_TENANT_ID"):
+            Authenticator.from_env({"AUTH_MODE": "entra"})
+        with self.assertRaisesRegex(ValueError, "ENTRA_CLIENT_ID"):
+            Authenticator.from_env({"AUTH_MODE": "entra", "ENTRA_TENANT_ID": "tenant-1"})
+        with self.assertRaisesRegex(ValueError, "ENTRA_TENANT_ID"):
+            Authenticator(mode="entra", audience="aud1")
+
+        # Local mode missing secret & Entra mode missing JWKS client
+        local_secret = "dev-secret-" + "x" * 24
+        auth_local_none = Authenticator(
+            mode="local", dev_secret=local_secret, audience="aud1", issuer="iss1"
+        )
+        auth_local_none.dev_secret = None
+        with self.assertRaisesRegex(AuthenticationError, "DEV_JWT_SECRET"):
+            auth_local_none.authenticate("tok")
+        auth_entra_no_jwks = Authenticator(
+            mode="entra",
+            tenant_id="t1",
+            audience="aud1",
+            jwks_client=SimpleNamespace(),
+        )
+        auth_entra_no_jwks._jwks_client = None
+        with self.assertRaisesRegex(AuthenticationError, "Entra JWKS client"):
+            auth_entra_no_jwks.authenticate("tok")
+
+        # Entra unsupported JWT algorithm and invalid kid header
+        rsa_priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        now = datetime.now(tz=UTC)
+        hs_tok = jwt.encode(
+            {"sub": "alice", "exp": now + timedelta(minutes=5)},
+            "secret",
+            algorithm="HS256",
+        )
+        auth_entra = Authenticator(
+            mode="entra",
+            tenant_id="t1",
+            audience="aud1",
+            jwks_client=SimpleNamespace(),
+        )
+        with self.assertRaisesRegex(AuthenticationError, "Unsupported JWT algorithm"):
+            auth_entra.authenticate(hs_tok)
+
+        rs_bad_kid = jwt.encode(
+            {
+                "sub": "alice",
+                "aud": "aud1",
+                "iss": auth_entra.issuer,
+                "exp": now + timedelta(minutes=5),
+            },
+            rsa_priv,
+            algorithm="RS256",
+            headers={"kid": "   "},
+        )
+        with self.assertRaisesRegex(AuthenticationError, "Invalid JWT kid header"):
+            auth_entra.authenticate(rs_bad_kid)
+
+        # Token missing actor claim + string space-separated roles
+        no_actor_tok = jwt.encode(
+            {"aud": "aud1", "iss": "iss1", "exp": now + timedelta(minutes=5)},
+            local_secret,
+            algorithm="HS256",
+        )
+        local_auth = Authenticator(
+            mode="local", dev_secret=local_secret, audience="aud1", issuer="iss1"
+        )
+        with self.assertRaisesRegex(AuthenticationError, "missing actor identity"):
+            local_auth.authenticate(no_actor_tok)
+
+        str_roles_tok = jwt.encode(
+            {
+                "sub": "alice",
+                "roles": "Reader Auditor",
+                "aud": "aud1",
+                "iss": "iss1",
+                "exp": now + timedelta(minutes=5),
+            },
+            local_secret,
+            algorithm="HS256",
+        )
+        actor_res = local_auth.authenticate(str_roles_tok)
+        self.assertEqual(actor_res.roles, ("Reader", "Auditor"))
+
+        # EasyAuth principal parsing edges: missing claims list, non-dict claim entry, missing actor
+        with self.assertRaisesRegex(AuthenticationError, "missing claims list"):
+            Authenticator._parse_easy_auth_principal(_encode_principal({"not_claims": []}))
+        with self.assertRaisesRegex(AuthenticationError, "missing actor identity"):
+            Authenticator._parse_easy_auth_principal(
+                _encode_principal({"claims": ["skip-non-dict", {"typ": "roles", "val": "R"}]})
+            )
+
+        # insecure-headers mode accepts X-MS-CLIENT-PRINCIPAL when present
+        ea_hdr = _encode_principal({"claims": [{"typ": "preferred_username", "val": "alice"}]})
+        ea_actor = Authenticator(mode="insecure-headers").authenticate_headers(
+            {"X-MS-CLIENT-PRINCIPAL": ea_hdr}
+        )
+        self.assertEqual(ea_actor.actor, "alice")
+
+        # ReferenceConfig validation & Azure builder paths
+        with self.assertRaisesRegex(ValueError, "STARTUP_RETRY_ATTEMPTS"):
+            ReferenceConfig.from_env({"STARTUP_RETRY_ATTEMPTS": "0"})
+        with self.assertRaisesRegex(ValueError, "ALLOWLIST_RELOAD_INTERVAL_SECONDS"):
+            ReferenceConfig.from_env({"ALLOWLIST_RELOAD_INTERVAL_SECONDS": "-1"})
+
+        az_cfg = ReferenceConfig.from_env(
+            {
+                "CHECKPOINT_STORAGE_BACKEND": "azure",
+                "AZURE_STORAGE_CONNECTION_STRING": "UseDevelopmentStorage=true",
+                "KEY_RESOLVER_BACKEND": "azure",
+                "DAPR_LEDGER_INSECURE_DEV": "1",
+            }
+        )
+        with (
+            patch("dapr_ledger.azure.AzureBlobCheckpointStorage", return_value="az-store") as m_st,
+            patch(
+                "dapr_ledger.azure.AzureKeyVaultKeyResolver.create_unsafe",
+                return_value="az-resolver",
+            ) as m_res,
+        ):
+            self.assertEqual(az_cfg.build_storage(), "az-store")
+            self.assertEqual(az_cfg.build_key_resolver(), "az-resolver")
+        m_st.assert_called_once()
+        m_res.assert_called_once()
+
+    def test_ledger_topic_and_pubsub_env_override_subscribe_route(self) -> None:
+        cfg = ReferenceConfig.from_env(
+            {
+                "DAPR_LEDGER_INSECURE_DEV": "1",
+                "AUTH_MODE": "insecure-headers",
+                "DAPR_PUBSUB_NAME": "custom-pubsub",
+                "LEDGER_TOPIC": "custom-ledger-topic",
+            }
+        )
+        app = create_app(
+            storage=InMemoryCheckpointStorage(),
+            policy=AllowlistPolicy(AllowlistConfig(allow_all_local=True)),
+            config=cfg,
+        )
+        with TestClient(app) as client:
+            sub = client.get("/dapr/subscribe")
+            self.assertEqual(sub.status_code, 200)
+            self.assertEqual(
+                sub.json(),
+                [
+                    {
+                        "pubsubname": "custom-pubsub",
+                        "topic": "custom-ledger-topic",
+                        "route": "/events/ledger-entries",
+                    }
+                ],
+            )
 
 
 if __name__ == "__main__":

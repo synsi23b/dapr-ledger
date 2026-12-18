@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Mapping
 from datetime import datetime
@@ -8,13 +9,17 @@ from urllib.parse import quote
 
 from pydantic import ValidationError
 
+from dapr_ledger._internal import normalize_timestamp
+from dapr_ledger.errors import ConcurrentWriteError, LedgerTamperedError
 from dapr_ledger.models import (
     CheckpointRecord,
+    LedgerPolicyMarker,
+    LedgerPolicyRecord,
     SecurityIncident,
     StoredLedgerEntry,
     StreamCursor,
+    StreamSnapshot,
 )
-from dapr_ledger.verification import normalize_timestamp
 
 StoredEntry = StoredLedgerEntry | dict[str, Any]
 
@@ -32,6 +37,69 @@ def deserialize_stored_entry(raw: Mapping[str, Any]) -> StoredEntry:
         return StoredLedgerEntry.model_validate(data)
     except ValidationError:
         return data
+
+
+def validate_append_continuity(
+    stream_key: str,
+    record: StoredLedgerEntry,
+    current_head: tuple[Any, Any] | None,
+) -> None:
+    """Verify storage head integrity and optimistic append continuity for one stream."""
+    if record.allow_chain_reset and record.prev_hash is None and record.version > 1:
+        if current_head is not None:
+            ver, _ = current_head
+            if isinstance(ver, int) and not isinstance(ver, bool) and record.version <= ver:
+                raise ConcurrentWriteError(
+                    f"Concurrent update detected for stream {stream_key!r}; retry."
+                )
+        return
+    if current_head is None:
+        expected_version = 1
+        expected_prev_hash: str | None = None
+    else:
+        ver, eh = current_head
+        if (
+            not isinstance(ver, int)
+            or isinstance(ver, bool)
+            or ver < 1
+            or not isinstance(eh, str)
+            or not eh
+        ):
+            raise LedgerTamperedError(stream_key, ["corrupted_head"])
+        expected_version = ver + 1
+        expected_prev_hash = eh
+    if record.version != expected_version or record.prev_hash != expected_prev_hash:
+        raise ConcurrentWriteError(f"Concurrent update detected for stream {stream_key!r}; retry.")
+
+
+def deserialize_stream_snapshot(
+    raw: Any,
+    *,
+    ledger_id: str,
+    stream_key: str,
+    expected_version: int | None = None,
+) -> StreamSnapshot:
+    """Validate raw storage snapshot payload and enforce stream/version identity."""
+    data: Any = raw
+    if isinstance(raw, str):
+        try:
+            data = json.loads(raw)
+        except ValueError as exc:
+            raise LedgerTamperedError(stream_key, ["corrupted_snapshot"]) from exc
+    if isinstance(data, Mapping):
+        data = dict(data)
+        data.pop("_id", None)
+    try:
+        snap = StreamSnapshot.model_validate(data)
+    except ValidationError as exc:
+        raise LedgerTamperedError(stream_key, ["corrupted_snapshot"]) from exc
+    if (
+        snap.snapshot.ledger_id != ledger_id
+        or snap.snapshot.stream_key != stream_key
+        or (expected_version is not None and snap.snapshot.version != expected_version)
+    ):
+        raise LedgerTamperedError(stream_key, ["corrupted_snapshot"])
+    return snap
 
 
 class LedgerStorage(Protocol):
@@ -61,6 +129,12 @@ class LedgerStorage(Protocol):
         limit: int | None = None,
     ) -> list[StoredEntry]: ...
 
+    async def put_snapshot(self, ledger_id: str, snapshot: StreamSnapshot) -> None: ...
+
+    async def get_latest_snapshot(
+        self, ledger_id: str, stream_key: str
+    ) -> StreamSnapshot | None: ...
+
     async def list_stream_keys(self, ledger_id: str) -> list[str]: ...
 
 
@@ -89,6 +163,10 @@ class CheckpointStorage(Protocol):
         self, app_id: str, ledger_id: str, stream_key: str
     ) -> SecurityIncident | None: ...
     async def list_halts(self) -> list[SecurityIncident]: ...
+    async def put_ledger_policy_if_absent(self, record: LedgerPolicyRecord) -> None: ...
+    async def get_ledger_policy(
+        self, app_id: str, ledger_id: str
+    ) -> frozenset[LedgerPolicyMarker]: ...
 
 
 def _encode_seg(segment: str) -> str:
@@ -115,6 +193,10 @@ def incident_blob_name(detected_at: str, incident_id: str) -> str:
 
 def halt_blob_name(app_id: str, ledger_id: str, stream_key: str) -> str:
     return f"halts/{_encode_seg(app_id)}/{_encode_seg(ledger_id)}/{_encode_seg(stream_key)}.json"
+
+
+def policy_blob_name(app_id: str, ledger_id: str, marker: str) -> str:
+    return f"policies/{_encode_seg(app_id)}/{_encode_seg(ledger_id)}/{_encode_seg(marker)}.json"
 
 
 def parse_cursor_payload(

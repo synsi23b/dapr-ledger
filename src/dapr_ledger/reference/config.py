@@ -6,8 +6,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from dapr_ledger._dapr_http import resolve_dapr_http_url
-from dapr_ledger.checkpoint import AllowlistPolicy
+from dapr_ledger._internal import parse_reload_interval
+from dapr_ledger.allowlist import AllowlistPolicy
+from dapr_ledger.dapr_http import resolve_dapr_http_url, validate_path_segment
 from dapr_ledger.dapr_state import DaprStateCheckpointStorage
 from dapr_ledger.file_storage import FileCheckpointStorage
 from dapr_ledger.reference.auth import Authenticator
@@ -145,33 +146,22 @@ class ReferenceConfig:
             if not math.isfinite(gap_timeout_seconds) or gap_timeout_seconds <= 0:
                 raise ValueError("GAP_TIMEOUT_SECONDS must be > 0 or 'none'")
 
-        def _optional_reload(env_name: str, default: float = 5.0) -> float | None:
-            raw = env.get(env_name, "").strip()
-            if not raw:
-                return default
-            if raw.lower() in ("none", "off", "disabled"):
-                return None
-            val = float(raw)
-            if not math.isfinite(val) or val < 0:
-                raise ValueError(f"{env_name} must be >= 0 or 'none'")
-            return val
+        allowlist_reload = parse_reload_interval(
+            env.get("ALLOWLIST_RELOAD_INTERVAL_SECONDS"),
+            default=5.0,
+            name="ALLOWLIST_RELOAD_INTERVAL_SECONDS",
+        )
+        local_key_reload = parse_reload_interval(
+            env.get("LOCAL_PUBLIC_KEY_RELOAD_INTERVAL_SECONDS"),
+            default=5.0,
+            name="LOCAL_PUBLIC_KEY_RELOAD_INTERVAL_SECONDS",
+        )
 
-        allowlist_reload = _optional_reload("ALLOWLIST_RELOAD_INTERVAL_SECONDS")
-        local_key_reload = _optional_reload("LOCAL_PUBLIC_KEY_RELOAD_INTERVAL_SECONDS")
-
-        raw_dapr_url = env.get("DAPR_HTTP_URL", "").strip()
-        if raw_dapr_url:
-            dapr_http_url: str | None = resolve_dapr_http_url(raw_dapr_url)
-        else:
-            dapr_port = env.get("DAPR_HTTP_PORT", "").strip()
-            if dapr_port:
-                if not (
-                    dapr_port.isascii() and dapr_port.isdigit() and 1 <= int(dapr_port) <= 65535
-                ):
-                    raise ValueError(f"Invalid DAPR_HTTP_PORT: {dapr_port!r}")
-                dapr_http_url = f"http://localhost:{int(dapr_port)}"
-            else:
-                dapr_http_url = None
+        dapr_http_url: str | None = (
+            resolve_dapr_http_url(environ=env)
+            if (env.get("DAPR_HTTP_URL", "").strip() or env.get("DAPR_HTTP_PORT", "").strip())
+            else None
+        )
 
         log_format = env.get("LOG_FORMAT", "text").strip().lower() or "text"
         if log_format not in ("text", "json"):
@@ -189,15 +179,21 @@ class ReferenceConfig:
             checkpoint_dir=Path(checkpoint_dir_raw or "/data/checkpoint-store"),
             checkpoint_worm_file=Path(worm_file_raw) if worm_file_raw else None,
             checkpoint_incidents_file=Path(incidents_file_raw) if incidents_file_raw else None,
-            dapr_statestore_name=statestore or "statestore",
+            dapr_statestore_name=validate_path_segment(statestore or "statestore", "statestore"),
             dapr_http_url=dapr_http_url,
             dapr_api_token=env.get("DAPR_API_TOKEN", "").strip(),
             key_resolver_backend=key_resolver_backend,
             local_public_key_path=Path(
                 env.get("LOCAL_PUBLIC_KEY_PATH", "/data/public-keys/local-es256.pub.pem")
             ),
-            pubsub_name=env.get("DAPR_PUBSUB_NAME", "pubsub").strip() or "pubsub",
-            ledger_topic=env.get("LEDGER_TOPIC", "ledger-entries").strip() or "ledger-entries",
+            pubsub_name=validate_path_segment(
+                env.get("DAPR_PUBSUB_NAME", "pubsub").strip() or "pubsub",
+                "pubsub_name",
+            ),
+            ledger_topic=validate_path_segment(
+                env.get("LEDGER_TOPIC", "ledger-entries").strip() or "ledger-entries",
+                "topic",
+            ),
             app_api_token=env.get("APP_API_TOKEN", "").strip() or None,
             startup_retry_attempts=retry_attempts,
             startup_retry_delay_seconds=retry_delay,

@@ -34,8 +34,8 @@ class _StaleOnceStorage(InMemoryLedgerStorage):
 
     stale_next = False
 
-    async def get_history(self, ledger_id, stream_key):
-        docs = await super().get_history(ledger_id, stream_key)
+    async def get_history(self, ledger_id, stream_key, **kwargs):
+        docs = await super().get_history(ledger_id, stream_key, **kwargs)
         if self.stale_next:
             self.stale_next = False
             return docs[:-1]
@@ -43,7 +43,7 @@ class _StaleOnceStorage(InMemoryLedgerStorage):
 
 
 def _delete_newest(storage: InMemoryLedgerStorage, count: int = 1) -> None:
-    docs = storage._docs[LEDGER]
+    docs = storage.docs[LEDGER]
     for _ in range(count):
         docs.remove(max(docs, key=lambda d: d["version"]))
 
@@ -107,12 +107,12 @@ class TestInMemoryRollbackGuard(_Base):
             await led.get_history(STREAM)
         with self.assertRaises(LedgerRollbackError):
             await led.append({"admin": True}, actor="a", notes="would fork", stream_key=STREAM)
-        self.assertEqual(len(self.storage._docs[LEDGER]), 1)
+        self.assertEqual(len(self.storage.docs[LEDGER]), 1)
 
     async def test_deleted_stream_detected(self) -> None:
         led = self.ledger()
         await led.append({"admin": True}, actor="a", notes="v1", stream_key=STREAM)
-        self.storage._docs[LEDGER].clear()
+        self.storage.docs[LEDGER].clear()
         with self.assertRaises(LedgerRollbackError) as ctx:
             await led.get_latest(STREAM)
         self.assertIn("rollback:known_v1_got_empty", ctx.exception.reasons)

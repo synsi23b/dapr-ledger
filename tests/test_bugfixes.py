@@ -29,8 +29,8 @@ from dapr_ledger import (  # noqa: E402
     LocalSigner,
     NullPublisher,
 )
-from dapr_ledger._dapr_http import DaprHttpClient  # noqa: E402
 from dapr_ledger.azure import AzureBlobCheckpointStorage  # noqa: E402
+from dapr_ledger.dapr_http import DaprHttpClient  # noqa: E402
 from dapr_ledger.errors import StorageUnavailableError  # noqa: E402
 from dapr_ledger.models import (  # noqa: E402
     AllowlistConfig,
@@ -60,11 +60,11 @@ class _OtherPayload(BaseModel):
 
 class _TamperableStorage(InMemoryLedgerStorage):
     def tamper_doc(self, ledger_id: str, index: int, **updates: object) -> None:
-        self._docs[ledger_id][index].update(updates)
+        self.docs[ledger_id][index].update(updates)
 
     def clear_stream(self, ledger_id: str, stream_key: str) -> None:
-        self._docs[ledger_id] = [
-            d for d in self._docs.get(ledger_id, []) if d.get("stream_key") != stream_key
+        self.docs[ledger_id] = [
+            d for d in self.docs.get(ledger_id, []) if d.get("stream_key") != stream_key
         ]
 
 
@@ -166,7 +166,7 @@ class TestAuditedBugFixes(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await rcv.get_cursor("svc", "cfg", "s2")).status, "halted")
 
         # Full collection wipe emits empty attestation -> halts remaining streams (s3, s4, s5)
-        self.storage._docs["cfg"].clear()
+        self.storage.docs["cfg"].clear()
         self.pub.records.clear()
         with self.assertRaises(LedgerRollbackError):
             await fresh.publish_head_attestation()
@@ -233,7 +233,7 @@ class TestAuditedBugFixes(unittest.IsolatedAsyncioTestCase):
         # Front-door append rejects > 500 char notes before storage/signing
         with self.assertRaises(ValueError):
             await led.append({"ok": True}, actor="alice", notes="x" * 501, stream_key="s1")
-        self.assertEqual(self.storage._docs.get("cfg", []), [])
+        self.assertEqual(self.storage.docs.get("cfg", []), [])
         self.assertEqual(self.pub.events, [])
 
         class _FlakyPub(InMemoryEventPublisher):
@@ -254,7 +254,7 @@ class TestAuditedBugFixes(unittest.IsolatedAsyncioTestCase):
         self.storage.tamper_doc("cfg", 0, timestamp="not-a-timestamp")
         retried = await led.retry_unpublished()
         self.assertEqual(retried, 1)
-        self.assertTrue(self.storage._docs["cfg"][1]["published"])
+        self.assertTrue(self.storage.docs["cfg"][1]["published"])
 
         # Corrupt notes length in storage -> verify_chain & get_latest raise LedgerTamperedError
         self.storage.clear_stream("cfg", "s1")
@@ -404,7 +404,7 @@ class TestAuditedBugFixes(unittest.IsolatedAsyncioTestCase):
         res_bad_ev = await rcv.handle_event(bad_ev)
         self.assertEqual(res_bad_ev.action, "DROP")
         assert res_bad_ev.incident is not None
-        self.assertEqual(res_bad_ev.incident.reason, "non_canonical_payload")
+        self.assertEqual(res_bad_ev.incident.reason, "invalid_timestamp")
 
     async def test_bug5_bulk_get_errors_and_dapr_state_head_corruption(self) -> None:
         # DaprHttpClient.state_bulk_get raises StorageUnavailableError on per-key error
@@ -465,7 +465,7 @@ class TestAuditedBugFixes(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(sorted(e.version for e in entries), list(range(1, 11)))
         self.assertEqual(len(await led.get_history("hot-stream")), 10)
-        self.assertEqual(led._stream_locks, {})
+        self.assertEqual(len(led._stream_locks), 0)
 
     async def test_footgun7_runtime_shares_ledger_instance_and_rejects_conflicts(self) -> None:
         rt = LedgerRuntime.create(
@@ -479,7 +479,7 @@ class TestAuditedBugFixes(unittest.IsolatedAsyncioTestCase):
         again = rt.get_ledger("cfg")
         self.assertIs(untyped, typed)
         self.assertIs(typed, again)
-        self.assertIs(typed._schema, _SamplePayload)
+        self.assertIs(typed.schema, _SamplePayload)
 
         with self.assertRaises(ValueError):
             rt.get_ledger("cfg", schema=_OtherPayload)
@@ -646,7 +646,7 @@ class TestIncrementalGetLatest(unittest.IsolatedAsyncioTestCase):
         node_b = self._new_ledger()
         await node_a.append({"v": 1}, actor="a", notes="v1", stream_key="s2")
         await node_b.append({"v": 2}, actor="b", notes="v2", stream_key="s2")
-        v2_idx = len(self.storage._docs["cfg"]) - 1
+        v2_idx = len(self.storage.docs["cfg"]) - 1
         self.storage.tamper_doc("cfg", v2_idx, notes="TAMPERED_V2")
         with self.assertRaises(LedgerTamperedError) as app_ctx:
             await node_a.append({"v": 3}, actor="a", notes="v3", stream_key="s2")
@@ -664,8 +664,8 @@ class TestIncrementalGetLatest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await led.get_latest("s")).version, 2)
 
         # Rollback (delete v2)
-        saved_v2 = dict(self.storage._docs["cfg"][1])
-        del self.storage._docs["cfg"][1]
+        saved_v2 = dict(self.storage.docs["cfg"][1])
+        del self.storage.docs["cfg"][1]
         with self.assertRaises(LedgerRollbackError) as rb_ctx:
             await led.get_latest("s")
         self.assertIn("rollback:known_v2_got_v1", rb_ctx.exception.reasons)
@@ -678,7 +678,7 @@ class TestIncrementalGetLatest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("fork:known_v2_hash_changed", fk_ctx.exception.reasons)
 
         # Restore v2 then tamper v2 in-place
-        self.storage._docs["cfg"][1] = saved_v2
+        self.storage.docs["cfg"][1] = saved_v2
         self.storage.tamper_doc("cfg", 1, notes="TAMPERED_HEAD")
         with self.assertRaises(LedgerTamperedError) as tp_ctx:
             await led.get_latest("s")

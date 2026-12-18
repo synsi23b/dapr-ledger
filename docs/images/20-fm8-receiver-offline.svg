@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="240" viewBox="0 0 880 240">
+  <title>Failure mode 8: Receiver offline or storage unreachable</title>
+  <desc>Producers keep writing to their database and outbox while the message bus buffers retries until the receiver returns.</desc>
+  <defs>
+    <marker id="arrow-blue" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#2563eb"/></marker>
+    <marker id="arrow-slate" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#475569"/></marker>
+    <marker id="arrow-green" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#059669"/></marker>
+    <marker id="arrow-amber" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#d97706"/></marker>
+    <marker id="arrow-red" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#dc2626"/></marker>
+    <marker id="arrow-purple" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#7c3aed"/></marker>
+  </defs>
+  <rect x="1" y="1" width="878" height="238" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="24" y="34" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="18" font-weight="700" fill="#0f172a">FM8: Receiver offline or WORM unreachable</text>
+  <text x="24" y="54" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#475569">Producers stay 100% available and queue events until the receiver recovers</text>
+  <rect x="24" y="88" width="244" height="116" rx="8" fill="#ffffff" stroke="#10b981" stroke-width="1.5"/>
+  <text x="146.0" y="111" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#065f46">Producer Services</text>
+  <text x="146.0" y="128" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">100% available for users</text>
+  <text x="146.0" y="143" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Writes to Working DB</text>
+  <text x="146.0" y="158" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Queues events in Outbox</text>
+  <rect x="316" y="88" width="232" height="116" rx="8" fill="#ffffff" stroke="#f59e0b" stroke-width="1.5"/>
+  <text x="432.0" y="111" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#92400e">Dapr Message Bus</text>
+  <text x="432.0" y="128" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Receives RETRY signal</text>
+  <text x="432.0" y="143" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Buffers events safely</text>
+  <text x="432.0" y="158" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Redelivers on schedule</text>
+  <rect x="596" y="88" width="260" height="116" rx="8" fill="#ffffff" stroke="#f59e0b" stroke-width="1.5"/>
+  <text x="726.0" y="111" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#92400e">CheckpointReceiver (Offline)</text>
+  <text x="726.0" y="128" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">GET /readyz returns HTTP 503</text>
+  <text x="726.0" y="143" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Logs StorageUnavailableError</text>
+  <text x="726.0" y="158" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Zero streams halted in WORM</text>
+  <line x1="268" y1="146" x2="316" y2="146" stroke="#059669" stroke-width="2.0" marker-end="url(#arrow-green)"/>
+  <line x1="548" y1="134" x2="596" y2="134" stroke="#d97706" stroke-width="2.0" marker-end="url(#arrow-amber)"/>
+  <line x1="596" y1="166" x2="548" y2="166" stroke="#d97706" stroke-width="2.0" stroke-dasharray="6,4" marker-end="url(#arrow-amber)"/>
+  <text x="572.0" y="181.0" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#92400e">RETRY</text>
+</svg>

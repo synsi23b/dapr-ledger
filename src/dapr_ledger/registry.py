@@ -5,10 +5,10 @@ import inspect
 import logging
 import math
 import os
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from types import TracebackType
-from typing import Any, Self, TypeVar, overload
+from types import MappingProxyType, TracebackType
+from typing import Any, Literal, Self, TypedDict, TypeVar, Unpack, overload
 
 from pydantic import BaseModel
 
@@ -17,7 +17,7 @@ from dapr_ledger.errors import (
     LedgerRollbackError,
 )
 from dapr_ledger.ledger import Ledger
-from dapr_ledger.models import validate_identifier
+from dapr_ledger.models import SchemaSpec, validate_identifier
 from dapr_ledger.publisher import DaprEventPublisher, EventPublisher
 from dapr_ledger.signing import KeyResolver, Signer
 from dapr_ledger.storage import LedgerStorage
@@ -133,11 +133,10 @@ class BackgroundWorker:
         return self._stats
 
     def _target_ledgers(self) -> list[Ledger[Any]]:
+        ledgers = self._runtime.ledgers
         if self._ledger_ids is None:
-            return list(self._runtime._ledgers.values())
-        return [
-            self._runtime._ledgers[lid] for lid in self._ledger_ids if lid in self._runtime._ledgers
-        ]
+            return list(ledgers.values())
+        return [ledgers[lid] for lid in self._ledger_ids if lid in ledgers]
 
     async def _handle_error(self, op: str, ledger_id: str, exc: Exception) -> None:
         self._stats.errors += 1
@@ -171,11 +170,13 @@ class BackgroundWorker:
                 break
             await self._run_tick(op)
 
-    def cancel_nowait(self) -> None:
+    def cancel_nowait(self) -> list[asyncio.Task[None]]:
         self._stop_event.set()
-        for task in (*self._tasks, *self._bootstrap_tasks):
+        tasks = [*self._tasks, *self._bootstrap_tasks]
+        for task in tasks:
             if not task.done():
                 task.cancel()
+        return tasks
 
     async def stop(self) -> None:
         """Signal loops to stop and await clean task termination (idempotent)."""
@@ -194,6 +195,26 @@ class BackgroundWorker:
 
 
 @dataclass
+class _ConfigureOptions(TypedDict, total=False):
+    app_id: str | None
+    publisher: EventPublisher | None
+    pubsub: str
+    topic: str
+    dapr_http_url: str | None
+    dapr_api_token: str | None
+    ledger_module_version: str
+    key_resolver: KeyResolver | None
+    allowed_key_ids: Iterable[str] | None
+    snapshot_interval: int | None
+    on_tamper: Literal["halt", "continue"]
+    background_worker: bool
+    outbox_interval: float | None
+    attest_interval: float | None
+    run_on_start: bool
+    worker_on_error: Callable[[str, str, Exception], Any] | None
+
+
+@dataclass
 class _RuntimeConfig:
     app_id: str
     storage: LedgerStorage
@@ -204,6 +225,7 @@ class _RuntimeConfig:
     key_resolver: KeyResolver | None = None
     allowed_key_ids: frozenset[str] | None = None
     snapshot_interval: int | None = None
+    on_tamper: Literal["halt", "continue"] = "halt"
     owns_publisher: bool = False
     background_worker: bool = True
     outbox_interval: float | None = 5.0
@@ -242,44 +264,17 @@ class LedgerRuntime:
         *,
         storage: LedgerStorage,
         signer: Signer,
-        app_id: str | None = None,
-        publisher: EventPublisher | None = None,
-        pubsub: str = "pubsub",
-        topic: str = "ledger-entries",
-        dapr_http_url: str | None = None,
-        dapr_api_token: str | None = None,
-        ledger_module_version: str = __version__,
-        key_resolver: KeyResolver | None = None,
-        allowed_key_ids: Iterable[str] | None = None,
-        snapshot_interval: int | None = None,
-        background_worker: bool = True,
-        outbox_interval: float | None = 5.0,
-        attest_interval: float | None = 300.0,
-        run_on_start: bool = True,
-        worker_on_error: Callable[[str, str, Exception], Any] | None = None,
+        **kwargs: Unpack[_ConfigureOptions],
     ) -> LedgerRuntime:
         """Create and configure an isolated LedgerRuntime with transactional storage."""
         runtime = cls()
-        runtime.configure(
-            storage=storage,
-            signer=signer,
-            app_id=app_id,
-            publisher=publisher,
-            pubsub=pubsub,
-            topic=topic,
-            dapr_http_url=dapr_http_url,
-            dapr_api_token=dapr_api_token,
-            ledger_module_version=ledger_module_version,
-            key_resolver=key_resolver,
-            allowed_key_ids=allowed_key_ids,
-            snapshot_interval=snapshot_interval,
-            background_worker=background_worker,
-            outbox_interval=outbox_interval,
-            attest_interval=attest_interval,
-            run_on_start=run_on_start,
-            worker_on_error=worker_on_error,
-        )
+        runtime.configure(storage=storage, signer=signer, **kwargs)
         return runtime
+
+    @property
+    def ledgers(self) -> Mapping[str, Ledger[Any]]:
+        """Read-only view of registered ledgers on this runtime."""
+        return MappingProxyType(self._ledgers)
 
     def _track_task(self, task: asyncio.Task[Any]) -> None:
         if not task.done():
@@ -290,29 +285,22 @@ class LedgerRuntime:
         self, prev_cfg: _RuntimeConfig | None, prev_worker: BackgroundWorker | None
     ) -> None:
         if prev_worker is not None:
-            prev_worker.cancel_nowait()
-            for task in (*prev_worker._tasks, *prev_worker._bootstrap_tasks):
+            for task in prev_worker.cancel_nowait():
                 self._track_task(task)
         if prev_cfg is None or not prev_cfg.owns_publisher:
             return
-        http = getattr(prev_cfg.publisher, "_http", None)
-        if http is not None:
-            owned = getattr(http, "_owned_client", None)
-            if owned is None or owned.is_closed:
-                return
+        close_nowait = getattr(prev_cfg.publisher, "close_nowait", None)
+        if callable(close_nowait):
+            task = close_nowait()
+            if isinstance(task, asyncio.Task):
+                self._track_task(task)
+            return
         close_fn = getattr(prev_cfg.publisher, "close", None)
         if not callable(close_fn):
             return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
-            client_loop = getattr(http, "_client_loop", None)
-            if client_loop is not None and not client_loop.is_closed():
-                if client_loop.is_running():
-                    asyncio.run_coroutine_threadsafe(close_fn(), client_loop)
-                else:
-                    client_loop.run_until_complete(close_fn())
-                return
             res = close_fn()
             if inspect.isawaitable(res):
                 asyncio.run(res)
@@ -336,6 +324,7 @@ class LedgerRuntime:
         key_resolver: KeyResolver | None = None,
         allowed_key_ids: Iterable[str] | None = None,
         snapshot_interval: int | None = None,
+        on_tamper: Literal["halt", "continue"] = "halt",
         background_worker: bool = True,
         outbox_interval: float | None = 5.0,
         attest_interval: float | None = 300.0,
@@ -345,6 +334,8 @@ class LedgerRuntime:
         """Configure this runtime."""
         if snapshot_interval is not None and snapshot_interval < 1:
             raise ValueError("snapshot_interval must be >= 1 or None")
+        if on_tamper not in ("halt", "continue"):
+            raise ValueError("on_tamper must be 'halt' or 'continue'")
         _validate_interval("outbox_interval", outbox_interval)
         _validate_interval("attest_interval", attest_interval)
         resolved_app_id = _resolve_app_id(app_id)
@@ -368,6 +359,7 @@ class LedgerRuntime:
             key_resolver=key_resolver,
             allowed_key_ids=allowed_set,
             snapshot_interval=snapshot_interval,
+            on_tamper=on_tamper,
             owns_publisher=owns_publisher,
             background_worker=background_worker,
             outbox_interval=outbox_interval,
@@ -416,8 +408,10 @@ class LedgerRuntime:
         ledger_id: str,
         schema: None = None,
         *,
+        schema_version: int | None = None,
         stream_key: str | None = None,
         topic: str | None = None,
+        on_tamper: Literal["halt", "continue"] | None = None,
     ) -> Ledger[dict[str, Any]]: ...
 
     @overload
@@ -426,44 +420,49 @@ class LedgerRuntime:
         ledger_id: str,
         schema: type[TModel],
         *,
+        schema_version: int | None = None,
         stream_key: str | None = None,
         topic: str | None = None,
+        on_tamper: Literal["halt", "continue"] | None = None,
+    ) -> Ledger[TModel]: ...
+
+    @overload
+    def get_ledger(
+        self,
+        ledger_id: str,
+        schema: Sequence[tuple[int, type[TModel]]],
+        *,
+        schema_version: int | None = None,
+        stream_key: str | None = None,
+        topic: str | None = None,
+        on_tamper: Literal["halt", "continue"] | None = None,
     ) -> Ledger[TModel]: ...
 
     def get_ledger(
         self,
         ledger_id: str,
-        schema: type[BaseModel] | None = None,
+        schema: SchemaSpec | None = None,
         *,
+        schema_version: int | None = None,
         stream_key: str | None = None,
         topic: str | None = None,
+        on_tamper: Literal["halt", "continue"] | None = None,
     ) -> Ledger[Any]:
         """Return a configured Ledger instance by ledger_id."""
         if self._config is None:
             raise LedgerNotConfiguredError("dapr_ledger is not configured; call configure() first.")
+        if on_tamper is not None and on_tamper not in ("halt", "continue"):
+            raise ValueError("on_tamper must be 'halt' or 'continue'")
         clean_id = validate_identifier(ledger_id.strip(), field_name="ledger_id", is_ledger_id=True)
         existing = self._ledgers.get(clean_id)
         if existing is not None:
-            if topic is not None and topic != existing.topic_name:
-                raise ValueError(f"Ledger {clean_id!r} topic conflict: {existing.topic_name!r}")
-            if (
-                schema is not None
-                and existing._schema is not None
-                and schema is not existing._schema
-            ):
-                raise ValueError(
-                    f"Ledger {clean_id!r} schema conflict: {existing._schema.__name__}"
-                )
-            if stream_key is not None and (
-                Ledger._validate_stream_key_field(stream_key, schema or existing._schema)
-                != existing.stream_key
-            ):
-                raise ValueError(
-                    f"Ledger {clean_id!r} stream_key conflict: {existing.stream_key!r}"
-                )
-            if existing._schema is None and schema is not None:
-                Ledger._validate_stream_key_field(existing.stream_key, schema)
-                existing._schema = schema
+            existing.reconcile_registration(
+                topic=topic,
+                schema=schema,
+                schema_version=schema_version,
+                stream_key=stream_key,
+                on_tamper=on_tamper,
+            )
             return existing
 
         if stream_key is None:
@@ -477,11 +476,13 @@ class LedgerRuntime:
             signer=self._config.signer,
             publisher=self._config.publisher,
             schema=schema,
+            schema_version=schema_version,
             topic_name=resolved_topic,
             ledger_module_version=self._config.ledger_module_version,
             key_resolver=self._config.key_resolver,
             allowed_key_ids=self._config.allowed_key_ids,
             snapshot_interval=self._config.snapshot_interval,
+            on_tamper=on_tamper or self._config.on_tamper,
             _on_async_activity=self._ensure_background_worker,
         )
         self._ledgers[clean_id] = ledger
@@ -574,114 +575,14 @@ class LedgerRuntime:
 
 
 _default_runtime = LedgerRuntime()
-
-
-def configure(
-    *,
-    storage: LedgerStorage,
-    signer: Signer,
-    app_id: str | None = None,
-    publisher: EventPublisher | None = None,
-    pubsub: str = "pubsub",
-    topic: str = "ledger-entries",
-    dapr_http_url: str | None = None,
-    dapr_api_token: str | None = None,
-    ledger_module_version: str = __version__,
-    key_resolver: KeyResolver | None = None,
-    allowed_key_ids: Iterable[str] | None = None,
-    snapshot_interval: int | None = None,
-    background_worker: bool = True,
-    outbox_interval: float | None = 5.0,
-    attest_interval: float | None = 300.0,
-    run_on_start: bool = True,
-    worker_on_error: Callable[[str, str, Exception], Any] | None = None,
-) -> None:
-    """Configure dapr-ledger once at startup."""
-    _default_runtime.configure(
-        storage=storage,
-        signer=signer,
-        app_id=app_id,
-        publisher=publisher,
-        pubsub=pubsub,
-        topic=topic,
-        dapr_http_url=dapr_http_url,
-        dapr_api_token=dapr_api_token,
-        ledger_module_version=ledger_module_version,
-        key_resolver=key_resolver,
-        allowed_key_ids=allowed_key_ids,
-        snapshot_interval=snapshot_interval,
-        background_worker=background_worker,
-        outbox_interval=outbox_interval,
-        attest_interval=attest_interval,
-        run_on_start=run_on_start,
-        worker_on_error=worker_on_error,
-    )
-
-
-@overload
-def get_ledger(
-    ledger_id: str,
-    schema: None = None,
-    *,
-    stream_key: str | None = None,
-    topic: str | None = None,
-) -> Ledger[dict[str, Any]]: ...
-
-
-@overload
-def get_ledger(
-    ledger_id: str,
-    schema: type[TModel],
-    *,
-    stream_key: str | None = None,
-    topic: str | None = None,
-) -> Ledger[TModel]: ...
-
-
-def get_ledger(
-    ledger_id: str,
-    schema: type[BaseModel] | None = None,
-    *,
-    stream_key: str | None = None,
-    topic: str | None = None,
-) -> Ledger[Any]:
-    """Return a configured Ledger instance by ledger_id (analogous to logging.getLogger)."""
-    return _default_runtime.get_ledger(ledger_id, schema, stream_key=stream_key, topic=topic)
-
-
-def reset() -> None:
-    """Clear global configuration and cached Ledger instances (intended for tests)."""
-    _default_runtime.reset()
-
-
-async def close() -> None:
-    """Close runtime-owned resources on the default runtime and reset global state."""
-    await _default_runtime.close()
-
-
-def start_background_worker(
-    *,
-    outbox_interval: float | None = 5.0,
-    attest_interval: float | None = 300.0,
-    ledger_ids: Iterable[str] | None = None,
-    on_error: Callable[[str, str, Exception], Any] | None = None,
-    run_on_start: bool = True,
-) -> BackgroundWorker:
-    """Start background outbox-retry and head-attestation loops on the default runtime."""
-    return _default_runtime.start_background_worker(
-        outbox_interval=outbox_interval,
-        attest_interval=attest_interval,
-        ledger_ids=ledger_ids,
-        on_error=on_error,
-        run_on_start=run_on_start,
-    )
+configure = _default_runtime.configure
+get_ledger = _default_runtime.get_ledger
+reset = _default_runtime.reset
+close = _default_runtime.close
+start_background_worker = _default_runtime.start_background_worker
+stop_background_worker = _default_runtime.stop_background_worker
 
 
 def get_background_worker() -> BackgroundWorker | None:
     """Return the default runtime's background worker if one has been created."""
     return _default_runtime.background_worker
-
-
-async def stop_background_worker() -> None:
-    """Stop the default runtime's background worker if running."""
-    await _default_runtime.stop_background_worker()

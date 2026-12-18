@@ -7,16 +7,17 @@ from typing import Any, TypeVar
 import httpx2
 from pydantic import ValidationError
 
-from dapr_ledger._dapr_http import DaprHttpClient, _DaprClientMixin
+from dapr_ledger.dapr_http import DaprHttpClient, _DaprClientMixin
 from dapr_ledger.errors import (
     BlobAlreadyExistsError,
     ConcurrentWriteError,
-    LedgerTamperedError,
     PreconditionFailedError,
     StorageUnavailableError,
 )
 from dapr_ledger.models import (
     CheckpointRecord,
+    LedgerPolicyMarker,
+    LedgerPolicyRecord,
     SecurityIncident,
     StoredLedgerEntry,
     StreamCursor,
@@ -26,7 +27,9 @@ from dapr_ledger.storage import (
     StoredEntry,
     _encode_seg,
     deserialize_stored_entry,
+    deserialize_stream_snapshot,
     parse_cursor_payload,
+    validate_append_continuity,
 )
 
 logger = logging.getLogger(__name__)
@@ -163,19 +166,15 @@ class DaprStateLedgerStorage(_DaprClientMixin):
         return None
 
     def _check_head_continuity(self, head: Any, record: StoredLedgerEntry) -> None:
-        if head is None:
-            expected_version = 1
-            expected_prev_hash: str | None = None
-        else:
-            head_ver = _parse_head_version(head)
-            if head_ver is None or not isinstance(head.get("entry_hash"), str):
-                raise LedgerTamperedError(record.stream_key, ["corrupted_head"])
-            expected_version = head_ver + 1
-            expected_prev_hash = head["entry_hash"]
-        if record.version != expected_version or record.prev_hash != expected_prev_hash:
-            raise ConcurrentWriteError(
-                f"Concurrent update detected for stream {record.stream_key!r}; retry."
+        current_head = (
+            None
+            if head is None
+            else (
+                _parse_head_version(head),
+                head.get("entry_hash") if isinstance(head, dict) else None,
             )
+        )
+        validate_append_continuity(record.stream_key, record, current_head)
 
     async def append_entry(self, ledger_id: str, record: StoredLedgerEntry) -> StoredLedgerEntry:
         max_retries = 5
@@ -427,13 +426,7 @@ class DaprStateLedgerStorage(_DaprClientMixin):
         )
         if raw is None:
             return None
-        try:
-            snap = StreamSnapshot.model_validate(raw)
-        except ValidationError as exc:
-            raise LedgerTamperedError(stream_key, ["corrupted_snapshot"]) from exc
-        if snap.snapshot.ledger_id != ledger_id or snap.snapshot.stream_key != stream_key:
-            raise LedgerTamperedError(stream_key, ["corrupted_snapshot"])
-        return snap
+        return deserialize_stream_snapshot(raw, ledger_id=ledger_id, stream_key=stream_key)
 
     async def list_stream_keys(self, ledger_id: str) -> list[str]:
         streams_raw, _ = await self._http.state_get(
@@ -509,6 +502,12 @@ class DaprStateCheckpointStorage(_DaprClientMixin):
         return (
             f"{self.key_prefix}:halt:{_encode_seg(app_id)}:"
             f"{_encode_seg(ledger_id)}:{_encode_seg(stream_key)}"
+        )
+
+    def _policy_key(self, app_id: str, ledger_id: str, marker: str) -> str:
+        return (
+            f"{self.key_prefix}:policy:{_encode_seg(app_id)}:"
+            f"{_encode_seg(ledger_id)}:{_encode_seg(marker)}"
         )
 
     def _halts_index_key(self) -> str:
@@ -670,9 +669,43 @@ class DaprStateCheckpointStorage(_DaprClientMixin):
         return _parse_models(list(fetched.items()), SecurityIncident, "halt")
 
     async def list_incidents(self, limit: int = 100) -> list[SecurityIncident]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+            raise ValueError("limit must be a non-negative integer")
+        if limit == 0:
+            return []
         idx_raw, _ = await self._http.state_get(self.store_name, self._incidents_index_key())
         if not isinstance(idx_raw, list) or not idx_raw:
             return []
         keys = sorted((str(k) for k in idx_raw), reverse=True)[:limit]
         fetched = await _chunked_bulk_get(self._http, self.store_name, keys)
         return _parse_models([(k, fetched.get(k)) for k in keys], SecurityIncident, "incident")
+
+    async def put_ledger_policy_if_absent(self, record: LedgerPolicyRecord) -> None:
+        key = self._policy_key(record.app_id, record.ledger_id, record.marker)
+        existing, _ = await self._http.state_get(self.store_name, key)
+        if existing is not None:
+            return
+        try:
+            await self._http.state_save(
+                self.store_name,
+                [_first_write_item(key, record.model_dump(mode="json"), None)],
+            )
+        except PreconditionFailedError:
+            pass
+
+    async def get_ledger_policy(self, app_id: str, ledger_id: str) -> frozenset[LedgerPolicyMarker]:
+        keys = [self._policy_key(app_id, ledger_id, m) for m in ("opt_in", "sealed")]
+        fetched = await _chunked_bulk_get(self._http, self.store_name, keys)
+        markers: set[LedgerPolicyMarker] = set()
+        for marker, key in zip(("opt_in", "sealed"), keys, strict=True):
+            raw = fetched.get(key)
+            if raw is None:
+                continue
+            try:
+                rec = LedgerPolicyRecord.model_validate(raw)
+            except ValidationError as exc:
+                raise StorageUnavailableError(f"Corrupted ledger policy record: {exc}") from exc
+            if (rec.app_id, rec.ledger_id, rec.marker) != (app_id, ledger_id, marker):
+                raise StorageUnavailableError("Mismatched ledger policy record")
+            markers.add(rec.marker)
+        return frozenset(markers)

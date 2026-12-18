@@ -6,26 +6,40 @@ import inspect
 import logging
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterable
-from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Generic, Literal, TypeVar
 
 from pydantic import BaseModel, ValidationError
 
-from dapr_ledger.errors import LedgerRollbackError, LedgerTamperedError
+from dapr_ledger._internal import KeyedAsyncLock, normalize_timestamp, utc_now_iso
+from dapr_ledger.errors import (
+    LedgerError,
+    LedgerPolicyError,
+    LedgerRollbackError,
+    LedgerTamperedError,
+)
+from dapr_ledger.jcs import canonicalize
 from dapr_ledger.models import (
+    MAX_SCHEMA_VERSION,
+    POLICY_OPT_IN_HASH,
+    POLICY_SEALED_HASH,
+    POLICY_STREAM_KEY,
     HeadAttestationData,
     HeadAttestationEvent,
     LedgerEntry,
     LedgerEntryAppendedEvent,
     LedgerEntryData,
+    SchemaSpec,
+    SchemaTable,
     StoredLedgerEntry,
     StreamHead,
     StreamSnapshot,
     StreamSnapshotData,
     StreamSummary,
     VerifiedLedgerEntry,
+    _validate_schema_version_int,
+    compile_schema_table,
+    resolve_schema_for_version,
     validate_identifier,
 )
 from dapr_ledger.publisher import EventPublisher
@@ -36,9 +50,8 @@ from dapr_ledger.verification import (
     canonical_attestation_digest,
     canonical_entry_digest,
     canonical_snapshot_digest,
-    normalize_timestamp,
-    utc_now_iso,
     verify_chain,
+    verify_producer_policy_snapshot,
     verify_stream_snapshot,
 )
 from dapr_ledger.version import __version__
@@ -50,11 +63,28 @@ TPayload = TypeVar("TPayload")
 StreamHeadRef = tuple[int, str]
 """(version, entry_hash) of a Ledger Stream head."""
 
+_IO_DRIVER_PREFIXES = (
+    "aiohttp",
+    "asyncpg",
+    "azure.",
+    "botocore",
+    "bson",
+    "grpc",
+    "httpcore",
+    "httpx",
+    "motor",
+    "psycopg",
+    "pymongo",
+    "redis",
+    "sqlalchemy",
+    "sqlite3",
+    "urllib3",
+)
 
-@dataclass
-class _StreamLock:
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    users: int = 0
+
+def _is_driver_io_error(exc: Exception) -> bool:
+    mod = type(exc).__module__
+    return any(mod == p.rstrip(".") or mod.startswith(p) for p in _IO_DRIVER_PREFIXES)
 
 
 class Ledger(Generic[TPayload]):
@@ -69,17 +99,23 @@ class Ledger(Generic[TPayload]):
         storage: LedgerStorage,
         signer: Signer,
         publisher: EventPublisher,
-        schema: type[BaseModel] | None = None,
+        schema: SchemaSpec | None = None,
+        schema_version: int | None = None,
         topic_name: str = "ledger-entries",
         ledger_module_version: str = __version__,
         key_resolver: KeyResolver | None = None,
         allowed_key_ids: Iterable[str] | None = None,
         snapshot_interval: int | None = None,
+        on_tamper: Literal["halt", "continue"] = "halt",
         _on_async_activity: Callable[[], Any] | None = None,
     ) -> None:
+        schema_table, schema_pairs, active_sv = compile_schema_table(
+            schema, schema_version=schema_version
+        )
+        active_schema = schema_table[-1] if schema_table is not None else None
         self.app_id = validate_identifier(app_id, field_name="app_id")
         self.ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
-        self.stream_key = self._validate_stream_key_field(stream_key, schema)
+        self.stream_key = self._validate_stream_key_field(stream_key, active_schema)
         self._storage = storage
         self._signer = signer
         self._key_resolver = key_resolver or SignerKeyResolver(signer)
@@ -92,9 +128,15 @@ class Ledger(Generic[TPayload]):
             self._allowed_key_ids = None
         if snapshot_interval is not None and snapshot_interval < 1:
             raise ValueError("snapshot_interval must be >= 1 or None")
+        if on_tamper not in ("halt", "continue"):
+            raise ValueError("on_tamper must be 'halt' or 'continue'")
         self._snapshot_interval = snapshot_interval
+        self._on_tamper: Literal["halt", "continue"] = on_tamper
         self._publisher = publisher
-        self._schema = schema
+        self._schema_table = schema_table
+        self._schema_pairs = schema_pairs
+        self._schema_version = active_sv
+        self._schema = active_schema
         self.topic_name = topic_name
         self.ledger_module_version = ledger_module_version
         # In-process high-water mark per stream. Storage must never show an older head,
@@ -102,42 +144,88 @@ class Ledger(Generic[TPayload]):
         self._known_heads: dict[str, StreamHeadRef] = {}
         # Highest head whose full prefix v1..version was verified in this process.
         self._verified_heads: dict[str, StreamHeadRef] = {}
-        try:
-            history_params = inspect.signature(storage.get_history).parameters
-        except (TypeError, ValueError):
-            history_params = {}  # type: ignore[assignment]
-        self._storage_supports_min_version = "min_version" in history_params
-        self._storage_supports_max_version = "max_version" in history_params
-        self._storage_supports_limit = "limit" in history_params
-        try:
-            unpub_params = inspect.signature(storage.list_unpublished).parameters
-        except (TypeError, ValueError):
-            unpub_params = {}  # type: ignore[assignment]
-        self._storage_supports_unpub_limit = "limit" in unpub_params
-        self._storage_supports_snapshots = callable(
-            getattr(storage, "get_latest_snapshot", None)
-        ) and callable(getattr(storage, "put_snapshot", None))
-        self._stream_locks: dict[str, _StreamLock] = {}
+        self._stream_locks: KeyedAsyncLock[str] = KeyedAsyncLock()
+        self._policy_lock = asyncio.Lock()
+        self._policy_checked = False
+        self._can_reset_chain = False
         self._on_async_activity = _on_async_activity
+
+    @property
+    def allowed_key_ids(self) -> frozenset[str] | None:
+        """Signing key IDs accepted by this Ledger, or None when any resolved key is valid."""
+        return self._allowed_key_ids
+
+    @property
+    def schema(self) -> type[BaseModel] | None:
+        """Active payload schema registered with this Ledger, if any."""
+        return self._schema
+
+    @property
+    def schema_table(self) -> SchemaTable | None:
+        """Flattened O(1) lookup tuple mapping schema_version to model class, if any."""
+        return self._schema_table
+
+    @property
+    def schema_version(self) -> int:
+        """Schema version stamped onto newly appended entries."""
+        return self._schema_version
+
+    def schema_for_version(self, schema_version: int) -> type[BaseModel] | None:
+        """Return the registered payload schema for schema_version in O(1)."""
+        sv = _validate_schema_version_int(schema_version)
+        return (
+            None
+            if self._schema_table is None
+            else resolve_schema_for_version(self._schema_table, sv)
+        )
+
+    @property
+    def on_tamper(self) -> Literal["halt", "continue"]:
+        """Policy applied when append detects tampering or rollback ('halt' or 'continue')."""
+        return self._on_tamper
+
+    def reconcile_registration(
+        self,
+        *,
+        topic: str | None = None,
+        schema: SchemaSpec | None = None,
+        schema_version: int | None = None,
+        stream_key: str | None = None,
+        on_tamper: Literal["halt", "continue"] | None = None,
+    ) -> None:
+        """Verify repeated get_ledger parameters match and bind a schema if previously unset."""
+        if on_tamper is not None and on_tamper != self._on_tamper:
+            raise ValueError(f"Ledger {self.ledger_id!r} on_tamper conflict: {self._on_tamper!r}")
+        if topic is not None and topic != self.topic_name:
+            raise ValueError(f"Ledger {self.ledger_id!r} topic conflict: {self.topic_name!r}")
+        new_table, new_pairs, new_sv = compile_schema_table(schema, schema_version=schema_version)
+        if new_table is not None:
+            if self._schema_table is not None:
+                if new_table != self._schema_table or (
+                    schema_version is not None and new_sv != self._schema_version
+                ):
+                    raise ValueError(f"Ledger {self.ledger_id!r} schema conflict")
+            elif self._schema_version != 0 and new_sv != self._schema_version:
+                raise ValueError(f"Ledger {self.ledger_id!r} schema_version conflict")
+        elif schema_version is not None and new_sv != self._schema_version:
+            raise ValueError(f"Ledger {self.ledger_id!r} schema_version conflict")
+        new_active = new_table[-1] if new_table is not None else None
+        if (
+            stream_key is not None
+            and self._validate_stream_key_field(stream_key, new_active or self._schema)
+            != self.stream_key
+        ):
+            raise ValueError(f"Ledger {self.ledger_id!r} stream_key conflict: {self.stream_key!r}")
+        if self._schema_table is None and new_table is not None:
+            self._validate_stream_key_field(self.stream_key, new_active)
+            self._schema_table = new_table
+            self._schema_pairs = new_pairs
+            self._schema = new_active
+            self._schema_version = new_sv
 
     def _notify_async_activity(self) -> None:
         if self._on_async_activity is not None:
             self._on_async_activity()
-
-    @asynccontextmanager
-    async def _acquire_stream_lock(self, stream_key: str) -> AsyncIterator[None]:
-        entry = self._stream_locks.get(stream_key)
-        if entry is None:
-            entry = _StreamLock()
-            self._stream_locks[stream_key] = entry
-        entry.users += 1
-        try:
-            async with entry.lock:
-                yield
-        finally:
-            entry.users -= 1
-            if entry.users == 0 and self._stream_locks.get(stream_key) is entry:
-                self._stream_locks.pop(stream_key, None)
 
     @staticmethod
     def _head_of(raw: StoredEntry | None) -> StreamHeadRef | None:
@@ -168,24 +256,7 @@ class Ledger(Generic[TPayload]):
         return None
 
     async def _fetch_from_known(self, stream_key: str, known_ver: int) -> list[StoredEntry]:
-        if self._storage_supports_min_version:
-            return await self._storage.get_history(
-                self.ledger_id, stream_key, min_version=known_ver
-            )
-        all_docs = await self._storage.get_history(self.ledger_id, stream_key)
-        if not all_docs:
-            return []
-        try:
-            tip = self._head_of(all_docs[-1])
-        except (KeyError, TypeError, ValueError) as exc:
-            raise LedgerTamperedError(stream_key, ["corrupted_head"]) from exc
-        if tip is None or tip[0] < known_ver:
-            ver_label = tip[0] if tip else "empty"
-            raise LedgerRollbackError(stream_key, [f"rollback:known_v{known_ver}_got_v{ver_label}"])
-        sliced = self._slice_from_anchor(all_docs, known_ver)
-        if not sliced:
-            raise LedgerTamperedError(stream_key, ["corrupted_head"])
-        return sliced
+        return await self._storage.get_history(self.ledger_id, stream_key, min_version=known_ver)
 
     async def _guard_head(self, stream_key: str, head: StreamHeadRef | None) -> None:
         """Raise LedgerRollbackError if storage regressed behind this process's high-water mark."""
@@ -257,9 +328,93 @@ class Ledger(Generic[TPayload]):
         if known is None or head[0] > known[0]:
             self._verified_heads[stream_key] = head
 
+    def _signer_authorized(self) -> bool:
+        return (
+            self._allowed_key_ids is None or self._signer.key_id in self._allowed_key_ids
+        ) and self._signer.algorithm == "ES256"
+
+    async def _verify_existing_streams_allow_reset(self) -> None:
+        for sk in await self._storage.list_stream_keys(self.ledger_id):
+            raw = await self._storage.get_latest(self.ledger_id, sk)
+            ver = raw.version if isinstance(raw, StoredLedgerEntry) else (raw or {}).get("version")
+            if raw is None or not isinstance(ver, int) or isinstance(ver, bool) or ver < 1:
+                raise LedgerPolicyError(
+                    "on_tamper='continue' is only allowed on new ledgers; "
+                    f"{self.ledger_id!r} has existing streams"
+                )
+            checked = await verify_chain(
+                [raw],
+                key_resolver=self._key_resolver,
+                expected_start_version=ver,
+                expected_app_id=self.app_id,
+                expected_ledger_id=self.ledger_id,
+                expected_stream_key=sk,
+                allowed_key_ids=self._allowed_key_ids,
+                allow_chain_reset=True,
+            )
+            if checked[0].tamper_reasons or checked[0].doc.get("allow_chain_reset") is not True:
+                raise LedgerPolicyError(
+                    "on_tamper='continue' is only allowed on new ledgers; "
+                    f"{self.ledger_id!r} already has strict streams"
+                )
+
+    async def _ensure_ledger_policy(self) -> None:
+        async with self._policy_lock:
+            if self._policy_checked:
+                return
+            state = await verify_producer_policy_snapshot(
+                self._storage,
+                app_id=self.app_id,
+                ledger_id=self.ledger_id,
+                key_resolver=self._key_resolver,
+                allowed_key_ids=self._allowed_key_ids,
+            )
+            if self._on_tamper == "continue":
+                if state == "sealed":
+                    raise LedgerPolicyError(
+                        "on_tamper='continue' cannot be enabled on sealed ledger "
+                        f"{self.ledger_id!r}"
+                    )
+                if not self._signer_authorized():
+                    raise LedgerPolicyError(
+                        "on_tamper='continue' requires an authorized ES256 signer for ledger "
+                        f"{self.ledger_id!r}"
+                    )
+                if state == "unset":
+                    await self._verify_existing_streams_allow_reset()
+                    snap = await self._sign_snapshot(POLICY_STREAM_KEY, 1, POLICY_OPT_IN_HASH)
+                    await self._storage.put_snapshot(self.ledger_id, snap)
+                    recheck = await verify_producer_policy_snapshot(
+                        self._storage,
+                        app_id=self.app_id,
+                        ledger_id=self.ledger_id,
+                        key_resolver=self._key_resolver,
+                        allowed_key_ids=self._allowed_key_ids,
+                    )
+                    if recheck != "opt_in":
+                        raise LedgerPolicyError(
+                            "Concurrent policy seal prevented on_tamper='continue' for "
+                            f"{self.ledger_id!r}"
+                        )
+                self._can_reset_chain = True
+                self._policy_checked = True
+                return
+
+            self._can_reset_chain = False
+            if state == "opt_in":
+                if not self._signer_authorized():
+                    raise LedgerPolicyError(
+                        f"Cannot seal opt-in ledger {self.ledger_id!r} "
+                        "without an authorized ES256 signer"
+                    )
+                snap = await self._sign_snapshot(POLICY_STREAM_KEY, 2, POLICY_SEALED_HASH)
+                await self._storage.put_snapshot(self.ledger_id, snap)
+            self._policy_checked = True
+
     async def ensure_indexes(self) -> None:
         self._notify_async_activity()
         await self._storage.ensure_indexes(self.ledger_id)
+        await self._ensure_ledger_policy()
 
     async def append(
         self,
@@ -268,10 +423,104 @@ class Ledger(Generic[TPayload]):
         actor: str,
         notes: str,
         stream_key: str | None = None,
+        require_empty: bool = False,
     ) -> LedgerEntry[TPayload]:
         """Append a signed entry to transactional storage."""
         self._notify_async_activity()
-        return await self._append_internal(payload, actor=actor, notes=notes, stream_key=stream_key)
+        actor_clean, notes_clean, validated_payload, payload_dict, stream_clean = (
+            self._prepare_append_inputs(
+                payload,
+                actor=actor,
+                notes=notes,
+                stream_key=stream_key,
+                require_empty=require_empty,
+            )
+        )
+        return await self._append_prepared(
+            actor_clean=actor_clean,
+            notes_clean=notes_clean,
+            validated_payload=validated_payload,
+            payload_dict=payload_dict,
+            stream_clean=stream_clean,
+            require_empty=require_empty,
+        )
+
+    async def best_effort_append(
+        self,
+        payload: TPayload | dict[str, Any],
+        *,
+        actor: str,
+        notes: str,
+        stream_key: str | None = None,
+        require_empty: bool = False,
+        on_error: Callable[[Exception], Any] | None = None,
+    ) -> LedgerEntry[TPayload] | None:
+        """Attempt a verified append; log LedgerError or I/O failures and return None.
+
+        Caller input errors (ValueError, TypeError, ValidationError) still raise.
+        """
+        if on_error is not None and not callable(on_error):
+            raise TypeError("on_error must be callable or None")
+        self._notify_async_activity()
+        actor_clean, notes_clean, validated_payload, payload_dict, stream_clean = (
+            self._prepare_append_inputs(
+                payload,
+                actor=actor,
+                notes=notes,
+                stream_key=stream_key,
+                require_empty=require_empty,
+            )
+        )
+        try:
+            return await self._append_prepared(
+                actor_clean=actor_clean,
+                notes_clean=notes_clean,
+                validated_payload=validated_payload,
+                payload_dict=payload_dict,
+                stream_clean=stream_clean,
+                require_empty=require_empty,
+            )
+        except Exception as exc:
+            if isinstance(exc, LedgerPolicyError):
+                raise
+            if (
+                not isinstance(exc, (LedgerError, OSError))
+                and isinstance(
+                    exc,
+                    (
+                        ValueError,
+                        TypeError,
+                        LookupError,
+                        AttributeError,
+                        ArithmeticError,
+                        AssertionError,
+                    ),
+                )
+                and not _is_driver_io_error(exc)
+            ):
+                raise
+            if isinstance(exc, LedgerTamperedError):
+                logger.error(
+                    "Best-effort append integrity failure for %s/%s: %s",
+                    self.ledger_id,
+                    stream_clean,
+                    exc,
+                )
+            else:
+                logger.warning(
+                    "Best-effort append failed for %s/%s: %s",
+                    self.ledger_id,
+                    stream_clean,
+                    exc,
+                )
+            if on_error is not None:
+                try:
+                    res = on_error(exc)
+                    if inspect.isawaitable(res):
+                        await res
+                except Exception:
+                    logger.exception("best_effort_append on_error callback raised")
+            return None
 
     @staticmethod
     def _validate_stream_key_field(stream_key: str, schema: type[BaseModel] | None) -> str:
@@ -295,32 +544,79 @@ class Ledger(Generic[TPayload]):
     @staticmethod
     def _clean_stream_key(stream_key: str) -> str:
         clean = Ledger._clean_text(stream_key, "stream_key")
-        return validate_identifier(clean, field_name="stream_key")
+        return validate_identifier(clean, field_name="stream_key", disallow_system=True)
 
-    async def _append_internal(
+    def _prepare_append_inputs(
         self,
         payload: Any,
         *,
         actor: str,
         notes: str,
         stream_key: str | None = None,
-        _require_empty: bool = False,
-    ) -> LedgerEntry[TPayload]:
+        require_empty: bool = False,
+    ) -> tuple[str, str, Any, dict[str, Any], str]:
+        if not isinstance(require_empty, bool):
+            raise TypeError("require_empty must be a bool")
         actor_clean = self._clean_text(actor, "actor", 512)
         notes_clean = self._clean_text(notes, "notes", 500)
 
-        validated_payload, payload_dict = self._validate_payload(payload)
+        validated_payload, payload_dict = self.validate_payload(payload)
         if stream_key is None and self.stream_key not in payload_dict:
             raise ValueError(f"payload is missing stream_key field {self.stream_key!r}")
         raw_key = payload_dict[self.stream_key] if stream_key is None else stream_key
         stream_clean = self._clean_stream_key(raw_key)
-        async with self._acquire_stream_lock(stream_clean):
+        canonicalize(payload_dict)
+        return actor_clean, notes_clean, validated_payload, payload_dict, stream_clean
+
+    async def _resolve_reset_version(self, stream_clean: str) -> int:
+        known = self._known_heads.get(stream_clean)
+        highest = known[0] if known is not None else 1
+        for doc in await self._storage.get_history(self.ledger_id, stream_clean):
+            dv = doc.version if isinstance(doc, StoredLedgerEntry) else doc.get("version")
+            if isinstance(dv, int) and not isinstance(dv, bool) and dv > highest:
+                highest = dv
+        snap = await self._storage.get_latest_snapshot(self.ledger_id, stream_clean)
+        if snap is not None and snap.snapshot.version > highest:
+            highest = snap.snapshot.version
+        return highest + 1
+
+    async def _append_prepared(
+        self,
+        *,
+        actor_clean: str,
+        notes_clean: str,
+        validated_payload: Any,
+        payload_dict: dict[str, Any],
+        stream_clean: str,
+        require_empty: bool = False,
+    ) -> LedgerEntry[TPayload]:
+        async with self._stream_locks.acquire(stream_clean):
+            await self._ensure_ledger_policy()
             latest = await self._storage.get_latest(self.ledger_id, stream_clean)
-            if _require_empty and latest is not None:
-                raise ValueError(f"Target epoch stream {stream_clean!r} already exists")
-            version, prev_hash, tail_verified = await self._verify_append_base(stream_clean, latest)
+            if require_empty and latest is not None:
+                raise ValueError(f"Target stream {stream_clean!r} already exists")
+            reset_after_tamper = False
+            try:
+                version, prev_hash, tail_verified = await self._verify_append_base(
+                    stream_clean, latest
+                )
+            except LedgerTamperedError as exc:
+                if not self._can_reset_chain:
+                    raise
+                reset_after_tamper = True
+                version = await self._resolve_reset_version(stream_clean)
+                prev_hash = None
+                tail_verified = True
+                logger.error(
+                    "Tamper or rollback detected on %s/%s (%s); continuing with chain reset at v%d",
+                    self.ledger_id,
+                    stream_clean,
+                    exc,
+                    version,
+                )
 
             timestamp_iso = utc_now_iso()
+            allow_reset_entry = self._can_reset_chain
             digest = canonical_entry_digest(
                 {
                     "app_id": self.app_id,
@@ -328,6 +624,8 @@ class Ledger(Generic[TPayload]):
                     "ledger_module_version": self.ledger_module_version,
                     "stream_key": stream_clean,
                     "version": version,
+                    "schema_version": self._schema_version,
+                    "allow_chain_reset": allow_reset_entry,
                     "actor": actor_clean,
                     "notes": notes_clean,
                     "timestamp": timestamp_iso,
@@ -345,6 +643,8 @@ class Ledger(Generic[TPayload]):
                 ledger_module_version=self.ledger_module_version,
                 stream_key=stream_clean,
                 version=version,
+                schema_version=self._schema_version,
+                allow_chain_reset=allow_reset_entry,
                 payload=payload_dict,
                 notes=notes_clean,
                 actor=actor_clean,
@@ -365,21 +665,21 @@ class Ledger(Generic[TPayload]):
                 and tail_verified
                 and (
                     stored.version == 1
+                    or reset_after_tamper
                     or self._verified_heads.get(stream_clean)
                     == (stored.version - 1, stored.prev_hash)
                 )
             ):
                 self._remember_verified_head(stream_clean, (stored.version, stored.entry_hash))
-                if (
+                if reset_after_tamper or (
                     self._snapshot_interval is not None
-                    and self._storage_supports_snapshots
                     and stored.version % self._snapshot_interval == 0
                 ):
                     try:
                         snap = await self._sign_snapshot(
                             stream_clean, stored.version, stored.entry_hash
                         )
-                        await self._storage.put_snapshot(self.ledger_id, snap)  # type: ignore[attr-defined]
+                        await self._storage.put_snapshot(self.ledger_id, snap)
                     except Exception as exc:
                         logger.warning(
                             "Snapshot write failed for %s v%s: %s",
@@ -416,6 +716,17 @@ class Ledger(Generic[TPayload]):
                     raise LedgerRollbackError(
                         stream_key, [reason or f"rollback:known_v{known_ver}_got_empty"]
                     )
+                reset_tail = self._find_chain_reset_tail(docs, min_version=known_ver + 1)
+                if reset_tail is not None:
+                    tail_checked = await self._verify_docs(
+                        stream_key, reset_tail[0], expected_start_version=reset_tail[1]
+                    )
+                    if not any(c.tamper_reasons for c in tail_checked):
+                        last_doc = tail_checked[-1].doc
+                        tip = (int(last_doc["version"]), str(last_doc["entry_hash"]))
+                        self._remember_head(stream_key, tip)
+                        self._remember_verified_head(stream_key, tip)
+                        return tip[0] + 1, tip[1], True
                 checked = await self._verify_docs(
                     stream_key, docs, expected_start_version=known_ver
                 )
@@ -445,6 +756,11 @@ class Ledger(Generic[TPayload]):
         if latest is None or head is None:
             return 1, None, True
         ver, eh = head
+        head_allows_reset = (
+            latest.allow_chain_reset
+            if isinstance(latest, StoredLedgerEntry)
+            else bool(latest.get("allow_chain_reset") is True)
+        )
         checked = await verify_chain(
             [latest],
             key_resolver=self._key_resolver,
@@ -453,9 +769,13 @@ class Ledger(Generic[TPayload]):
             expected_ledger_id=self.ledger_id,
             expected_stream_key=stream_key,
             allowed_key_ids=self._allowed_key_ids,
+            allow_chain_reset=(self._can_reset_chain or head_allows_reset),
         )
         reasons = list(checked[0].tamper_reasons)
-        if ver > 1:
+        if ver > 1 and not (
+            (self._can_reset_chain or head_allows_reset)
+            and checked[0].doc.get("allow_chain_reset") is True
+        ):
             ph = checked[0].doc.get("prev_hash")
             if not isinstance(ph, str) or not ph:
                 reasons.append("prev_hash_mismatch")
@@ -463,7 +783,7 @@ class Ledger(Generic[TPayload]):
             raise LedgerTamperedError(stream_key, [f"v{ver}:{r}" for r in reasons])
         return ver + 1, eh, (self._verified_heads.get(stream_key) == (ver, eh))
 
-    def _validate_payload(self, payload: Any) -> tuple[Any, dict[str, Any]]:
+    def validate_payload(self, payload: Any) -> tuple[Any, dict[str, Any]]:
         if self._schema is not None:
             validated = self._schema.model_validate(payload)
             return validated, validated.model_dump(mode="json")
@@ -483,15 +803,24 @@ class Ledger(Generic[TPayload]):
         validated_payload: Any = None,
     ) -> LedgerEntry[TPayload]:
         doc = raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else raw
+        raw_sv = _validate_schema_version_int(
+            doc["schema_version"] if "schema_version" in doc else 0
+        )
         raw_payload = validated_payload if validated_payload is not None else doc["payload"]
-        if self._schema is not None and not isinstance(raw_payload, self._schema):
-            raw_payload = self._schema.model_validate(raw_payload)
+        if self._schema_table is not None:
+            model_cls = resolve_schema_for_version(self._schema_table, raw_sv)
+            if model_cls is None:
+                raise ValueError(f"No schema registered for schema_version {raw_sv}")
+            if not isinstance(raw_payload, model_cls):
+                raw_payload = model_cls.model_validate(raw_payload)
         return LedgerEntry(
             app_id=doc.get("app_id", self.app_id),
             ledger_id=doc.get("ledger_id", self.ledger_id),
             ledger_module_version=doc.get("ledger_module_version", self.ledger_module_version),
             stream_key=doc["stream_key"],
             version=int(doc["version"]),
+            schema_version=raw_sv,
+            allow_chain_reset=bool(doc.get("allow_chain_reset") is True),
             payload=raw_payload,
             notes=doc["notes"],
             actor=doc["actor"],
@@ -503,6 +832,12 @@ class Ledger(Generic[TPayload]):
             signature=doc["signature"],
         )
 
+    def _doc_to_entry_or_raw(self, raw: StoredEntry) -> LedgerEntry[TPayload] | dict[str, Any]:
+        try:
+            return self._doc_to_entry(raw)
+        except (ValidationError, KeyError, TypeError, ValueError):
+            return raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else raw
+
     def _build_event(self, raw: StoredEntry) -> LedgerEntryAppendedEvent:
         doc = raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else raw
         ts_iso = normalize_timestamp(doc["timestamp"])
@@ -512,6 +847,8 @@ class Ledger(Generic[TPayload]):
             ledger_module_version=doc.get("ledger_module_version", self.ledger_module_version),
             stream_key=doc["stream_key"],
             version=int(doc["version"]),
+            schema_version=doc["schema_version"] if "schema_version" in doc else 0,
+            allow_chain_reset=bool(doc.get("allow_chain_reset") is True),
             actor=doc["actor"],
             notes=doc["notes"],
             timestamp=ts_iso,
@@ -553,30 +890,24 @@ class Ledger(Generic[TPayload]):
     async def create_snapshot(self, stream_key: str) -> StreamSnapshot | None:
         """Verify stream up to tip and persist a signed tail snapshot for fast cold starts."""
         self._notify_async_activity()
-        if not self._storage_supports_snapshots:
-            raise NotImplementedError(
-                f"Storage backend {type(self._storage).__name__} does not support snapshots"
-            )
+        await self._ensure_ledger_policy()
         latest = await self.get_latest(stream_key)
         if latest is None:
             return None
         snap = await self._sign_snapshot(latest.stream_key, latest.version, latest.entry_hash)
-        await self._storage.put_snapshot(self.ledger_id, snap)  # type: ignore[attr-defined]
+        await self._storage.put_snapshot(self.ledger_id, snap)
         return snap
 
     async def retry_unpublished(self, *, batch_size: int = 200) -> int:
         self._notify_async_activity()
+        await self._ensure_ledger_policy()
         if batch_size < 1:
             raise ValueError("batch_size must be >= 1")
         retried = 0
         failed: set[tuple[str, Any]] = set()
         while True:
             query_limit = batch_size + len(failed)
-            docs = (
-                await self._storage.list_unpublished(self.ledger_id, limit=query_limit)
-                if self._storage_supports_unpub_limit
-                else await self._storage.list_unpublished(self.ledger_id)
-            )
+            docs = await self._storage.list_unpublished(self.ledger_id, limit=query_limit)
             if not docs:
                 break
             attempted = 0
@@ -607,7 +938,7 @@ class Ledger(Generic[TPayload]):
                         raw_ver,
                         exc,
                     )
-            if not self._storage_supports_unpub_limit or len(docs) < query_limit or attempted == 0:
+            if len(docs) < query_limit or attempted == 0:
                 break
         return retried
 
@@ -625,6 +956,7 @@ class Ledger(Generic[TPayload]):
         if max_streams_per_event < 1:
             raise ValueError("max_streams_per_event must be >= 1")
         self._notify_async_activity()
+        await self._ensure_ledger_policy()
         # Taken before reading storage: entries signed earlier than this must be visible.
         attested_at = utc_now_iso()
         batch_id = uuid.uuid4().hex
@@ -723,16 +1055,39 @@ class Ledger(Generic[TPayload]):
             raise LedgerTamperedError(stream_key, all_reasons)
         return entries
 
+    def _find_chain_reset_tail(
+        self, docs: list[StoredEntry], *, min_version: int = 2
+    ) -> tuple[list[StoredEntry], int] | None:
+        for idx in range(len(docs) - 1, -1, -1):
+            raw = docs[idx]
+            ver = raw.version if isinstance(raw, StoredLedgerEntry) else raw.get("version")
+            prev = raw.prev_hash if isinstance(raw, StoredLedgerEntry) else raw.get("prev_hash")
+            acr = (
+                raw.allow_chain_reset
+                if isinstance(raw, StoredLedgerEntry)
+                else raw.get("allow_chain_reset")
+            )
+            if (
+                isinstance(ver, int)
+                and not isinstance(ver, bool)
+                and ver >= min_version
+                and prev is None
+                and acr is True
+            ):
+                return docs[idx:], ver
+        return None
+
     async def get_latest(self, stream_key: str) -> LedgerEntry[TPayload] | None:
         """Safe read: verifies from v1 once (or signed snapshot anchor), then incrementally."""
         self._notify_async_activity()
+        await self._ensure_ledger_policy()
         stream_clean = self._clean_stream_key(stream_key)
         for attempt in range(4):
             known_before = self._known_heads.get(stream_clean)
             anchor = self._verified_heads.get(stream_clean)
             snap_target: StreamHeadRef | None = None
-            if anchor is None and self._storage_supports_snapshots:
-                snap = await self._storage.get_latest_snapshot(self.ledger_id, stream_clean)  # type: ignore[attr-defined]
+            if anchor is None:
+                snap = await self._storage.get_latest_snapshot(self.ledger_id, stream_clean)
                 if snap is not None:
                     snap_check = await verify_stream_snapshot(
                         snap,
@@ -762,58 +1117,35 @@ class Ledger(Generic[TPayload]):
             entries: list[LedgerEntry[TPayload]] | None = None
             if anchor is not None:
                 anchor_ver, anchor_hash = anchor
-                if self._storage_supports_min_version:
-                    tail_docs = await self._storage.get_history(
-                        self.ledger_id, stream_clean, min_version=anchor_ver
+                tail_docs = await self._storage.get_history(
+                    self.ledger_id, stream_clean, min_version=anchor_ver
+                )
+                if tail_docs:
+                    entries = await self._verify_incremental_tail(
+                        stream_clean,
+                        tail_docs,
+                        anchor_version=anchor_ver,
+                        anchor_hash=anchor_hash,
                     )
-                    if tail_docs:
-                        entries = await self._verify_incremental_tail(
-                            stream_clean,
-                            tail_docs,
-                            anchor_version=anchor_ver,
-                            anchor_hash=anchor_hash,
-                        )
-                    elif attempt < 3:
-                        await self._guard_head(stream_clean, None)
-                        continue
-                else:
-                    all_docs = await self._storage.get_history(self.ledger_id, stream_clean)
-                    tail_docs = self._slice_from_anchor(all_docs, anchor_ver) if all_docs else None
-                    if tail_docs is not None:
-                        entries = await self._verify_incremental_tail(
-                            stream_clean,
-                            tail_docs,
-                            anchor_version=anchor_ver,
-                            anchor_hash=anchor_hash,
-                        )
-                    elif all_docs:
-                        if attempt == 0:
-                            try:
-                                stale_head = self._head_of(all_docs[-1])
-                            except (KeyError, TypeError, ValueError):
-                                stale_head = None
-                            if (
-                                stale_head is None
-                                or self._regression_reason(stream_clean, stale_head) is not None
-                            ):
-                                await self._guard_head(stream_clean, stale_head)
-                                continue
-                        verified_full = self._wrap_verified_docs(
-                            await self._verify_docs(stream_clean, all_docs)
-                        )
-                        entries = self._collect_verified_entries(stream_clean, verified_full)
-                    elif attempt < 3:
-                        await self._guard_head(stream_clean, None)
-                        continue
+                elif attempt < 3:
+                    await self._guard_head(stream_clean, None)
+                    continue
 
             if entries is None:
-                verified = await self._read_verified_stream(stream_clean)
-                if not verified:
+                raw_docs = await self._storage.get_history(self.ledger_id, stream_clean)
+                if not raw_docs:
                     if attempt < 3 and stream_clean in self._known_heads:
                         await self._guard_head(stream_clean, None)
                         continue
                     await self._guard_head(stream_clean, None)
                     return None
+                reset_tail = self._find_chain_reset_tail(raw_docs, min_version=2)
+                target_docs, start_ver = reset_tail if reset_tail is not None else (raw_docs, 1)
+                verified = self._wrap_verified_docs(
+                    await self._verify_docs(
+                        stream_clean, target_docs, expected_start_version=start_ver
+                    )
+                )
                 entries = self._collect_verified_entries(stream_clean, verified)
 
             if snap_target is not None:
@@ -834,19 +1166,6 @@ class Ledger(Generic[TPayload]):
                 return entries[-1]
         return None  # pragma: no cover
 
-    @staticmethod
-    def _slice_from_anchor(
-        docs: list[StoredEntry], anchor_version: int
-    ) -> list[StoredEntry] | None:
-        anchor_idx: int | None = None
-        for idx, raw in enumerate(docs):
-            ver = raw.version if isinstance(raw, StoredLedgerEntry) else raw.get("version")
-            if not isinstance(ver, int) or isinstance(ver, bool):
-                return None
-            if ver == anchor_version and anchor_idx is None:
-                anchor_idx = idx
-        return docs[anchor_idx:] if anchor_idx is not None else None
-
     async def _verify_incremental_tail(
         self,
         stream_key: str,
@@ -855,6 +1174,16 @@ class Ledger(Generic[TPayload]):
         anchor_version: int,
         anchor_hash: str,
     ) -> list[LedgerEntry[TPayload]]:
+        known = self._known_heads.get(stream_key)
+        min_reset = max(anchor_version, known[0] if known is not None else 0) + 1
+        reset_tail = self._find_chain_reset_tail(tail_docs, min_version=min_reset)
+        if reset_tail is not None:
+            verified_reset = self._wrap_verified_docs(
+                await self._verify_docs(
+                    stream_key, reset_tail[0], expected_start_version=reset_tail[1]
+                )
+            )
+            return self._collect_verified_entries(stream_key, verified_reset)
         verified_tail = self._wrap_verified_docs(
             await self._verify_docs(stream_key, tail_docs, expected_start_version=anchor_version)
         )
@@ -876,16 +1205,12 @@ class Ledger(Generic[TPayload]):
         self._notify_async_activity()
         stream_clean = self._clean_stream_key(stream_key)
         raw = await self._storage.get_latest(self.ledger_id, stream_clean)
-        if raw is None:
-            return None
-        try:
-            return self._doc_to_entry(raw)
-        except (ValidationError, KeyError, TypeError, ValueError):
-            return raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else raw
+        return None if raw is None else self._doc_to_entry_or_raw(raw)
 
     async def get_history(self, stream_key: str) -> list[LedgerEntry[TPayload]]:
         """Safe read: verifies the full stream chain and raises LedgerTamperedError if invalid."""
         self._notify_async_activity()
+        await self._ensure_ledger_policy()
         stream_clean = self._clean_stream_key(stream_key)
         for attempt in range(4):
             known_before = self._known_heads.get(stream_clean)
@@ -910,40 +1235,18 @@ class Ledger(Generic[TPayload]):
         self._notify_async_activity()
         stream_clean = self._clean_stream_key(stream_key)
         docs = await self._storage.get_history(self.ledger_id, stream_clean)
-        out: list[LedgerEntry[TPayload] | dict[str, Any]] = []
-        for raw in docs:
-            try:
-                out.append(self._doc_to_entry(raw))
-            except (ValidationError, KeyError, TypeError, ValueError):
-                out.append(
-                    raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else raw
-                )
-        return out
+        return [self._doc_to_entry_or_raw(raw) for raw in docs]
 
     async def _get_history_page(
         self, stream_clean: str, *, start_ver: int, page_size: int
     ) -> list[StoredEntry]:
-        if self._storage_supports_max_version and self._storage_supports_limit:
-            return await self._storage.get_history(
-                self.ledger_id,
-                stream_clean,
-                min_version=start_ver,
-                max_version=start_ver + page_size - 1,
-                limit=page_size,
-            )
-        if self._storage_supports_limit:
-            return await self._storage.get_history(
-                self.ledger_id, stream_clean, min_version=start_ver, limit=page_size
-            )
-        if self._storage_supports_min_version:
-            docs = await self._storage.get_history(
-                self.ledger_id, stream_clean, min_version=start_ver
-            )
-        else:
-            docs = await self._storage.get_history(self.ledger_id, stream_clean)
-            sliced = self._slice_from_anchor(docs, start_ver) if docs else []
-            docs = sliced if sliced is not None else []
-        return docs[:page_size]
+        return await self._storage.get_history(
+            self.ledger_id,
+            stream_clean,
+            min_version=start_ver,
+            max_version=start_ver + page_size - 1,
+            limit=page_size,
+        )
 
     async def iter_history(
         self,
@@ -958,6 +1261,7 @@ class Ledger(Generic[TPayload]):
         if page_size < 1:
             raise ValueError("page_size must be >= 1")
         self._notify_async_activity()
+        await self._ensure_ledger_policy()
         stream_clean = self._clean_stream_key(stream_key)
         cursor_ver = min_version
         expected_prev_hash: str | None = None
@@ -1002,14 +1306,18 @@ class Ledger(Generic[TPayload]):
                 )
                 entries = self._collect_verified_entries(stream_clean, verified)
                 first = entries[0]
-                if expected_prev_hash is not None and first.prev_hash != expected_prev_hash:
-                    raise LedgerTamperedError(
-                        stream_clean, [f"v{first.version}:prev_hash_mismatch"]
-                    )
-                if not seen_any and min_version > 1 and not first.prev_hash:
-                    raise LedgerTamperedError(
-                        stream_clean, [f"v{first.version}:prev_hash_mismatch"]
-                    )
+                first_is_reset = (
+                    first.allow_chain_reset and first.version > 1 and first.prev_hash is None
+                )
+                if not first_is_reset:
+                    if expected_prev_hash is not None and first.prev_hash != expected_prev_hash:
+                        raise LedgerTamperedError(
+                            stream_clean, [f"v{first.version}:prev_hash_mismatch"]
+                        )
+                    if not seen_any and min_version > 1 and not first.prev_hash:
+                        raise LedgerTamperedError(
+                            stream_clean, [f"v{first.version}:prev_hash_mismatch"]
+                        )
                 if known is not None:
                     for entry in entries:
                         if entry.version == known[0] and entry.entry_hash != known[1]:
@@ -1057,6 +1365,7 @@ class Ledger(Generic[TPayload]):
         if page_size < 1:
             raise ValueError("page_size must be >= 1")
         self._notify_async_activity()
+        await self._ensure_ledger_policy()
         stream_clean = self._clean_stream_key(stream_key)
         cursor_ver = min_version
         while True:
@@ -1067,16 +1376,14 @@ class Ledger(Generic[TPayload]):
                 break
             last_ver: int | None = None
             for raw in page_docs:
-                try:
-                    entry = self._doc_to_entry(raw)
-                    last_ver = entry.version
-                    yield entry
-                except (ValidationError, KeyError, TypeError, ValueError):
-                    doc = raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else raw
-                    raw_ver = doc.get("version")
+                item = self._doc_to_entry_or_raw(raw)
+                if isinstance(item, LedgerEntry):
+                    last_ver = item.version
+                else:
+                    raw_ver = item.get("version")
                     if isinstance(raw_ver, int) and not isinstance(raw_ver, bool):
                         last_ver = raw_ver
-                    yield doc
+                yield item
             if len(page_docs) < page_size or last_ver is None:
                 break
             cursor_ver = last_ver + 1
@@ -1091,12 +1398,13 @@ class Ledger(Generic[TPayload]):
         return await verify_chain(
             docs,
             key_resolver=self._key_resolver,
-            schema=self._schema,
+            schema=self._schema_pairs,
             expected_start_version=expected_start_version,
             expected_app_id=self.app_id,
             expected_ledger_id=self.ledger_id,
             expected_stream_key=stream_key,
             allowed_key_ids=self._allowed_key_ids,
+            allow_chain_reset=True,
         )
 
     def _wrap_verified_docs(
@@ -1127,6 +1435,7 @@ class Ledger(Generic[TPayload]):
 
     async def verify_stream(self, stream_key: str) -> list[VerifiedLedgerEntry[TPayload]]:
         self._notify_async_activity()
+        await self._ensure_ledger_policy()
         stream_clean = self._clean_stream_key(stream_key)
         out = await self._read_verified_stream(stream_clean)
         known = self._known_heads.get(stream_clean)
@@ -1163,6 +1472,7 @@ class Ledger(Generic[TPayload]):
             return StreamSummary(
                 stream_key=stream_key,
                 latest_version=entry.version,
+                schema_version=entry.schema_version,
                 payload=entry.payload,
                 actor=entry.actor,
                 timestamp=entry.timestamp,
@@ -1190,20 +1500,26 @@ class Ledger(Generic[TPayload]):
                     parsed_ts = raw_ts
             else:
                 parsed_ts = None
-            raw_actor = doc.get("actor")
-            raw_key_id = doc.get("key_id")
-            raw_alg = doc.get("algorithm")
             if status == "valid":
                 status = "tampered"
                 reasons.append(f"v{latest_version}:invalid_entry_envelope")
+            raw_sv = doc["schema_version"] if "schema_version" in doc else 0
+            schema_version = (
+                raw_sv
+                if isinstance(raw_sv, int)
+                and not isinstance(raw_sv, bool)
+                and 0 <= raw_sv <= MAX_SCHEMA_VERSION
+                else None
+            )
             return StreamSummary(
                 stream_key=stream_key,
                 latest_version=latest_version,
+                schema_version=schema_version,
                 payload=doc.get("payload"),
-                actor=raw_actor if isinstance(raw_actor, str) else None,
+                actor=v if isinstance(v := doc.get("actor"), str) else None,
                 timestamp=parsed_ts,
-                key_id=raw_key_id if isinstance(raw_key_id, str) else None,
-                algorithm=raw_alg if isinstance(raw_alg, str) else None,
+                key_id=v if isinstance(v := doc.get("key_id"), str) else None,
+                algorithm=v if isinstance(v := doc.get("algorithm"), str) else None,
                 status=status,
                 tamper_reasons=reasons,
             )
@@ -1223,6 +1539,7 @@ class Ledger(Generic[TPayload]):
 
     async def verify_all(self) -> list[StreamSummary[TPayload]]:
         self._notify_async_activity()
+        await self._ensure_ledger_policy()
         keys = await self._storage.list_stream_keys(self.ledger_id)
         summaries: list[StreamSummary[TPayload]] = []
         for stream_key in sorted(set(keys) | set(self._known_heads)):

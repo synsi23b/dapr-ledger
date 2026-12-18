@@ -9,10 +9,11 @@ import httpx2
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, utils
 from dapr_ledger import LocalSigner, __version__
-from dapr_ledger._dapr_http import _validate_path_segment
+from dapr_ledger._internal import normalize_timestamp, utc_now_iso
+from dapr_ledger.dapr_http import DaprHttpClient
 from dapr_ledger.models import LedgerEntryAppendedEvent, LedgerEntryData
 from dapr_ledger.signing import compute_local_key_id
-from dapr_ledger.verification import canonical_entry_digest, normalize_timestamp, utc_now_iso
+from dapr_ledger.verification import canonical_entry_digest
 
 from ledger_cli.client import CliConfig, append_entry, entry_to_dict, open_ledger_context
 
@@ -49,82 +50,22 @@ class _EphemeralSigner:
         return r.to_bytes(32, "big") + s.to_bytes(32, "big")
 
 
-class _DaprRawClient:
-    """Minimal raw Dapr HTTP v1.0 client for crafting forged events and mutating state."""
+def _open_dapr_http(
+    cfg: CliConfig, *, transport: httpx2.AsyncBaseTransport | None = None
+) -> DaprHttpClient:
+    return DaprHttpClient(
+        dapr_http_url=cfg.dapr_http_url,
+        api_token=cfg.dapr_api_token or "",
+        timeout_seconds=cfg.timeout_seconds,
+        transport=transport,
+    )
 
-    def __init__(
-        self,
-        cfg: CliConfig,
-        *,
-        transport: httpx2.AsyncBaseTransport | None = None,
-    ) -> None:
-        self._cfg = cfg
-        self._client = httpx2.AsyncClient(
-            base_url=cfg.dapr_http_url.rstrip("/"),
-            timeout=cfg.timeout_seconds,
-            transport=transport,
-        )
 
-    async def __aenter__(self) -> _DaprRawClient:
-        return self
-
-    async def __aexit__(self, *_: object) -> None:
-        await self._client.aclose()
-
-    def _headers(self) -> dict[str, str]:
-        if self._cfg.dapr_api_token:
-            return {"dapr-api-token": self._cfg.dapr_api_token}
-        return {}
-
-    async def publish(self, event_body: dict[str, Any]) -> None:
-        pubsub = _validate_path_segment(self._cfg.pubsub, "pubsub")
-        topic = _validate_path_segment(self._cfg.topic, "topic")
-        url = f"/v1.0/publish/{quote(pubsub, safe='')}/{quote(topic, safe='')}"
-        resp = await self._client.post(url, json=event_body, headers=self._headers())
-        resp.raise_for_status()
-
-    async def state_get(self, key: str, *, ledger_id: str) -> tuple[Any, str | None]:
-        store = _validate_path_segment(self._cfg.statestore, "statestore")
-        key_clean = _validate_path_segment(key, "key")
-        url = f"/v1.0/state/{quote(store, safe='')}/{quote(key_clean, safe='')}"
-        resp = await self._client.get(
-            url,
-            params={"metadata.partitionKey": ledger_id},
-            headers=self._headers(),
-        )
-        if resp.status_code in (204, 404):
-            return None, None
-        resp.raise_for_status()
-        if not resp.content:
-            return None, None
-        return resp.json(), resp.headers.get("ETag")
-
-    async def state_save(
-        self, key: str, value: Any, *, ledger_id: str, etag: str | None = None
-    ) -> None:
-        store = _validate_path_segment(self._cfg.statestore, "statestore")
-        url = f"/v1.0/state/{quote(store, safe='')}"
-        item: dict[str, Any] = {"key": key, "value": value}
-        if etag is not None:
-            item["etag"] = etag
-        resp = await self._client.post(
-            url,
-            json=[item],
-            params={"metadata.partitionKey": ledger_id},
-            headers=self._headers(),
-        )
-        resp.raise_for_status()
-
-    async def state_delete(self, key: str, *, ledger_id: str) -> None:
-        store = _validate_path_segment(self._cfg.statestore, "statestore")
-        key_clean = _validate_path_segment(key, "key")
-        url = f"/v1.0/state/{quote(store, safe='')}/{quote(key_clean, safe='')}"
-        resp = await self._client.delete(
-            url,
-            params={"metadata.partitionKey": ledger_id},
-            headers=self._headers(),
-        )
-        resp.raise_for_status()
+def _state_item(key: str, value: Any, *, etag: str | None = None) -> list[dict[str, Any]]:
+    item: dict[str, Any] = {"key": key, "value": value}
+    if etag is not None:
+        item["etag"] = etag
+    return [item]
 
 
 @dataclass(frozen=True)
@@ -225,8 +166,8 @@ async def attack_bad_signature(
     forged = event.model_dump(mode="json")
     forged["signature"] = base64.b64encode(bytes(raw_sig)).decode("ascii")
 
-    async with _DaprRawClient(cfg, transport=transport) as raw:
-        await raw.publish(forged)
+    async with _open_dapr_http(cfg, transport=transport) as raw:
+        await raw.publish(cfg.pubsub, cfg.topic, forged)
 
     return AttackResult(
         scenario="bad-signature",
@@ -270,8 +211,8 @@ async def attack_tamper_hash(
     forged = event.model_dump(mode="json")
     forged["entry"]["payload"]["tampered"] = True
 
-    async with _DaprRawClient(cfg, transport=transport) as raw:
-        await raw.publish(forged)
+    async with _open_dapr_http(cfg, transport=transport) as raw:
+        await raw.publish(cfg.pubsub, cfg.topic, forged)
 
     return AttackResult(
         scenario="tamper-hash",
@@ -313,8 +254,8 @@ async def attack_untrusted_key(
     )
     event = await _sign_entry_event(entry_data, rogue)
 
-    async with _DaprRawClient(cfg, transport=transport) as raw:
-        await raw.publish(event.model_dump(mode="json"))
+    async with _open_dapr_http(cfg, transport=transport) as raw:
+        await raw.publish(cfg.pubsub, cfg.topic, event.model_dump(mode="json"))
 
     return AttackResult(
         scenario="untrusted-key",
@@ -358,8 +299,8 @@ async def attack_spoof_app(
     )
     event = await _sign_entry_event(entry_data, signer)
 
-    async with _DaprRawClient(cfg, transport=transport) as raw:
-        await raw.publish(event.model_dump(mode="json"))
+    async with _open_dapr_http(cfg, transport=transport) as raw:
+        await raw.publish(cfg.pubsub, cfg.topic, event.model_dump(mode="json"))
 
     return AttackResult(
         scenario="spoof-app",
@@ -417,8 +358,8 @@ async def attack_fork(
         )
         event = await _sign_entry_event(entry_data, ctx.signer)
 
-    async with _DaprRawClient(cfg, transport=transport) as raw:
-        await raw.publish(event.model_dump(mode="json"))
+    async with _open_dapr_http(cfg, transport=transport) as raw:
+        await raw.publish(cfg.pubsub, cfg.topic, event.model_dump(mode="json"))
 
     return AttackResult(
         scenario="fork",
@@ -463,8 +404,8 @@ async def attack_prev_hash_mismatch(
     )
     event = await _sign_entry_event(entry_data, signer)
 
-    async with _DaprRawClient(cfg, transport=transport) as raw:
-        await raw.publish(event.model_dump(mode="json"))
+    async with _open_dapr_http(cfg, transport=transport) as raw:
+        await raw.publish(cfg.pubsub, cfg.topic, event.model_dump(mode="json"))
 
     return AttackResult(
         scenario="prev-hash-mismatch",
@@ -510,8 +451,8 @@ async def attack_version_gap(
     )
     event = await _sign_entry_event(entry_data, signer)
 
-    async with _DaprRawClient(cfg, transport=transport) as raw:
-        await raw.publish(event.model_dump(mode="json"))
+    async with _open_dapr_http(cfg, transport=transport) as raw:
+        await raw.publish(cfg.pubsub, cfg.topic, event.model_dump(mode="json"))
 
     return AttackResult(
         scenario="version-gap",
@@ -537,16 +478,19 @@ async def attack_tamper_storage(
     transport: httpx2.AsyncBaseTransport | None = None,
 ) -> AttackResult:
     """Directly mutate an entry in Dapr State Store without updating its hash or signature."""
-    async with _DaprRawClient(cfg, transport=transport) as raw:
+    meta = {"partitionKey": cfg.ledger_id}
+    async with _open_dapr_http(cfg, transport=transport) as raw:
         target_ver = version
         if target_ver is None:
-            head, _ = await raw.state_get(_head_key(cfg.ledger_id, stream), ledger_id=cfg.ledger_id)
+            head, _ = await raw.state_get(
+                cfg.statestore, _head_key(cfg.ledger_id, stream), consistency=None, metadata=meta
+            )
             if not isinstance(head, dict) or not isinstance(head.get("version"), int):
                 raise ValueError(f"Stream {stream!r} has no head in Dapr state store")
             target_ver = int(head["version"])
 
         ekey = _entry_key(cfg.ledger_id, stream, target_ver)
-        doc, etag = await raw.state_get(ekey, ledger_id=cfg.ledger_id)
+        doc, etag = await raw.state_get(cfg.statestore, ekey, consistency=None, metadata=meta)
         if not isinstance(doc, dict):
             raise ValueError(f"Entry {stream!r} v{target_ver} not found in Dapr state store")
 
@@ -559,7 +503,7 @@ async def attack_tamper_storage(
             new_payload["tampered_in_storage"] = True
             mutated["payload"] = new_payload
 
-        await raw.state_save(ekey, mutated, ledger_id=cfg.ledger_id, etag=etag)
+        await raw.state_save(cfg.statestore, _state_item(ekey, mutated, etag=etag), metadata=meta)
 
     return AttackResult(
         scenario="tamper-storage",
@@ -586,9 +530,10 @@ async def attack_rollback_storage(
     transport: httpx2.AsyncBaseTransport | None = None,
 ) -> AttackResult:
     """Roll back the stream head in Dapr State Store and delete newer entries."""
-    async with _DaprRawClient(cfg, transport=transport) as raw:
+    meta = {"partitionKey": cfg.ledger_id}
+    async with _open_dapr_http(cfg, transport=transport) as raw:
         hkey = _head_key(cfg.ledger_id, stream)
-        head, head_etag = await raw.state_get(hkey, ledger_id=cfg.ledger_id)
+        head, head_etag = await raw.state_get(cfg.statestore, hkey, consistency=None, metadata=meta)
         if not isinstance(head, dict) or not isinstance(head.get("version"), int):
             raise ValueError(f"Stream {stream!r} has no head in Dapr state store")
         current_ver = int(head["version"])
@@ -599,12 +544,14 @@ async def attack_rollback_storage(
             )
 
         if target_ver == 0:
-            await raw.state_delete(hkey, ledger_id=cfg.ledger_id)
+            await raw.state_delete(cfg.statestore, hkey, metadata=meta)
             new_head: dict[str, Any] | None = None
         else:
             target_doc, _ = await raw.state_get(
+                cfg.statestore,
                 _entry_key(cfg.ledger_id, stream, target_ver),
-                ledger_id=cfg.ledger_id,
+                consistency=None,
+                metadata=meta,
             )
             if not isinstance(target_doc, dict) or not isinstance(
                 target_doc.get("entry_hash"), str
@@ -614,11 +561,15 @@ async def attack_rollback_storage(
                 "version": target_ver,
                 "entry_hash": target_doc["entry_hash"],
             }
-            await raw.state_save(hkey, new_head, ledger_id=cfg.ledger_id, etag=head_etag)
+            await raw.state_save(
+                cfg.statestore, _state_item(hkey, new_head, etag=head_etag), metadata=meta
+            )
 
         deleted_versions: list[int] = []
         for ver in range(target_ver + 1, current_ver + 1):
-            await raw.state_delete(_entry_key(cfg.ledger_id, stream, ver), ledger_id=cfg.ledger_id)
+            await raw.state_delete(
+                cfg.statestore, _entry_key(cfg.ledger_id, stream, ver), metadata=meta
+            )
             deleted_versions.append(ver)
 
     attest_chunks = 0
@@ -687,8 +638,8 @@ async def attack_malformed(
     if extra_bytes > 0:
         junk_body["padding"] = "X" * extra_bytes
 
-    async with _DaprRawClient(cfg, transport=transport) as raw:
-        await raw.publish(junk_body)
+    async with _open_dapr_http(cfg, transport=transport) as raw:
+        await raw.publish(cfg.pubsub, cfg.topic, junk_body)
 
     return AttackResult(
         scenario="malformed",

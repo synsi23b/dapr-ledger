@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="272" viewBox="0 0 880 272">
+  <title>Quarantine ledger for critical writes</title>
+  <desc>When stream alice raises LedgerTamperedError, the service catches it and writes to a separate quarantine ledger.</desc>
+  <defs>
+    <marker id="arrow-blue" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#2563eb"/></marker>
+    <marker id="arrow-slate" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#475569"/></marker>
+    <marker id="arrow-green" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#059669"/></marker>
+    <marker id="arrow-amber" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#d97706"/></marker>
+    <marker id="arrow-red" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#dc2626"/></marker>
+    <marker id="arrow-purple" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto"><path d="M 0 1 L 9 5 L 0 9 z" fill="#7c3aed"/></marker>
+  </defs>
+  <rect x="1" y="1" width="878" height="270" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="24" y="34" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="18" font-weight="700" fill="#0f172a">Keeping critical writes open during tampering</text>
+  <text x="24" y="54" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#475569">Healthy streams continue normally while damaged stream writes route to a quarantine ledger</text>
+  <rect x="24" y="78" width="220" height="58" rx="8" fill="#ffffff" stroke="#10b981" stroke-width="1.5"/>
+  <text x="134.0" y="101" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#065f46">Streams bob and carol</text>
+  <text x="134.0" y="118" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Not affected by alice</text>
+  <rect x="310" y="78" width="230" height="58" rx="8" fill="#ffffff" stroke="#10b981" stroke-width="1.5"/>
+  <text x="425.0" y="101" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#065f46">Main Ledger</text>
+  <text x="425.0" y="118" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Appends succeed</text>
+  <rect x="606" y="78" width="250" height="58" rx="8" fill="#ffffff" stroke="#10b981" stroke-width="1.5"/>
+  <text x="731.0" y="101" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#065f46">Main WORM Storage</text>
+  <text x="731.0" y="118" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Receipts saved</text>
+  <line x1="244" y1="107" x2="310" y2="107" stroke="#059669" stroke-width="2.0" marker-end="url(#arrow-green)"/>
+  <line x1="540" y1="107" x2="606" y2="107" stroke="#059669" stroke-width="2.0" marker-end="url(#arrow-green)"/>
+  <rect x="24" y="170" width="190" height="72" rx="8" fill="#ffffff" stroke="#ef4444" stroke-width="1.5"/>
+  <text x="119.0" y="193" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#991b1b">Stream alice</text>
+  <text x="119.0" y="210" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Raises</text>
+  <text x="119.0" y="225" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">LedgerTamperedError</text>
+  <rect x="250" y="170" width="180" height="72" rx="8" fill="#ffffff" stroke="#f59e0b" stroke-width="1.5"/>
+  <text x="340.0" y="193" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#92400e">Service Endpoint</text>
+  <text x="340.0" y="210" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Catches error and</text>
+  <text x="340.0" y="225" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">alerts security</text>
+  <rect x="466" y="170" width="190" height="72" rx="8" fill="#ffffff" stroke="#8b5cf6" stroke-width="1.5"/>
+  <text x="561.0" y="193" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#5b21b6">Quarantine Ledger</text>
+  <text x="561.0" y="210" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Starts fresh stream</text>
+  <text x="561.0" y="225" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">at version 1</text>
+  <rect x="692" y="170" width="164" height="72" rx="8" fill="#ffffff" stroke="#10b981" stroke-width="1.5"/>
+  <text x="774.0" y="193" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#065f46">WORM Receipt</text>
+  <text x="774.0" y="210" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Pending action</text>
+  <text x="774.0" y="225" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">saved safely</text>
+  <line x1="214" y1="206" x2="250" y2="206" stroke="#dc2626" stroke-width="2.0" marker-end="url(#arrow-red)"/>
+  <line x1="430" y1="206" x2="466" y2="206" stroke="#7c3aed" stroke-width="2.0" marker-end="url(#arrow-purple)"/>
+  <line x1="656" y1="206" x2="692" y2="206" stroke="#059669" stroke-width="2.0" marker-end="url(#arrow-green)"/>
+</svg>

@@ -4,7 +4,7 @@ from typing import Protocol
 
 import httpx2
 
-from dapr_ledger._dapr_http import DaprHttpClient, _DaprClientMixin
+from dapr_ledger.dapr_http import DaprHttpClient, _DaprClientMixin
 from dapr_ledger.models import HeadAttestationEvent, LedgerEntryAppendedEvent
 
 PublishableEvent = LedgerEntryAppendedEvent | HeadAttestationEvent

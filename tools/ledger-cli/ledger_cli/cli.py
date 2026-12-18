@@ -541,9 +541,17 @@ async def _dispatch(args: argparse.Namespace, cfg: CliConfig) -> tuple[int, Any]
             allowed_key_ids=args.allowed_key_ids,
             policy=rec_policy,
         )
-        cls = res["report"]["classification"]
-        remediated = (args.restore and not args.dry_run) or args.cutover_to is not None
-        bad = cls in ("rollback_detected", "fork_detected", "tampered") and not remediated
+        rep = res["report"]
+        cls = rep["classification"]
+        is_halted = rep.get("cursor_status") == "halted"
+        remediated = (
+            args.cutover_to is not None
+            if is_halted
+            else ((args.restore and not args.dry_run) or args.cutover_to is not None)
+        )
+        bad = (
+            is_halted or cls in ("rollback_detected", "fork_detected", "tampered")
+        ) and not remediated
         return (2 if bad else 0), res
     if cmd == "receiver":
         if args.receiver_cmd == "metrics":

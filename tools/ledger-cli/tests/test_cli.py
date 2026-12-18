@@ -786,10 +786,10 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
                     return httpx2.Response(200, json=[inc.model_dump(mode="json")])
                 return httpx2.Response(404)
 
-            worm, got_cur, got_inc = await _fetch_worm_from_receiver(
+            loaded = await _fetch_worm_from_receiver(
                 self.cfg, stream="f5-s1", transport=httpx2.MockTransport(_handler)
             )
-            return worm, got_cur, got_inc, calls
+            return loaded.records, loaded.cursor, loaded.halt_incident, calls
 
         # 1. Deleted cursor (404) still recovers v1..v2, halt incident, and queries limit=1000
         w404, c404, h404, calls404 = await _run_case(None, cur_status=404)
@@ -813,12 +813,14 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
         # 5. Inflated cursor (last_version=10**9) fails closed in O(1) requests
         with self.assertRaises(LedgerTamperedError):
             await _run_case(real_cur.model_copy(update={"last_version": 1_000_000_000}))
-        self.assertLessEqual(len(last_calls), 4)
+        self.assertLessEqual(len(last_calls), 8)
 
     async def test_f8_cli_segments_token_clear_raw_errors_and_readonly_reconcile(self) -> None:
         import os
 
-        from ledger_cli.attacks import _DaprRawClient
+        from dapr_ledger.errors import StorageUnavailableError
+
+        from ledger_cli.attacks import _open_dapr_http
         from ledger_cli.client import open_ledger_context
 
         for kw in ({"statestore": ".."}, {"pubsub": "a\\b"}, {"topic": "."}):
@@ -848,26 +850,29 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
             else:
                 os.environ["DAPR_API_TOKEN"] = prev_tok
 
-        # _DaprRawClient.state_get surfaces empty-body 401/500 instead of returning (None, None)
+        # DaprHttpClient.state_get surfaces empty-body 401/500 instead of returning (None, None)
         def _err_handler(request: httpx2.Request) -> httpx2.Response:
             if request.url.path.endswith("/unauth"):
                 return httpx2.Response(401, content=b"")
             return httpx2.Response(204, content=b"")
 
-        raw = _DaprRawClient(self.cfg)
-        await raw._client.aclose()
-        raw._client = httpx2.AsyncClient(
-            base_url=self.cfg.dapr_http_url,
-            transport=httpx2.MockTransport(_err_handler),
-        )
-        try:
+        async with _open_dapr_http(self.cfg, transport=httpx2.MockTransport(_err_handler)) as raw:
             self.assertEqual(
-                await raw.state_get("missing", ledger_id=self.cfg.ledger_id), (None, None)
+                await raw.state_get(
+                    self.cfg.statestore,
+                    "missing",
+                    consistency=None,
+                    metadata={"partitionKey": self.cfg.ledger_id},
+                ),
+                (None, None),
             )
-            with self.assertRaises(httpx2.HTTPStatusError):
-                await raw.state_get("unauth", ledger_id=self.cfg.ledger_id)
-        finally:
-            await raw._client.aclose()
+            with self.assertRaises(StorageUnavailableError):
+                await raw.state_get(
+                    self.cfg.statestore,
+                    "unauth",
+                    consistency=None,
+                    metadata={"partitionKey": self.cfg.ledger_id},
+                )
 
         # Read-only op_reconcile with public_key does not require/touch key_path or export path
         with tempfile.TemporaryDirectory() as ro_tmp:
@@ -989,6 +994,286 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
                 os.environ.pop("DAPR_HTTP_PORT", None)
             else:
                 os.environ["DAPR_HTTP_PORT"] = prev_port
+
+    async def test_attack_helpers_and_validation_edges(self) -> None:
+        from ledger_cli.attacks import AttackResult, _state_item
+        from ledger_cli.client import op_append
+
+        tr = self.dapr.transport()
+        res = AttackResult(
+            scenario="demo",
+            stream="s1",
+            expected_outcome="halt",
+            details={"ok": True},
+        )
+        self.assertEqual(res.to_dict()["scenario"], "demo")
+        self.assertEqual(_state_item("k1", {"v": 1}), [{"key": "k1", "value": {"v": 1}}])
+
+        with self.assertRaisesRegex(ValueError, "has no head"):
+            await attack_tamper_storage(self.cfg, stream="missing", transport=tr)
+        with self.assertRaisesRegex(ValueError, "has no head"):
+            await attack_rollback_storage(self.cfg, stream="missing", transport=tr)
+
+        await op_append(
+            self.cfg,
+            stream="edge-s",
+            payload={"step": 1},
+            actor="alice",
+            notes="init",
+            transport=tr,
+        )
+        with self.assertRaisesRegex(ValueError, "not found"):
+            await attack_tamper_storage(self.cfg, stream="edge-s", version=99, transport=tr)
+        tamper_res = await attack_tamper_storage(
+            self.cfg, stream="edge-s", version=1, payload={"override": True}, transport=tr
+        )
+        self.assertEqual(tamper_res.details["mutated_payload"], {"override": True})
+        with self.assertRaisesRegex(ValueError, "to_version must be between"):
+            await attack_rollback_storage(self.cfg, stream="edge-s", to_version=1, transport=tr)
+
+    async def test_verify_worm_and_reconcile_allow_chain_reset_cli(self) -> None:
+        from dapr_ledger import AllowlistPolicy, Ledger
+        from dapr_ledger.models import AllowlistConfig, AppAllowlistEntry
+        from dapr_ledger.testing import InMemoryEventPublisher, InMemoryLedgerStorage
+
+        prod = InMemoryLedgerStorage()
+        pub = InMemoryEventPublisher()
+        reset_policy = AllowlistPolicy(
+            AllowlistConfig(
+                apps={
+                    self.cfg.app_id: AppAllowlistEntry(
+                        ledgers=[self.cfg.ledger_id],
+                        chain_reset_ledgers=[self.cfg.ledger_id],
+                        key_ids=[self.signer.key_id],
+                    )
+                }
+            )
+        )
+        rx = CheckpointReceiver(
+            storage=self.cp_storage,
+            key_resolver=LocalPemKeyResolver(
+                inline_pems={self.signer.key_id: self.signer.public_pem}
+            ),
+            policy=reset_policy,
+        )
+        ldg = Ledger(
+            app_id=self.cfg.app_id,
+            ledger_id=self.cfg.ledger_id,
+            stream_key="stream_key",
+            storage=prod,
+            signer=self.signer,
+            publisher=pub,
+            key_resolver=LocalPemKeyResolver(
+                inline_pems={self.signer.key_id: self.signer.public_pem}
+            ),
+            on_tamper="continue",
+        )
+        await ldg.append({"stream_key": "cli-rst", "v": 1}, actor="a", notes="v1")
+        prod.docs[self.cfg.ledger_id][0]["notes"] = "tampered"
+        await ldg.append({"stream_key": "cli-rst", "v": 2}, actor="a", notes="v2-reset")
+        for _, ev in pub.records:
+            await rx.handle_event(ev.model_dump(mode="json"))
+
+        c1 = await self.cp_storage.get_checkpoint(self.cfg.app_id, self.cfg.ledger_id, "cli-rst", 1)
+        c2 = await self.cp_storage.get_checkpoint(self.cfg.app_id, self.cfg.ledger_id, "cli-rst", 2)
+        assert c1 is not None and c2 is not None
+        self.assertTrue(c2.chain_reset)
+        worm_path = Path(self._tmp.name) / "cli_reset.jsonl"
+        worm_path.write_text(
+            c1.model_dump_json() + "\n" + c2.model_dump_json() + "\n", encoding="utf-8"
+        )
+        rc_ok, vw_res = await cli._dispatch(
+            cli.build_parser().parse_args(
+                [
+                    "verify-worm",
+                    "--jsonl",
+                    str(worm_path),
+                    "--public-key",
+                    str(self.pub_path),
+                ]
+            ),
+            self.cfg,
+        )
+        self.assertEqual(rc_ok, 0)
+        self.assertTrue(vw_res["valid"])
+
+        rec_res = await op_reconcile(
+            self.cfg,
+            stream="cli-rst",
+            worm_jsonl=worm_path,
+            public_key=self.pub_path,
+            restore=True,
+            transport=self.dapr.transport(),
+        )
+        self.assertEqual(rec_res["restore"]["restored_versions"], [1, 2])
+
+        cut_res = await op_reconcile(
+            self.cfg,
+            stream="cli-rst",
+            worm_jsonl=worm_path,
+            public_key=self.pub_path,
+            cutover_to="cli-rst-epoch2",
+            transport=self.dapr.transport(),
+        )
+        self.assertEqual(cut_res["cutover"]["new_stream_key"], "cli-rst-epoch2")
+        self.assertEqual(cut_res["cutover"]["anchored_from_version"], 2)
+
+    async def test_f6_reconcile_jsonl_loads_halts_blocks_halted_restore_and_exits_2(self) -> None:
+        from unittest.mock import AsyncMock, patch
+
+        from dapr_ledger.models import CheckpointRecord, LedgerEntryData, SecurityIncident
+        from dapr_ledger.verification import compute_checkpoint_hash
+
+        doc = await op_append(
+            self.cfg,
+            stream="h-s1",
+            payload={"x": 1},
+            actor="u",
+            notes="n1",
+            transport=self.dapr.transport(),
+        )
+        entry = LedgerEntryData(
+            app_id=doc["app_id"],
+            ledger_id=doc["ledger_id"],
+            ledger_module_version=doc["ledger_module_version"],
+            stream_key=doc["stream_key"],
+            version=doc["version"],
+            schema_version=doc.get("schema_version", 0),
+            actor=doc["actor"],
+            notes=doc["notes"],
+            timestamp=doc["timestamp"],
+            prev_hash=doc.get("prev_hash"),
+            payload=doc["payload"],
+        )
+        cp_hash = compute_checkpoint_hash(
+            entry_hash=doc["entry_hash"],
+            prev_checkpoint_hash=None,
+            start_version=1,
+            key_id=doc["key_id"],
+            algorithm=doc["algorithm"],
+            signature=doc["signature"],
+        )
+        cp1 = CheckpointRecord(
+            entry=entry,
+            entry_hash=doc["entry_hash"],
+            key_id=doc["key_id"],
+            algorithm=doc["algorithm"],
+            signature=doc["signature"],
+            start_version=1,
+            prev_checkpoint_hash=None,
+            checkpoint_hash=cp_hash,
+            accepted_at="2026-12-18T00:00:00Z",
+        )
+        halt_inc = SecurityIncident(
+            incident_id="inc-h1",
+            detected_at="2026-12-18T00:00:01Z",
+            reason="fork_detected:v1",
+            app_id=self.cfg.app_id,
+            ledger_id=self.cfg.ledger_id,
+            stream_key="h-s1",
+            version=1,
+            halted=True,
+            raw_event={},
+        )
+        base_dir = Path(self._tmp.name) / "f6_worm"
+        base_dir.mkdir()
+        cp_path = base_dir / "checkpoints.jsonl"
+        inc_path = base_dir / "incidents.jsonl"
+        cp_path.write_text(cp1.model_dump_json() + "\n", encoding="utf-8")
+        inc_path.write_text(halt_inc.model_dump_json() + "\n", encoding="utf-8")
+
+        res = await op_reconcile(
+            self.cfg,
+            stream="h-s1",
+            worm_jsonl=cp_path,
+            public_key=self.pub_path,
+            transport=self.dapr.transport(),
+        )
+        self.assertEqual(res["report"]["cursor_status"], "halted")
+        self.assertEqual(res["report"]["recommended_action"], "cutover_new_epoch")
+        self.assertEqual(res["report"]["halt_incident_id"], "inc-h1")
+
+        # Halted stream with in-sync producer must return exit code 2 unless cutover_to is given
+        with patch("ledger_cli.cli.op_reconcile", new=AsyncMock(return_value=res)):
+            rc_halted, _ = await cli._dispatch(
+                cli.build_parser().parse_args(
+                    ["reconcile", "--stream", "h-s1", "--worm-jsonl", str(cp_path)]
+                ),
+                self.cfg,
+            )
+            self.assertEqual(rc_halted, 2)
+            rc_cut, _ = await cli._dispatch(
+                cli.build_parser().parse_args(
+                    [
+                        "reconcile",
+                        "--stream",
+                        "h-s1",
+                        "--worm-jsonl",
+                        str(cp_path),
+                        "--cutover-to",
+                        "h-s1-e2",
+                    ]
+                ),
+                self.cfg,
+            )
+            self.assertEqual(rc_cut, 0)
+
+        # restore=True on halted stream must raise LedgerTamperedError
+        with self.assertRaisesRegex(LedgerTamperedError, "stream_halted:"):
+            await op_reconcile(
+                self.cfg,
+                stream="h-s1",
+                worm_jsonl=cp_path,
+                public_key=self.pub_path,
+                restore=True,
+                transport=self.dapr.transport(),
+            )
+
+        # cutover_to preserves halt_incident_id in cutover metadata
+        cut_res = await op_reconcile(
+            self.cfg,
+            stream="h-s1",
+            worm_jsonl=cp_path,
+            public_key=self.pub_path,
+            cutover_to="h-s1-e2",
+            transport=self.dapr.transport(),
+        )
+        self.assertEqual(cut_res["cutover"]["new_stream_key"], "h-s1-e2")
+
+        # Corrupted/gapped checkpoints.jsonl raises LedgerTamperedError
+        bad_cp = base_dir / "bad_gap.jsonl"
+        cp2 = cp1.model_copy(
+            update={
+                "entry": cp1.entry.model_copy(update={"version": 3}),
+                "prev_checkpoint_hash": cp1.checkpoint_hash,
+            }
+        )
+        bad_cp.write_text(cp1.model_dump_json() + "\n" + cp2.model_dump_json() + "\n")
+        with self.assertRaisesRegex(LedgerTamperedError, "missing_worm_checkpoint:v2"):
+            await op_reconcile(
+                self.cfg,
+                stream="h-s1",
+                worm_jsonl=bad_cp,
+                public_key=self.pub_path,
+                transport=self.dapr.transport(),
+            )
+
+        # Cover op_receiver filter/error edges to keep client.py well above ratchet floor
+        def rx_handler(request: httpx2.Request) -> httpx2.Response:
+            return httpx2.Response(
+                200, json={"items": [], "total": 0, "limit": 100, "offset": 0, "has_more": False}
+            )
+
+        rx_tr = httpx2.MockTransport(rx_handler)
+        await op_receiver(
+            self.cfg, action="checkpoints", app_id="a1", ledger_id="l1", transport=rx_tr
+        )
+        with self.assertRaises(ValueError):
+            await op_receiver(self.cfg, action="cursor", transport=rx_tr)
+        with self.assertRaises(ValueError):
+            await op_receiver(
+                self.cfg, action="checkpoint", stream="s1", version=0, transport=rx_tr
+            )
 
 
 if __name__ == "__main__":

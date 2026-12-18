@@ -140,7 +140,7 @@ class TestChainContextBinding(unittest.IsolatedAsyncioTestCase):
             await staging.append({"admin": True}, actor="x", notes="staging b", stream_key="b")
 
             # Mongo-style: copy staging's documents into prod's collection
-            storage._docs["prod"] = copy.deepcopy(storage._docs["staging"])
+            storage.docs["prod"] = copy.deepcopy(storage.docs["staging"])
             with self.assertRaises(LedgerTamperedError) as ctx:
                 await Ledger(
                     app_id=APP,
@@ -208,8 +208,8 @@ class TestRawPayloadHashing(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((latest_v2.payload.rps, latest_v2.payload.burst), (200, 50))
 
             # Extra injected field or coerced type in stored payload must fail hash verification
-            storage._docs[LEDGER][0]["payload"]["injected"] = "evil"
-            storage._docs[LEDGER][0]["payload"]["admin"] = "false"
+            storage.docs[LEDGER][0]["payload"]["injected"] = "evil"
+            storage.docs[LEDGER][0]["payload"]["admin"] = "false"
             verified = await led_v1.verify_stream("s")
             self.assertEqual(verified[0].status, "tampered")
             self.assertIn("entry_hash_mismatch", verified[0].tamper_reasons)
@@ -337,7 +337,7 @@ class TestWormCursorReconciliation(unittest.IsolatedAsyncioTestCase):
             await rcv.handle_event(ev)
 
         # Roll back producer storage to v1 AND delete receiver cursor
-        self.storage._docs[LEDGER] = [d for d in self.storage._docs[LEDGER] if d["version"] == 1]
+        self.storage.docs[LEDGER] = [d for d in self.storage.docs[LEDGER] if d["version"] == 1]
         self.cp.cursors.pop(cursor_blob_name(APP, LEDGER, STREAM))
         self.pub.records.clear()
 
@@ -424,7 +424,7 @@ class TestWormCursorReconciliation(unittest.IsolatedAsyncioTestCase):
             await rcv.handle_event(ev)
 
         # Roll back producer storage to v1 AND overwrite receiver cursor back to v1
-        self.storage._docs[LEDGER] = [d for d in self.storage._docs[LEDGER] if d["version"] == 1]
+        self.storage.docs[LEDGER] = [d for d in self.storage.docs[LEDGER] if d["version"] == 1]
         cursor_key = cursor_blob_name(APP, LEDGER, STREAM)
         cp1 = await rcv.get_checkpoint(APP, LEDGER, STREAM, 1)
         cur_now, etag_now = await self.cp.get_cursor(APP, LEDGER, STREAM)

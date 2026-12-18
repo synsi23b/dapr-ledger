@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -16,6 +19,7 @@ from dapr_ledger import (  # noqa: E402
     LedgerRuntime,
     LocalSigner,
 )
+from dapr_ledger.registry import _resolve_app_id  # noqa: E402
 from dapr_ledger.testing import InMemoryEventPublisher, InMemoryLedgerStorage  # noqa: E402
 
 
@@ -105,7 +109,7 @@ class TestProducerBackgroundWorker(unittest.IsolatedAsyncioTestCase):
         await orders.append({"v": 2}, actor="alice", notes="v2", stream_key="s1")
         # Warm known head to v2, then wipe storage to trigger LedgerRollbackError on attestation
         await orders.get_latest("s1")
-        storage._docs["orders"] = [d for d in storage._docs["orders"] if d["version"] == 1]
+        storage.docs["orders"] = [d for d in storage.docs["orders"] if d["version"] == 1]
 
         seen_errors: list[tuple[str, str, type[Exception]]] = []
 
@@ -370,6 +374,166 @@ class TestProducerBackgroundWorker(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(dapr_ledger.get_background_worker())
         await dapr_ledger.close()
         self.assertIsNone(dapr_ledger.get_background_worker())
+
+    async def test_registry_worker_error_callbacks_app_id_and_sync_close_edges(self) -> None:
+        # _resolve_app_id from env and missing ValueError
+        with patch.dict(os.environ, {"DAPR_APP_ID": "env-app"}, clear=False):
+            self.assertEqual(_resolve_app_id(None), "env-app")
+        with patch.dict(os.environ, {"DAPR_APP_ID": "", "APP_ID": ""}, clear=False):
+            with self.assertRaisesRegex(ValueError, "app_id is required"):
+                _resolve_app_id(None)
+
+        # on_error raising inside worker is logged; notify_ledger_registered filters & dedups
+        pub = _FlakyPublisher()
+        pub.fail_entries = True
+        storage = InMemoryLedgerStorage()
+
+        def _raising_on_err(_op: str, _lid: str, _exc: Exception) -> None:
+            raise RuntimeError("callback exploded")
+
+        rt = LedgerRuntime.create(
+            app_id="cb-app",
+            storage=storage,
+            signer=self.signer,
+            publisher=pub,
+            outbox_interval=0.05,
+            attest_interval=None,
+            worker_on_error=_raising_on_err,
+        )
+        worker = (
+            rt.start_background_worker(
+                outbox_interval=0.05,
+                attest_interval=None,
+                ledger_ids=["only-this"],
+                on_error=_raising_on_err,
+            )
+            if rt.background_worker is None
+            else rt.background_worker
+        )
+        # Filtered ledger_id & already-bootstrapped ledger_id are ignored cleanly
+        ignored = rt.get_ledger("other-ledger", stream_key="stream_key")
+        worker.notify_ledger_registered(ignored)
+        orders = rt.get_ledger("only-this", stream_key="stream_key")
+        await orders.append({"v": 1}, actor="a", notes="n1", stream_key="s1")
+        worker.notify_ledger_registered(orders)
+        with self.assertLogs("dapr_ledger.registry", level="ERROR"):
+            await worker._handle_error("retry_unpublished", "only-this", RuntimeError("outbox err"))
+
+        # _run_tick stops early when stop_event is set
+        worker._stop_event.set()
+        await worker._run_tick("retry_unpublished")
+        await rt.close()
+
+        # Runtime tracking a pending closing task awaits it on close()
+        rt2 = LedgerRuntime.create(
+            app_id="close-task-app",
+            storage=InMemoryLedgerStorage(),
+            signer=self.signer,
+            publisher=InMemoryEventPublisher(),
+            background_worker=False,
+        )
+        done_flag = False
+
+        async def _slow_close() -> None:
+            nonlocal done_flag
+            await asyncio.sleep(0.01)
+            done_flag = True
+
+        rt2._track_task(asyncio.create_task(_slow_close()))
+        await rt2.close()
+        self.assertTrue(done_flag)
+
+        # Cancelled stop() propagates CancelledError and cancels remaining pending tasks
+        rt3 = LedgerRuntime.create(
+            app_id="cancel-app",
+            storage=InMemoryLedgerStorage(),
+            signer=self.signer,
+            publisher=InMemoryEventPublisher(),
+            outbox_interval=60.0,
+            attest_interval=None,
+        )
+        rt3.get_ledger("orders", stream_key="stream_key")
+        w3 = rt3.background_worker
+        assert w3 is not None
+        with patch("dapr_ledger.registry.asyncio.gather", side_effect=asyncio.CancelledError):
+            with self.assertRaises(asyncio.CancelledError):
+                await w3.stop()
+        # Clean up real tasks
+        tasks = w3.cancel_nowait()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    def test_retire_prev_state_sync_publisher_cleanup_paths(self) -> None:
+        # Exercise _retire_prev_state with close_nowait() and fallback close()
+        rt = LedgerRuntime.create(
+            app_id="sync-retire",
+            storage=InMemoryLedgerStorage(),
+            signer=self.signer,
+            publisher=InMemoryEventPublisher(),
+            background_worker=False,
+        )
+        closed: list[str] = []
+
+        class _SyncNowaitPub:
+            def close_nowait(self) -> None:
+                closed.append("nowait")
+
+        class _SyncClosePub:
+            async def close(self) -> None:
+                closed.append("close")
+
+        class _NonAsyncClosePub:
+            def close(self) -> None:
+                closed.append("sync-close")
+
+        assert rt._config is not None
+        rt._config.owns_publisher = True
+
+        # 1) Publisher implementing close_nowait() -> uses it directly without reading _http
+        rt._config.publisher = _SyncNowaitPub()  # type: ignore[assignment]
+        rt._retire_prev_state(rt._config, None)
+        self.assertEqual(closed, ["nowait"])
+
+        # 2) Custom async close() without close_nowait() outside event loop -> asyncio.run
+        closed.clear()
+        rt._config.publisher = _SyncClosePub()  # type: ignore[assignment]
+        rt._retire_prev_state(rt._config, None)
+        self.assertEqual(closed, ["close"])
+
+        # 3) Custom sync close() outside event loop -> invoked synchronously
+        closed.clear()
+        rt._config.publisher = _NonAsyncClosePub()  # type: ignore[assignment]
+        rt._retire_prev_state(rt._config, None)
+        self.assertEqual(closed, ["sync-close"])
+
+        # 4) Non-callable close -> early return
+        rt._config.publisher = SimpleNamespace()  # type: ignore[assignment]
+        rt._retire_prev_state(rt._config, None)
+
+        # 5) Inside a running loop, close_nowait() and fallback close() track tasks
+        async def _async_checks() -> None:
+            class _TaskNowaitPub:
+                def close_nowait(self) -> asyncio.Task[None]:
+                    async def _close() -> None:
+                        closed.append("task-nowait")
+
+                    return asyncio.create_task(_close())
+
+            class _PlainLoopClosePub:
+                def close(self) -> None:
+                    closed.append("sync-in-loop")
+
+            assert rt._config is not None
+            closed.clear()
+            rt._config.publisher = _TaskNowaitPub()  # type: ignore[assignment]
+            rt._retire_prev_state(rt._config, None)
+            rt._config.publisher = _SyncClosePub()  # type: ignore[assignment]
+            rt._retire_prev_state(rt._config, None)
+            rt._config.publisher = _PlainLoopClosePub()  # type: ignore[assignment]
+            rt._retire_prev_state(rt._config, None)
+            await asyncio.gather(*list(rt._closing_tasks), return_exceptions=True)
+            self.assertEqual(sorted(closed), ["close", "sync-in-loop", "task-nowait"])
+
+        asyncio.run(_async_checks())
 
 
 if __name__ == "__main__":

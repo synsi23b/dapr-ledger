@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import hmac
 import inspect
 import json
 import logging
@@ -14,8 +13,11 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi import Path as PathParam
 from fastapi.responses import JSONResponse, PlainTextResponse
 
-from dapr_ledger.checkpoint import AllowlistPolicy, CheckpointReceiver
+from dapr_ledger.allowlist import AllowlistPolicy
+from dapr_ledger.checkpoint import CheckpointReceiver
 from dapr_ledger.errors import StorageUnavailableError
+from dapr_ledger.fastapi import DaprPubSubRoute, mount_dapr_pubsub
+from dapr_ledger.jcs import _MAX_SAFE_INT
 from dapr_ledger.models import (
     CheckpointRecord,
     MetricsSummary,
@@ -121,18 +123,6 @@ def build_log_config(log_format: str) -> dict[str, Any] | None:
     }
 
 
-def _verify_dapr_app_token(request: Request) -> None:
-    expected = getattr(request.app.state, "app_api_token", None)
-    if not expected:
-        return
-    provided = request.headers.get("dapr-api-token", "")
-    if not hmac.compare_digest(provided, expected):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or missing dapr-api-token header",
-        )
-
-
 def format_prometheus_metrics(summary: MetricsSummary) -> str:
     """Render MetricsSummary in Prometheus text exposition format (0.0.4)."""
     lines = [
@@ -223,16 +213,18 @@ def create_app(
             resolved_storage = storage or cfg.build_storage()
             if owns_storage:
                 stack.push_async_callback(_close_obj, resolved_storage)
-            for attempt in range(cfg.startup_retry_attempts):
+            attempt = 0
+            while True:
                 try:
                     await resolved_storage.ensure_containers()
                     break
                 except Exception as exc:
-                    if attempt == cfg.startup_retry_attempts - 1:
+                    attempt += 1
+                    if attempt >= cfg.startup_retry_attempts:
                         raise
                     logger.warning(
                         "Checkpoint storage startup check failed (attempt %s/%s): %s",
-                        attempt + 1,
+                        attempt,
                         cfg.startup_retry_attempts,
                         exc,
                     )
@@ -312,43 +304,17 @@ def create_app(
             },
         )
 
-    @app.get("/dapr/subscribe", dependencies=[Depends(_verify_dapr_app_token)])
-    async def dapr_subscribe(request: Request):
-        return [
-            {
-                "pubsubname": request.app.state.pubsub_name,
-                "topic": request.app.state.ledger_topic,
-                "route": "/events/ledger-entries",
-            }
-        ]
-
-    @app.post("/events/ledger-entries", dependencies=[Depends(_verify_dapr_app_token)])
-    async def on_ledger_entry(request: Request):
-        declared = request.headers.get("content-length")
-        if (
-            declared is not None
-            and declared.isascii()
-            and declared.isdigit()
-            and int(declared) > MAX_EVENT_BYTES
-        ):
-            raise HTTPException(status_code=413)
-        chunks: list[bytes] = []
-        total = 0
-        async for chunk in request.stream():
-            total += len(chunk)
-            if total > MAX_EVENT_BYTES:
-                raise HTTPException(status_code=413)
-            chunks.append(chunk)
-        raw = b"".join(chunks)
-        receiver: CheckpointReceiver = request.app.state.receiver
-        try:
-            body = json.loads(raw)
-        except (ValueError, RecursionError):
-            logger.warning("Malformed JSON body (%d bytes) on /events/ledger-entries", len(raw))
-            result = await receiver.handle_event(raw[:4096].decode("utf-8", errors="replace"))  # type: ignore[arg-type]
-            return {"status": result.action}
-        result = await receiver.handle_event(body)
-        return {"status": result.action}
+    mount_dapr_pubsub(
+        app,
+        DaprPubSubRoute(
+            handler=lambda request: request.app.state.receiver,
+            pubsub_name=pubsub_name or cfg.pubsub_name,
+            topic=ledger_topic or cfg.ledger_topic,
+            route="/events/ledger-entries",
+        ),
+        app_api_token=lambda request: getattr(request.app.state, "app_api_token", None),
+        max_event_bytes=MAX_EVENT_BYTES,
+    )
 
     @app.get("/metrics", response_model=MetricsSummary)
     async def get_metrics(
@@ -385,7 +351,7 @@ def create_app(
         ledger_id: str | None = Query(default=None),
         cursor_status: Literal["active", "halted"] | None = Query(default=None, alias="status"),
         limit: int = Query(100, ge=1, le=1000),
-        offset: int = Query(0, ge=0),
+        offset: int = Query(0, ge=0, le=_MAX_SAFE_INT),
         _actor: AuthenticatedActor = Depends(get_current_actor),
     ):
         try:
@@ -433,7 +399,7 @@ def create_app(
         ledger_id: str,
         stream_key: str,
         request: Request,
-        version: int = PathParam(..., ge=1),
+        version: int = PathParam(..., ge=1, le=_MAX_SAFE_INT),
         _actor: AuthenticatedActor = Depends(get_current_actor),
     ):
         _validate_path_ids(app_id, ledger_id, stream_key)
