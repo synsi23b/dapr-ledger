@@ -713,6 +713,7 @@ async def op_reconcile(
                 halt_incident=halt_incident,
                 allowed_key_ids=allowed_key_ids,
                 policy=policy,
+                allow_chain_reset=allow_chain_reset,
             )
             out["cutover"] = cut.model_dump(mode="json")
         return out

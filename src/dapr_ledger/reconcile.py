@@ -695,6 +695,7 @@ async def cutover_stream_epoch(
     extra_payload: dict[str, Any] | None = None,
     allowed_key_ids: Collection[str] | None = None,
     policy: AllowlistPolicy | None = None,
+    allow_chain_reset: bool = False,
 ) -> EpochCutoverResult:
     """Cut over from a halted stream to a fresh epoch stream anchored to WORM checkpoints."""
     old_clean = validate_identifier(old_stream_key, field_name="stream_key")
@@ -717,6 +718,7 @@ async def cutover_stream_epoch(
         key_resolver=key_resolver,
         allowed_key_ids=eff_allowed,
         policy=policy,
+        allow_chain_reset=allow_chain_reset or (ledger.on_tamper == "continue"),
     )
     if worm_check.all_reasons:
         raise LedgerTamperedError(old_clean, worm_check.all_reasons)

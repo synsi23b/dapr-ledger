@@ -27,7 +27,7 @@ from dapr_ledger.models import (
     StreamCursor,
     StreamHead,
 )
-from dapr_ledger.reconcile import reconcile_ledgers
+from dapr_ledger.reconcile import cutover_stream_epoch, reconcile_ledgers
 from dapr_ledger.reconcile_io import (
     AzureBlobWormReader,
     JsonlWormReader,
@@ -550,3 +550,202 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
                 "2099-01-01T00:03:00Z",
             )
             self.assertEqual(att_res3.action, "SUCCESS")
+
+    async def test_f3_chain_reset_warm_and_cold_get_latest_iter_history_and_cutover(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            signer = LocalSigner(Path(td) / "k.pem")
+            resolver = SignerKeyResolver(signer)
+            storage = InMemoryLedgerStorage()
+            pub = InMemoryEventPublisher()
+
+            # 1. Warm pod_a caches v2; tamper v2 and delete v2 while pod_b appends chain reset at v2
+            pod_a: Ledger[dict[str, Any]] = Ledger(
+                storage=storage,
+                publisher=pub,
+                app_id="app1",
+                ledger_id="led1",
+                stream_key="s1",
+                signer=signer,
+                key_resolver=resolver,
+                on_tamper="continue",
+            )
+            pod_b: Ledger[dict[str, Any]] = Ledger(
+                storage=storage,
+                publisher=pub,
+                app_id="app1",
+                ledger_id="led1",
+                stream_key="s1",
+                signer=signer,
+                key_resolver=resolver,
+                on_tamper="continue",
+            )
+            await pod_a.append({"k": 1}, actor="u", notes="n1", stream_key="s-warm")
+            await pod_a.append({"k": 2}, actor="u", notes="n2", stream_key="s-warm")
+            warm_before = await pod_a.get_latest("s-warm")
+            assert warm_before is not None
+            self.assertEqual(warm_before.version, 2)
+
+            # Tamper v2 and append reset via pod_b (which creates a new v3 reset)
+            for d in storage.docs["led1"]:
+                if d["stream_key"] == "s-warm" and d["version"] == 2:
+                    d["notes"] = "tampered"
+            r3 = await pod_b.append({"k": 3}, actor="u", notes="n3-reset", stream_key="s-warm")
+            self.assertEqual(r3.version, 3)
+            self.assertIsNone(r3.prev_hash)
+
+            warm_after = await pod_a.get_latest("s-warm")
+            self.assertIsNotNone(warm_after)
+            assert warm_after is not None
+            self.assertEqual(warm_after.version, 3)
+            self.assertEqual(warm_after.entry_hash, r3.entry_hash)
+
+            # 2. Snapshot-less cold get_latest on [v1, v2, v6(reset)] and [v50(reset)]
+            c_ledger: Ledger[dict[str, Any]] = Ledger(
+                storage=storage,
+                publisher=pub,
+                app_id="app1",
+                ledger_id="led1",
+                stream_key="s1",
+                signer=signer,
+                key_resolver=resolver,
+                on_tamper="continue",
+            )
+            for i in range(1, 6):
+                await c_ledger.append({"i": i}, actor="u", notes=f"n{i}", stream_key="s-cold")
+            # Delete v3..v5 and tamper v2 -> chain reset at v6
+            storage.docs["led1"] = [
+                d
+                for d in storage.docs["led1"]
+                if not (d["stream_key"] == "s-cold" and d["version"] in (3, 4, 5))
+            ]
+            for d in storage.docs["led1"]:
+                if d["stream_key"] == "s-cold" and d["version"] == 2:
+                    d["notes"] = "tampered"
+            c6 = await c_ledger.append({"i": 6}, actor="u", notes="n6-reset", stream_key="s-cold")
+            self.assertEqual(c6.version, 6)
+            storage.snapshots.pop(("led1", "s-cold"), None)
+
+            cold_reader: Ledger[dict[str, Any]] = Ledger(
+                storage=storage,
+                publisher=pub,
+                app_id="app1",
+                ledger_id="led1",
+                stream_key="s1",
+                signer=signer,
+                key_resolver=resolver,
+                on_tamper="continue",
+            )
+            cold_latest = await cold_reader.get_latest("s-cold")
+            self.assertIsNotNone(cold_latest)
+            assert cold_latest is not None
+            self.assertEqual(cold_latest.version, 6)
+
+            # Single-entry [v50(reset)] without snapshots
+            storage.docs["led1"].append(
+                {
+                    "app_id": "app1",
+                    "ledger_id": "led1",
+                    "ledger_module_version": "0.3.0",
+                    "stream_key": "s-v50",
+                    "version": 1,
+                    "schema_version": 0,
+                    "actor": "u",
+                    "notes": "bad",
+                    "timestamp": "2026-12-18T00:00:00Z",
+                    "prev_hash": None,
+                    "payload": {"v": 1},
+                    "entry_hash": "bad",
+                    "key_id": signer.key_id,
+                    "algorithm": signer.algorithm,
+                    "signature": "bad",
+                }
+            )
+            # Replace with v50 reset by seeding head v49 corrupted
+            storage.docs["led1"] = [
+                d for d in storage.docs["led1"] if d.get("stream_key") != "s-v50"
+            ]
+            v50_seed = await c_ledger.append({"x": 1}, actor="u", notes="n1", stream_key="s-v50")
+            doc50 = dict(v50_seed.model_dump(mode="json"))
+            doc50["version"] = 49
+            doc50["notes"] = "corrupted"
+            storage.docs["led1"] = [
+                doc50 if d.get("stream_key") == "s-v50" else d for d in storage.docs["led1"]
+            ]
+            e50 = await c_ledger.append({"x": 50}, actor="u", notes="n50", stream_key="s-v50")
+            self.assertEqual(e50.version, 50)
+            storage.docs["led1"] = [
+                d
+                for d in storage.docs["led1"]
+                if not (d.get("stream_key") == "s-v50" and d.get("version") == 49)
+            ]
+            storage.snapshots.pop(("led1", "s-v50"), None)
+            cold_v50 = await cold_reader.get_latest("s-v50")
+            self.assertIsNotNone(cold_v50)
+            assert cold_v50 is not None
+            self.assertEqual(cold_v50.version, 50)
+
+            # 3. iter_history across chain reset at v4 (page_size=3 and min_version=4)
+            hist_entries = []
+            for i in range(1, 4):
+                hist_entries.append(
+                    await c_ledger.append({"h": i}, actor="u", notes=f"h{i}", stream_key="s-hist")
+                )
+            for d in storage.docs["led1"]:
+                if d["stream_key"] == "s-hist" and d["version"] == 3:
+                    d["notes"] = "tampered"
+            for i in range(4, 7):
+                hist_entries.append(
+                    await c_ledger.append({"h": i}, actor="u", notes=f"h{i}", stream_key="s-hist")
+                )
+            # Restore v3 notes so full v1..v6 is valid with reset at v4
+            for d in storage.docs["led1"]:
+                if d["stream_key"] == "s-hist" and d["version"] == 3:
+                    d["notes"] = "h3"
+
+            paged = [e.version async for e in cold_reader.iter_history("s-hist", page_size=3)]
+            self.assertEqual(paged, [1, 2, 3, 4, 5, 6])
+            from_reset = [
+                e.version async for e in cold_reader.iter_history("s-hist", min_version=4)
+            ]
+            self.assertEqual(from_reset, [4, 5, 6])
+
+            # 4. cutover_stream_epoch on WORM checkpoints with chain reset at v4
+            worm_all = _make_checkpoints(
+                [e.model_dump(mode="json") for e in hist_entries], start_version=1
+            )
+
+            strict_ledger: Ledger[dict[str, Any]] = Ledger(
+                storage=storage,
+                publisher=pub,
+                app_id="app1",
+                ledger_id="led1",
+                stream_key="s1",
+                signer=signer,
+                key_resolver=resolver,
+                on_tamper="halt",
+            )
+            with self.assertRaises(LedgerTamperedError):
+                await cutover_stream_epoch(
+                    ledger=strict_ledger,
+                    old_stream_key="s-hist",
+                    new_stream_key="s-hist-e2-fail",
+                    worm_checkpoints=worm_all,
+                    key_resolver=resolver,
+                    actor="u",
+                    notes="cutover",
+                    allow_chain_reset=False,
+                )
+            cut_res = await cutover_stream_epoch(
+                ledger=strict_ledger,
+                old_stream_key="s-hist",
+                new_stream_key="s-hist-e2",
+                worm_checkpoints=worm_all,
+                key_resolver=resolver,
+                actor="u",
+                notes="cutover",
+                allow_chain_reset=True,
+            )
+            self.assertEqual(cut_res.anchored_from_version, 6)
+            self.assertEqual(cut_res.genesis_version, 1)

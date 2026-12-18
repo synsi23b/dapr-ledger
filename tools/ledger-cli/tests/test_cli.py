@@ -1110,6 +1110,18 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(rec_res["restore"]["restored_versions"], [1, 2])
 
+        cut_res = await op_reconcile(
+            self.cfg,
+            stream="cli-rst",
+            worm_jsonl=worm_path,
+            public_key=self.pub_path,
+            cutover_to="cli-rst-epoch2",
+            allow_chain_reset=True,
+            transport=self.dapr.transport(),
+        )
+        self.assertEqual(cut_res["cutover"]["new_stream_key"], "cli-rst-epoch2")
+        self.assertEqual(cut_res["cutover"]["anchored_from_version"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()
