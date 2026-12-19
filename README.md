@@ -401,7 +401,7 @@ Each entry stores the hash of the previous entry (`prev_hash: null` on `v1`). Ea
 
 Use [`tools/ledger-cli`](tools/ledger-cli/README.md) (`dapr-ledger-cli`) to run append, read, `verify`, and attest operations against a Dapr sidecar. It also supports timer-based repeated appends, `receiver checkpoints` cursor queries, `verify-worm` offline WORM audits, and `reconcile` (`--restore` and `--cutover-to`). You can simulate attacks including bad signatures, payload tampering, untrusted keys, app spoofing, and forks. You can also simulate `prev_hash` mismatches, version gaps, state tampering, storage rollbacks, and malformed payloads.
 
-Run a local Docker or Podman Compose stack from [`playground`](playground/README.md). It starts Redis, the receiver, Dapr sidecars, a producer, and `cli`. By default it builds from your local checkout, and you can override it with `CHECKPOINT_IMAGE` and `DAPR_LEDGER_SPEC`.
+Run local Docker or Podman Compose projects from [`playground`](playground/README.md). The [basic project](playground/basic/README.md) starts Redis, the receiver, Dapr sidecars, a producer, and `cli`. The [load-test project](playground/loadtest/README.md) runs a Redis-free ramped scale-out (MongoDB, RabbitMQ, Azurite, Lowkey Vault) across multiple worker replicas with p95 ramp reporting, an optional chaos script, and a DB/WORM gap checker. By default, the projects build from your local checkout, and you can override them with `CHECKPOINT_IMAGE` and `DAPR_LEDGER_SPEC`.
 
 ## License
 

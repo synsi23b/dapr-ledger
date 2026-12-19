@@ -17,7 +17,7 @@ RUN pip install --no-cache-dir "${DAPR_LEDGER_SPEC}" \
     && pip install --no-cache-dir --no-deps /tmp/ledger-cli-src \
     && rm -rf /tmp/dapr-ledger-src /tmp/ledger-cli-src
 
-COPY playground/init_keys.py playground/producer.py ./
+COPY playground/init_keys.py playground/basic/producer.py ./
 
 RUN groupadd --system --gid 65532 nonroot \
     && useradd --system --uid 65532 --gid 65532 --no-create-home nonroot \

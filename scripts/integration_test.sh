@@ -32,7 +32,7 @@ detect_container_runtime() {
 CONTAINER_RUNTIME="$(detect_container_runtime)"
 TEST_IMAGE="${TEST_IMAGE:-dapr-ledger-test}"
 COMPOSE_PROJECT="dapr-ledger-it-$$"
-COMPOSE_FILE="${REPO_ROOT}/playground/docker-compose.yml"
+COMPOSE_FILE="${REPO_ROOT}/playground/basic/docker-compose.yml"
 NET_NAME="dapr-ledger-net-$$"
 PG_CONTAINER="dapr-ledger-pg-$$"
 MONGO_CONTAINER="dapr-ledger-mongo-$$"

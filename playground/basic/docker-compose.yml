@@ -1,3 +1,5 @@
+name: dapr-ledger-basic
+
 services:
   redis:
     image: redis:7.4-alpine
@@ -11,7 +13,7 @@ services:
   init-keys:
     image: ${PLAYGROUND_PRODUCER_IMAGE:-dapr-ledger-playground-producer:local}
     build:
-      context: ..
+      context: ../..
       dockerfile: playground/Dockerfile
       args:
         DAPR_LEDGER_SPEC: ${DAPR_LEDGER_SPEC:-/tmp/dapr-ledger-src}
@@ -38,7 +40,7 @@ services:
   checkpoint-receiver:
     image: ${CHECKPOINT_IMAGE:-dapr-ledger-checkpoint:local}
     build:
-      context: ..
+      context: ../..
       dockerfile: Dockerfile
       args:
         EXTRAS: ${CHECKPOINT_EXTRAS:-fastapi}
@@ -107,7 +109,7 @@ services:
     environment:
       APP_API_TOKEN: ${PLAYGROUND_APP_API_TOKEN:-playground-dapr-app-token}
     volumes:
-      - ./dapr/components:/components:ro
+      - ../dapr/components:/components:ro
     depends_on:
       checkpoint-receiver:
         condition: service_healthy
@@ -136,7 +138,7 @@ services:
       - "--log-level"
       - "info"
     volumes:
-      - ./dapr/components:/components:ro
+      - ../dapr/components:/components:ro
     depends_on:
       redis:
         condition: service_healthy
@@ -144,7 +146,7 @@ services:
   reconcile-gate:
     image: ${PLAYGROUND_PRODUCER_IMAGE:-dapr-ledger-playground-producer:local}
     build:
-      context: ..
+      context: ../..
       dockerfile: playground/Dockerfile
       args:
         DAPR_LEDGER_SPEC: ${DAPR_LEDGER_SPEC:-/tmp/dapr-ledger-src}
@@ -182,7 +184,7 @@ services:
   producer:
     image: ${PLAYGROUND_PRODUCER_IMAGE:-dapr-ledger-playground-producer:local}
     build:
-      context: ..
+      context: ../..
       dockerfile: playground/Dockerfile
       args:
         DAPR_LEDGER_SPEC: ${DAPR_LEDGER_SPEC:-/tmp/dapr-ledger-src}
@@ -219,7 +221,7 @@ services:
       - cli
     image: ${PLAYGROUND_PRODUCER_IMAGE:-dapr-ledger-playground-producer:local}
     build:
-      context: ..
+      context: ../..
       dockerfile: playground/Dockerfile
       args:
         DAPR_LEDGER_SPEC: ${DAPR_LEDGER_SPEC:-/tmp/dapr-ledger-src}

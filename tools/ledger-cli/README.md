@@ -18,7 +18,7 @@ uv tool install ./tools/ledger-cli
 
 A producer CLI only makes outbound HTTP calls to a Dapr sidecar at `POST /v1.0/state/...` and `POST /v1.0/publish/...`. Make sure that a Dapr sidecar is running, or let the `dapr` CLI start one for you. You can attach the CLI in three ways:
 
-1. From any directory, connect to a running sidecar such as the [playground](../../playground/README.md) `producer-dapr` sidecar on `localhost:3500`:
+1. From any directory, connect to a running sidecar such as the [basic playground](../../playground/basic/README.md) `producer-dapr` sidecar on `localhost:3500`:
 
    ```bash
    export DAPR_HTTP_URL=http://127.0.0.1:3500
@@ -39,7 +39,7 @@ A producer CLI only makes outbound HTTP calls to a Dapr sidecar at `POST /v1.0/s
 3. From the repository root, run the CLI inside the playground Docker Compose network with the shared key:
 
    ```bash
-   docker compose -f playground/docker-compose.yml run --rm cli append --stream cli-demo --payload '{"ok":true}'
+   docker compose -f playground/basic/docker-compose.yml run --rm cli append --stream cli-demo --payload '{"ok":true}'
    ```
 
 ## Normal operations

@@ -29,7 +29,7 @@ A `dapr-ledger` producer only sends outbound Dapr HTTP v1.0 requests to `/v1.0/s
 3. From the repository root, run the CLI inside the playground Docker Compose stack after you start the playground:
 
    ```bash
-   docker compose -f playground/docker-compose.yml run --rm cli append --stream cli-demo --payload '{"hello":"dapr"}'
+   docker compose -f playground/basic/docker-compose.yml run --rm cli append --stream cli-demo --payload '{"hello":"dapr"}'
    ```
 
 Note: A `CheckpointReceiver` receives Pub/Sub messages from `daprd` over HTTP on `POST /events/ledger-entries`. Because it accepts inbound requests, the receiver must run as a long-lived HTTP server instead of a one-shot CLI.
