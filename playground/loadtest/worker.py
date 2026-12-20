@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import os
 import random
 import signal
@@ -54,8 +55,8 @@ class RateState:
     rev: int = -1
     phase: str = "waiting_workers"
     step_index: int = 0
-    interval: float = 1.0
-    jitter: float = 0.5
+    producer_rps: float = 1.0
+    jitter_rps: float = 0.5
     _wake: asyncio.Event = field(default_factory=asyncio.Event)
 
     def apply(self, directive: dict[str, Any]) -> None:
@@ -65,14 +66,23 @@ class RateState:
         self.rev = new_rev
         self.phase = str(directive.get("phase") or self.phase)
         self.step_index = int(directive.get("step_index") or 0)
-        self.interval = float(directive.get("interval") or self.interval)
-        self.jitter = float(directive.get("jitter") or 0.0)
+        raw_rps = directive.get("producer_rps")
+        if raw_rps is not None:
+            rps = float(raw_rps)
+            if math.isfinite(rps) and rps > 0:
+                self.producer_rps = rps
+        raw_jitter = directive.get("jitter_rps")
+        if raw_jitter is not None:
+            jitter = float(raw_jitter)
+            if math.isfinite(jitter):
+                self.jitter_rps = max(0.0, jitter)
         ev, self._wake = self._wake, asyncio.Event()
         ev.set()
 
     def next_delay(self, rng: random.Random) -> float:
-        eff_jitter = min(self.jitter, self.interval)
-        return max(0.0, self.interval + rng.uniform(-eff_jitter, eff_jitter))
+        eff_jitter = min(self.jitter_rps, self.producer_rps * 0.9)
+        sampled_rps = self.producer_rps + rng.uniform(-eff_jitter, eff_jitter)
+        return 1.0 / sampled_rps
 
     async def wait(self, timeout: float) -> bool:
         if timeout <= 0:
@@ -254,7 +264,7 @@ class Worker:
         loop = asyncio.get_running_loop()
         while self.rate.phase == "waiting_workers" and not self._stop_signal.is_set():
             await self.rate.wait(0.5)
-        due = loop.time() + rng.uniform(0, max(0.05, self.rate.interval))
+        due = loop.time() + rng.uniform(0, max(0.05, 1.0 / self.rate.producer_rps))
 
         while self.rate.phase not in ("stopping", "finished") and not self._stop_signal.is_set():
             if await self.rate.wait(due - loop.time()):

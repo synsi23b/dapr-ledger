@@ -40,9 +40,9 @@ The coordinator exposes a control API on `http://127.0.0.1:8090`. Changes wake e
 # Read current rate
 curl -s http://127.0.0.1:8090/rate
 
-# Override target throughput or interval for all producers
+# Override aggregate target throughput or per-producer generations/sec
 curl -s -X POST 'http://127.0.0.1:8090/rate?target_rps=100'
-curl -s -X POST http://127.0.0.1:8090/rate -d '{"interval": 0.2, "jitter": 0.1}'
+curl -s -X POST http://127.0.0.1:8090/rate -d '{"producer_rps": 5.0, "jitter_rps": 0.5}'
 
 # Live status & ramp steps
 curl -s 'http://127.0.0.1:8090/status?producers=0'
@@ -58,9 +58,9 @@ curl -s -X POST http://127.0.0.1:8090/stop
 | `LOADTEST_REPLICAS` | `4` | Number of `worker` containers (each with its own `daprd` sidecar). |
 | `LOADTEST_PRODUCERS_PER_REPLICA` | `5` | Producer streams per worker (`prod-1` .. `prod-N`). |
 | `LOADTEST_RAMP` | `20:60,40:60,80:60,120:60,160:60` | Comma-separated `<target_rps>:<seconds>` steps. Set empty for fixed-rate mode. |
-| `LOADTEST_INTERVAL_SECONDS` | `1.0` | Fixed-rate interval `t` when `LOADTEST_RAMP=""`. |
+| `LOADTEST_PRODUCER_RPS` | `1.0` | Fixed-rate generations per second per producer when `LOADTEST_RAMP=""`. |
 | `LOADTEST_DURATION_SECONDS` | `300` | Fixed-rate duration when `LOADTEST_RAMP=""`. |
-| `LOADTEST_JITTER_SECONDS` | `0.5` | Random variance `±jitter` added to each append delay. |
+| `LOADTEST_JITTER_RPS` | `0.5` | Random variance `±jitter` generations per second applied to each producer's rate. |
 | `LOADTEST_P95_BUDGET_MS` | `500` | Step status becomes `P95_BREACH` if p95 exceeds this budget. |
 | `LOADTEST_MIN_ACHIEVED_RATIO` | `0.85` | Step status becomes `SATURATED` if `achieved_rps < ratio * target_rps`. |
 | `LOADTEST_STOP_ON_BREACH` | `0` | Set `1` to stop ramping on the first non-`OK` step. |
