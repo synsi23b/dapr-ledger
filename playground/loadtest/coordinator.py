@@ -31,8 +31,8 @@ logging.basicConfig(
 logger = logging.getLogger("playground.loadtest.coordinator")
 
 MAX_PRODUCER_RPS = 100_000.0
-MAX_JITTER_RPS = 100_000.0
 MAX_TARGET_RPS = 100_000.0
+VALID_PACING = ("poisson", "constant")
 MAX_REQUEST_BYTES = 2 * 1024 * 1024
 DEFAULT_RAMP = "20:60,40:60,80:60,120:60,160:60"
 
@@ -57,10 +57,11 @@ def validate_producer_rps(value: float) -> float:
     return value
 
 
-def validate_jitter_rps(value: float) -> float:
-    if not math.isfinite(value) or value < 0 or value > MAX_JITTER_RPS:
-        raise ValueError(f"jitter_rps must be >= 0 and <= {MAX_JITTER_RPS:g}")
-    return value
+def validate_pacing(value: str) -> str:
+    cleaned = value.strip().lower()
+    if cleaned not in VALID_PACING:
+        raise ValueError(f"pacing must be one of {', '.join(VALID_PACING)}")
+    return cleaned
 
 
 def validate_target_rps(value: float) -> float:
@@ -121,7 +122,7 @@ class CoordinatorConfig:
     expected_replicas: int
     producers_per_replica: int
     steps: list[RampStepSpec]
-    jitter_rps: float
+    pacing: str
     p95_budget_ms: float
     min_achieved_ratio: float
     stop_on_breach: bool
@@ -153,7 +154,7 @@ class CoordinatorConfig:
             expected_replicas=expected_replicas,
             producers_per_replica=producers_per_replica,
             steps=steps,
-            jitter_rps=validate_jitter_rps(env_float("LOADTEST_JITTER_RPS", 0.5)),
+            pacing=validate_pacing(os.getenv("LOADTEST_PACING", "poisson")),
             p95_budget_ms=env_float("LOADTEST_P95_BUDGET_MS", 500.0),
             min_achieved_ratio=env_float("LOADTEST_MIN_ACHIEVED_RATIO", 0.85),
             stop_on_breach=os.getenv("LOADTEST_STOP_ON_BREACH", "0").strip() in ("1", "true"),
@@ -278,7 +279,7 @@ class Coordinator:
         self.step_index = 0
         self.target_rps = 0.0
         self.producer_rps = cfg.steps[0].fixed_producer_rps or 1.0
-        self.jitter_rps = cfg.jitter_rps
+        self.pacing = cfg.pacing
         self.rate_changes: list[dict[str, Any]] = []
 
         self._directive_event = asyncio.Event()
@@ -296,7 +297,7 @@ class Coordinator:
             "step_index": self.step_index,
             "target_rps": round(self.target_rps, 4),
             "producer_rps": round(self.producer_rps, 6),
-            "jitter_rps": round(self.jitter_rps, 6),
+            "pacing": self.pacing,
         }
 
     def _wake_workers(self) -> None:
@@ -410,7 +411,7 @@ class Coordinator:
             "step_index": self.step_index,
             "target_rps": round(self.target_rps, 2),
             "producer_rps": round(self.producer_rps, 4),
-            "jitter_rps": round(self.jitter_rps, 4),
+            "pacing": self.pacing,
             "elapsed_seconds": round(time.monotonic() - self._t0, 1),
             "started_at": self.started_at,
             "ended_at": self.ended_at,
@@ -480,16 +481,16 @@ class Coordinator:
                         "step_index": spec.step_index,
                         "target_rps": round(target_rps, 2),
                         "producer_rps": round(producer_rps, 4),
-                        "jitter_rps": round(self.jitter_rps, 4),
+                        "pacing": self.pacing,
                     }
                 )
                 self._wake_workers()
                 logger.info(
-                    "Ramp step %d: target=%.1f/s (producer=%.2f/s jitter=+-%.2f/s) for %.0fs",
+                    "Ramp step %d: target=%.1f/s (producer=%.2f/s pacing=%s) for %.0fs",
                     spec.step_index,
                     target_rps,
                     producer_rps,
-                    self.jitter_rps,
+                    self.pacing,
                     spec.duration_seconds,
                 )
                 await self._run_step_window(spec.duration_seconds)
@@ -761,52 +762,52 @@ class Coordinator:
             return 200, {
                 "target_rps": round(self.target_rps, 2),
                 "producer_rps": round(self.producer_rps, 4),
-                "jitter_rps": round(self.jitter_rps, 4),
+                "pacing": self.pacing,
             }
         if method not in ("POST", "PUT"):
             return 405, {"error": "use GET, POST, or PUT"}
         if self.phase in ("stopping", "finished"):
             return 400, {"error": f"coordinator is {self.phase}"}
         merged = {**params, **{k: str(v) for k, v in body.items()}}
-        if not any(k in merged for k in ("producer_rps", "target_rps", "jitter_rps")):
-            raise ValueError("pass producer_rps, target_rps, and/or jitter_rps")
+        if not any(k in merged for k in ("producer_rps", "target_rps", "pacing")):
+            raise ValueError("pass producer_rps, target_rps, and/or pacing")
         if "target_rps" in merged and "producer_rps" in merged:
             raise ValueError("pass either target_rps or producer_rps, not both")
         total = max(1, self.total_producers())
         new_target_rps = self.target_rps
         new_producer_rps = self.producer_rps
-        new_jitter_rps = self.jitter_rps
+        new_pacing = self.pacing
         if "target_rps" in merged:
             new_target_rps = validate_target_rps(float(merged["target_rps"]))
             new_producer_rps = validate_producer_rps(new_target_rps / total)
         elif "producer_rps" in merged:
             new_producer_rps = validate_producer_rps(float(merged["producer_rps"]))
             new_target_rps = validate_target_rps(total * new_producer_rps)
-        if "jitter_rps" in merged:
-            new_jitter_rps = validate_jitter_rps(float(merged["jitter_rps"]))
+        if "pacing" in merged:
+            new_pacing = validate_pacing(merged["pacing"])
         self.target_rps = new_target_rps
         self.producer_rps = new_producer_rps
-        self.jitter_rps = new_jitter_rps
+        self.pacing = new_pacing
         self.rate_changes.append(
             {
                 "at": utc_iso(),
                 "step_index": self.step_index,
                 "target_rps": round(self.target_rps, 2),
                 "producer_rps": round(self.producer_rps, 4),
-                "jitter_rps": round(self.jitter_rps, 4),
+                "pacing": self.pacing,
             }
         )
         self._wake_workers()
         logger.info(
-            "Manual rate override: target=%.1f/s producer=%.2f/s jitter=+-%.2f/s",
+            "Manual rate override: target=%.1f/s producer=%.2f/s pacing=%s",
             self.target_rps,
             self.producer_rps,
-            self.jitter_rps,
+            self.pacing,
         )
         return 200, {
             "target_rps": round(self.target_rps, 2),
             "producer_rps": round(self.producer_rps, 4),
-            "jitter_rps": round(self.jitter_rps, 4),
+            "pacing": self.pacing,
         }
 
 

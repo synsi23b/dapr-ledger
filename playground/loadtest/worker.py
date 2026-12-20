@@ -50,13 +50,16 @@ def env_float(name: str, default: float) -> float:
     return float(raw) if raw else default
 
 
+VALID_PACING = ("poisson", "constant")
+
+
 @dataclass
 class RateState:
     rev: int = -1
     phase: str = "waiting_workers"
     step_index: int = 0
     producer_rps: float = 1.0
-    jitter_rps: float = 0.5
+    pacing: str = "poisson"
     _wake: asyncio.Event = field(default_factory=asyncio.Event)
 
     def apply(self, directive: dict[str, Any]) -> None:
@@ -71,18 +74,16 @@ class RateState:
             rps = float(raw_rps)
             if math.isfinite(rps) and rps > 0:
                 self.producer_rps = rps
-        raw_jitter = directive.get("jitter_rps")
-        if raw_jitter is not None:
-            jitter = float(raw_jitter)
-            if math.isfinite(jitter):
-                self.jitter_rps = max(0.0, jitter)
+        raw_pacing = directive.get("pacing")
+        if isinstance(raw_pacing, str) and raw_pacing in VALID_PACING:
+            self.pacing = raw_pacing
         ev, self._wake = self._wake, asyncio.Event()
         ev.set()
 
     def next_delay(self, rng: random.Random) -> float:
-        eff_jitter = min(self.jitter_rps, self.producer_rps * 0.9)
-        sampled_rps = self.producer_rps + rng.uniform(-eff_jitter, eff_jitter)
-        return 1.0 / sampled_rps
+        if self.pacing == "constant":
+            return 1.0 / self.producer_rps
+        return rng.expovariate(self.producer_rps)
 
     async def wait(self, timeout: float) -> bool:
         if timeout <= 0:
