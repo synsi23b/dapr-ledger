@@ -1,6 +1,6 @@
 # Benchmark playground project
 
-This project uses Python's `timeit` to measure the overhead of `dapr-ledger` compared to a minimal, unsafe ~50-SLOC single-function baseline ([`bare_append.py`](bare_append.py)) using MongoDB, Dapr Pub/Sub, and local ES256 signing.
+This project uses Python's `timeit` to measure the overhead of `dapr-ledger` compared to a minimal, unsafe ~50-SLOC single-function baseline ([`bare_append.py`](bare_append.py)) using MongoDB, Dapr Pub/Sub, and local ES256 signing. See [recorded benchmark results](../../docs/benchmark-results.md) for a sample run on Apple Silicon.
 
 ## What it compares
 
