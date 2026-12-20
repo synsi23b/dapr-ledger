@@ -1,0 +1,14 @@
+# Split-Redis playground only: state.redis points to redis-state so flushing state
+# does not disturb Dapr Pub/Sub streams on redis-pubsub.
+apiVersion: dapr.io/v1alpha1
+kind: Component
+metadata:
+  name: statestore
+spec:
+  type: state.redis
+  version: v1
+  metadata:
+    - name: redisHost
+      value: redis-state:6379
+    - name: redisPassword
+      value: ""

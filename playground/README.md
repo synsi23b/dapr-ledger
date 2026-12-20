@@ -7,6 +7,7 @@ The playground holds local Compose projects for Docker or Podman. Each project i
 | Basic | [`basic`](basic/README.md) | One producer appends a heartbeat entry every 5 seconds using Redis. Includes the CLI and bad-actor scenarios. | receiver `8000`, Dapr `3500` |
 | Load test | [`loadtest`](loadtest/README.md) | Redis-free ramped scale-out: MongoDB + RabbitMQ + Azurite + Lowkey Vault with `N` worker replicas, p95 ramp reporting, optional chaos script, and a DB/WORM gap checker. | receiver `8100`, control `8090` |
 | Benchmark | [`benchmark`](benchmark/README.md) | `timeit` micro-benchmark comparing `dapr-ledger` vs a bare ~50-SLOC MongoDB + Dapr Pub/Sub + local ES256 baseline. | MongoDB `27018`, Dapr `3502` |
+| Failure modes | [`failure-modes`](failure-modes/README.md) | Interactive wizard and per-fault Compose stacks (`fm1`–`fm9`) reproducing and fixing every failure mode from the operations manual. | receiver `8201`–`8209`, Dapr `3601`–`3609` |
 
 Do not use these playground values in production. Both projects use `AUTH_MODE=insecure-headers` and `DAPR_LEDGER_INSECURE_DEV=1` only for local tests.
 
@@ -25,6 +26,10 @@ docker compose run --rm check
 # Benchmark (dapr-ledger vs bare MongoDB + Dapr Pub/Sub + local ES256)
 cd playground/benchmark
 docker compose run --rm --build benchmark
+
+# Failure modes interactive lab
+cd playground/failure-modes
+./wizard.sh
 ```
 
 ## Testing a published release
