@@ -481,6 +481,7 @@ class Ledger(Generic[TPayload]):
         stream_batch_size: int = DEFAULT_STREAM_BATCH_SIZE,
         publish_concurrency: int = DEFAULT_PUBLISH_CONCURRENCY,
         lease_ttl: float | None = None,
+        pending_only: bool = False,
         use_lease: bool = False,
     ) -> bool:
         """Drain unpublished Entries in strict per-Stream FIFO waves; return True if clean."""
@@ -493,6 +494,7 @@ class Ledger(Generic[TPayload]):
             stream_batch_size=stream_batch_size,
             publish_concurrency=publish_concurrency,
             lease_ttl=lease_ttl,
+            pending_only=pending_only,
             use_lease=use_lease,
         )
 

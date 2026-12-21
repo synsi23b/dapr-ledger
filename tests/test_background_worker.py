@@ -756,6 +756,41 @@ class TestProducerBackgroundWorker(unittest.IsolatedAsyncioTestCase):
         await rt.close()
         await dapr_st.close()
 
+    async def test_background_worker_flush_uses_ledger_flush_and_enforces_policy(self) -> None:
+        from dapr_ledger.errors import LedgerPolicyError
+
+        storage = InMemoryLedgerStorage()
+        pub = _FlakyPublisher()
+        errors: list[tuple[str, str, Exception]] = []
+        rt = LedgerRuntime.create(
+            app_id="bw-policy",
+            storage=storage,
+            signer=self.signer,
+            publisher=pub,
+            background_worker=False,
+        )
+        ledger = rt.get_ledger("orders", stream_key="sk", on_tamper="continue")
+        await ledger.append({"sk": "s1", "n": 1}, actor="a", notes="init")
+        worker = rt.start_background_worker(
+            outbox_interval=60.0,
+            attest_interval=None,
+            run_on_start=False,
+            on_error=lambda op, lid, exc: errors.append((op, lid, exc)),
+        )
+        with patch.object(
+            ledger._policy_seal,
+            "enforce",
+            side_effect=LedgerPolicyError("seal mismatch"),
+        ) as mock_enforce:
+            self.assertTrue(await worker._run_op("flush", ledger, pending_only=True))
+            mock_enforce.assert_awaited_once()
+        self.assertEqual(worker.stats.errors, 1)
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0][0], "flush")
+        self.assertIsInstance(errors[0][2], LedgerPolicyError)
+        self.assertEqual(pub.events, [])
+        await rt.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -11,7 +11,7 @@ from typing import Any, Literal, Self, TypedDict, TypeVar, Unpack, overload
 
 from pydantic import BaseModel
 
-from dapr_ledger._internal import resolve_app_id
+from dapr_ledger._internal import close_resource, resolve_app_id
 from dapr_ledger.dapr_http import ENV_API_TOKEN, ApiTokenArg
 from dapr_ledger.errors import (
     LedgerNotConfiguredError,
@@ -79,9 +79,7 @@ class BackgroundWorker:
     ) -> bool:
         try:
             if op == "flush":
-                ok = await self._outbox.drain(
-                    ledger.ledger_id,
-                    topic=ledger.topic_name,
+                ok = await ledger.flush(
                     stream_keys=self._outbox_stream_keys,
                     pending_only=pending_only,
                     use_lease=True,
@@ -240,7 +238,6 @@ class BackgroundWorker:
         self._bootstrap_tasks.clear()
 
 
-@dataclass
 class _ConfigureOptions(TypedDict, total=False):
     app_id: str | None
     publisher: EventPublisher | None
@@ -436,6 +433,31 @@ class LedgerRuntime:
         self._retire_prev_state(prev_cfg, prev_worker)
         self._ensure_background_worker()
 
+    def _spawn_worker(
+        self,
+        *,
+        outbox: Outbox,
+        outbox_interval: float | None,
+        attest_interval: float | None,
+        ledger_ids: tuple[str, ...] | None,
+        on_error: Callable[[str, str, Exception], Any] | None,
+        run_on_start: bool,
+        outbox_stream_keys: tuple[str, ...] | None,
+    ) -> BackgroundWorker:
+        worker = BackgroundWorker(
+            runtime=self,
+            outbox=outbox,
+            outbox_interval=outbox_interval,
+            attest_interval=attest_interval,
+            ledger_ids=ledger_ids,
+            on_error=on_error,
+            run_on_start=run_on_start,
+            outbox_stream_keys=outbox_stream_keys,
+        )
+        self._worker = worker
+        worker.start()
+        return worker
+
     def _ensure_background_worker(self) -> BackgroundWorker | None:
         if self._worker is not None and self._worker.is_running:
             return self._worker
@@ -452,8 +474,7 @@ class LedgerRuntime:
             asyncio.get_running_loop()
         except RuntimeError:
             return None
-        worker = BackgroundWorker(
-            runtime=self,
+        return self._spawn_worker(
             outbox=self._outbox,
             outbox_interval=self._config.outbox_interval,
             attest_interval=self._config.attest_interval,
@@ -462,9 +483,6 @@ class LedgerRuntime:
             run_on_start=self._config.run_on_start,
             outbox_stream_keys=self._config.outbox_stream_keys,
         )
-        self._worker = worker
-        worker.start()
-        return worker
 
     @property
     def background_worker(self) -> BackgroundWorker | None:
@@ -588,8 +606,8 @@ class LedgerRuntime:
             if outbox_stream_keys is not None
             else self._config.outbox_stream_keys
         )
-        worker = BackgroundWorker(
-            runtime=self,
+        self._worker_stopped_by_user = False
+        return self._spawn_worker(
             outbox=self._outbox,
             outbox_interval=outbox_interval,
             attest_interval=attest_interval,
@@ -598,10 +616,6 @@ class LedgerRuntime:
             run_on_start=run_on_start,
             outbox_stream_keys=resolved_stream_keys,
         )
-        self._worker_stopped_by_user = False
-        self._worker = worker
-        worker.start()
-        return worker
 
     async def stop_background_worker(self) -> None:
         """Stop the runtime's background worker if one is running."""
@@ -653,11 +667,7 @@ class LedgerRuntime:
             if drain:
                 await self.flush()
             if cfg is not None and cfg.owns_publisher:
-                close_fn = getattr(cfg.publisher, "close", None)
-                if callable(close_fn):
-                    res = close_fn()
-                    if inspect.isawaitable(res):
-                        await res
+                await close_resource(cfg.publisher)
             if self._closing_tasks:
                 await asyncio.gather(*list(self._closing_tasks), return_exceptions=True)
                 self._closing_tasks.clear()

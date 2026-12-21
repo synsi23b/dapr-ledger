@@ -36,7 +36,7 @@
         "src/dapr_ledger/reference/auth.py": 99.3,
         "src/dapr_ledger/reference/config.py": 100.0,
         "src/dapr_ledger/reference/dashboard.py": 100.0,
-        "src/dapr_ledger/registry.py": 98.4,
+        "src/dapr_ledger/registry.py": 99.0,
         "src/dapr_ledger/schema.py": 100.0,
         "src/dapr_ledger/signing.py": 96.7,
         "src/dapr_ledger/storage.py": 100.0,
@@ -45,7 +45,7 @@
         "src/dapr_ledger/testing.py": 95.2,
         "src/dapr_ledger/verification.py": 100.0,
         "src/dapr_ledger/version.py": 100.0,
-        "src/dapr_ledger/worm.py": 99.2,
+        "src/dapr_ledger/worm.py": 99.3,
         "src/dapr_ledger/worm_state.py": 99.5
       }
     },
