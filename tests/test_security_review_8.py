@@ -1056,7 +1056,7 @@ class TestSecurityReview8(unittest.IsolatedAsyncioTestCase):
     async def test_f8_open_gate_resources_shuts_down_on_healthz_failure_and_json_log(self) -> None:
         import io
         from contextlib import redirect_stdout
-        from unittest.mock import AsyncMock, patch
+        from unittest.mock import AsyncMock, MagicMock, patch
 
         from dapr_ledger.reconcile import main as reconcile_main
         from dapr_ledger.reconcile_io import ReconcileGateConfig, open_gate_resources
@@ -1082,7 +1082,7 @@ class TestSecurityReview8(unittest.IsolatedAsyncioTestCase):
         buf = io.StringIO()
         with (
             patch.dict("os.environ", {"LOG_FORMAT": "json"}),
-            patch("dapr_ledger.reconcile.async_main", return_value=object()),
+            patch("dapr_ledger.reconcile.async_main", new=MagicMock(return_value=object())),
             patch("dapr_ledger.reconcile.asyncio.run", return_value=(0, {"ok": True})),
             redirect_stdout(buf),
         ):
@@ -1090,6 +1090,10 @@ class TestSecurityReview8(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rc, 0)
         self.assertIn('"ok": true', buf.getvalue())
 
+    @unittest.skipIf(
+        importlib.util.find_spec("fastapi") is None or importlib.util.find_spec("jwt") is None,
+        "fastapi/pyjwt not installed",
+    )
     def test_f8_reference_config_whitespace_local_public_key_path(self) -> None:
         from dapr_ledger.reference.config import ReferenceConfig
 
