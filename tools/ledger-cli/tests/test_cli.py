@@ -732,6 +732,15 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
             await op_receiver(self.cfg, action="checkpoint", stream="a/b", version=1, transport=tr)
         self.assertEqual(seen_requests, [])
 
+        # Finding 7: invalid dry_run / restore+cutover_to combinations fail closed before I/O
+        with self.assertRaises(ValueError):
+            await op_reconcile(self.cfg, stream="s1", cutover_to="s2", dry_run=True, transport=tr)
+        with self.assertRaises(ValueError):
+            await op_reconcile(self.cfg, stream="s1", restore=False, dry_run=True, transport=tr)
+        with self.assertRaises(ValueError):
+            await op_reconcile(self.cfg, stream="s1", restore=True, cutover_to="s2", transport=tr)
+        self.assertEqual(seen_requests, [])
+
     async def test_f5_fetch_worm_from_receiver_cursor_tamper_and_incidents_limit(self) -> None:
         from dapr_ledger import LocalPemKeyResolver, Reconciler
         from dapr_ledger.models import (

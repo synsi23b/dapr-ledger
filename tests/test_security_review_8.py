@@ -951,6 +951,21 @@ class TestSecurityReview8(unittest.IsolatedAsyncioTestCase):
         # Mutable stream_heads is completely empty
         self.assertEqual(await store.list_stream_keys("orders"), ["hidden_from_heads"])
 
+    async def test_f7_explicit_incidents_jsonl_missing_raises(self) -> None:
+        from dapr_ledger.worm import OfflineWormReader
+
+        cp_file = self.root / "f7_cp.jsonl"
+        cp_file.write_text("", encoding="utf-8")
+        missing = self.root / "does_not_exist.jsonl"
+        with self.assertRaises(FileNotFoundError):
+            await OfflineWormReader.from_jsonl(cp_file, incidents_path=missing).get_halt(
+                "app1", "orders", "s1"
+            )
+        # Optional auto-discovery (incidents_path=None) still succeeds when sibling is absent
+        self.assertIsNone(
+            await OfflineWormReader.from_jsonl(cp_file).get_halt("app1", "orders", "s1")
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
