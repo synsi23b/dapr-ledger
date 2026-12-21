@@ -768,23 +768,23 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(json.loads(out_buf.getvalue())["ok"])
 
     async def test_reconcile_gate_additional_branch_coverage(self) -> None:
+        from dapr_ledger._internal import close_resource
         from dapr_ledger.models import SecurityIncident
         from dapr_ledger.reconcile_io import (
-            _close_obj,
             _require_async_mongo_client,
             _require_default_azure_credential,
         )
         from dapr_ledger.storage import extract_stored_head
 
-        # 1. _close_obj & ImportError helpers
-        await _close_obj(None)
+        # 1. close_resource & ImportError helpers
+        await close_resource(None)
         closed_flag = {"a": False}
 
         class _AsyncCloseable:
             async def aclose(self) -> None:
                 closed_flag["a"] = True
 
-        await _close_obj(_AsyncCloseable())
+        await close_resource(_AsyncCloseable())
         self.assertTrue(closed_flag["a"])
 
         with patch.dict(sys.modules, {"azure.identity.aio": None}):

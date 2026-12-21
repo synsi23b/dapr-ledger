@@ -11,6 +11,7 @@ from urllib.parse import urlparse
 from cryptography.hazmat.primitives.asymmetric import ec
 from pydantic import ValidationError
 
+from dapr_ledger._internal import close_resources
 from dapr_ledger.errors import (
     BlobAlreadyExistsError,
     KeyNotFoundError,
@@ -70,28 +71,6 @@ def _is_azure_error(exc: Exception, *names: str) -> bool:
     except ImportError:
         pass
     return any(base.__name__ in names for base in type(exc).__mro__)
-
-
-async def _close_resource(obj: Any) -> None:
-    if obj is None:
-        return
-    close_fn = getattr(obj, "close", None)
-    if callable(close_fn):
-        res = close_fn()
-        if inspect.isawaitable(res):
-            await res
-
-
-async def _close_resources(*objs: Any) -> None:
-    first_exc: BaseException | None = None
-    for obj in objs:
-        try:
-            await _close_resource(obj)
-        except BaseException as exc:
-            if first_exc is None:
-                first_exc = exc
-    if first_exc is not None:
-        raise first_exc
 
 
 def _close_on_init_error(*objs: Any) -> None:
@@ -219,7 +198,7 @@ class AzureKeyVaultSigner:
 
     async def close(self) -> None:
         crypto = self._crypto if self._owns_crypto else None
-        await _close_resources(crypto, self._owned_key_client, self._credential)
+        await close_resources(crypto, self._owned_key_client, self._credential)
 
 
 class AzureKeyVaultKeyResolver:
@@ -271,6 +250,11 @@ class AzureKeyVaultKeyResolver:
             self._credential = DefaultAzureCredential()
         self._clients: dict[str, Any] = {}
         self._cache: dict[tuple[str, str, str], ec.EllipticCurvePublicKey] = {}
+
+    @property
+    def allowed_vault_hosts(self) -> frozenset[str] | None:
+        """Allowed Key Vault host[:port] values, or None when unsafe any-host mode is enabled."""
+        return self._allowed_hosts
 
     @classmethod
     def create_unsafe(
@@ -364,7 +348,7 @@ class AzureKeyVaultKeyResolver:
     async def close(self) -> None:
         clients = list(self._clients.values())
         self._clients.clear()
-        await _close_resources(*clients, self._credential)
+        await close_resources(*clients, self._credential)
 
 
 def _open_blob_service_client(
@@ -431,12 +415,7 @@ async def download_blobs_with_prefix(
 
         return await asyncio.gather(*(_download(n) for n in blob_names))
     finally:
-        try:
-            if owns_service:
-                await service.close()
-        finally:
-            if credential is not None:
-                await credential.close()
+        await close_resources(service if owns_service else None, credential)
 
 
 class AzureBlobCheckpointStorage:
@@ -467,11 +446,7 @@ class AzureBlobCheckpointStorage:
         self._state_container = state_container
 
     async def close(self) -> None:
-        try:
-            await self._service.close()
-        finally:
-            if self._credential is not None:
-                await self._credential.close()
+        await close_resources(self._service, self._credential)
 
     async def ensure_containers(self) -> None:
         for container_name in (

@@ -4,7 +4,12 @@ from typing import Protocol
 
 import httpx2
 
-from dapr_ledger.dapr_http import DaprHttpClient, _DaprClientMixin
+from dapr_ledger.dapr_http import (
+    ENV_API_TOKEN,
+    ApiTokenArg,
+    DaprHttpClient,
+    _DaprClientMixin,
+)
 from dapr_ledger.models import HeadAttestationEvent, LedgerEntryAppendedEvent
 
 PublishableEvent = LedgerEntryAppendedEvent | HeadAttestationEvent
@@ -23,7 +28,7 @@ class DaprEventPublisher(_DaprClientMixin):
         pubsub_name: str = "pubsub",
         timeout_seconds: float = 5.0,
         *,
-        api_token: str | None = None,
+        api_token: ApiTokenArg = ENV_API_TOKEN,
         ordering_metadata_key: str | None = None,
         client: httpx2.AsyncClient | None = None,
         transport: httpx2.AsyncBaseTransport | None = None,

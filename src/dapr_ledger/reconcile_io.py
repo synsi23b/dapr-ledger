@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import inspect
 import logging
 import math
 import os
@@ -16,9 +15,12 @@ from urllib.parse import quote
 
 import httpx2
 
+from dapr_ledger._internal import close_resource, close_resources
 from dapr_ledger.allowlist import AllowlistPolicy
 from dapr_ledger.azure import AzureKeyVaultKeyResolver
 from dapr_ledger.dapr_http import (
+    ApiTokenArg,
+    DaprHttpClient,
     resolve_dapr_http_url,
     validate_dapr_url,
     validate_path_segment,
@@ -70,26 +72,10 @@ def _require_async_mongo_client() -> type[Any]:
     return AsyncMongoClient
 
 
-async def _close_obj(obj: Any) -> None:
-    if obj is None:
-        return
-    close_fn = getattr(obj, "close", None)
-    if callable(close_fn):
-        res = close_fn()
-        if inspect.isawaitable(res):
-            await res
-        return
-    aclose_fn = getattr(obj, "aclose", None)
-    if callable(aclose_fn):
-        res = aclose_fn()
-        if inspect.isawaitable(res):
-            await res
-
-
 async def wait_for_dapr_sidecar(
     dapr_http_url: str,
     *,
-    api_token: str | None = None,
+    api_token: ApiTokenArg = None,
     timeout_seconds: float = 30.0,
     poll_interval_seconds: float = 0.5,
     client: httpx2.AsyncClient | None = None,
@@ -97,62 +83,36 @@ async def wait_for_dapr_sidecar(
     sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
 ) -> None:
     """Poll the Dapr sidecar outbound health endpoint until it responds 2xx or times out."""
-    base = validate_dapr_url(dapr_http_url)
-    if timeout_seconds <= 0:
-        return
-    url = f"{base}/v1.0/healthz/outbound"
-    headers = {"dapr-api-token": api_token.strip()} if api_token and api_token.strip() else None
-    owns_client = client is None
-    http = client or httpx2.AsyncClient(timeout=min(2.0, timeout_seconds), transport=transport)
-    deadline = time.monotonic() + timeout_seconds
-    last_exc: Exception | None = None
-    try:
-        while True:
-            try:
-                resp = await http.get(url, headers=headers)
-                if 200 <= resp.status_code < 300:
-                    return
-                last_exc = StorageUnavailableError(
-                    f"Dapr sidecar healthz returned HTTP {resp.status_code}"
-                )
-            except httpx2.HTTPError as exc:
-                last_exc = exc
-            if time.monotonic() >= deadline:
-                raise StorageUnavailableError(
-                    f"Dapr sidecar not ready at {url} within {timeout_seconds}s: {last_exc}"
-                ) from last_exc
-            await sleep(poll_interval_seconds)
-    finally:
-        if owns_client:
-            await http.aclose()
+    async with DaprHttpClient(
+        dapr_http_url=dapr_http_url,
+        api_token=api_token,
+        client=client,
+        transport=transport,
+    ) as http:
+        await http.wait_for_healthz(
+            timeout_seconds=timeout_seconds,
+            poll_interval_seconds=poll_interval_seconds,
+            sleep=sleep,
+        )
 
 
 async def shutdown_dapr_sidecar(
     dapr_http_url: str,
     *,
-    api_token: str | None = None,
+    api_token: ApiTokenArg = None,
     timeout_seconds: float = 5.0,
     client: httpx2.AsyncClient | None = None,
     transport: httpx2.AsyncBaseTransport | None = None,
 ) -> bool:
     """Request clean Dapr sidecar shutdown for one-shot Jobs without masking job exit codes."""
-    base = validate_dapr_url(dapr_http_url)
-    url = f"{base}/v1.0/shutdown"
-    headers = {"dapr-api-token": api_token.strip()} if api_token and api_token.strip() else None
-    owns_client = client is None
-    http = client or httpx2.AsyncClient(timeout=timeout_seconds, transport=transport)
-    try:
-        resp = await http.post(url, headers=headers)
-        if 200 <= resp.status_code < 300:
-            return True
-        logger.warning("Dapr sidecar shutdown returned HTTP %s", resp.status_code)
-        return False
-    except httpx2.HTTPError as exc:
-        logger.warning("Dapr sidecar shutdown request failed: %s", exc)
-        return False
-    finally:
-        if owns_client:
-            await http.aclose()
+    async with DaprHttpClient(
+        dapr_http_url=dapr_http_url,
+        api_token=api_token,
+        timeout_seconds=timeout_seconds,
+        client=client,
+        transport=transport,
+    ) as http:
+        return await http.shutdown()
 
 
 def _stream_path(app_id: str, ledger_id: str, stream_key: str) -> str:
@@ -252,12 +212,14 @@ class CheckpointReceiverClient:
         return self._owned_client
 
     async def close(self) -> None:
-        if self._owned_client is not None and not self._owned_client.is_closed:
-            await self._owned_client.aclose()
+        owned_client = self._owned_client
+        owned_cred = self._owned_credential
         self._owned_client = None
-        if self._owned_credential is not None:
-            await _close_obj(self._owned_credential)
-            self._owned_credential = None
+        self._owned_credential = None
+        await close_resources(
+            owned_client if owned_client is not None and not owned_client.is_closed else None,
+            owned_cred,
+        )
 
     async def _auth_headers(self) -> dict[str, str]:
         if self._bearer_token is not None:
@@ -1096,7 +1058,7 @@ async def open_gate_resources(
         if cfg.has_dapr_sidecar and cfg.dapr_http_url is not None:
             await wait_for_dapr_sidecar(
                 cfg.dapr_http_url,
-                api_token=cfg.dapr_api_token or "",
+                api_token=cfg.dapr_api_token,
                 timeout_seconds=cfg.dapr_wait_timeout,
             )
 
@@ -1113,7 +1075,7 @@ async def open_gate_resources(
                     table_prefix=cfg.postgres_table_prefix,
                     auto_create_tables=cfg.postgres_auto_create_tables,
                 )
-                stack.push_async_callback(_close_obj, pg_storage)
+                stack.push_async_callback(close_resource, pg_storage)
                 storage = pg_storage
             elif cfg.storage_backend == "mongo":
                 if not cfg.mongo_uri or not cfg.mongo_db:
@@ -1122,7 +1084,7 @@ async def open_gate_resources(
                     )
                 client_cls = _require_async_mongo_client()
                 mongo_client = client_cls(cfg.mongo_uri)
-                stack.push_async_callback(_close_obj, mongo_client)
+                stack.push_async_callback(close_resource, mongo_client)
                 storage = MongoLedgerStorage(
                     mongo_client[cfg.mongo_db],
                     heads_collection=cfg.mongo_heads_collection,
@@ -1133,9 +1095,9 @@ async def open_gate_resources(
                 dapr_storage = DaprStateLedgerStorage(
                     store_name=cfg.statestore,
                     dapr_http_url=cfg.dapr_http_url,
-                    api_token=cfg.dapr_api_token or "",
+                    api_token=cfg.dapr_api_token,
                 )
-                stack.push_async_callback(_close_obj, dapr_storage)
+                stack.push_async_callback(close_resource, dapr_storage)
                 storage = dapr_storage
 
             publisher: EventPublisher | None = None
@@ -1143,10 +1105,10 @@ async def open_gate_resources(
                 dapr_pub = DaprEventPublisher(
                     dapr_http_url=cfg.dapr_http_url,
                     pubsub_name=cfg.pubsub,
-                    api_token=cfg.dapr_api_token or "",
+                    api_token=cfg.dapr_api_token,
                     ordering_metadata_key=cfg.ordering_metadata_key,
                 )
-                stack.push_async_callback(_close_obj, dapr_pub)
+                stack.push_async_callback(close_resource, dapr_pub)
                 publisher = dapr_pub
 
             worm_reader: WormLedgerReader
@@ -1182,10 +1144,10 @@ async def open_gate_resources(
                     timeout_seconds=cfg.http_timeout,
                     max_retries=cfg.http_retries,
                 )
-            stack.push_async_callback(_close_obj, worm_reader)
+            stack.push_async_callback(close_resource, worm_reader)
 
             key_resolver = _build_key_resolver(cfg)
-            stack.push_async_callback(_close_obj, key_resolver)
+            stack.push_async_callback(close_resource, key_resolver)
             policy = _build_policy(cfg)
 
             yield storage, publisher, worm_reader, key_resolver, policy
@@ -1193,5 +1155,5 @@ async def open_gate_resources(
             if cfg.shutdown_dapr_sidecar and cfg.has_dapr_sidecar and cfg.dapr_http_url is not None:
                 await shutdown_dapr_sidecar(
                     cfg.dapr_http_url,
-                    api_token=cfg.dapr_api_token or "",
+                    api_token=cfg.dapr_api_token,
                 )

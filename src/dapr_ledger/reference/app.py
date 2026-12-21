@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import json
 import logging
 import logging.config
@@ -13,6 +12,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi import Path as PathParam
 from fastapi.responses import JSONResponse, PlainTextResponse
 
+from dapr_ledger._internal import close_resource
 from dapr_ledger.allowlist import AllowlistPolicy
 from dapr_ledger.checkpoint import CheckpointReceiver
 from dapr_ledger.errors import StorageUnavailableError
@@ -204,17 +204,10 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        async def _close_obj(obj: Any) -> None:
-            close_fn = getattr(obj, "close", None)
-            if callable(close_fn):
-                res = close_fn()
-                if inspect.isawaitable(res):
-                    await res
-
         async with AsyncExitStack() as stack:
             resolved_storage = storage or cfg.build_storage()
             if owns_storage:
-                stack.push_async_callback(_close_obj, resolved_storage)
+                stack.push_async_callback(close_resource, resolved_storage)
             attempt = 0
             while True:
                 try:
@@ -234,7 +227,7 @@ def create_app(
 
             resolved_key = key_resolver or cfg.build_key_resolver()
             if owns_key_resolver:
-                stack.push_async_callback(_close_obj, resolved_key)
+                stack.push_async_callback(close_resource, resolved_key)
             resolved_policy = policy or cfg.build_policy()
             receiver = CheckpointReceiver(
                 storage=resolved_storage,

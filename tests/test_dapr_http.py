@@ -30,9 +30,12 @@ from dapr_ledger import (  # noqa: E402
     LocalSigner,
     NullPublisher,
 )
+from dapr_ledger._internal import close_resource, close_resources  # noqa: E402
 from dapr_ledger.dapr_http import (  # noqa: E402
+    ENV_API_TOKEN,
     DaprHttpClient,
     inject_trace_headers,
+    resolve_dapr_api_token,
     resolve_dapr_http_url,
 )
 from dapr_ledger.errors import PreconditionFailedError, StorageUnavailableError  # noqa: E402
@@ -517,6 +520,112 @@ class TestDaprHttpFeatures(unittest.IsolatedAsyncioTestCase):
             bg_loop.call_soon_threadsafe(bg_loop.stop)
             thread.join(timeout=2.0)
             bg_loop.close()
+
+    async def test_api_token_sentinel_sidecar_lifecycle_and_close_helpers(self) -> None:
+        self.assertEqual(repr(ENV_API_TOKEN), "ENV_API_TOKEN")
+        with patch.dict(os.environ, {"DAPR_API_TOKEN": "ambient-secret"}):
+            self.assertIsNone(resolve_dapr_api_token(None))
+            self.assertIsNone(resolve_dapr_api_token("  "))
+            self.assertEqual(resolve_dapr_api_token(" explicit "), "explicit")
+            self.assertEqual(resolve_dapr_api_token(ENV_API_TOKEN), "ambient-secret")
+            self.assertEqual(resolve_dapr_api_token(environ={"DAPR_API_TOKEN": "custom"}), "custom")
+            self.assertIsNone(resolve_dapr_api_token(environ={}))
+
+        # wait_for_healthz: 0s no-op, retry on 503/ConnectError -> 200, and timeout
+        calls: list[tuple[str, str, dict[str, str]]] = []
+        seq: list[httpx2.Response | Exception] = [
+            httpx2.ConnectError("down"),
+            httpx2.Response(503),
+            httpx2.Response(204),
+        ]
+
+        def _healthz_handler(req: httpx2.Request) -> httpx2.Response:
+            calls.append((req.method, req.url.path, {k.lower(): v for k, v in req.headers.items()}))
+            nxt = seq.pop(0)
+            if isinstance(nxt, Exception):
+                raise nxt
+            return nxt
+
+        sleeps: list[float] = []
+
+        async def _fake_sleep(dt: float) -> None:
+            sleeps.append(dt)
+
+        async with DaprHttpClient(
+            dapr_http_url="http://dapr:3500",
+            api_token="hc-tok",
+            transport=httpx2.MockTransport(_healthz_handler),
+        ) as http:
+            await http.wait_for_healthz(timeout_seconds=0.0)
+            self.assertEqual(calls, [])
+            await http.wait_for_healthz(
+                timeout_seconds=5.0, poll_interval_seconds=0.1, sleep=_fake_sleep
+            )
+            self.assertEqual(len(calls), 3)
+            self.assertEqual(sleeps, [0.1, 0.1])
+            self.assertEqual(calls[0][0], "GET")
+            self.assertEqual(calls[0][1], "/v1.0/healthz/outbound")
+            self.assertEqual(calls[0][2]["dapr-api-token"], "hc-tok")
+
+        # shutdown: 2xx, non-2xx, transport error, explicit timeout
+        sd_seq: list[httpx2.Response | Exception] = [
+            httpx2.Response(204),
+            httpx2.Response(500),
+            httpx2.ConnectError("gone"),
+        ]
+
+        def _sd_handler(_req: httpx2.Request) -> httpx2.Response:
+            nxt = sd_seq.pop(0)
+            if isinstance(nxt, Exception):
+                raise nxt
+            return nxt
+
+        async with DaprHttpClient(
+            dapr_http_url="http://dapr:3500",
+            api_token=None,
+            transport=httpx2.MockTransport(_sd_handler),
+        ) as http_sd:
+            self.assertTrue(await http_sd.shutdown())
+            with self.assertLogs("dapr_ledger.dapr_http", level="WARNING"):
+                self.assertFalse(await http_sd.shutdown(timeout_seconds=1.0))
+                self.assertFalse(await http_sd.shutdown())
+
+        # Shared close_resource / close_resources in _internal.py
+        events: list[str] = []
+
+        class _SyncClose:
+            def close(self) -> None:
+                events.append("sync_close")
+
+        class _AsyncClose:
+            async def close(self) -> None:
+                events.append("async_close")
+
+        class _AsyncAclose:
+            async def aclose(self) -> None:
+                events.append("async_aclose")
+
+        class _SyncAclose:
+            def aclose(self) -> None:
+                events.append("sync_aclose")
+
+        class _BoomClose:
+            def __init__(self, label: str) -> None:
+                self._label = label
+
+            async def close(self) -> None:
+                events.append(f"boom:{self._label}")
+                raise RuntimeError(self._label)
+
+        await close_resource(None)
+        await close_resource(object())
+        await close_resources(_SyncClose(), _AsyncClose(), _AsyncAclose(), _SyncAclose())
+        self.assertEqual(events, ["sync_close", "async_close", "async_aclose", "sync_aclose"])
+
+        events.clear()
+        with self.assertRaisesRegex(RuntimeError, "first"):
+            await close_resources(_BoomClose("first"), _BoomClose("second"), _SyncClose())
+        self.assertEqual(events, ["boom:first", "boom:second", "sync_close"])
 
 
 if __name__ == "__main__":

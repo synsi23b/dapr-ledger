@@ -8,7 +8,12 @@ from typing import Any
 import httpx2
 from pydantic import ValidationError
 
-from dapr_ledger.dapr_http import DaprHttpClient, _DaprClientMixin
+from dapr_ledger.dapr_http import (
+    ENV_API_TOKEN,
+    ApiTokenArg,
+    DaprHttpClient,
+    _DaprClientMixin,
+)
 from dapr_ledger.errors import (
     BlobAlreadyExistsError,
     ConcurrentWriteError,
@@ -138,7 +143,7 @@ class DaprStateLedgerStorage(_DaprClientMixin):
         store_name: str = "statestore",
         *,
         dapr_http_url: str | None = None,
-        api_token: str | None = None,
+        api_token: ApiTokenArg = ENV_API_TOKEN,
         key_prefix: str = "dapr-ledger",
         timeout_seconds: float = 5.0,
         client: httpx2.AsyncClient | None = None,
@@ -492,7 +497,7 @@ class DaprStateCheckpointStorage(_DaprClientMixin):
         store_name: str = "statestore",
         *,
         dapr_http_url: str | None = None,
-        api_token: str | None = None,
+        api_token: ApiTokenArg = ENV_API_TOKEN,
         key_prefix: str = "dapr-ledger-cp",
         timeout_seconds: float = 5.0,
         max_indexed_incidents: int = 1000,

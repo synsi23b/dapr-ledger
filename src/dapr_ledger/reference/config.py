@@ -47,7 +47,7 @@ def insecure_settings(
         problems.append("no APP_API_TOKEN (event route would accept events from anyone)")
     if key_resolver is None and key_resolver_backend == "azure" and not allowed_vault_hosts:
         problems.append("no KEY_VAULT_ALLOWED_HOSTS (required when KEY_RESOLVER_BACKEND=azure)")
-    if key_resolver is not None and getattr(key_resolver, "_allowed_hosts", "ok") is None:
+    if key_resolver is not None and getattr(key_resolver, "allowed_vault_hosts", "ok") is None:
         problems.append("unsafe Key Vault resolver (allowed_vault_hosts unset)")
     if policy is not None and policy.config.allow_all_local and not policy.config.apps:
         problems.append("allow_all_local policy accepts any producer")
@@ -182,7 +182,7 @@ class ReferenceConfig:
             checkpoint_incidents_file=Path(incidents_file_raw) if incidents_file_raw else None,
             dapr_statestore_name=validate_path_segment(statestore or "statestore", "statestore"),
             dapr_http_url=dapr_http_url,
-            dapr_api_token=env.get("DAPR_API_TOKEN", "").strip(),
+            dapr_api_token=env.get("DAPR_API_TOKEN", "").strip() or None,
             key_resolver_backend=key_resolver_backend,
             local_public_key_path=Path(
                 env.get("LOCAL_PUBLIC_KEY_PATH", "/data/public-keys/local-es256.pub.pem")

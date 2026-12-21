@@ -2,18 +2,30 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import sys
-from collections.abc import Callable, Mapping
+import time
+from collections.abc import Awaitable, Callable, Mapping
 from types import TracebackType
-from typing import Any, Self
+from typing import Any, Final, Self
 from urllib.parse import quote, urlparse
 
 import httpx2
 
 from dapr_ledger.errors import PreconditionFailedError, StorageUnavailableError
 
+logger = logging.getLogger(__name__)
 _CONFLICT_MARKERS = ("etag mismatch", "no item was updated", "could not serialize access")
+
+
+class _EnvTokenSentinel:
+    def __repr__(self) -> str:
+        return "ENV_API_TOKEN"
+
+
+ENV_API_TOKEN: Final[_EnvTokenSentinel] = _EnvTokenSentinel()
+ApiTokenArg = str | None | _EnvTokenSentinel
 
 
 def validate_dapr_url(url: str) -> str:
@@ -69,11 +81,18 @@ def resolve_dapr_http_url(
     return f"http://localhost:{int(port_raw)}"
 
 
-def resolve_dapr_api_token(api_token: str | None = None) -> str | None:
-    """Resolve the Dapr sidecar API token (explicit '' disables env fallback)."""
-    if api_token is not None:
-        return api_token.strip() or None
-    return os.getenv("DAPR_API_TOKEN", "").strip() or None
+def resolve_dapr_api_token(
+    api_token: ApiTokenArg = ENV_API_TOKEN,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> str | None:
+    """Resolve the Dapr sidecar API token (None disables auth; ENV_API_TOKEN reads env)."""
+    if isinstance(api_token, _EnvTokenSentinel):
+        env = os.environ if environ is None else environ
+        return env.get("DAPR_API_TOKEN", "").strip() or None
+    if api_token is None:
+        return None
+    return api_token.strip() or None
 
 
 def inject_trace_headers(headers: dict[str, str]) -> None:
@@ -95,7 +114,7 @@ class DaprHttpClient:
         self,
         *,
         dapr_http_url: str | None = None,
-        api_token: str | None = None,
+        api_token: ApiTokenArg = ENV_API_TOKEN,
         timeout_seconds: float = 5.0,
         client: httpx2.AsyncClient | None = None,
         transport: httpx2.AsyncBaseTransport | None = None,
@@ -177,6 +196,53 @@ class DaprHttpClient:
         tb: TracebackType | None,
     ) -> None:
         await self.close()
+
+    async def wait_for_healthz(
+        self,
+        *,
+        timeout_seconds: float = 30.0,
+        poll_interval_seconds: float = 0.5,
+        sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+    ) -> None:
+        """Poll /v1.0/healthz/outbound until it responds 2xx or times out."""
+        if timeout_seconds <= 0:
+            return
+        url = f"{self.dapr_http_url}/v1.0/healthz/outbound"
+        headers = self.build_headers() or None
+        http = self.get_client()
+        deadline = time.monotonic() + timeout_seconds
+        req_timeout = min(2.0, timeout_seconds)
+        last_exc: Exception | None = None
+        while True:
+            try:
+                resp = await http.get(url, headers=headers, timeout=req_timeout)
+                if 200 <= resp.status_code < 300:
+                    return
+                last_exc = StorageUnavailableError(
+                    f"Dapr sidecar healthz returned HTTP {resp.status_code}"
+                )
+            except httpx2.HTTPError as exc:
+                last_exc = exc
+            if time.monotonic() >= deadline:
+                raise StorageUnavailableError(
+                    f"Dapr sidecar not ready at {url} within {timeout_seconds}s: {last_exc}"
+                ) from last_exc
+            await sleep(poll_interval_seconds)
+
+    async def shutdown(self, *, timeout_seconds: float | None = None) -> bool:
+        """Request clean Dapr sidecar shutdown without raising on HTTP/transport failure."""
+        url = f"{self.dapr_http_url}/v1.0/shutdown"
+        headers = self.build_headers() or None
+        req_timeout = self.timeout_seconds if timeout_seconds is None else timeout_seconds
+        try:
+            resp = await self.get_client().post(url, headers=headers, timeout=req_timeout)
+            if 200 <= resp.status_code < 300:
+                return True
+            logger.warning("Dapr sidecar shutdown returned HTTP %s", resp.status_code)
+            return False
+        except httpx2.HTTPError as exc:
+            logger.warning("Dapr sidecar shutdown request failed: %s", exc)
+            return False
 
     async def publish(
         self,

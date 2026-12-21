@@ -17,13 +17,12 @@ from cryptography.hazmat.primitives.asymmetric import ec, rsa, utils
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from dapr_ledger._internal import close_resource, close_resources  # noqa: E402
 from dapr_ledger.azure import (  # noqa: E402
     AzureBlobCheckpointStorage,
     AzureKeyVaultKeyResolver,
     AzureKeyVaultSigner,
     _close_on_init_error,
-    _close_resource,
-    _close_resources,
     _if_not_modified_match_condition,
     _is_azure_error,
     _jwk_to_ec_public_key,
@@ -211,6 +210,9 @@ class TestAzureAdapters(unittest.IsolatedAsyncioTestCase):
             allowed_vault_hosts=["my-vault.vault.azure.net"],
             key_client_factory=lambda _url: kc,
         )
+        self.assertEqual(resolver.allowed_vault_hosts, frozenset({"my-vault.vault.azure.net"}))
+        unsafe_resolver = AzureKeyVaultKeyResolver.create_unsafe(key_client_factory=lambda _url: kc)
+        self.assertIsNone(unsafe_resolver.allowed_vault_hosts)
         resolved1 = await resolver.get_public_key(kid)
         resolved2 = await resolver.get_public_key(kid)
         self.assertEqual(resolved1.public_numbers(), resolved2.public_numbers())
@@ -354,14 +356,14 @@ class TestAzureHelpersAndEdgeCases(unittest.IsolatedAsyncioTestCase):
                 events.append(f"fail:{self._msg}")
                 raise RuntimeError(self._msg)
 
-        await _close_resource(None)
-        await _close_resource(object())
-        await _close_resources(None, _SyncObj(), _AsyncObj())
+        await close_resource(None)
+        await close_resource(object())
+        await close_resources(None, _SyncObj(), _AsyncObj())
         self.assertEqual(events, ["sync", "async"])
 
         events.clear()
         with self.assertRaisesRegex(RuntimeError, "first"):
-            await _close_resources(_FailingSync("first"), _FailingSync("second"), _SyncObj())
+            await close_resources(_FailingSync("first"), _FailingSync("second"), _SyncObj())
         self.assertEqual(events, ["fail:first", "fail:second", "sync"])
 
     async def test_close_on_init_error_inside_running_loop(self) -> None:

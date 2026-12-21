@@ -220,7 +220,7 @@ async def open_ledger_context(
         storage = DaprStateLedgerStorage(
             store_name=cfg.statestore,
             dapr_http_url=cfg.dapr_http_url,
-            api_token=cfg.dapr_api_token or "",
+            api_token=cfg.dapr_api_token,
             timeout_seconds=cfg.timeout_seconds,
             transport=transport,
         )
@@ -228,7 +228,7 @@ async def open_ledger_context(
         publisher = DaprEventPublisher(
             dapr_http_url=cfg.dapr_http_url,
             pubsub_name=cfg.pubsub,
-            api_token=cfg.dapr_api_token or "",
+            api_token=cfg.dapr_api_token,
             timeout_seconds=cfg.timeout_seconds,
             transport=transport,
         )
@@ -605,7 +605,7 @@ async def op_reconcile(
         storage = DaprStateLedgerStorage(
             store_name=cfg.statestore,
             dapr_http_url=cfg.dapr_http_url,
-            api_token=cfg.dapr_api_token or "",
+            api_token=cfg.dapr_api_token,
             timeout_seconds=cfg.timeout_seconds,
             transport=transport,
         )

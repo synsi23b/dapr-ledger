@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import math
 import os
 import threading
@@ -199,3 +200,29 @@ def parse_utc_timestamp(ts: datetime | str) -> tuple[str, datetime]:
     """Normalize a timestamp to canonical UTC '...Z' and return both ISO string and datetime."""
     iso_z = normalize_timestamp(ts)
     return iso_z, datetime.fromisoformat(iso_z.replace("Z", "+00:00"))
+
+
+async def close_resource(obj: Any) -> None:
+    """Close an optional sync or async resource supporting close() or aclose()."""
+    if obj is None:
+        return
+    for attr in ("close", "aclose"):
+        fn = getattr(obj, attr, None)
+        if callable(fn):
+            res = fn()
+            if inspect.isawaitable(res):
+                await res
+            return
+
+
+async def close_resources(*objs: Any) -> None:
+    """Close all resources in order, re-raising the first exception after closing the rest."""
+    first_exc: BaseException | None = None
+    for obj in objs:
+        try:
+            await close_resource(obj)
+        except BaseException as exc:
+            if first_exc is None:
+                first_exc = exc
+    if first_exc is not None:
+        raise first_exc

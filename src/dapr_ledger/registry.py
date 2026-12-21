@@ -12,6 +12,7 @@ from typing import Any, Literal, Self, TypedDict, TypeVar, Unpack, overload
 
 from pydantic import BaseModel
 
+from dapr_ledger.dapr_http import ENV_API_TOKEN, ApiTokenArg
 from dapr_ledger.errors import (
     LedgerNotConfiguredError,
     LedgerRollbackError,
@@ -246,7 +247,7 @@ class _ConfigureOptions(TypedDict, total=False):
     pubsub: str
     topic: str
     dapr_http_url: str | None
-    dapr_api_token: str | None
+    dapr_api_token: ApiTokenArg
     ledger_module_version: str
     key_resolver: KeyResolver | None
     allowed_key_ids: Iterable[str] | None
@@ -378,7 +379,7 @@ class LedgerRuntime:
         pubsub: str = "pubsub",
         topic: str = "ledger-entries",
         dapr_http_url: str | None = None,
-        dapr_api_token: str | None = None,
+        dapr_api_token: ApiTokenArg = ENV_API_TOKEN,
         ledger_module_version: str = __version__,
         key_resolver: KeyResolver | None = None,
         allowed_key_ids: Iterable[str] | None = None,

@@ -5,7 +5,7 @@
     "core": {
       "source": "src/dapr_ledger",
       "test_dir": "tests",
-      "total_min": 99.2,
+      "total_min": 99.3,
       "files": {
         "src/dapr_ledger/__init__.py": 100.0,
         "src/dapr_ledger/_internal.py": 100.0,
@@ -25,7 +25,7 @@
         "src/dapr_ledger/postgres.py": 100.0,
         "src/dapr_ledger/publisher.py": 100.0,
         "src/dapr_ledger/reconcile.py": 100.0,
-        "src/dapr_ledger/reconcile_io.py": 98.2,
+        "src/dapr_ledger/reconcile_io.py": 98.3,
         "src/dapr_ledger/reference/__init__.py": 100.0,
         "src/dapr_ledger/reference/app.py": 100.0,
         "src/dapr_ledger/reference/auth.py": 99.3,

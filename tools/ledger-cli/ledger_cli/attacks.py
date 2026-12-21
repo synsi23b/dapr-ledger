@@ -62,7 +62,7 @@ def _open_dapr_http(
 ) -> DaprHttpClient:
     return DaprHttpClient(
         dapr_http_url=cfg.dapr_http_url,
-        api_token=cfg.dapr_api_token or "",
+        api_token=cfg.dapr_api_token,
         timeout_seconds=cfg.timeout_seconds,
         transport=transport,
     )
