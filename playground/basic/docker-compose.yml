@@ -65,6 +65,7 @@ services:
       DAPR_LEDGER_INSECURE_DEV: "1"
       ATTESTATION_CLOCK_SKEW_SECONDS: "5"
       GAP_TIMEOUT_SECONDS: "15"
+      DASHBOARD_ENABLED: ${DASHBOARD_ENABLED:-true}
       LOG_FORMAT: ${LOG_FORMAT:-text}
     volumes:
       - playground-public-keys:/data/public-keys:ro

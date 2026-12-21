@@ -321,6 +321,7 @@ These environment variables control the FastAPI server:
 | `ALLOWLIST_RELOAD_INTERVAL_SECONDS` | Seconds between `ALLOWLIST_PATH` reload polls (default `5.0`, `>= 0`, or `none`, `off`, or `disabled` to turn off) |
 | `LOCAL_PUBLIC_KEY_RELOAD_INTERVAL_SECONDS` | Seconds between `LOCAL_PUBLIC_KEY_PATH` reload polls (default `5.0`, `>= 0`, or `none`, `off`, or `disabled` to turn off) |
 | `READYZ_FAIL_ON_HALTED` | Set to `1`, `true`, or `yes` so `/readyz` returns HTTP 503 when any stream is halted or has a gap timeout (default false) |
+| `DASHBOARD_ENABLED` | Set to `1`, `true`, or `yes` to enable the read-only auto-refreshing SPA dashboard at `GET /dashboard` (default false; data endpoints remain protected by `AUTH_MODE`) |
 | `LOG_FORMAT` | Set to `json` for single-line JSON logs on `stderr` with `event="security_incident"`, `halt_stream`, `severity`, `reason`, and stream metadata for SIEM alerting (default `text`) |
 
 The container uses a two-stage distroless image (a minimal container image without a shell) and runs as `nonroot` (uid 65532) with read-only application files. Run the FastAPI server from Python or build and run the container from the repository root:

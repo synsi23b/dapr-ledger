@@ -1,0 +1,1974 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>dapr-ledger-checkpoint · Dashboard</title>
+  <style nonce="__CSP_NONCE__">
+    :root {
+      --bg: #0b1220;
+      --bg-elev: #111b2e;
+      --bg-elev-2: #16233b;
+      --bg-hover: #1c2c4a;
+      --border: #233554;
+      --border-strong: #2f466e;
+      --text: #e6edf7;
+      --text-muted: #93a4bd;
+      --text-dim: #6c7f9b;
+      --accent: #22d3ee;
+      --accent-dim: #24a1c1;
+      --accent-soft: rgba(34, 211, 238, 0.14);
+      --ok: #10b981;
+      --ok-soft: rgba(16, 185, 129, 0.15);
+      --warn: #f59e0b;
+      --warn-soft: rgba(245, 158, 11, 0.16);
+      --bad: #ef4444;
+      --bad-soft: rgba(239, 68, 68, 0.16);
+      --shadow: 0 12px 32px rgba(3, 7, 18, 0.45);
+      --radius: 8px;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Helvetica, Arial, sans-serif;
+    }
+
+    html[data-theme="light"] {
+      --bg: #f1f5f9;
+      --bg-elev: #ffffff;
+      --bg-elev-2: #f8fafc;
+      --bg-hover: #eef2f7;
+      --border: #cbd5e1;
+      --border-strong: #94a3b8;
+      --text: #0f172a;
+      --text-muted: #475569;
+      --text-dim: #64748b;
+      --accent: #0891b2;
+      --accent-dim: #0e7490;
+      --accent-soft: rgba(8, 145, 178, 0.12);
+      --ok: #059669;
+      --ok-soft: rgba(5, 150, 105, 0.12);
+      --warn: #d97706;
+      --warn-soft: rgba(217, 119, 6, 0.14);
+      --bad: #dc2626;
+      --bad-soft: rgba(220, 38, 38, 0.12);
+      --shadow: 0 12px 32px rgba(15, 23, 42, 0.12);
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 13px;
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    [hidden] {
+      display: none !important;
+    }
+
+    .mono {
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .num {
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Top Header */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 20px;
+      background: var(--bg-elev);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .topbar-left {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 14px;
+      letter-spacing: 0.01em;
+    }
+
+    .brand-icon {
+      width: 24px;
+      height: 24px;
+      color: var(--accent);
+      flex-shrink: 0;
+    }
+
+    .brand-sub {
+      color: var(--text-dim);
+      font-weight: 500;
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+    }
+
+    .nav-tabs {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 3px;
+    }
+
+    .nav-tab {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: transparent;
+      border: 0;
+      color: var(--text-muted);
+      padding: 5px 10px;
+      border-radius: 5px;
+      cursor: pointer;
+      font-size: 12px;
+      font-weight: 600;
+    }
+
+    .nav-tab:hover {
+      color: var(--text);
+      background: var(--bg-hover);
+    }
+
+    .nav-tab.active {
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+
+    .tab-badge {
+      display: inline-block;
+      min-width: 18px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-family: var(--mono);
+      background: var(--bg-elev-2);
+      color: var(--text-muted);
+      text-align: center;
+    }
+
+    .nav-tab.active .tab-badge {
+      background: var(--accent);
+      color: #06101b;
+    }
+
+    .topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .control-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      color: var(--text-muted);
+      font-size: 12px;
+    }
+
+    select, input[type="text"], input[type="number"], input[type="password"] {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 8px;
+      font-size: 12px;
+      font-family: inherit;
+    }
+
+    select:focus, input:focus, button:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 1px;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      background: var(--bg-elev-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .btn:hover:not(:disabled) {
+      background: var(--bg-hover);
+      border-color: var(--border-strong);
+    }
+
+    .btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .btn-primary {
+      background: var(--accent);
+      color: #06101b;
+      border-color: var(--accent);
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      background: var(--accent-dim);
+      border-color: var(--accent-dim);
+    }
+
+    .btn-warn {
+      background: var(--warn-soft);
+      color: var(--warn);
+      border-color: var(--warn);
+    }
+
+    .btn-accent-outline {
+      background: var(--accent-soft);
+      color: var(--accent);
+      border-color: var(--accent-dim);
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      border: 1px solid transparent;
+      white-space: nowrap;
+    }
+
+    .pill-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: currentColor;
+    }
+
+    .pill-ok {
+      background: var(--ok-soft);
+      color: var(--ok);
+      border-color: rgba(16, 185, 129, 0.35);
+    }
+
+    .pill-warn {
+      background: var(--warn-soft);
+      color: var(--warn);
+      border-color: rgba(245, 158, 11, 0.35);
+    }
+
+    .pill-bad {
+      background: var(--bad-soft);
+      color: var(--bad);
+      border-color: rgba(239, 68, 68, 0.35);
+    }
+
+    .pill-neutral {
+      background: var(--bg-elev-2);
+      color: var(--text-muted);
+      border-color: var(--border);
+    }
+
+    /* Main container */
+    .container {
+      max-width: 1440px;
+      margin: 0 auto;
+      padding: 16px 20px 32px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    /* Banners */
+    .banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 14px;
+      border-radius: var(--radius);
+      border: 1px solid var(--border);
+      font-size: 12px;
+    }
+
+    .banner-auth {
+      background: var(--warn-soft);
+      border-color: var(--warn);
+      color: var(--text);
+    }
+
+    .banner-halted {
+      background: var(--bad-soft);
+      border-color: var(--bad);
+      color: var(--text);
+    }
+
+    .banner-error {
+      background: var(--bg-elev);
+      border-color: var(--bad);
+      color: var(--bad);
+    }
+
+    .banner-text {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    /* KPI Grid */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+    }
+
+    @media (max-width: 1080px) {
+      .kpi-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    @media (max-width: 600px) {
+      .kpi-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .card {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .kpi-card {
+      flex-direction: row;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .kpi-body {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      min-width: 0;
+    }
+
+    .kpi-label {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-dim);
+    }
+
+    .kpi-value {
+      font-size: 26px;
+      font-weight: 700;
+      line-height: 1.15;
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .kpi-sub {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    .kpi-sub strong {
+      font-family: var(--mono);
+      color: var(--text);
+    }
+
+    .kpi-sub .text-ok {
+      color: var(--ok);
+    }
+
+    .kpi-sub .text-bad {
+      color: var(--bad);
+    }
+
+    .kpi-sub .text-warn {
+      color: var(--warn);
+    }
+
+    .donut-wrap {
+      width: 62px;
+      height: 62px;
+      flex-shrink: 0;
+    }
+
+    .donut-track {
+      fill: none;
+      stroke: var(--bg-elev-2);
+      stroke-width: 6;
+    }
+
+    .donut-active {
+      fill: none;
+      stroke: var(--ok);
+      stroke-width: 6;
+      stroke-linecap: butt;
+    }
+
+    .donut-halted {
+      fill: none;
+      stroke: var(--bad);
+      stroke-width: 6;
+      stroke-linecap: butt;
+    }
+
+    .donut-label {
+      fill: var(--text);
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 700;
+      text-anchor: middle;
+      dominant-baseline: central;
+    }
+
+    /* Section / Panel */
+    .panel {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow: hidden;
+    }
+
+    .panel-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 14px;
+      background: var(--bg-elev-2);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .panel-title {
+      font-size: 12px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .panel-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .filter-pills {
+      display: inline-flex;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      overflow: hidden;
+      background: var(--bg);
+    }
+
+    .filter-pill {
+      background: transparent;
+      border: 0;
+      border-right: 1px solid var(--border);
+      color: var(--text-muted);
+      padding: 4px 10px;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .filter-pill:last-child {
+      border-right: 0;
+    }
+
+    .filter-pill.active {
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+
+    .link-btn {
+      background: transparent;
+      border: 0;
+      color: var(--accent);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      padding: 2px 4px;
+    }
+
+    .link-btn:hover {
+      text-decoration: underline;
+    }
+
+    /* Dense HAProxy-style Tables */
+    .table-wrap {
+      width: 100%;
+      overflow-x: auto;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+    }
+
+    thead th {
+      text-align: left;
+      padding: 7px 10px;
+      background: var(--bg-elev-2);
+      color: var(--text-dim);
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+
+    tbody td {
+      padding: 6px 10px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: middle;
+      white-space: nowrap;
+    }
+
+    tbody tr.data-row {
+      cursor: pointer;
+    }
+
+    tbody tr.data-row:hover {
+      background: var(--bg-hover);
+    }
+
+    tbody tr.row-halted {
+      background: rgba(239, 68, 68, 0.06);
+    }
+
+    tbody tr.row-halted:hover {
+      background: rgba(239, 68, 68, 0.13);
+    }
+
+    tbody tr:last-child td {
+      border-bottom: 0;
+    }
+
+    .cell-truncate {
+      max-width: 240px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .tag {
+      display: inline-block;
+      margin-left: 6px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      font-size: 10px;
+      font-family: var(--mono);
+      background: var(--bg-elev-2);
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+    }
+
+    .empty-row td {
+      text-align: center;
+      color: var(--text-dim);
+      padding: 20px 10px;
+    }
+
+    .panel-footer {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 14px;
+      background: var(--bg-elev-2);
+      border-top: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    /* Slide-over Inspector Drawer */
+    .backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 40;
+      background: rgba(2, 6, 23, 0.65);
+    }
+
+    .drawer {
+      position: fixed;
+      top: 0;
+      right: 0;
+      bottom: 0;
+      z-index: 50;
+      width: min(620px, 100vw);
+      background: var(--bg-elev);
+      border-left: 1px solid var(--border);
+      box-shadow: var(--shadow);
+      display: flex;
+      flex-direction: column;
+    }
+
+    .drawer-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 12px 16px;
+      background: var(--bg-elev-2);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .drawer-title {
+      font-size: 14px;
+      font-weight: 700;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .drawer-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .kv-grid {
+      display: grid;
+      grid-template-columns: 150px minmax(0, 1fr);
+      gap: 6px 12px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 10px 12px;
+      font-size: 12px;
+    }
+
+    .kv-key {
+      color: var(--text-dim);
+      font-weight: 600;
+    }
+
+    .kv-val {
+      color: var(--text);
+      word-break: break-all;
+    }
+
+    .stepper {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .stepper-input {
+      width: 90px;
+      font-family: var(--mono);
+    }
+
+    .json-box {
+      margin: 0;
+      padding: 10px 12px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-family: var(--mono);
+      font-size: 11px;
+      line-height: 1.5;
+      overflow-x: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .section-heading {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-dim);
+      margin: 0 0 6px;
+    }
+
+    /* Auth Modal */
+    .modal {
+      position: fixed;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      z-index: 60;
+      width: min(460px, calc(100vw - 24px));
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      display: flex;
+      flex-direction: column;
+    }
+
+    .modal-body {
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .field label {
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--text-muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    .modal-footer {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      padding: 10px 16px;
+      background: var(--bg-elev-2);
+      border-top: 1px solid var(--border);
+    }
+
+    .muted {
+      color: var(--text-muted);
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand">
+        <svg class="brand-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M12 2L20 6.5V17.5L12 22L4 17.5V6.5L12 2Z" stroke="currentColor" stroke-width="2" />
+          <path d="M12 7V17M7.5 9.5L12 12L16.5 9.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+        </svg>
+        <div>
+          <div>dapr-ledger-checkpoint</div>
+          <div class="brand-sub">Read-only WORM Receiver Stats</div>
+        </div>
+      </div>
+
+      <span id="health-pill" class="pill pill-neutral">
+        <span class="pill-dot"></span>
+        <span id="health-pill-text">CONNECTING</span>
+      </span>
+
+      <nav class="nav-tabs" aria-label="Dashboard views">
+        <button type="button" class="nav-tab active" data-view="overview">Overview</button>
+        <button type="button" class="nav-tab" data-view="streams">
+          Streams <span id="tab-streams-count" class="tab-badge">0</span>
+        </button>
+        <button type="button" class="nav-tab" data-view="incidents">
+          Incidents <span id="tab-incidents-count" class="tab-badge">0</span>
+        </button>
+      </nav>
+    </div>
+
+    <div class="topbar-right">
+      <label class="control-group" for="refresh-interval">
+        <span>Auto</span>
+        <select id="refresh-interval">
+          <option value="0">Off</option>
+          <option value="2000">2s</option>
+          <option value="5000" selected>5s</option>
+          <option value="10000">10s</option>
+          <option value="30000">30s</option>
+        </select>
+      </label>
+      <span id="last-updated" class="mono muted" title="Last successful refresh">--:--:--</span>
+      <button type="button" id="refresh-btn" class="btn">Refresh</button>
+      <button type="button" id="auth-btn" class="btn">Auth</button>
+      <button type="button" id="theme-btn" class="btn">Light</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="auth-banner" class="banner banner-auth" hidden>
+      <div class="banner-text">
+        <strong>Authentication required:</strong>
+        <span id="auth-banner-detail">Protected endpoints returned HTTP 401/403.</span>
+      </div>
+      <button type="button" id="auth-banner-btn" class="btn btn-warn">Configure Session Auth</button>
+    </div>
+
+    <div id="halted-banner" class="banner banner-halted" hidden>
+      <div class="banner-text">
+        <strong>Integrity Alert:</strong>
+        <span id="halted-banner-text">0 halted stream(s) require operator review.</span>
+      </div>
+      <button type="button" id="halted-banner-btn" class="btn">Inspect Halted Streams</button>
+    </div>
+
+    <div id="error-banner" class="banner banner-error" hidden>
+      <div class="banner-text">
+        <strong>Refresh Error:</strong>
+        <span id="error-banner-text"></span>
+      </div>
+    </div>
+
+    <!-- KPI Cards -->
+    <section class="kpi-grid" aria-label="Receiver metrics summary">
+      <article class="card kpi-card">
+        <div class="kpi-body">
+          <div class="kpi-label">Streams</div>
+          <div id="kpi-streams-total" class="kpi-value">--</div>
+          <div class="kpi-sub">
+            <span>Active: <strong id="kpi-streams-active" class="text-ok">--</strong></span>
+            <span>Halted: <strong id="kpi-streams-halted" class="text-bad">--</strong></span>
+          </div>
+        </div>
+        <svg class="donut-wrap" viewBox="0 0 64 64" aria-hidden="true">
+          <circle class="donut-track" cx="32" cy="32" r="24" />
+          <circle id="donut-active-arc" class="donut-active" cx="32" cy="32" r="24" transform="rotate(-90 32 32)" stroke-dasharray="0 150.8" />
+          <circle id="donut-halted-arc" class="donut-halted" cx="32" cy="32" r="24" transform="rotate(-90 32 32)" stroke-dasharray="0 150.8" stroke-dashoffset="0" />
+          <text id="donut-pct" class="donut-label" x="32" y="32">--%</text>
+        </svg>
+      </article>
+
+      <article class="card kpi-card">
+        <div class="kpi-body">
+          <div class="kpi-label">Checkpoints</div>
+          <div id="kpi-checkpoints" class="kpi-value">--</div>
+          <div class="kpi-sub">
+            <span>Duplicates: <strong id="kpi-duplicates">--</strong></span>
+            <span>Last: <strong id="kpi-last-accepted">--</strong></span>
+          </div>
+        </div>
+      </article>
+
+      <article class="card kpi-card">
+        <div class="kpi-body">
+          <div class="kpi-label">Incidents &amp; Gaps</div>
+          <div id="kpi-incidents" class="kpi-value">--</div>
+          <div class="kpi-sub">
+            <span>Gaps: <strong id="kpi-gaps">--</strong></span>
+            <span>Timeouts: <strong id="kpi-gap-timeouts" class="text-warn">--</strong></span>
+          </div>
+        </div>
+      </article>
+
+      <article class="card kpi-card">
+        <div class="kpi-body">
+          <div class="kpi-label">Attestations &amp; Storage</div>
+          <div id="kpi-attestations" class="kpi-value">--</div>
+          <div class="kpi-sub">
+            <span>Last: <strong id="kpi-last-attestation">--</strong></span>
+            <span>Storage: <strong id="kpi-storage-status">--</strong></span>
+          </div>
+        </div>
+      </article>
+    </section>
+
+    <!-- Overview View -->
+    <section id="view-overview">
+      <div class="panel">
+        <div class="panel-header">
+          <div class="panel-title">
+            <span>Stream Cursors</span>
+            <div class="filter-pills" role="group" aria-label="Overview stream status filter">
+              <button type="button" class="filter-pill active" data-ov-status="">All</button>
+              <button type="button" class="filter-pill" data-ov-status="active">Active</button>
+              <button type="button" class="filter-pill" data-ov-status="halted">Halted</button>
+            </div>
+          </div>
+          <div class="panel-actions">
+            <button type="button" id="ov-view-all-streams" class="link-btn">View all &rarr;</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Status</th>
+                <th>App ID</th>
+                <th>Ledger</th>
+                <th>Stream Key</th>
+                <th>Version</th>
+                <th>Entry Hash</th>
+                <th>Checkpoint Hash</th>
+                <th>Updated</th>
+                <th>Halt Reason</th>
+              </tr>
+            </thead>
+            <tbody id="ov-streams-body">
+              <tr class="empty-row"><td colspan="9">Loading streams...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-header">
+          <div class="panel-title">Recent Security Incidents (Latest 10)</div>
+          <div class="panel-actions">
+            <button type="button" id="ov-view-all-incidents" class="link-btn">View all &rarr;</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Severity</th>
+                <th>Detected</th>
+                <th>Reason</th>
+                <th>Stream</th>
+                <th>Version</th>
+                <th>Key ID</th>
+                <th>Incident ID</th>
+              </tr>
+            </thead>
+            <tbody id="ov-incidents-body">
+              <tr class="empty-row"><td colspan="7">Loading incidents...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Streams View -->
+    <section id="view-streams" hidden>
+      <div class="panel">
+        <div class="panel-header">
+          <div class="panel-title">All Stream Cursors</div>
+          <div class="panel-actions">
+            <select id="streams-status-filter" aria-label="Filter by status">
+              <option value="">All statuses</option>
+              <option value="active">Active</option>
+              <option value="halted">Halted</option>
+            </select>
+            <input type="text" id="streams-app-filter" placeholder="app_id (server)" aria-label="Filter by app_id">
+            <input type="text" id="streams-ledger-filter" placeholder="ledger_id (server)" aria-label="Filter by ledger_id">
+            <input type="text" id="streams-search" placeholder="Filter stream_key (page)" aria-label="Search stream_key">
+            <select id="streams-limit" aria-label="Page size">
+              <option value="25">25 / page</option>
+              <option value="50" selected>50 / page</option>
+              <option value="100">100 / page</option>
+            </select>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Status</th>
+                <th>App ID</th>
+                <th>Ledger</th>
+                <th>Stream Key</th>
+                <th>Version</th>
+                <th>Entry Hash</th>
+                <th>Checkpoint Hash</th>
+                <th>Updated</th>
+                <th>Halt Reason</th>
+              </tr>
+            </thead>
+            <tbody id="streams-body">
+              <tr class="empty-row"><td colspan="9">Loading streams...</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="panel-footer">
+          <span id="streams-page-info" class="mono">0 items</span>
+          <div class="panel-actions">
+            <button type="button" id="streams-prev-btn" class="btn">Prev</button>
+            <button type="button" id="streams-next-btn" class="btn">Next</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Incidents View -->
+    <section id="view-incidents" hidden>
+      <div class="panel">
+        <div class="panel-header">
+          <div class="panel-title">Security Incidents</div>
+          <div class="panel-actions">
+            <select id="incidents-severity-filter" aria-label="Filter by severity">
+              <option value="">All severities</option>
+              <option value="halted">Halting only</option>
+              <option value="warning">Warning only</option>
+            </select>
+            <input type="text" id="incidents-search" placeholder="Search reason / stream / key" aria-label="Search incidents">
+            <select id="incidents-limit" aria-label="Incident limit">
+              <option value="50">50 rows</option>
+              <option value="100" selected>100 rows</option>
+              <option value="250">250 rows</option>
+              <option value="500">500 rows</option>
+            </select>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Severity</th>
+                <th>Detected</th>
+                <th>Reason</th>
+                <th>Stream</th>
+                <th>Version</th>
+                <th>Key ID</th>
+                <th>Incident ID</th>
+              </tr>
+            </thead>
+            <tbody id="incidents-body">
+              <tr class="empty-row"><td colspan="7">Loading incidents...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Slide-over Inspector Drawer -->
+  <div id="drawer-backdrop" class="backdrop" hidden></div>
+  <aside id="inspector-drawer" class="drawer" aria-label="Read-only record inspector" hidden>
+    <div class="drawer-header">
+      <div id="drawer-title" class="drawer-title mono">Inspector</div>
+      <button type="button" id="drawer-close-btn" class="btn">Close</button>
+    </div>
+    <div id="drawer-body" class="drawer-body"></div>
+  </aside>
+
+  <!-- Session Auth Modal (in-memory only) -->
+  <div id="auth-backdrop" class="backdrop" hidden></div>
+  <section id="auth-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="auth-modal-title" hidden>
+    <div class="drawer-header">
+      <div id="auth-modal-title" class="drawer-title">Session Authentication (In-Memory Only)</div>
+      <button type="button" id="auth-close-btn" class="btn">Close</button>
+    </div>
+    <div class="modal-body">
+      <p class="muted">
+        Credentials are held in JavaScript memory for this browser tab only and are never saved to storage.
+        Under Easy Auth, leave mode on Session / Easy Auth.
+      </p>
+      <div class="field">
+        <label for="auth-mode-select">Auth Mode</label>
+        <select id="auth-mode-select">
+          <option value="session">Session / Easy Auth (no custom headers)</option>
+          <option value="bearer">Bearer Token (Entra / Local JWT)</option>
+          <option value="dev">Dev Headers (X-Actor / X-Roles)</option>
+        </select>
+      </div>
+      <div id="auth-bearer-fields" class="field" hidden>
+        <label for="auth-bearer-input">Bearer Token</label>
+        <input type="password" id="auth-bearer-input" placeholder="Paste JWT token">
+      </div>
+      <div id="auth-dev-fields" hidden>
+        <div class="field">
+          <label for="auth-actor-input">X-Actor</label>
+          <input type="text" id="auth-actor-input" placeholder="auditor@example.com">
+        </div>
+        <div class="field">
+          <label for="auth-roles-input">X-Roles (comma-separated)</label>
+          <input type="text" id="auth-roles-input" placeholder="Checkpoint.Reader">
+        </div>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button type="button" id="auth-clear-btn" class="btn">Clear</button>
+      <button type="button" id="auth-apply-btn" class="btn btn-primary">Apply &amp; Refresh</button>
+    </div>
+  </section>
+
+  <script nonce="__CSP_NONCE__">
+    (function () {
+      "use strict";
+
+      const apiBase = window.location.pathname.replace(/\/dashboard\/?$/, "");
+
+      const state = {
+        view: "overview",
+        intervalMs: 5000,
+        timerId: null,
+        controller: null,
+        auth: {
+          mode: "session",
+          bearer: "",
+          actor: "",
+          roles: ""
+        },
+        authRequired: false,
+        authDetail: "",
+        readyz: null,
+        metrics: null,
+        overviewStatus: "",
+        overviewStreams: [],
+        streamsFilter: {
+          status: "",
+          app_id: "",
+          ledger_id: "",
+          search: "",
+          limit: 50,
+          offset: 0
+        },
+        streamsPage: { items: [], total: 0, limit: 50, offset: 0, has_more: false },
+        incidentsFilter: {
+          severity: "",
+          search: "",
+          limit: 100
+        },
+        incidents: [],
+        drawer: null
+      };
+
+      function el(tag, className, text) {
+        const node = document.createElement(tag);
+        if (className) {
+          node.className = className;
+        }
+        if (text !== undefined && text !== null) {
+          node.textContent = String(text);
+        }
+        return node;
+      }
+
+      function shortHash(value) {
+        if (!value || typeof value !== "string") {
+          return "--";
+        }
+        if (value.length <= 16) {
+          return value;
+        }
+        return value.slice(0, 8) + "..." + value.slice(-6);
+      }
+
+      function formatTime(iso) {
+        if (!iso) {
+          return "--";
+        }
+        const dt = new Date(iso);
+        if (Number.isNaN(dt.getTime())) {
+          return String(iso);
+        }
+        const diffSec = Math.floor((Date.now() - dt.getTime()) / 1000);
+        if (diffSec < 5) {
+          return "just now";
+        }
+        if (diffSec < 60) {
+          return diffSec + "s ago";
+        }
+        const diffMin = Math.floor(diffSec / 60);
+        if (diffMin < 60) {
+          return diffMin + "m ago";
+        }
+        const diffHr = Math.floor(diffMin / 60);
+        if (diffHr < 24) {
+          return diffHr + "h ago";
+        }
+        return dt.toISOString().slice(0, 16).replace("T", " ") + "Z";
+      }
+
+      function buildAuthHeaders() {
+        const headers = {};
+        if (state.auth.mode === "bearer" && state.auth.bearer) {
+          headers["Authorization"] = "Bearer " + state.auth.bearer;
+        } else if (state.auth.mode === "dev" && state.auth.actor) {
+          headers["X-Actor"] = state.auth.actor;
+          if (state.auth.roles) {
+            headers["X-Roles"] = state.auth.roles;
+          }
+        }
+        return headers;
+      }
+
+      async function apiGet(path, signal) {
+        const resp = await fetch(apiBase + path, {
+          method: "GET",
+          credentials: "same-origin",
+          headers: buildAuthHeaders(),
+          signal: signal
+        });
+        let body = null;
+        try {
+          body = await resp.json();
+        } catch (_err) {
+          body = null;
+        }
+        return { status: resp.status, ok: resp.ok, body: body };
+      }
+
+      function makeStatusPill(statusText, kind) {
+        const pill = el("span", "pill pill-" + kind);
+        pill.appendChild(el("span", "pill-dot"));
+        pill.appendChild(el("span", "", statusText));
+        return pill;
+      }
+
+      function renderHealthAndKpis() {
+        const pill = document.getElementById("health-pill");
+        const pillText = document.getElementById("health-pill-text");
+        const storageEl = document.getElementById("kpi-storage-status");
+
+        pill.className = "pill";
+        if (!state.readyz) {
+          pill.classList.add("pill-neutral");
+          pillText.textContent = "CONNECTING";
+          storageEl.textContent = "--";
+        } else if (state.readyz.storage === "unavailable") {
+          pill.classList.add("pill-bad");
+          pillText.textContent = "STORAGE UNAVAILABLE";
+          storageEl.textContent = "unavailable";
+        } else if (state.readyz.status === "degraded") {
+          pill.classList.add("pill-warn");
+          pillText.textContent = "DEGRADED";
+          storageEl.textContent = state.readyz.storage || "ok";
+        } else {
+          pill.classList.add("pill-ok");
+          pillText.textContent = "READY";
+          storageEl.textContent = state.readyz.storage || "ok";
+        }
+
+        const m = state.metrics;
+        const total = m ? m.total_streams : (state.readyz ? state.readyz.total_streams : null);
+        const active = m ? m.active_streams : (state.readyz ? state.readyz.active_streams : null);
+        const halted = m ? m.halted_streams : (state.readyz ? state.readyz.halted_streams : null);
+
+        document.getElementById("kpi-streams-total").textContent = total !== null && total !== undefined ? String(total) : "--";
+        document.getElementById("kpi-streams-active").textContent = active !== null && active !== undefined ? String(active) : "--";
+        document.getElementById("kpi-streams-halted").textContent = halted !== null && halted !== undefined ? String(halted) : "--";
+        document.getElementById("tab-streams-count").textContent = total !== null && total !== undefined ? String(total) : "0";
+
+        const circ = 2 * Math.PI * 24;
+        const activeArc = document.getElementById("donut-active-arc");
+        const haltedArc = document.getElementById("donut-halted-arc");
+        const donutPct = document.getElementById("donut-pct");
+
+        if (total && total > 0) {
+          const activeLen = (active / total) * circ;
+          const haltedLen = (halted / total) * circ;
+          activeArc.setAttribute("stroke-dasharray", activeLen.toFixed(2) + " " + circ.toFixed(2));
+          haltedArc.setAttribute("stroke-dasharray", haltedLen.toFixed(2) + " " + circ.toFixed(2));
+          haltedArc.setAttribute("stroke-dashoffset", (-activeLen).toFixed(2));
+          donutPct.textContent = Math.round((active / total) * 100) + "%";
+        } else {
+          activeArc.setAttribute("stroke-dasharray", "0 " + circ.toFixed(2));
+          haltedArc.setAttribute("stroke-dasharray", "0 " + circ.toFixed(2));
+          donutPct.textContent = total === 0 ? "100%" : "--%";
+        }
+
+        document.getElementById("kpi-checkpoints").textContent = m ? String(m.checkpoints_written) : "--";
+        document.getElementById("kpi-duplicates").textContent = m ? String(m.duplicates_accepted) : "--";
+        const lastAcc = document.getElementById("kpi-last-accepted");
+        lastAcc.textContent = m && m.last_accepted_at ? formatTime(m.last_accepted_at) : "--";
+        lastAcc.title = m && m.last_accepted_at ? m.last_accepted_at : "";
+
+        document.getElementById("kpi-incidents").textContent = m ? String(m.incidents_recorded) : "--";
+        document.getElementById("kpi-gaps").textContent = m ? String(m.gaps_deferred) : "--";
+        const gapTimeouts = m ? m.gap_timeouts : (state.readyz ? state.readyz.gap_timeouts : null);
+        document.getElementById("kpi-gap-timeouts").textContent = gapTimeouts !== null && gapTimeouts !== undefined ? String(gapTimeouts) : "--";
+        document.getElementById("tab-incidents-count").textContent = m ? String(m.incidents_recorded) : String(state.incidents.length);
+
+        document.getElementById("kpi-attestations").textContent = m ? String(m.attestations_verified) : "--";
+        const lastAtt = document.getElementById("kpi-last-attestation");
+        lastAtt.textContent = m && m.last_attestation_at ? formatTime(m.last_attestation_at) : "--";
+        lastAtt.title = m && m.last_attestation_at ? m.last_attestation_at : "";
+
+        const haltedBanner = document.getElementById("halted-banner");
+        if (halted && halted > 0) {
+          document.getElementById("halted-banner-text").textContent =
+            halted + " halted stream(s) require operator review.";
+          haltedBanner.hidden = false;
+        } else {
+          haltedBanner.hidden = true;
+        }
+      }
+
+      function renderBanners(errorMessage) {
+        const authBanner = document.getElementById("auth-banner");
+        const authBtn = document.getElementById("auth-btn");
+        if (state.authRequired) {
+          document.getElementById("auth-banner-detail").textContent =
+            state.authDetail || "Protected endpoints returned HTTP 401/403.";
+          authBanner.hidden = false;
+          authBtn.className = "btn btn-warn";
+        } else {
+          authBanner.hidden = true;
+          authBtn.className = state.auth.mode === "session" ? "btn" : "btn btn-accent-outline";
+        }
+
+        const errBanner = document.getElementById("error-banner");
+        if (errorMessage) {
+          document.getElementById("error-banner-text").textContent = errorMessage;
+          errBanner.hidden = false;
+        } else {
+          errBanner.hidden = true;
+        }
+      }
+
+      function renderStreamsRows(tbody, items) {
+        const rows = [];
+        if (!items || items.length === 0) {
+          const tr = el("tr", "empty-row");
+          const td = el("td", "", state.authRequired ? "Authentication required to load streams." : "No matching streams.");
+          td.colSpan = 9;
+          tr.appendChild(td);
+          rows.push(tr);
+          tbody.replaceChildren.apply(tbody, rows);
+          return;
+        }
+
+        for (let i = 0; i < items.length; i += 1) {
+          const cur = items[i];
+          const tr = el("tr", cur.status === "halted" ? "data-row row-halted" : "data-row");
+          tr.addEventListener("click", function () {
+            openStreamDrawer(cur);
+          });
+
+          const tdStatus = el("td");
+          tdStatus.appendChild(makeStatusPill(cur.status, cur.status === "halted" ? "bad" : "ok"));
+          tr.appendChild(tdStatus);
+
+          tr.appendChild(el("td", "mono", cur.app_id));
+          tr.appendChild(el("td", "mono", cur.ledger_id));
+          tr.appendChild(el("td", "mono", cur.stream_key));
+
+          const tdVer = el("td", "mono");
+          tdVer.appendChild(el("span", "", "v" + cur.last_version));
+          if (cur.start_version > 1) {
+            tdVer.appendChild(el("span", "tag", "start v" + cur.start_version));
+          }
+          tr.appendChild(tdVer);
+
+          const tdEntryHash = el("td", "mono", shortHash(cur.last_entry_hash));
+          tdEntryHash.title = cur.last_entry_hash || "";
+          tr.appendChild(tdEntryHash);
+
+          const tdCpHash = el("td", "mono", shortHash(cur.last_checkpoint_hash));
+          tdCpHash.title = cur.last_checkpoint_hash || "";
+          tr.appendChild(tdCpHash);
+
+          const tdUpdated = el("td", "mono", formatTime(cur.updated_at));
+          tdUpdated.title = cur.updated_at || "";
+          tr.appendChild(tdUpdated);
+
+          const tdReason = el("td", "cell-truncate mono", cur.halted_reason || "--");
+          tdReason.title = cur.halted_reason || "";
+          tr.appendChild(tdReason);
+
+          rows.push(tr);
+        }
+        tbody.replaceChildren.apply(tbody, rows);
+      }
+
+      function renderIncidentsRows(tbody, items) {
+        const rows = [];
+        if (!items || items.length === 0) {
+          const tr = el("tr", "empty-row");
+          const td = el("td", "", state.authRequired ? "Authentication required to load incidents." : "No security incidents recorded.");
+          td.colSpan = 7;
+          tr.appendChild(td);
+          rows.push(tr);
+          tbody.replaceChildren.apply(tbody, rows);
+          return;
+        }
+
+        for (let i = 0; i < items.length; i += 1) {
+          const inc = items[i];
+          const tr = el("tr", inc.halted ? "data-row row-halted" : "data-row");
+          tr.addEventListener("click", function () {
+            openIncidentDrawer(inc);
+          });
+
+          const tdSev = el("td");
+          tdSev.appendChild(makeStatusPill(inc.halted ? "HALT" : "WARN", inc.halted ? "bad" : "warn"));
+          tr.appendChild(tdSev);
+
+          const tdDet = el("td", "mono", formatTime(inc.detected_at));
+          tdDet.title = inc.detected_at || "";
+          tr.appendChild(tdDet);
+
+          const tdReason = el("td", "cell-truncate mono", inc.reason);
+          tdReason.title = inc.reason || "";
+          tr.appendChild(tdReason);
+
+          const streamLabel = [inc.app_id, inc.ledger_id, inc.stream_key].filter(Boolean).join("/") || "--";
+          const tdStream = el("td", "cell-truncate mono", streamLabel);
+          tdStream.title = streamLabel;
+          tr.appendChild(tdStream);
+
+          tr.appendChild(el("td", "mono", inc.version !== null && inc.version !== undefined ? "v" + inc.version : "--"));
+
+          const tdKey = el("td", "cell-truncate mono", shortHash(inc.key_id));
+          tdKey.title = inc.key_id || "";
+          tr.appendChild(tdKey);
+
+          const tdId = el("td", "mono", shortHash(inc.incident_id));
+          tdId.title = inc.incident_id || "";
+          tr.appendChild(tdId);
+
+          rows.push(tr);
+        }
+        tbody.replaceChildren.apply(tbody, rows);
+      }
+
+      function renderTables() {
+        renderStreamsRows(document.getElementById("ov-streams-body"), state.overviewStreams);
+        renderIncidentsRows(document.getElementById("ov-incidents-body"), state.incidents.slice(0, 10));
+
+        const search = state.streamsFilter.search.trim().toLowerCase();
+        const pageItems = search
+          ? state.streamsPage.items.filter(function (c) {
+              return (
+                c.stream_key.toLowerCase().indexOf(search) !== -1 ||
+                c.app_id.toLowerCase().indexOf(search) !== -1 ||
+                c.ledger_id.toLowerCase().indexOf(search) !== -1
+              );
+            })
+          : state.streamsPage.items;
+        renderStreamsRows(document.getElementById("streams-body"), pageItems);
+
+        const total = state.streamsPage.total || 0;
+        const offset = state.streamsPage.offset || 0;
+        const shown = state.streamsPage.items.length;
+        const from = total === 0 ? 0 : offset + 1;
+        const to = offset + shown;
+        document.getElementById("streams-page-info").textContent =
+          "Showing " + from + "-" + to + " of " + total;
+        document.getElementById("streams-prev-btn").disabled = offset <= 0;
+        document.getElementById("streams-next-btn").disabled = !state.streamsPage.has_more;
+
+        const incSev = state.incidentsFilter.severity;
+        const incQuery = state.incidentsFilter.search.trim().toLowerCase();
+        const filteredInc = state.incidents.filter(function (inc) {
+          if (incSev === "halted" && !inc.halted) {
+            return false;
+          }
+          if (incSev === "warning" && inc.halted) {
+            return false;
+          }
+          if (!incQuery) {
+            return true;
+          }
+          const haystack = [
+            inc.reason,
+            inc.app_id,
+            inc.ledger_id,
+            inc.stream_key,
+            inc.key_id,
+            inc.incident_id
+          ]
+            .filter(Boolean)
+            .join(" ")
+            .toLowerCase();
+          return haystack.indexOf(incQuery) !== -1;
+        });
+        renderIncidentsRows(document.getElementById("incidents-body"), filteredInc);
+      }
+
+      function addKvRow(grid, key, value, mono) {
+        grid.appendChild(el("div", "kv-key", key));
+        grid.appendChild(el("div", mono ? "kv-val mono" : "kv-val", value === null || value === undefined ? "--" : String(value)));
+      }
+
+      async function loadCheckpointVersion(cursor, version, container, titleNode) {
+        titleNode.textContent =
+          cursor.app_id + " / " + cursor.ledger_id + " / " + cursor.stream_key + " @ v" + version;
+        container.replaceChildren(el("div", "muted", "Loading WORM checkpoint v" + version + "..."));
+
+        const path =
+          "/checkpoints/" +
+          encodeURIComponent(cursor.app_id) +
+          "/" +
+          encodeURIComponent(cursor.ledger_id) +
+          "/" +
+          encodeURIComponent(cursor.stream_key) +
+          "/" +
+          encodeURIComponent(String(version));
+
+        try {
+          const res = await apiGet(path);
+          if (!res.ok) {
+            const detail = res.body && res.body.detail ? res.body.detail : "HTTP " + res.status;
+            container.replaceChildren(el("div", "muted", "Unable to load checkpoint: " + detail));
+            return;
+          }
+          const cp = res.body;
+          const wrap = el("div");
+          const kv = el("div", "kv-grid");
+          addKvRow(kv, "version", cp.entry.version, true);
+          addKvRow(kv, "actor", cp.entry.actor, true);
+          addKvRow(kv, "notes", cp.entry.notes, false);
+          addKvRow(kv, "timestamp", cp.entry.timestamp, true);
+          addKvRow(kv, "accepted_at", cp.accepted_at, true);
+          addKvRow(kv, "entry_hash", cp.entry_hash, true);
+          addKvRow(kv, "prev_hash", cp.entry.prev_hash, true);
+          addKvRow(kv, "checkpoint_hash", cp.checkpoint_hash, true);
+          addKvRow(kv, "prev_checkpoint_hash", cp.prev_checkpoint_hash, true);
+          addKvRow(kv, "chain_reset", cp.chain_reset, true);
+          addKvRow(kv, "key_id", cp.key_id, true);
+          addKvRow(kv, "algorithm", cp.algorithm, true);
+          addKvRow(kv, "signature", cp.signature, true);
+          wrap.appendChild(kv);
+
+          const payloadHeading = el("div", "section-heading", "Entry Payload");
+          wrap.appendChild(payloadHeading);
+          wrap.appendChild(el("pre", "json-box", JSON.stringify(cp.entry.payload, null, 2)));
+          container.replaceChildren(wrap);
+        } catch (err) {
+          container.replaceChildren(el("div", "muted", "Error loading checkpoint: " + err.message));
+        }
+      }
+
+      function openStreamDrawer(cursor) {
+        const drawer = document.getElementById("inspector-drawer");
+        const backdrop = document.getElementById("drawer-backdrop");
+        const title = document.getElementById("drawer-title");
+        const body = document.getElementById("drawer-body");
+
+        title.textContent = cursor.app_id + " / " + cursor.ledger_id + " / " + cursor.stream_key;
+
+        const cursorSection = el("div");
+        cursorSection.appendChild(el("div", "section-heading", "Stream Cursor"));
+        const kv = el("div", "kv-grid");
+        addKvRow(kv, "status", cursor.status, true);
+        addKvRow(kv, "start_version", cursor.start_version, true);
+        addKvRow(kv, "last_version", cursor.last_version, true);
+        addKvRow(kv, "last_entry_hash", cursor.last_entry_hash, true);
+        addKvRow(kv, "last_checkpoint_hash", cursor.last_checkpoint_hash, true);
+        addKvRow(kv, "updated_at", cursor.updated_at, true);
+        if (cursor.halted_reason) {
+          addKvRow(kv, "halted_reason", cursor.halted_reason, true);
+          addKvRow(kv, "halted_at", cursor.halted_at, true);
+        }
+        cursorSection.appendChild(kv);
+
+        const cpSection = el("div");
+        cpSection.appendChild(el("div", "section-heading", "WORM Checkpoint Record"));
+
+        const stepper = el("div", "stepper");
+        const prevBtn = el("button", "btn", "Prev");
+        prevBtn.type = "button";
+        const verInput = el("input", "stepper-input");
+        verInput.type = "number";
+        verInput.min = String(cursor.start_version || 1);
+        verInput.max = String(Math.max(1, cursor.last_version));
+        verInput.value = String(Math.max(1, cursor.last_version));
+        const goBtn = el("button", "btn", "Load");
+        goBtn.type = "button";
+        const nextBtn = el("button", "btn", "Next");
+        nextBtn.type = "button";
+        const latestBtn = el("button", "btn", "Latest");
+        latestBtn.type = "button";
+
+        stepper.appendChild(prevBtn);
+        stepper.appendChild(verInput);
+        stepper.appendChild(goBtn);
+        stepper.appendChild(nextBtn);
+        stepper.appendChild(latestBtn);
+        cpSection.appendChild(stepper);
+
+        const cpDetails = el("div");
+        cpSection.appendChild(cpDetails);
+
+        function syncVersion(nextVer) {
+          const minV = cursor.start_version || 1;
+          const maxV = Math.max(minV, cursor.last_version || 1);
+          const clamped = Math.max(minV, Math.min(maxV, nextVer));
+          verInput.value = String(clamped);
+          prevBtn.disabled = clamped <= minV;
+          nextBtn.disabled = clamped >= maxV;
+          loadCheckpointVersion(cursor, clamped, cpDetails, title);
+        }
+
+        prevBtn.addEventListener("click", function () {
+          syncVersion(Number(verInput.value) - 1);
+        });
+        nextBtn.addEventListener("click", function () {
+          syncVersion(Number(verInput.value) + 1);
+        });
+        latestBtn.addEventListener("click", function () {
+          syncVersion(cursor.last_version || 1);
+        });
+        goBtn.addEventListener("click", function () {
+          syncVersion(Number(verInput.value) || 1);
+        });
+
+        body.replaceChildren(cursorSection, cpSection);
+        backdrop.hidden = false;
+        drawer.hidden = false;
+
+        if (cursor.last_version >= 1) {
+          syncVersion(cursor.last_version);
+        } else {
+          cpDetails.replaceChildren(el("div", "muted", "No checkpoints written yet."));
+          prevBtn.disabled = true;
+          nextBtn.disabled = true;
+        }
+      }
+
+      function openIncidentDrawer(inc) {
+        const drawer = document.getElementById("inspector-drawer");
+        const backdrop = document.getElementById("drawer-backdrop");
+        const title = document.getElementById("drawer-title");
+        const body = document.getElementById("drawer-body");
+
+        title.textContent = "Incident · " + inc.incident_id;
+
+        const kv = el("div", "kv-grid");
+        addKvRow(kv, "incident_id", inc.incident_id, true);
+        addKvRow(kv, "severity", inc.halted ? "HALTING" : "WARNING", true);
+        addKvRow(kv, "detected_at", inc.detected_at, true);
+        addKvRow(kv, "reason", inc.reason, true);
+        addKvRow(kv, "app_id", inc.app_id, true);
+        addKvRow(kv, "ledger_id", inc.ledger_id, true);
+        addKvRow(kv, "stream_key", inc.stream_key, true);
+        addKvRow(kv, "version", inc.version, true);
+        addKvRow(kv, "key_id", inc.key_id, true);
+        addKvRow(kv, "event_id", inc.event_id, true);
+
+        const rawSection = el("div");
+        rawSection.appendChild(el("div", "section-heading", "Raw Event"));
+        rawSection.appendChild(el("pre", "json-box", JSON.stringify(inc.raw_event, null, 2)));
+
+        body.replaceChildren(kv, rawSection);
+        backdrop.hidden = false;
+        drawer.hidden = false;
+      }
+
+      function closeDrawer() {
+        document.getElementById("inspector-drawer").hidden = true;
+        document.getElementById("drawer-backdrop").hidden = true;
+      }
+
+      function setView(viewName) {
+        state.view = viewName;
+        document.getElementById("view-overview").hidden = viewName !== "overview";
+        document.getElementById("view-streams").hidden = viewName !== "streams";
+        document.getElementById("view-incidents").hidden = viewName !== "incidents";
+
+        const tabs = document.querySelectorAll(".nav-tab");
+        for (let i = 0; i < tabs.length; i += 1) {
+          tabs[i].classList.toggle("active", tabs[i].getAttribute("data-view") === viewName);
+        }
+      }
+
+      async function refreshAll() {
+        if (state.controller) {
+          state.controller.abort();
+        }
+        state.controller = new AbortController();
+        const signal = state.controller.signal;
+
+        const cpParams = new URLSearchParams();
+        if (state.streamsFilter.status) {
+          cpParams.set("status", state.streamsFilter.status);
+        }
+        if (state.streamsFilter.app_id.trim()) {
+          cpParams.set("app_id", state.streamsFilter.app_id.trim());
+        }
+        if (state.streamsFilter.ledger_id.trim()) {
+          cpParams.set("ledger_id", state.streamsFilter.ledger_id.trim());
+        }
+        cpParams.set("limit", String(state.streamsFilter.limit));
+        cpParams.set("offset", String(state.streamsFilter.offset));
+
+        const ovParams = new URLSearchParams();
+        if (state.overviewStatus) {
+          ovParams.set("status", state.overviewStatus);
+        }
+        ovParams.set("limit", "20");
+        ovParams.set("offset", "0");
+
+        const incParams = new URLSearchParams();
+        incParams.set("limit", String(state.incidentsFilter.limit));
+
+        let errMessage = "";
+        try {
+          const results = await Promise.all([
+            apiGet("/readyz", signal),
+            apiGet("/metrics", signal),
+            apiGet("/checkpoints?" + cpParams.toString(), signal),
+            apiGet("/checkpoints?" + ovParams.toString(), signal),
+            apiGet("/incidents?" + incParams.toString(), signal)
+          ]);
+
+          const readyzRes = results[0];
+          const metricsRes = results[1];
+          const streamsRes = results[2];
+          const ovStreamsRes = results[3];
+          const incRes = results[4];
+
+          if (readyzRes.body) {
+            state.readyz = readyzRes.body;
+          }
+
+          const authBlocked = [metricsRes, streamsRes, ovStreamsRes, incRes].find(function (r) {
+            return r.status === 401 || r.status === 403;
+          });
+
+          if (authBlocked) {
+            state.authRequired = true;
+            state.authDetail =
+              authBlocked.body && authBlocked.body.detail
+                ? authBlocked.body.detail + " (HTTP " + authBlocked.status + ")"
+                : "HTTP " + authBlocked.status;
+          } else {
+            state.authRequired = false;
+            state.authDetail = "";
+
+            if (metricsRes.ok && metricsRes.body) {
+              state.metrics = metricsRes.body;
+            } else if (!metricsRes.ok) {
+              errMessage = (metricsRes.body && metricsRes.body.detail) || "Failed to load /metrics";
+            }
+
+            if (streamsRes.ok && streamsRes.body) {
+              state.streamsPage = streamsRes.body;
+            } else if (!streamsRes.ok && !errMessage) {
+              errMessage = (streamsRes.body && streamsRes.body.detail) || "Failed to load /checkpoints";
+            }
+
+            if (ovStreamsRes.ok && ovStreamsRes.body) {
+              state.overviewStreams = ovStreamsRes.body.items || [];
+            }
+
+            if (incRes.ok && Array.isArray(incRes.body)) {
+              state.incidents = incRes.body;
+            } else if (!incRes.ok && !errMessage) {
+              errMessage = (incRes.body && incRes.body.detail) || "Failed to load /incidents";
+            }
+          }
+
+          const now = new Date();
+          const lastUpdated = document.getElementById("last-updated");
+          lastUpdated.textContent = now.toTimeString().slice(0, 8);
+          lastUpdated.title = now.toISOString();
+        } catch (err) {
+          if (err && err.name === "AbortError") {
+            return;
+          }
+          errMessage = err ? err.message : "Network error";
+        }
+
+        renderHealthAndKpis();
+        renderBanners(errMessage);
+        renderTables();
+      }
+
+      function resetTimer() {
+        if (state.timerId !== null) {
+          window.clearInterval(state.timerId);
+          state.timerId = null;
+        }
+        if (state.intervalMs > 0 && !document.hidden) {
+          state.timerId = window.setInterval(refreshAll, state.intervalMs);
+        }
+      }
+
+      function openAuthModal() {
+        document.getElementById("auth-mode-select").value = state.auth.mode;
+        document.getElementById("auth-bearer-input").value = state.auth.bearer;
+        document.getElementById("auth-actor-input").value = state.auth.actor;
+        document.getElementById("auth-roles-input").value = state.auth.roles;
+        syncAuthModalFields();
+        document.getElementById("auth-backdrop").hidden = false;
+        document.getElementById("auth-modal").hidden = false;
+      }
+
+      function closeAuthModal() {
+        document.getElementById("auth-backdrop").hidden = true;
+        document.getElementById("auth-modal").hidden = true;
+      }
+
+      function syncAuthModalFields() {
+        const mode = document.getElementById("auth-mode-select").value;
+        document.getElementById("auth-bearer-fields").hidden = mode !== "bearer";
+        document.getElementById("auth-dev-fields").hidden = mode !== "dev";
+      }
+
+      function bindEvents() {
+        const tabs = document.querySelectorAll(".nav-tab");
+        for (let i = 0; i < tabs.length; i += 1) {
+          tabs[i].addEventListener("click", function (ev) {
+            setView(ev.currentTarget.getAttribute("data-view"));
+          });
+        }
+
+        const ovPills = document.querySelectorAll("[data-ov-status]");
+        for (let i = 0; i < ovPills.length; i += 1) {
+          ovPills[i].addEventListener("click", function (ev) {
+            const target = ev.currentTarget;
+            state.overviewStatus = target.getAttribute("data-ov-status") || "";
+            for (let j = 0; j < ovPills.length; j += 1) {
+              ovPills[j].classList.toggle("active", ovPills[j] === target);
+            }
+            refreshAll();
+          });
+        }
+
+        document.getElementById("ov-view-all-streams").addEventListener("click", function () {
+          setView("streams");
+        });
+        document.getElementById("ov-view-all-incidents").addEventListener("click", function () {
+          setView("incidents");
+        });
+        document.getElementById("halted-banner-btn").addEventListener("click", function () {
+          state.streamsFilter.status = "halted";
+          state.streamsFilter.offset = 0;
+          document.getElementById("streams-status-filter").value = "halted";
+          setView("streams");
+          refreshAll();
+        });
+
+        document.getElementById("refresh-btn").addEventListener("click", refreshAll);
+        document.getElementById("refresh-interval").addEventListener("change", function (ev) {
+          state.intervalMs = Number(ev.target.value) || 0;
+          resetTimer();
+        });
+
+        document.getElementById("theme-btn").addEventListener("click", function (ev) {
+          const root = document.documentElement;
+          const nextTheme = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
+          root.setAttribute("data-theme", nextTheme);
+          ev.currentTarget.textContent = nextTheme === "dark" ? "Light" : "Dark";
+        });
+
+        document.getElementById("streams-status-filter").addEventListener("change", function (ev) {
+          state.streamsFilter.status = ev.target.value;
+          state.streamsFilter.offset = 0;
+          refreshAll();
+        });
+        document.getElementById("streams-app-filter").addEventListener("change", function (ev) {
+          state.streamsFilter.app_id = ev.target.value;
+          state.streamsFilter.offset = 0;
+          refreshAll();
+        });
+        document.getElementById("streams-ledger-filter").addEventListener("change", function (ev) {
+          state.streamsFilter.ledger_id = ev.target.value;
+          state.streamsFilter.offset = 0;
+          refreshAll();
+        });
+        document.getElementById("streams-search").addEventListener("input", function (ev) {
+          state.streamsFilter.search = ev.target.value;
+          renderTables();
+        });
+        document.getElementById("streams-limit").addEventListener("change", function (ev) {
+          state.streamsFilter.limit = Number(ev.target.value) || 50;
+          state.streamsFilter.offset = 0;
+          refreshAll();
+        });
+        document.getElementById("streams-prev-btn").addEventListener("click", function () {
+          state.streamsFilter.offset = Math.max(0, state.streamsFilter.offset - state.streamsFilter.limit);
+          refreshAll();
+        });
+        document.getElementById("streams-next-btn").addEventListener("click", function () {
+          if (state.streamsPage.has_more) {
+            state.streamsFilter.offset += state.streamsFilter.limit;
+            refreshAll();
+          }
+        });
+
+        document.getElementById("incidents-severity-filter").addEventListener("change", function (ev) {
+          state.incidentsFilter.severity = ev.target.value;
+          renderTables();
+        });
+        document.getElementById("incidents-search").addEventListener("input", function (ev) {
+          state.incidentsFilter.search = ev.target.value;
+          renderTables();
+        });
+        document.getElementById("incidents-limit").addEventListener("change", function (ev) {
+          state.incidentsFilter.limit = Number(ev.target.value) || 100;
+          refreshAll();
+        });
+
+        document.getElementById("drawer-close-btn").addEventListener("click", closeDrawer);
+        document.getElementById("drawer-backdrop").addEventListener("click", closeDrawer);
+
+        document.getElementById("auth-btn").addEventListener("click", openAuthModal);
+        document.getElementById("auth-banner-btn").addEventListener("click", openAuthModal);
+        document.getElementById("auth-close-btn").addEventListener("click", closeAuthModal);
+        document.getElementById("auth-backdrop").addEventListener("click", closeAuthModal);
+        document.getElementById("auth-mode-select").addEventListener("change", syncAuthModalFields);
+        document.getElementById("auth-clear-btn").addEventListener("click", function () {
+          state.auth = { mode: "session", bearer: "", actor: "", roles: "" };
+          closeAuthModal();
+          refreshAll();
+        });
+        document.getElementById("auth-apply-btn").addEventListener("click", function () {
+          state.auth = {
+            mode: document.getElementById("auth-mode-select").value,
+            bearer: document.getElementById("auth-bearer-input").value.trim(),
+            actor: document.getElementById("auth-actor-input").value.trim(),
+            roles: document.getElementById("auth-roles-input").value.trim()
+          };
+          closeAuthModal();
+          refreshAll();
+        });
+
+        document.addEventListener("keydown", function (ev) {
+          if (ev.key === "Escape") {
+            closeDrawer();
+            closeAuthModal();
+          }
+        });
+
+        document.addEventListener("visibilitychange", function () {
+          resetTimer();
+          if (!document.hidden) {
+            refreshAll();
+          }
+        });
+      }
+
+      bindEvents();
+      refreshAll();
+      resetTimer();
+    })();
+  </script>
+</body>
+</html>

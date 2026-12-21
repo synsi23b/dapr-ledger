@@ -28,6 +28,7 @@ from dapr_ledger.models import (
 )
 from dapr_ledger.reference.auth import AuthenticatedActor, Authenticator, get_current_actor
 from dapr_ledger.reference.config import INSECURE_DEV_ENV, ReferenceConfig, insecure_settings
+from dapr_ledger.reference.dashboard import render_dashboard_response
 from dapr_ledger.signing import KeyResolver
 from dapr_ledger.storage import CheckpointStorage
 from dapr_ledger.version import __version__
@@ -168,6 +169,7 @@ def create_app(
     app_api_token: str | None = None,
     read_role: str | None = None,
     readyz_fail_on_halted: bool | None = None,
+    dashboard_enabled: bool | None = None,
     config: ReferenceConfig | None = None,
 ) -> FastAPI:
     """Create the reference FastAPI Checkpoint Receiver application.
@@ -269,6 +271,16 @@ def create_app(
     @app.get("/health")
     async def health():
         return {"status": "ok", "service": "dapr-ledger-checkpoint"}
+
+    resolved_dashboard_enabled = (
+        cfg.dashboard_enabled if dashboard_enabled is None else dashboard_enabled
+    )
+    if resolved_dashboard_enabled:
+
+        @app.get("/dashboard", include_in_schema=False)
+        @app.get("/dashboard/", include_in_schema=False)
+        async def get_dashboard():
+            return render_dashboard_response()
 
     @app.get("/readyz")
     async def readyz(request: Request):

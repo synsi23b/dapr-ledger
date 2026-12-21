@@ -88,6 +88,7 @@ class ReferenceConfig:
     allowlist_reload_interval_seconds: float | None = 5.0
     local_public_key_reload_interval_seconds: float | None = 5.0
     readyz_fail_on_halted: bool = False
+    dashboard_enabled: bool = False
     log_format: str = "text"
     insecure_dev: bool = False
     _environ: dict[str, str] = field(default_factory=dict, repr=False)
@@ -214,6 +215,8 @@ class ReferenceConfig:
             allowlist_reload_interval_seconds=allowlist_reload,
             local_public_key_reload_interval_seconds=local_key_reload,
             readyz_fail_on_halted=env.get("READYZ_FAIL_ON_HALTED", "").strip().lower()
+            in ("1", "true", "yes"),
+            dashboard_enabled=env.get("DASHBOARD_ENABLED", "").strip().lower()
             in ("1", "true", "yes"),
             log_format=log_format,
             insecure_dev=env.get(INSECURE_DEV_ENV, "").strip().lower() in ("1", "true", "yes"),
