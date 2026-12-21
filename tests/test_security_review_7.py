@@ -24,7 +24,6 @@ from dapr_ledger.errors import LedgerTamperedError
 from dapr_ledger.jcs import canonicalize
 from dapr_ledger.ledger import Ledger
 from dapr_ledger.models import (
-    MAX_SCHEMA_VERSION,
     AllowlistConfig,
     AppAllowlistEntry,
     CheckpointRecord,
@@ -36,8 +35,6 @@ from dapr_ledger.models import (
     StreamCursor,
     StreamHead,
     StreamSnapshotData,
-    compile_schema_table,
-    resolve_schema_for_version,
 )
 from dapr_ledger.reconcile import Reconciler
 from dapr_ledger.reconcile_io import (
@@ -46,6 +43,7 @@ from dapr_ledger.reconcile_io import (
     ReconcileGateConfig,
     open_gate_resources,
 )
+from dapr_ledger.schema import MAX_SCHEMA_VERSION, LedgerSchema
 from dapr_ledger.signing import LocalSigner, SignerKeyResolver
 from dapr_ledger.storage import checkpoint_blob_name
 from dapr_ledger.testing import (
@@ -794,10 +792,10 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
         class _V0(BaseModel):
             x: int
 
-        table, _, _ = compile_schema_table([(0, _V0)])
+        schemas = LedgerSchema.compile([(0, _V0)])
         for bad_sv in (-1, True, MAX_SCHEMA_VERSION + 1):
             with self.assertRaises((TypeError, ValueError)):
-                resolve_schema_for_version(table, bad_sv)
+                schemas.resolve(bad_sv)
 
         big = 1 << 53
         with self.assertRaises(ValidationError):

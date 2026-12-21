@@ -18,10 +18,8 @@ from dapr_ledger.file_storage import FileCheckpointStorage
 from dapr_ledger.jcs import canonicalize
 from dapr_ledger.ledger import Ledger
 from dapr_ledger.models import (
-    MAX_SCHEMA_VERSION,
     LedgerEntry,
     LedgerEntryAppendedEvent,
-    SchemaSpec,
     StreamSnapshot,
     StreamSnapshotData,
 )
@@ -47,6 +45,12 @@ from dapr_ledger.registry import (
     reset,
     start_background_worker,
     stop_background_worker,
+)
+from dapr_ledger.schema import (
+    MAX_SCHEMA_VERSION,
+    LedgerSchema,
+    SchemaSpec,
+    UnregisteredSchemaVersionError,
 )
 from dapr_ledger.signing import LocalPemKeyResolver, LocalSigner
 from dapr_ledger.subscriber import DeliveryResult, DroppedEvent, DropReason, LedgerSubscriber
@@ -87,6 +91,7 @@ __all__ = [
     "LedgerPolicyError",
     "LedgerRollbackError",
     "LedgerRuntime",
+    "LedgerSchema",
     "LedgerSubscriber",
     "LedgerTamperedError",
     "LocalPemKeyResolver",
@@ -103,6 +108,7 @@ __all__ = [
     "StreamSnapshot",
     "StreamSnapshotData",
     "StreamVerificationResult",
+    "UnregisteredSchemaVersionError",
     "VersionDiff",
     "WormRecordIssue",
     "WormStreamReport",

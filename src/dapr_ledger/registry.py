@@ -17,9 +17,10 @@ from dapr_ledger.errors import (
     LedgerRollbackError,
 )
 from dapr_ledger.ledger import Ledger
-from dapr_ledger.models import SchemaSpec, validate_identifier
+from dapr_ledger.models import validate_identifier
 from dapr_ledger.outbox import Outbox
 from dapr_ledger.publisher import DaprEventPublisher, EventPublisher
+from dapr_ledger.schema import SchemaSpec
 from dapr_ledger.signing import KeyResolver, Signer
 from dapr_ledger.storage import LedgerStorage
 from dapr_ledger.version import __version__

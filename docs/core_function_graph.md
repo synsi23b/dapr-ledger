@@ -114,6 +114,7 @@ flowchart TD
 
     subgraph foundation["Core Primitives and Protocols"]
         jcs_c["jcs.canonicalize"]
+        sch_s["schema.LedgerSchema / extract_schema_version / UnregisteredSchemaVersionError"]
         al_pol["allowlist.AllowlistPolicy (is_authorized, expected_start_version)"]
         sig_s["signing.Signer / LocalSigner.sign"]
         sig_k["signing.KeyResolver / LocalPemKeyResolver.get_public_key"]

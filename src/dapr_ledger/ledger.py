@@ -20,24 +20,18 @@ from dapr_ledger.errors import (
 )
 from dapr_ledger.jcs import canonicalize
 from dapr_ledger.models import (
-    MAX_SCHEMA_VERSION,
     POLICY_OPT_IN_HASH,
     POLICY_SEALED_HASH,
     POLICY_STREAM_KEY,
     HeadAttestationData,
     HeadAttestationEvent,
     LedgerEntry,
-    SchemaSpec,
-    SchemaTable,
     StoredLedgerEntry,
     StreamHead,
     StreamSnapshot,
     StreamSnapshotData,
     StreamSummary,
     VerifiedLedgerEntry,
-    _validate_schema_version_int,
-    compile_schema_table,
-    resolve_schema_for_version,
     validate_identifier,
 )
 from dapr_ledger.outbox import (
@@ -47,6 +41,7 @@ from dapr_ledger.outbox import (
     Outbox,
 )
 from dapr_ledger.publisher import EventPublisher
+from dapr_ledger.schema import LedgerSchema, SchemaSpec, extract_schema_version
 from dapr_ledger.signing import KeyResolver, Signer, SignerKeyResolver
 from dapr_ledger.storage import (
     LedgerStorage,
@@ -120,13 +115,10 @@ class Ledger(Generic[TPayload]):
         on_tamper: Literal["halt", "continue"] = "halt",
         outbox: Outbox | None = None,
     ) -> None:
-        schema_table, schema_pairs, active_sv = compile_schema_table(
-            schema, schema_version=schema_version
-        )
-        active_schema = schema_table[-1] if schema_table is not None else None
+        schemas = LedgerSchema.compile(schema, schema_version=schema_version)
         self.app_id = validate_identifier(app_id, field_name="app_id")
         self.ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
-        self.stream_key = self._validate_stream_key_field(stream_key, active_schema)
+        self.stream_key = self._validate_stream_key_field(stream_key, schemas.active)
         self._storage = storage
         self._signer = signer
         self._key_resolver = key_resolver or SignerKeyResolver(signer)
@@ -154,10 +146,7 @@ class Ledger(Generic[TPayload]):
                 ledger_module_version=ledger_module_version,
             )
         )
-        self._schema_table = schema_table
-        self._schema_pairs = schema_pairs
-        self._schema_version = active_sv
-        self._schema = active_schema
+        self._schemas = schemas
         self.topic_name = topic_name
         self.ledger_module_version = ledger_module_version
         # In-process high-water mark per stream. Storage must never show an older head,
@@ -178,26 +167,16 @@ class Ledger(Generic[TPayload]):
     @property
     def schema(self) -> type[BaseModel] | None:
         """Active payload schema registered with this Ledger, if any."""
-        return self._schema
-
-    @property
-    def schema_table(self) -> SchemaTable | None:
-        """Flattened O(1) lookup tuple mapping schema_version to model class, if any."""
-        return self._schema_table
+        return self._schemas.active
 
     @property
     def schema_version(self) -> int:
         """Schema version stamped onto newly appended entries."""
-        return self._schema_version
+        return self._schemas.version
 
     def schema_for_version(self, schema_version: int) -> type[BaseModel] | None:
         """Return the registered payload schema for schema_version in O(1)."""
-        sv = _validate_schema_version_int(schema_version)
-        return (
-            None
-            if self._schema_table is None
-            else resolve_schema_for_version(self._schema_table, sv)
-        )
+        return self._schemas.resolve(schema_version)
 
     @property
     def on_tamper(self) -> Literal["halt", "continue"]:
@@ -218,30 +197,17 @@ class Ledger(Generic[TPayload]):
             raise ValueError(f"Ledger {self.ledger_id!r} on_tamper conflict: {self._on_tamper!r}")
         if topic is not None and topic != self.topic_name:
             raise ValueError(f"Ledger {self.ledger_id!r} topic conflict: {self.topic_name!r}")
-        new_table, new_pairs, new_sv = compile_schema_table(schema, schema_version=schema_version)
-        if new_table is not None:
-            if self._schema_table is not None:
-                if new_table != self._schema_table or (
-                    schema_version is not None and new_sv != self._schema_version
-                ):
-                    raise ValueError(f"Ledger {self.ledger_id!r} schema conflict")
-            elif self._schema_version != 0 and new_sv != self._schema_version:
-                raise ValueError(f"Ledger {self.ledger_id!r} schema_version conflict")
-        elif schema_version is not None and new_sv != self._schema_version:
-            raise ValueError(f"Ledger {self.ledger_id!r} schema_version conflict")
-        new_active = new_table[-1] if new_table is not None else None
+        merged = self._schemas.reconcile(
+            schema, schema_version=schema_version, label=f"Ledger {self.ledger_id!r}"
+        )
         if (
             stream_key is not None
-            and self._validate_stream_key_field(stream_key, new_active or self._schema)
-            != self.stream_key
+            and self._validate_stream_key_field(stream_key, merged.active) != self.stream_key
         ):
             raise ValueError(f"Ledger {self.ledger_id!r} stream_key conflict: {self.stream_key!r}")
-        if self._schema_table is None and new_table is not None:
-            self._validate_stream_key_field(self.stream_key, new_active)
-            self._schema_table = new_table
-            self._schema_pairs = new_pairs
-            self._schema = new_active
-            self._schema_version = new_sv
+        if merged is not self._schemas:
+            self._validate_stream_key_field(self.stream_key, merged.active)
+            self._schemas = merged
 
     def _regression_reason(self, stream_key: str, head: StreamHeadRef | None) -> str | None:
         known = self._known_heads.get(stream_key)
@@ -626,7 +592,7 @@ class Ledger(Generic[TPayload]):
                     "ledger_module_version": self.ledger_module_version,
                     "stream_key": stream_clean,
                     "version": version,
-                    "schema_version": self._schema_version,
+                    "schema_version": self._schemas.version,
                     "allow_chain_reset": allow_reset_entry,
                     "actor": actor_clean,
                     "notes": notes_clean,
@@ -645,7 +611,7 @@ class Ledger(Generic[TPayload]):
                 ledger_module_version=self.ledger_module_version,
                 stream_key=stream_clean,
                 version=version,
-                schema_version=self._schema_version,
+                schema_version=self._schemas.version,
                 allow_chain_reset=allow_reset_entry,
                 payload=payload_dict,
                 notes=notes_clean,
@@ -777,17 +743,7 @@ class Ledger(Generic[TPayload]):
         return ver + 1, eh, (self._verified_heads.get(stream_key) == (ver, eh))
 
     def validate_payload(self, payload: Any) -> tuple[Any, dict[str, Any]]:
-        if self._schema is not None:
-            validated = self._schema.model_validate(payload)
-            return validated, validated.model_dump(mode="json")
-        if isinstance(payload, BaseModel):
-            dumped = payload.model_dump(mode="json")
-            return dumped, dumped
-        if not isinstance(payload, dict):
-            raise TypeError(
-                f"Untyped ledger payload must be a dict or BaseModel, got {type(payload).__name__}"
-            )
-        return dict(payload), dict(payload)
+        return self._schemas.validate_write(payload)
 
     def _doc_to_entry(
         self,
@@ -796,16 +752,12 @@ class Ledger(Generic[TPayload]):
         validated_payload: Any = None,
     ) -> LedgerEntry[TPayload]:
         doc = stored_entry_to_dict(raw)
-        raw_sv = _validate_schema_version_int(
-            doc["schema_version"] if "schema_version" in doc else 0
+        raw_sv = extract_schema_version(doc)
+        if raw_sv is None:
+            raise ValueError("Invalid schema_version")
+        raw_payload = self._schemas.parse_payload(
+            raw_sv, validated_payload if validated_payload is not None else doc["payload"]
         )
-        raw_payload = validated_payload if validated_payload is not None else doc["payload"]
-        if self._schema_table is not None:
-            model_cls = resolve_schema_for_version(self._schema_table, raw_sv)
-            if model_cls is None:
-                raise ValueError(f"No schema registered for schema_version {raw_sv}")
-            if not isinstance(raw_payload, model_cls):
-                raw_payload = model_cls.model_validate(raw_payload)
         return LedgerEntry(
             app_id=doc.get("app_id", self.app_id),
             ledger_id=doc.get("ledger_id", self.ledger_id),
@@ -1320,7 +1272,7 @@ class Ledger(Generic[TPayload]):
         return await verify_chain(
             docs,
             key_resolver=self._key_resolver,
-            schema=self._schema_pairs,
+            schema=self._schemas,
             expected_start_version=expected_start_version,
             expected_app_id=self.app_id,
             expected_ledger_id=self.ledger_id,
@@ -1424,14 +1376,7 @@ class Ledger(Generic[TPayload]):
             if status == "valid":
                 status = "tampered"
                 reasons.append(f"v{latest_version}:invalid_entry_envelope")
-            raw_sv = doc["schema_version"] if "schema_version" in doc else 0
-            schema_version = (
-                raw_sv
-                if isinstance(raw_sv, int)
-                and not isinstance(raw_sv, bool)
-                and 0 <= raw_sv <= MAX_SCHEMA_VERSION
-                else None
-            )
+            schema_version = extract_schema_version(doc)
             return StreamSummary(
                 stream_key=stream_key,
                 latest_version=latest_version,

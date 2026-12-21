@@ -79,7 +79,6 @@ Use this table as a table of contents for the library classes. Each row links to
 | `Ledger` | `validate_payload(payload)` | Parse a payload against `schema` and return a model and dictionary. |
 | `Ledger` | `reconcile_registration(*, topic=None, schema=None, schema_version=None, stream_key=None)` | Make sure that repeated `get_ledger` calls match existing registration. |
 | `Ledger` | `schema` | Active Pydantic model class registered with this ledger, or `None`. |
-| `Ledger` | `schema_table` | Flattened `O(1)` lookup tuple mapping `schema_version` to model class, or `None`. |
 | `Ledger` | `schema_version` | Integer schema version stamped onto newly appended entries. |
 | `Ledger` | `schema_for_version(schema_version)` | Return the registered payload model class for `schema_version`. |
 | `Ledger` | `allowed_key_ids` | Frozenset of accepted signing key IDs, or `None`. |
@@ -154,7 +153,6 @@ Signers implement the `Signer` protocol to produce 64-byte ES256 (`IEEE P1363`) 
 | `LedgerSubscriber` | `handle_event(payload)` | Process a CloudEvent envelope or unwrapped event dictionary. |
 | `LedgerSubscriber` | `process_raw_event(raw_event)` | Inspect and dispatch an unwrapped `LedgerEntryAppendedEvent` dictionary. |
 | `LedgerSubscriber` | `policy` | Optional `AllowlistPolicy` bound to this subscriber. |
-| `LedgerSubscriber` | `schema_table` | Flattened `O(1)` lookup tuple mapping `schema_version` to model class, or `None`. |
 | `LedgerSubscriber` | `schema_for_version(schema_version)` | Return the registered payload model class for `schema_version`. |
 | `DaprPubSubRoute` | `subscription_config()` | Return the Dapr `/dapr/subscribe` dictionary for this route. |
 | `AllowlistPolicy` | `from_env(environ=None, *, reload_interval_seconds=None, clock=...)` | Load policy from `ALLOWLIST_JSON` or `ALLOWLIST_PATH` (fail-closed). |
