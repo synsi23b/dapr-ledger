@@ -14,17 +14,25 @@ from dapr_ledger.ledger import Ledger
 from dapr_ledger.models import (
     CheckpointRecord,
     SecurityIncident,
-    StoredLedgerEntry,
     StreamCursor,
     validate_identifier,
 )
 from dapr_ledger.outbox import stored_entry_to_event
 from dapr_ledger.publisher import EventPublisher
 from dapr_ledger.reconcile_io import LoadedWormStream as LoadedWormStream
-from dapr_ledger.reconcile_io import ReconcileGateConfig, WormLedgerReader, open_gate_resources
-from dapr_ledger.reconcile_io import WormStreamReader as WormStreamReader
+from dapr_ledger.reconcile_io import ReconcileGateConfig, open_gate_resources
 from dapr_ledger.signing import KeyResolver
-from dapr_ledger.storage import LedgerStorage, StoredEntry
+from dapr_ledger.storage import (
+    LedgerStorage,
+    StoredEntry,
+    checkpoint_to_stored_entry,
+    extract_stored_head,
+    inspect_stored_entry,
+    iter_chain_reset_candidates,
+    stored_entry_to_dict,
+)
+from dapr_ledger.storage import WormLedgerReader as WormLedgerReader
+from dapr_ledger.storage import WormStreamReader as WormStreamReader
 from dapr_ledger.verification import verify_chain, verify_producer_policy_snapshot
 from dapr_ledger.worm import verify_stream_checkpoints
 
@@ -242,7 +250,7 @@ def _index_producer_docs(
     all_reasons: list[str] = []
 
     for raw, res in zip(docs, chain_results, strict=True):
-        doc = raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else dict(raw)
+        doc = stored_entry_to_dict(raw)
         ver = doc.get("version")
         item_reasons = list(res.tamper_reasons)
         if not isinstance(ver, int) or isinstance(ver, bool) or ver < 1:
@@ -350,12 +358,8 @@ async def reconcile_stream(
     prod_reset_versions = {ver for ver, rec in worm_by_ver.items() if rec.chain_reset}
     if can_reset_ahead:
         for raw_doc in producer_docs:
-            dv = (
-                raw_doc.version
-                if isinstance(raw_doc, StoredLedgerEntry)
-                else raw_doc.get("version")
-            )
-            if isinstance(dv, int) and not isinstance(dv, bool) and dv > max_worm_ver:
+            dv = inspect_stored_entry(raw_doc).version
+            if dv is not None and dv > max_worm_ver:
                 prod_reset_versions.add(dv)
 
     chain_results = await verify_chain(
@@ -597,14 +601,8 @@ async def restore_stream_from_worm(
 
     producer_docs = await producer_storage.get_history(ledger_clean, stream_clean)
     if expected_app is None and producer_docs:
-        first_raw = producer_docs[0]
-        first_doc = (
-            first_raw.model_dump(mode="json")
-            if isinstance(first_raw, StoredLedgerEntry)
-            else first_raw
-        )
-        raw_app = first_doc.get("app_id")
-        if isinstance(raw_app, str):
+        raw_app = inspect_stored_entry(producer_docs[0]).app_id
+        if raw_app is not None:
             expected_app = validate_identifier(raw_app, field_name="app_id")
     if expected_app is None:
         expected_app = validate_identifier(worm_checkpoints[0].entry.app_id, field_name="app_id")
@@ -681,9 +679,8 @@ async def restore_stream_from_worm(
         )
         unpublished_vers: set[int] = set()
         for raw in unpublished_docs:
-            doc = raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else raw
-            raw_ver = doc.get("version")
-            if isinstance(raw_ver, int) and not isinstance(raw_ver, bool):
+            raw_ver = inspect_stored_entry(raw).version
+            if raw_ver is not None:
                 unpublished_vers.add(raw_ver)
 
         already_to_mark = [
@@ -694,25 +691,7 @@ async def restore_stream_from_worm(
 
         for ver in to_restore:
             cp = worm_by_ver[ver]
-            e = cp.entry
-            record = StoredLedgerEntry(
-                app_id=e.app_id,
-                ledger_id=e.ledger_id,
-                ledger_module_version=e.ledger_module_version,
-                stream_key=e.stream_key,
-                version=e.version,
-                schema_version=e.schema_version,
-                allow_chain_reset=e.allow_chain_reset,
-                actor=e.actor,
-                notes=e.notes,
-                timestamp=e.timestamp,
-                prev_hash=e.prev_hash,
-                payload=dict(e.payload),
-                entry_hash=cp.entry_hash,
-                key_id=cp.key_id,
-                algorithm=cp.algorithm,
-                signature=cp.signature,
-            )
+            record = checkpoint_to_stored_entry(cp)
             try:
                 await producer_storage.append_entry(ledger_clean, record)
             except ConcurrentWriteError as exc:
@@ -721,12 +700,7 @@ async def restore_stream_from_worm(
                 )
                 if not existing:
                     raise LedgerTamperedError(stream_clean, [f"fork_detected:v{ver}"]) from exc
-                ex_raw = existing[0]
-                ex_hash = (
-                    ex_raw.entry_hash
-                    if isinstance(ex_raw, StoredLedgerEntry)
-                    else ex_raw.get("entry_hash")
-                )
+                ex_hash = inspect_stored_entry(existing[0]).entry_hash
                 if ex_hash != cp.entry_hash:
                     raise LedgerTamperedError(stream_clean, [f"fork_detected:v{ver}"]) from exc
             await producer_storage.mark_published(ledger_clean, stream_clean, ver)
@@ -854,12 +828,8 @@ async def replay_ahead_entries(
     reset_at_next = False
     if can_reset_ahead and after_version >= 1:
         for raw in docs:
-            doc = raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else raw
-            if (
-                doc.get("version") == after_version + 1
-                and doc.get("prev_hash") is None
-                and doc.get("allow_chain_reset") is True
-            ):
+            meta = inspect_stored_entry(raw)
+            if meta.version == after_version + 1 and meta.is_chain_reset():
                 reset_at_next = True
                 break
 
@@ -867,12 +837,7 @@ async def replay_ahead_entries(
         [
             d
             for d in docs
-            if isinstance(
-                v := (d.version if isinstance(d, StoredLedgerEntry) else d.get("version")),
-                int,
-            )
-            and not isinstance(v, bool)
-            and v > after_version
+            if (v := inspect_stored_entry(d).version) is not None and v > after_version
         ]
         if reset_at_next
         else docs
@@ -927,19 +892,6 @@ async def replay_ahead_entries(
     return ahead_versions
 
 
-def _extract_head(raw: StoredEntry | None) -> tuple[int, str] | None:
-    if raw is None:
-        return None
-    doc = raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else raw
-    ver = doc.get("version")
-    eh = doc.get("entry_hash")
-    if not isinstance(ver, int) or isinstance(ver, bool) or ver < 1:
-        raise ValueError("corrupted head version")
-    if not isinstance(eh, str) or not eh:
-        raise ValueError("corrupted head entry_hash")
-    return ver, eh
-
-
 async def _verify_producer_gate_prefix(
     app_id: str,
     ledger_id: str,
@@ -959,23 +911,13 @@ async def _verify_producer_gate_prefix(
         ledger_id, stream_key, min_version=start_version, max_version=max_version
     )
     reset_versions: set[int] = set()
-    for idx in range(len(docs) - 1, -1, -1):
-        raw = docs[idx]
-        doc = raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else raw
-        v = doc.get("version")
-        if (
-            isinstance(v, int)
-            and not isinstance(v, bool)
-            and v > 1
-            and doc.get("prev_hash") is None
-            and doc.get("allow_chain_reset") is True
-        ):
-            cp = await worm_reader.get_checkpoint(app_id, ledger_id, stream_key, v)
-            if cp is not None and cp.chain_reset and cp.entry_hash == doc.get("entry_hash"):
-                docs = docs[idx:]
-                start_version = v
-                reset_versions.add(v)
-                break
+    for idx, ver, meta in iter_chain_reset_candidates(docs, min_version=2):
+        cp = await worm_reader.get_checkpoint(app_id, ledger_id, stream_key, ver)
+        if cp is not None and cp.chain_reset and cp.entry_hash == meta.entry_hash:
+            docs = docs[idx:]
+            start_version = ver
+            reset_versions.add(ver)
+            break
     chain_results = await verify_chain(
         docs,
         key_resolver=key_resolver,
@@ -1035,7 +977,7 @@ async def _verify_stream_gate(
 
     latest_raw = await producer_storage.get_latest(ledger_id, stream_key)
     try:
-        prod_head = _extract_head(latest_raw)
+        prod_head = extract_stored_head(latest_raw)
     except (KeyError, TypeError, ValueError):
         return StreamGateOutcome(
             stream_key=stream_key,

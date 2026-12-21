@@ -48,7 +48,14 @@ from dapr_ledger.outbox import (
 )
 from dapr_ledger.publisher import EventPublisher
 from dapr_ledger.signing import KeyResolver, Signer, SignerKeyResolver
-from dapr_ledger.storage import LedgerStorage, StoredEntry
+from dapr_ledger.storage import (
+    LedgerStorage,
+    StoredEntry,
+    extract_stored_head,
+    inspect_stored_entry,
+    iter_chain_reset_candidates,
+    stored_entry_to_dict,
+)
 from dapr_ledger.verification import (
     ChainEntryResult,
     canonical_attestation_digest,
@@ -236,20 +243,6 @@ class Ledger(Generic[TPayload]):
             self._schema = new_active
             self._schema_version = new_sv
 
-    @staticmethod
-    def _head_of(raw: StoredEntry | None) -> StreamHeadRef | None:
-        if raw is None:
-            return None
-        if isinstance(raw, StoredLedgerEntry):
-            ver, eh = raw.version, raw.entry_hash
-        else:
-            ver, eh = raw["version"], raw["entry_hash"]
-        if not isinstance(ver, int) or isinstance(ver, bool) or ver < 1:
-            raise ValueError("corrupted head version")
-        if not isinstance(eh, str) or not eh:
-            raise ValueError("corrupted head entry_hash")
-        return ver, eh
-
     def _regression_reason(self, stream_key: str, head: StreamHeadRef | None) -> str | None:
         known = self._known_heads.get(stream_key)
         if known is None:
@@ -278,7 +271,7 @@ class Ledger(Generic[TPayload]):
         fresh_docs = await self._fetch_from_known(stream_key, known_ver)
         if not fresh_docs:
             try:
-                latest_head = self._head_of(
+                latest_head = extract_stored_head(
                     await self._storage.get_latest(self.ledger_id, stream_key)
                 )
             except (KeyError, TypeError, ValueError) as exc:
@@ -287,7 +280,10 @@ class Ledger(Generic[TPayload]):
                 stream_key, [self._regression_reason(stream_key, latest_head) or reason]
             )
         try:
-            fresh_head, first_head = self._head_of(fresh_docs[-1]), self._head_of(fresh_docs[0])
+            fresh_head, first_head = (
+                extract_stored_head(fresh_docs[-1]),
+                extract_stored_head(fresh_docs[0]),
+            )
         except (KeyError, TypeError, ValueError) as exc:
             raise LedgerTamperedError(stream_key, ["corrupted_head"]) from exc
         fresh_reason = self._regression_reason(stream_key, fresh_head)
@@ -345,7 +341,7 @@ class Ledger(Generic[TPayload]):
     async def _verify_existing_streams_allow_reset(self) -> None:
         for sk in await self._storage.list_stream_keys(self.ledger_id):
             raw = await self._storage.get_latest(self.ledger_id, sk)
-            ver = raw.version if isinstance(raw, StoredLedgerEntry) else (raw or {}).get("version")
+            ver = inspect_stored_entry(raw).version if raw is not None else None
             if raw is None or not isinstance(ver, int) or isinstance(ver, bool) or ver < 1:
                 raise LedgerPolicyError(
                     "on_tamper='continue' is only allowed on new ledgers; "
@@ -578,8 +574,8 @@ class Ledger(Generic[TPayload]):
         known = self._known_heads.get(stream_clean)
         highest = known[0] if known is not None else 1
         for doc in await self._storage.get_history(self.ledger_id, stream_clean):
-            dv = doc.version if isinstance(doc, StoredLedgerEntry) else doc.get("version")
-            if isinstance(dv, int) and not isinstance(dv, bool) and dv > highest:
+            dv = inspect_stored_entry(doc).version
+            if dv is not None and dv > highest:
                 highest = dv
         snap = await self._storage.get_latest_snapshot(self.ledger_id, stream_clean)
         if snap is not None and snap.snapshot.version > highest:
@@ -701,7 +697,7 @@ class Ledger(Generic[TPayload]):
         self, stream_key: str, latest: StoredEntry | None
     ) -> tuple[int, str | None, bool]:
         try:
-            head = self._head_of(latest)
+            head = extract_stored_head(latest)
         except (KeyError, TypeError, ValueError) as exc:
             raise LedgerTamperedError(stream_key, ["corrupted_head"]) from exc
 
@@ -739,7 +735,7 @@ class Ledger(Generic[TPayload]):
                 if reasons:
                     raise LedgerTamperedError(stream_key, reasons)
                 try:
-                    tip = self._head_of(checked[-1].doc)
+                    tip = extract_stored_head(checked[-1].doc)
                 except (KeyError, TypeError, ValueError) as exc:
                     raise LedgerTamperedError(stream_key, ["corrupted_head"]) from exc
                 if tip is None:
@@ -757,11 +753,7 @@ class Ledger(Generic[TPayload]):
         if latest is None or head is None:
             return 1, None, True
         ver, eh = head
-        head_allows_reset = (
-            latest.allow_chain_reset
-            if isinstance(latest, StoredLedgerEntry)
-            else bool(latest.get("allow_chain_reset") is True)
-        )
+        head_allows_reset = inspect_stored_entry(latest).allow_chain_reset
         checked = await verify_chain(
             [latest],
             key_resolver=self._key_resolver,
@@ -803,7 +795,7 @@ class Ledger(Generic[TPayload]):
         *,
         validated_payload: Any = None,
     ) -> LedgerEntry[TPayload]:
-        doc = raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else raw
+        doc = stored_entry_to_dict(raw)
         raw_sv = _validate_schema_version_int(
             doc["schema_version"] if "schema_version" in doc else 0
         )
@@ -837,7 +829,7 @@ class Ledger(Generic[TPayload]):
         try:
             return self._doc_to_entry(raw)
         except (ValidationError, KeyError, TypeError, ValueError):
-            return raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else raw
+            return stored_entry_to_dict(raw)
 
     async def _sign_snapshot(
         self, stream_key: str, version: int, entry_hash: str
@@ -915,7 +907,7 @@ class Ledger(Generic[TPayload]):
         for stream_key in await self._storage.list_stream_keys(self.ledger_id):
             raw = await self._storage.get_latest(self.ledger_id, stream_key)
             try:
-                head = self._head_of(raw)
+                head = extract_stored_head(raw)
                 if head is not None:
                     heads.append(
                         StreamHead(stream_key=stream_key, version=head[0], entry_hash=head[1])
@@ -1009,23 +1001,8 @@ class Ledger(Generic[TPayload]):
     def _find_chain_reset_tail(
         self, docs: list[StoredEntry], *, min_version: int = 2
     ) -> tuple[list[StoredEntry], int] | None:
-        for idx in range(len(docs) - 1, -1, -1):
-            raw = docs[idx]
-            ver = raw.version if isinstance(raw, StoredLedgerEntry) else raw.get("version")
-            prev = raw.prev_hash if isinstance(raw, StoredLedgerEntry) else raw.get("prev_hash")
-            acr = (
-                raw.allow_chain_reset
-                if isinstance(raw, StoredLedgerEntry)
-                else raw.get("allow_chain_reset")
-            )
-            if (
-                isinstance(ver, int)
-                and not isinstance(ver, bool)
-                and ver >= min_version
-                and prev is None
-                and acr is True
-            ):
-                return docs[idx:], ver
+        for idx, ver, _ in iter_chain_reset_candidates(docs, min_version=min_version):
+            return docs[idx:], ver
         return None
 
     async def get_latest(self, stream_key: str) -> LedgerEntry[TPayload] | None:
@@ -1218,14 +1195,14 @@ class Ledger(Generic[TPayload]):
             if not tail_anchor:
                 raise LedgerRollbackError(stream_clean, [f"rollback:known_v{known[0]}_got_empty"])
             try:
-                if self._head_of(tail_anchor[0]) != known:
+                if extract_stored_head(tail_anchor[0]) != known:
                     raise LedgerRollbackError(
                         stream_clean, [f"fork:known_v{known[0]}_hash_changed"]
                     )
                 prefix_docs = [
                     d
                     for d in tail_anchor
-                    if (h := self._head_of(d)) is not None and h[0] < min_version
+                    if (h := extract_stored_head(d)) is not None and h[0] < min_version
                 ]
             except (KeyError, TypeError, ValueError) as exc:
                 raise LedgerTamperedError(stream_clean, ["corrupted_head"]) from exc
@@ -1279,7 +1256,7 @@ class Ledger(Generic[TPayload]):
                 latest_raw = await self._storage.get_latest(self.ledger_id, stream_clean)
                 if latest_raw is not None:
                     try:
-                        tip = self._head_of(latest_raw)
+                        tip = extract_stored_head(latest_raw)
                     except (KeyError, TypeError, ValueError) as exc:
                         raise LedgerTamperedError(stream_clean, ["corrupted_head"]) from exc
                     if tip is not None and tip[0] >= cursor_ver:
@@ -1426,7 +1403,7 @@ class Ledger(Generic[TPayload]):
                 tamper_reasons=reasons,
             )
         except (ValidationError, KeyError, TypeError, ValueError):
-            doc = raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else dict(raw)
+            doc = stored_entry_to_dict(raw)
             raw_ver = doc.get("version")
             latest_version = (
                 raw_ver if isinstance(raw_ver, int) and not isinstance(raw_ver, bool) else None
@@ -1504,7 +1481,7 @@ class Ledger(Generic[TPayload]):
             ]
             latest_doc = verified[-1].doc
             try:
-                latest_head: StreamHeadRef | None = self._head_of(latest_doc)
+                latest_head: StreamHeadRef | None = extract_stored_head(latest_doc)
             except (KeyError, TypeError, ValueError):
                 latest_head = None
 

@@ -251,8 +251,10 @@ class TestHeadAttestation(_Base):
         self.assertEqual(len(self.pub.attestations), 1)  # receiver still gets told
 
         # Corrupted head entry_hash and corrupted fresh_docs in _guard_head
+        from dapr_ledger.storage import extract_stored_head
+
         with self.assertRaises(ValueError):
-            led._head_of({"version": 1, "entry_hash": ""})
+            extract_stored_head({"version": 1, "entry_hash": ""})
         from unittest.mock import AsyncMock, patch
 
         with (

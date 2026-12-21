@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import math
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol
@@ -15,6 +15,7 @@ from dapr_ledger._internal import normalize_timestamp
 from dapr_ledger.errors import ConcurrentWriteError, LedgerTamperedError
 from dapr_ledger.models import (
     CheckpointRecord,
+    LedgerEntryData,
     LedgerPolicyMarker,
     LedgerPolicyRecord,
     SecurityIncident,
@@ -24,6 +25,92 @@ from dapr_ledger.models import (
 )
 
 StoredEntry = StoredLedgerEntry | dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class StoredEntryMeta:
+    """Zero-copy metadata view over a valid StoredLedgerEntry or corrupted raw mapping."""
+
+    app_id: str | None
+    stream_key: str | None
+    version: int | None
+    entry_hash: str | None
+    has_null_prev_hash: bool
+    allow_chain_reset: bool
+
+    def is_chain_reset(self, *, min_version: int = 2) -> bool:
+        """True iff version >= min_version, prev_hash is None, and reset opted in."""
+        return (
+            self.version is not None
+            and self.version >= min_version
+            and self.has_null_prev_hash
+            and self.allow_chain_reset
+        )
+
+
+def inspect_stored_entry(raw: StoredEntry | Mapping[str, Any]) -> StoredEntryMeta:
+    """Extract safe metadata from a StoredEntry or mapping without calling model_dump()."""
+    if isinstance(raw, StoredLedgerEntry):
+        return StoredEntryMeta(
+            app_id=raw.app_id,
+            stream_key=raw.stream_key,
+            version=raw.version if _is_strict_int(raw.version) and raw.version >= 1 else None,
+            entry_hash=raw.entry_hash or None,
+            has_null_prev_hash=raw.prev_hash is None,
+            allow_chain_reset=raw.allow_chain_reset is True,
+        )
+    rv, rp, reh = raw.get("version"), raw.get("prev_hash"), raw.get("entry_hash")
+    ra, rsk = raw.get("app_id"), raw.get("stream_key")
+    return StoredEntryMeta(
+        app_id=ra if isinstance(ra, str) else None,
+        stream_key=rsk if isinstance(rsk, str) else None,
+        version=rv if _is_strict_int(rv) and rv >= 1 else None,
+        entry_hash=reh if isinstance(reh, str) and reh else None,
+        has_null_prev_hash=rp is None,
+        allow_chain_reset=raw.get("allow_chain_reset") is True,
+    )
+
+
+def stored_entry_to_dict(raw: StoredEntry | LedgerEntryData | Mapping[str, Any]) -> dict[str, Any]:
+    """Convert a StoredEntry, LedgerEntryData, or mapping to a dict, preserving bad fields."""
+    if isinstance(raw, (StoredLedgerEntry, LedgerEntryData)):
+        return raw.model_dump(mode="json")
+    return dict(raw)
+
+
+def extract_stored_head(raw: StoredEntry | Mapping[str, Any] | None) -> tuple[int, str] | None:
+    """Return validated (version, entry_hash) or None; raise ValueError on corrupted head."""
+    if raw is None:
+        return None
+    meta = inspect_stored_entry(raw)
+    if meta.version is None:
+        raise ValueError("corrupted head version")
+    if meta.entry_hash is None:
+        raise ValueError("corrupted head entry_hash")
+    return meta.version, meta.entry_hash
+
+
+def iter_chain_reset_candidates(
+    docs: Sequence[StoredEntry | Mapping[str, Any]],
+    *,
+    min_version: int = 2,
+) -> Iterator[tuple[int, int, StoredEntryMeta]]:
+    """Yield (index, version, meta) from tail to head for every Chain Reset candidate."""
+    for idx in range(len(docs) - 1, -1, -1):
+        meta = inspect_stored_entry(docs[idx])
+        if meta.version is not None and meta.is_chain_reset(min_version=min_version):
+            yield idx, meta.version, meta
+
+
+def checkpoint_to_stored_entry(record: CheckpointRecord) -> StoredLedgerEntry:
+    """Convert a verified CheckpointRecord into an immutable StoredLedgerEntry."""
+    return StoredLedgerEntry(
+        **record.entry.model_dump(mode="python"),
+        entry_hash=record.entry_hash,
+        key_id=record.key_id,
+        algorithm=record.algorithm,
+        signature=record.signature,
+    )
 
 
 def deserialize_stored_entry(raw: Mapping[str, Any]) -> StoredEntry:
@@ -156,8 +243,8 @@ class LedgerStorage(Protocol):
     async def list_stream_keys(self, ledger_id: str) -> list[str]: ...
 
 
-class CheckpointStorage(Protocol):
-    async def ensure_containers(self) -> None: ...
+class WormStreamReader(Protocol):
+    """Read-only seam for loading Checkpoints, Stream Cursor, and Halt Marker of one WORM Stream."""
 
     async def get_checkpoint(
         self, app_id: str, ledger_id: str, stream_key: str, version: int
@@ -167,19 +254,28 @@ class CheckpointStorage(Protocol):
         self, app_id: str, ledger_id: str, stream_key: str
     ) -> CheckpointRecord | None: ...
 
-    async def put_checkpoint_if_absent(self, record: CheckpointRecord) -> None: ...
-
     async def get_cursor(
         self, app_id: str, ledger_id: str, stream_key: str
     ) -> tuple[StreamCursor | None, str | None]: ...
 
+    async def get_halt(
+        self, app_id: str, ledger_id: str, stream_key: str
+    ) -> SecurityIncident | None: ...
+
+
+class WormLedgerReader(WormStreamReader, Protocol):
+    """Extended WORM Stream reader capable of listing Stream Cursors for an entire Ledger."""
+
+    async def list_stream_cursors(self, app_id: str, ledger_id: str) -> list[StreamCursor]: ...
+
+
+class CheckpointStorage(WormStreamReader, Protocol):
+    async def ensure_containers(self) -> None: ...
+    async def put_checkpoint_if_absent(self, record: CheckpointRecord) -> None: ...
     async def put_cursor(self, cursor: StreamCursor, etag: str | None) -> None: ...
     async def list_cursors(self) -> list[StreamCursor]: ...
     async def put_incident(self, incident: SecurityIncident) -> None: ...
     async def list_incidents(self, limit: int = 100) -> list[SecurityIncident]: ...
-    async def get_halt(
-        self, app_id: str, ledger_id: str, stream_key: str
-    ) -> SecurityIncident | None: ...
     async def list_halts(self) -> list[SecurityIncident]: ...
     async def put_ledger_policy_if_absent(self, record: LedgerPolicyRecord) -> None: ...
     async def get_ledger_policy(

@@ -11,7 +11,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequenc
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, Protocol
+from typing import Any, Literal
 from urllib.parse import quote
 
 import httpx2
@@ -37,41 +37,20 @@ from dapr_ledger.mongo import MongoLedgerStorage
 from dapr_ledger.postgres import PostgresLedgerStorage
 from dapr_ledger.publisher import DaprEventPublisher, EventPublisher
 from dapr_ledger.signing import KeyResolver, LocalPemKeyResolver, LocalSigner
-from dapr_ledger.storage import LedgerStorage, _encode_seg, checkpoint_blob_name, halt_blob_name
+from dapr_ledger.storage import (
+    LedgerStorage,
+    _encode_seg,
+    checkpoint_blob_name,
+    halt_blob_name,
+)
+from dapr_ledger.storage import WormLedgerReader as WormLedgerReader
+from dapr_ledger.storage import WormStreamReader as WormStreamReader
 from dapr_ledger.verification import checkpoint_records_equivalent
 
 logger = logging.getLogger(__name__)
 
 _TRANSIENT_HTTP_STATUSES = frozenset({429, 502, 503, 504})
 _CURSOR_PROBE_CONCURRENCY = 16
-
-
-class WormStreamReader(Protocol):
-    """Read-only seam for loading WORM checkpoints, cursor, and halt state for one stream."""
-
-    async def get_checkpoint(
-        self, app_id: str, ledger_id: str, stream_key: str, version: int
-    ) -> CheckpointRecord | None: ...
-
-    async def get_latest_checkpoint(
-        self, app_id: str, ledger_id: str, stream_key: str
-    ) -> CheckpointRecord | None: ...
-
-    async def get_cursor(
-        self, app_id: str, ledger_id: str, stream_key: str
-    ) -> tuple[StreamCursor | None, str | None]: ...
-
-    async def get_halt(
-        self, app_id: str, ledger_id: str, stream_key: str
-    ) -> SecurityIncident | None: ...
-
-
-class WormLedgerReader(WormStreamReader, Protocol):
-    """Extended WORM reader capable of listing stream cursors for an entire ledger."""
-
-    async def list_stream_cursors(self, app_id: str, ledger_id: str) -> list[StreamCursor]: ...
-
-    async def close(self) -> None: ...
 
 
 class LoadedWormStream(BaseModel):

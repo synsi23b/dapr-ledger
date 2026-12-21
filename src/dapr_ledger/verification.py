@@ -8,7 +8,7 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import Any, Literal, cast
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes
@@ -37,9 +37,7 @@ from dapr_ledger.models import (
     resolve_schema_for_version,
 )
 from dapr_ledger.signing import KeyResolver
-
-if TYPE_CHECKING:
-    from dapr_ledger.storage import LedgerStorage
+from dapr_ledger.storage import LedgerStorage, stored_entry_to_dict
 
 logger = logging.getLogger(__name__)
 
@@ -75,7 +73,7 @@ def _valid_schema_version(value: Any) -> bool:
 def _extract_schema_version(
     entry: LedgerEntryData | StoredLedgerEntry | Mapping[str, Any],
 ) -> Any:
-    if isinstance(entry, (LedgerEntryData, StoredLedgerEntry)):
+    if not isinstance(entry, Mapping):
         return entry.schema_version
     return entry["schema_version"] if "schema_version" in entry else 0
 
@@ -83,7 +81,7 @@ def _extract_schema_version(
 def _extract_allow_chain_reset(
     entry: LedgerEntryData | StoredLedgerEntry | Mapping[str, Any],
 ) -> Any:
-    if isinstance(entry, (LedgerEntryData, StoredLedgerEntry)):
+    if not isinstance(entry, Mapping):
         return entry.allow_chain_reset
     return entry["allow_chain_reset"] if "allow_chain_reset" in entry else False
 
@@ -161,11 +159,7 @@ async def verify_entry(
     allowed_key_ids: Collection[str] | None = None,
 ) -> EntryVerificationResult:
     """Verify a single Ledger Entry's canonical SHA-256 hash and ES256 proof."""
-    raw_ts = (
-        entry.timestamp
-        if isinstance(entry, (LedgerEntryData, StoredLedgerEntry))
-        else entry.get("timestamp")
-    )
+    raw_ts = entry.get("timestamp") if isinstance(entry, Mapping) else entry.timestamp
     try:
         normalize_timestamp(raw_ts)  # type: ignore[arg-type]
     except (TypeError, ValueError):
@@ -345,7 +339,7 @@ async def verify_chain(
     seen_any = False
 
     for raw in docs:
-        doc = raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else dict(raw)
+        doc = stored_entry_to_dict(raw)
         reasons: list[str] = [
             f"context_mismatch:{field}"
             for field, expected in expected_context.items()

@@ -624,7 +624,10 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
                 updated_at="2026-12-12T12:00:00Z",
             )
             await cp_storage.put_cursor(halted_cur, None)
-            got_h, _ = await receiver._persist_halted_cursor(
+            from dapr_ledger.worm_state import heal_worm_stream, persist_halted_cursor
+
+            got_h, _ = await persist_halted_cursor(
+                receiver._storage,
                 "app1",
                 "orders",
                 "s-halted",
@@ -642,7 +645,7 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
                 update={"stream_key": "s-orphan", "status": "active", "halted_reason": None}
             )
             await cp_storage.put_cursor(orphan_cur, None)
-            orphan_state = await receiver._resolve_stream_state("app1", "orders", "s-orphan")
+            orphan_state = await heal_worm_stream(receiver._storage, "app1", "orders", "s-orphan")
             self.assertEqual(
                 (orphan_state.status, orphan_state.cursor, orphan_state.tip),
                 ("empty", None, None),

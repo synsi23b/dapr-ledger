@@ -5,13 +5,13 @@
     "core": {
       "source": "src/dapr_ledger",
       "test_dir": "tests",
-      "total_min": 99.0,
+      "total_min": 99.1,
       "files": {
         "src/dapr_ledger/__init__.py": 100.0,
         "src/dapr_ledger/_internal.py": 100.0,
         "src/dapr_ledger/allowlist.py": 100.0,
         "src/dapr_ledger/azure.py": 99.8,
-        "src/dapr_ledger/checkpoint.py": 97.8,
+        "src/dapr_ledger/checkpoint.py": 99.2,
         "src/dapr_ledger/dapr_http.py": 100.0,
         "src/dapr_ledger/dapr_state.py": 97.7,
         "src/dapr_ledger/errors.py": 100.0,
@@ -38,7 +38,8 @@
         "src/dapr_ledger/testing.py": 95.2,
         "src/dapr_ledger/verification.py": 100.0,
         "src/dapr_ledger/version.py": 100.0,
-        "src/dapr_ledger/worm.py": 98.7
+        "src/dapr_ledger/worm.py": 98.7,
+        "src/dapr_ledger/worm_state.py": 99.5
       }
     },
     "cli": {

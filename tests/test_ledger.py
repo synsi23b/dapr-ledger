@@ -894,7 +894,10 @@ class TestLedgerEdgeCasesAndFallbacks(unittest.IsolatedAsyncioTestCase):
             ),
         ]
         with patch.object(ledger, "_verify_docs", return_value=good_tip_res):
-            with patch.object(ledger, "_head_of", side_effect=[(2, e2.entry_hash), None]):
+            with patch(
+                "dapr_ledger.ledger.extract_stored_head",
+                side_effect=[(2, e2.entry_hash), None],
+            ):
                 with self.assertRaisesRegex(LedgerTamperedError, "corrupted_head"):
                     await ledger._verify_append_base("s1", v2_doc)
 

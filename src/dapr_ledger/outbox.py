@@ -11,9 +11,14 @@ from collections.abc import Callable, Sequence
 from typing import Any, Literal
 
 from dapr_ledger._internal import normalize_timestamp
-from dapr_ledger.models import LedgerEntryAppendedEvent, LedgerEntryData, StoredLedgerEntry
+from dapr_ledger.models import LedgerEntryAppendedEvent, LedgerEntryData
 from dapr_ledger.publisher import EventPublisher
-from dapr_ledger.storage import LedgerStorage, StoredEntry
+from dapr_ledger.storage import (
+    LedgerStorage,
+    StoredEntry,
+    inspect_stored_entry,
+    stored_entry_to_dict,
+)
 from dapr_ledger.version import __version__
 
 logger = logging.getLogger(__name__)
@@ -51,7 +56,7 @@ def stored_entry_to_event(
     default_module_version: str | None = None,
 ) -> LedgerEntryAppendedEvent:
     """Convert a StoredLedgerEntry or raw dict into a wire LedgerEntryAppendedEvent."""
-    doc = raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else raw
+    doc = stored_entry_to_dict(raw)
     app_id = doc["app_id"] if default_app_id is None else doc.get("app_id", default_app_id)
     lid = doc["ledger_id"] if default_ledger_id is None else doc.get("ledger_id", default_ledger_id)
     lmv = (
@@ -271,17 +276,15 @@ class Outbox:
 
             by_stream: dict[str, list[tuple[int, StoredEntry]]] = defaultdict(list)
             for raw in docs:
-                if isinstance(raw, StoredLedgerEntry):
-                    sk, raw_ver = raw.stream_key, raw.version
-                else:
-                    sk, raw_ver = str(raw.get("stream_key", "")), raw.get("version")
+                meta = inspect_stored_entry(raw)
+                sk = meta.stream_key or ""
                 if sk in excluded:
                     continue
-                if not isinstance(raw_ver, int) or isinstance(raw_ver, bool) or raw_ver < 1:
+                if meta.version is None:
                     _fail_stream(sk)
-                    logger.warning("Outbox publish failed for %s v%s: invalid version", sk, raw_ver)
+                    logger.warning("Outbox publish failed for %s: invalid version", sk)
                     continue
-                by_stream[sk].append((raw_ver, raw))
+                by_stream[sk].append((meta.version, raw))
 
             if effective_ttl is not None and by_stream:
                 active_queues, newly_unleased = await self._acquire_leases(

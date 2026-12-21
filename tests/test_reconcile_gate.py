@@ -790,12 +790,12 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
 
     async def test_reconcile_gate_additional_branch_coverage(self) -> None:
         from dapr_ledger.models import SecurityIncident
-        from dapr_ledger.reconcile import _extract_head
         from dapr_ledger.reconcile_io import (
             _close_obj,
             _require_async_mongo_client,
             _require_default_azure_credential,
         )
+        from dapr_ledger.storage import extract_stored_head
 
         # 1. _close_obj & ImportError helpers
         await _close_obj(None)
@@ -815,12 +815,12 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ImportError):
                 _require_async_mongo_client()
 
-        # 2. _extract_head, replay_ahead_entries anchor/tamper, _verify_stream_gate tampered/forked
-        self.assertIsNone(_extract_head(None))
+        # 2. extract_stored_head, replay_ahead_entries anchor/tamper, _verify_stream_gate
+        self.assertIsNone(extract_stored_head(None))
         with self.assertRaises(ValueError):
-            _extract_head({"version": 0, "entry_hash": "x"})
+            extract_stored_head({"version": 0, "entry_hash": "x"})
         with self.assertRaises(ValueError):
-            _extract_head({"version": 1, "entry_hash": ""})
+            extract_stored_head({"version": 1, "entry_hash": ""})
 
         await self.orders.append({"v": 1}, actor="a", notes="v1", stream_key="br1")
         await self.orders.append({"v": 2}, actor="a", notes="v2", stream_key="br1")
