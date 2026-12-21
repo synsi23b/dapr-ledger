@@ -498,14 +498,15 @@ async def attack_tamper_storage(
         if not isinstance(doc, dict):
             raise ValueError(f"Entry {stream!r} v{target_ver} not found in Dapr state store")
 
-        original_payload = doc.get("payload")
+        payload_key = "p" if "p" in doc else "payload"
+        original_payload = doc.get(payload_key)
         mutated = dict(doc)
         if payload is not None:
-            mutated["payload"] = payload
+            mutated[payload_key] = payload
         else:
             new_payload = dict(original_payload) if isinstance(original_payload, dict) else {}
             new_payload["tampered_in_storage"] = True
-            mutated["payload"] = new_payload
+            mutated[payload_key] = new_payload
 
         await raw.state_save(cfg.statestore, _state_item(ekey, mutated, etag=etag), metadata=meta)
 
@@ -517,7 +518,7 @@ async def attack_tamper_storage(
             "version": target_ver,
             "state_key": ekey,
             "original_payload": original_payload,
-            "mutated_payload": mutated["payload"],
+            "mutated_payload": mutated[payload_key],
         },
     )
 
@@ -557,13 +558,16 @@ async def attack_rollback_storage(
                 consistency=None,
                 metadata=meta,
             )
-            if not isinstance(target_doc, dict) or not isinstance(
-                target_doc.get("entry_hash"), str
-            ):
+            eh = (
+                target_doc.get("eh")
+                if isinstance(target_doc, dict) and "eh" in target_doc
+                else (target_doc.get("entry_hash") if isinstance(target_doc, dict) else None)
+            )
+            if not isinstance(eh, str):
                 raise ValueError(f"Target rollback entry v{target_ver} missing in Dapr state store")
             new_head = {
                 "version": target_ver,
-                "entry_hash": target_doc["entry_hash"],
+                "entry_hash": eh,
             }
             await raw.state_save(
                 cfg.statestore, _state_item(hkey, new_head, etag=head_etag), metadata=meta

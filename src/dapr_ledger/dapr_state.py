@@ -30,10 +30,12 @@ from dapr_ledger.storage import (
     _encode_seg,
     deserialize_stored_entry,
     deserialize_stream_snapshot,
+    inspect_stored_entry,
     normalize_published_versions,
     parse_cursor_payload,
     resolve_unpublished_filter,
     select_unpublished_versions,
+    serialize_stored_entry,
     validate_append_continuity,
     validate_lease_request,
 )
@@ -194,7 +196,7 @@ class DaprStateLedgerStorage(_DaprClientMixin):
 
     async def append_entry(self, ledger_id: str, record: StoredLedgerEntry) -> StoredLedgerEntry:
         max_retries = 5
-        doc = record.model_dump(mode="json")
+        doc = serialize_stored_entry(record)
         meta = _ledger_meta(ledger_id)
         ekey = self._entry_key(ledger_id, record.stream_key, record.version)
         hkey = self._head_key(ledger_id, record.stream_key)
@@ -423,21 +425,18 @@ class DaprStateLedgerStorage(_DaprClientMixin):
             docs.extend(chunk_docs)
             if not chunk_docs and end < end_ver:
                 break
-        docs.sort(
-            key=lambda d: (
-                (0, d["version"])
-                if isinstance(d.get("version"), int) and not isinstance(d.get("version"), bool)
-                else (1, 0)
-            )
+        entries = [deserialize_stored_entry(d) for d in docs]
+        entries.sort(
+            key=lambda e: (0, v) if (v := inspect_stored_entry(e).version) is not None else (1, 0)
         )
         expected_count = end_ver - start_ver + 1
         if (
             end_ver == max_ver
-            and len(docs) < expected_count
-            and (not docs or docs[-1].get("version") != max_ver)
+            and len(entries) < expected_count
+            and (not entries or inspect_stored_entry(entries[-1]).version != max_ver)
         ):
-            docs.append({"version": None, "missing_head_version": max_ver})
-        return [deserialize_stored_entry(d) for d in docs]
+            entries.append({"version": None, "missing_head_version": max_ver})
+        return entries
 
     async def put_snapshot(self, ledger_id: str, snapshot: StreamSnapshot) -> None:
         if snapshot.snapshot.ledger_id != ledger_id:

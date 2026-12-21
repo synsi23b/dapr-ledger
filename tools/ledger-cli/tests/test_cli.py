@@ -702,7 +702,7 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
                 {
                     "version": 1,
                     "entry_hash": dapr.items["dapr-ledger:entry:demo_ledger:rec-s1:0000000001"][0][
-                        "entry_hash"
+                        "eh"
                     ],
                 },
                 99,

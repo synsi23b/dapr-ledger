@@ -18,6 +18,7 @@ from dapr_ledger.storage import (
     normalize_published_versions,
     resolve_unpublished_filter,
     select_unpublished_versions,
+    serialize_stored_entry,
     validate_append_continuity,
     validate_lease_request,
 )
@@ -141,7 +142,7 @@ class MongoLedgerStorage:
     async def ensure_indexes(self, ledger_id: str) -> None:
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
         col = self._collection(ledger_id)
-        await col.create_index([("stream_key", 1), ("version", 1)], unique=True)
+        await col.create_index([("sk", 1), ("v", 1)], unique=True)
         snap_col = self._collection(f"{ledger_id}__snapshots")
         await snap_col.create_index(
             [("snapshot.stream_key", 1), ("snapshot.version", 1)], unique=True
@@ -164,11 +165,11 @@ class MongoLedgerStorage:
 
         col = self._collection(ledger_id)
         latest = await col.find_one(
-            {"stream_key": stream_key},
-            projection={"version": 1, "entry_hash": 1},
-            sort=[("version", -1)],
+            {"sk": stream_key},
+            projection={"v": 1, "eh": 1},
+            sort=[("v", -1)],
         )
-        current_head = None if latest is None else (latest.get("version"), latest.get("entry_hash"))
+        current_head = None if latest is None else (latest.get("v"), latest.get("eh"))
         validate_append_continuity(stream_key, record, current_head)
 
         heads = self._collection(self.heads_collection)
@@ -183,7 +184,7 @@ class MongoLedgerStorage:
             await heads.update_one(head_filter, head_update, upsert=True)
 
         try:
-            await col.insert_one(record.model_dump(mode="json"))
+            await col.insert_one(serialize_stored_entry(record))
         except duplicate_key_error as exc:
             raise ConcurrentWriteError(
                 f"Concurrent update detected for stream {stream_key!r}; retry."
@@ -343,12 +344,12 @@ class MongoLedgerStorage:
             newly_missing = False
             for sk, vers in wanted_by_stream.items():
                 docs = await col.find(
-                    {"stream_key": sk, "version": {"$gte": min(vers), "$lte": max(vers)}},
-                    sort=[("version", 1)],
+                    {"sk": sk, "v": {"$gte": min(vers), "$lte": max(vers)}},
+                    sort=[("v", 1)],
                 ).to_list(length=None)
                 present: set[int] = set()
                 for doc in docs:
-                    dv = doc.get("version")
+                    dv = doc.get("v")
                     if _is_strict_int(dv):
                         present.add(dv)
                         found[(sk, dv)] = deserialize_stored_entry(doc)
@@ -358,11 +359,11 @@ class MongoLedgerStorage:
                     head_ver, updated_at = head_meta[sk]
                     if self._is_stale_head(updated_at, now):
                         latest = await col.find_one(
-                            {"stream_key": sk}, projection={"version": 1}, sort=[("version", -1)]
+                            {"sk": sk}, projection={"v": 1}, sort=[("v", -1)]
                         )
                         actual_max = (
-                            latest.get("version")
-                            if isinstance(latest, dict) and _is_strict_int(latest.get("version"))
+                            latest.get("v")
+                            if isinstance(latest, dict) and _is_strict_int(latest.get("v"))
                             else 0
                         )
                         if actual_max < head_ver:
@@ -382,9 +383,7 @@ class MongoLedgerStorage:
     async def get_latest(self, ledger_id: str, stream_key: str) -> StoredEntry | None:
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
         stream_key = validate_identifier(stream_key, field_name="stream_key")
-        doc = await self._collection(ledger_id).find_one(
-            {"stream_key": stream_key}, sort=[("version", -1)]
-        )
+        doc = await self._collection(ledger_id).find_one({"sk": stream_key}, sort=[("v", -1)])
         return deserialize_stored_entry(doc) if doc is not None else None
 
     async def get_history(
@@ -400,15 +399,15 @@ class MongoLedgerStorage:
         stream_key = validate_identifier(stream_key, field_name="stream_key")
         if limit is not None and limit < 1:
             raise ValueError("limit must be >= 1")
-        query: dict[str, Any] = {"stream_key": stream_key}
+        query: dict[str, Any] = {"sk": stream_key}
         ver_filter: dict[str, int] = {}
         if min_version > 1:
             ver_filter["$gte"] = min_version
         if max_version is not None:
             ver_filter["$lte"] = max_version
         if ver_filter:
-            query["version"] = ver_filter
-        cursor = self._collection(ledger_id).find(query, sort=[("version", 1)])
+            query["v"] = ver_filter
+        cursor = self._collection(ledger_id).find(query, sort=[("v", 1)])
         if limit is not None:
             cursor = cursor.limit(limit)
         docs = await cursor.to_list(length=limit)
@@ -441,5 +440,5 @@ class MongoLedgerStorage:
 
     async def list_stream_keys(self, ledger_id: str) -> list[str]:
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
-        keys = await self._collection(ledger_id).distinct("stream_key")
+        keys = await self._collection(ledger_id).distinct("sk")
         return sorted({str(k) for k in keys})

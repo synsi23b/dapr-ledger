@@ -137,11 +137,7 @@ async def _verify_outputs(
     expected_count: int,
 ) -> dict[str, Any]:
     resolver = SignerKeyResolver(signer)
-    ledger_docs = (
-        await db["bench_dapr_ledger"]
-        .find({"stream_key": stream_key}, sort=[("version", 1)])
-        .to_list(length=None)
-    )
+    ledger_docs = await storage.get_history("bench_dapr_ledger", stream_key)
     bare_docs = (
         await db["bench_bare"]
         .find({"stream_key": stream_key}, sort=[("version", 1)])

@@ -119,11 +119,21 @@ class TestDaprStateBackends(unittest.IsolatedAsyncioTestCase):
                     ["ord-1", "ord-2", "ord-other"],
                 )
 
-                # Entry docs are immutable (no "published" key, version == 1)
+                # Entry docs are immutable and compact (no "published" key, defaults omitted)
                 for k, (val, ver) in store.items.items():
                     if ":entry:" in k:
                         self.assertNotIn("published", val)
+                        self.assertNotIn("sv", val)
+                        self.assertNotIn("acr", val)
+                        self.assertIn("sk", val)
+                        self.assertIn("v", val)
+                        self.assertIn("p", val)
+                        self.assertIn("eh", val)
                         self.assertEqual(ver, 1)
+                v1_raw, _ = store.items[storage._entry_key("orders", "ord-1", 1)]
+                v2_raw, _ = store.items[storage._entry_key("orders", "ord-1", 2)]
+                self.assertNotIn("ph", v1_raw)
+                self.assertIn("ph", v2_raw)
 
                 # ETag CAS retry on mark_published pub-cursor update
                 store.items[cursor_key] = ({"published_through": 0}, 1)
@@ -147,7 +157,7 @@ class TestDaprStateBackends(unittest.IsolatedAsyncioTestCase):
                 # Out-of-band tampering: v1 caught by get_history(), v2 by warm get_latest()
                 v1_key = storage._entry_key("orders", "ord-1", 1)
                 raw_v1, ver1 = store.items[v1_key]
-                raw_v1["notes"] = "TAMPERED"
+                raw_v1["n"] = "TAMPERED"
                 store.items[v1_key] = (raw_v1, ver1 + 1)
 
                 with self.assertRaises(LedgerTamperedError):
@@ -155,7 +165,7 @@ class TestDaprStateBackends(unittest.IsolatedAsyncioTestCase):
 
                 v2_key = storage._entry_key("orders", "ord-1", 2)
                 raw_v2, ver2 = store.items[v2_key]
-                raw_v2["notes"] = "TAMPERED_V2"
+                raw_v2["n"] = "TAMPERED_V2"
                 store.items[v2_key] = (raw_v2, ver2 + 1)
                 with self.assertRaises(LedgerTamperedError):
                     await ledger.get_latest("ord-1")

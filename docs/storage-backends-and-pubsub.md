@@ -128,7 +128,7 @@ async def on_ledger_event(request):
 ### 4.1 `DaprStateLedgerStorage` ([`src/dapr_ledger/dapr_state.py`](../src/dapr_ledger/dapr_state.py))
 
 All keys use `metadata={"partitionKey": ledger_id}`:
-- `{key_prefix}:entry:{ledger_id}:{stream_key}:{version:010d}` — **immutable** **Entry** JSON (write-once; no `"published"` field)
+- `{key_prefix}:entry:{ledger_id}:{stream_key}:{version:010d}` — **immutable** **Entry** JSON (write-once; no `"published"` field; compact envelope keys `aid`, `lid`, `lmv`, `sk`, `v`, `sv`, `acr`, `act`, `n`, `ts`, `ph`, `p`, `eh`, `kid`, `alg`, `sig` with default `sv=0`, `acr=false`, and `ph=null` omitted)
 - `{key_prefix}:head:{ledger_id}:{stream_key}` — `{"version": v, "entry_hash": h}`
 - `{key_prefix}:streams:{ledger_id}` — JSON list of all **Stream** keys (cached in-process via `_known_streams` so steady-state appends never read it)
 - `{key_prefix}:pub-cursor:{ledger_id}:{stream_key}` — `{"published_through": N}` (plus optional `"extra": [...]` for out-of-order marks, folded automatically)
@@ -244,7 +244,7 @@ async def list_unpublished(ledger_id, limit=None, stream_keys=None, exclude_stre
 ### 4.3 `MongoLedgerStorage` ([`src/dapr_ledger/mongo.py`](../src/dapr_ledger/mongo.py))
 
 Collections:
-- `{ledger_id}` — unique index `(stream_key, version)` (`find`, `insert` only)
+- `{ledger_id}` — unique index `(sk, v)` (compact **Entry** keys with default `sv=0`, `acr=false`, `ph=null` omitted; `find`, `insert` only)
 - `{ledger_id}__snapshots` — unique index `(snapshot.stream_key, snapshot.version)` (`find`, `insert` only)
 - `dapr_ledger_stream_heads` (configurable `heads_collection`) — one doc per stream `{ledger_id, stream_key, head_version, updated_at}`, unique index `(ledger_id, stream_key)` (`find`, `insert`, `update`)
 - `dapr_ledger_pub_cursors` (configurable `cursors_collection`) — one doc per stream `{ledger_id, stream_key, published_through, extra, lease_owner, lease_expires_at}`, unique index `(ledger_id, stream_key)` (`find`, `insert`, `update`)
@@ -266,7 +266,7 @@ flowchart LR
 ```python
 # MongoLedgerStorage pseudocode
 async def append_entry(ledger_id, record):
-    head = await col.find_one({"stream_key": record.stream_key}, sort=[("version", -1)])
+    head = await col.find_one({"sk": record.stream_key}, sort=[("v", -1)])
     validate_append_continuity(record.stream_key, record, head)
     await heads.update_one(
         {"ledger_id": ledger_id, "stream_key": record.stream_key},
@@ -274,7 +274,7 @@ async def append_entry(ledger_id, record):
         upsert=True,
     )
     try:
-        await col.insert_one(record)
+        await col.insert_one(serialize_stored_entry(record))
     except DuplicateKeyError:
         raise ConcurrentWriteError(...)
 
@@ -288,7 +288,7 @@ async def mark_published(ledger_id, stream_key, versions):
 async def list_unpublished(ledger_id, limit=None, stream_keys=None, exclude_streams=None):
     pairs = select_unpublished_versions(behind_from_heads_and_cursors, limit=limit)
     for sk, vers in grouped(pairs):
-        docs = await col.find({"stream_key": sk, "version": {"$gte": min(vers), "$lte": max(vers)}})
+        docs = await col.find({"sk": sk, "v": {"$gte": min(vers), "$lte": max(vers)}})
         if any(v not in present for v in vers) and is_stale_head(updated_at):
             await heads.update_one({"ledger_id": ledger_id, "stream_key": sk, "head_version": head_ver}, {"$set": {"head_version": actual_max}})
 ```

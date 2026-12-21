@@ -728,9 +728,14 @@ class TestSecurityReview5Medium(unittest.IsolatedAsyncioTestCase):
             e1 = await led.append({"sk": "z-valid-1", "v": 1}, actor="a", notes="v1")
             e2 = await led.append({"sk": "z-valid-2", "v": 2}, actor="a", notes="v2")
 
+            from dapr_ledger.models import StoredLedgerEntry
+            from dapr_ledger.storage import serialize_stored_entry
+
             db = _FakeAsyncDatabase()
             for raw in mem.docs[LEDGER]:
-                db[LEDGER].docs.append(dict(raw))
+                db[LEDGER].docs.append(
+                    serialize_stored_entry(StoredLedgerEntry.model_validate(raw))
+                )
 
             heads = db["dapr_ledger_stream_heads"]
             heads.docs.extend(

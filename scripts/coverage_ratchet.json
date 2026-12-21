@@ -49,7 +49,7 @@
       "total_min": 78.6,
       "files": {
         "tools/ledger-cli/ledger_cli/__init__.py": 100.0,
-        "tools/ledger-cli/ledger_cli/attacks.py": 88.9,
+        "tools/ledger-cli/ledger_cli/attacks.py": 89.0,
         "tools/ledger-cli/ledger_cli/cli.py": 57.5,
         "tools/ledger-cli/ledger_cli/client.py": 99.2
       }

@@ -148,9 +148,9 @@ class _FakeAsyncCollection:
         if "snapshot" in doc and isinstance(doc["snapshot"], dict):
             s = doc["snapshot"]
             return ("snap", s.get("stream_key"), s.get("version"))
-        if "ledger_id" in doc and "payload" not in doc:
+        if "ledger_id" in doc and "p" not in doc and "payload" not in doc:
             return ("meta", doc.get("ledger_id"), doc.get("stream_key"))
-        return ("entry", doc.get("stream_key"), doc.get("version"))
+        return ("entry", doc.get("sk", doc.get("stream_key")), doc.get("v", doc.get("version")))
 
     async def insert_one(self, doc: dict[str, Any]) -> None:
         if self.inject_duplicate_on_next_insert:
@@ -293,12 +293,15 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
             heads = db["dapr_ledger_stream_heads"]
             cursors = db["dapr_ledger_pub_cursors"]
             self.assertEqual(col.create_index_calls, 1)
-            self.assertEqual(col.indexes, [([("stream_key", 1), ("version", 1)], True)])
+            self.assertEqual(col.indexes, [([("sk", 1), ("v", 1)], True)])
             self.assertEqual(heads.create_index_calls, 1)
             self.assertEqual(cursors.create_index_calls, 1)
             self.assertIn(([("ledger_id", 1), ("stream_key", 1)], True), heads.indexes)
             self.assertIn(([("ledger_id", 1), ("stream_key", 1)], True), cursors.indexes)
             self.assertTrue(all("published" not in d for d in col.docs))
+            self.assertTrue(all("sv" not in d and "acr" not in d for d in col.docs))
+            self.assertNotIn("ph", col.docs[0])
+            self.assertIn("ph", col.docs[1])
             self.assertTrue(col.read_preferences_used)
             self.assertTrue(all(rp == ReadPreference.PRIMARY for rp in col.read_preferences_used))
 
@@ -307,7 +310,7 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
             latest = await ledger.get_latest("ord-1")
             assert latest is not None
             self.assertEqual(latest.version, 2)
-            self.assertIn({"stream_key": "ord-1", "version": {"$gte": 2}}, col.find_filters)
+            self.assertIn({"sk": "ord-1", "v": {"$gte": 2}}, col.find_filters)
             self.assertEqual(len(await ledger.get_history("ord-1")), 2)
             self.assertEqual([s.stream_key for s in await ledger.list_streams()], ["ord-1"])
 
@@ -334,17 +337,17 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
                 await storage.append_entry("orders", raw_latest)
 
             # Corrupt v1 caught in full get_history(); corrupt head v3 caught in warm get_latest()
-            col.docs[0]["payload"] = "corrupted-non-dict"
+            col.docs[0]["p"] = "corrupted-non-dict"
             with self.assertRaises(LedgerTamperedError) as ctx:
                 await ledger.get_history("ord-1")
             self.assertIn("v1:schema_violation", ctx.exception.reasons)
 
-            col.docs[2]["payload"] = "corrupted-non-dict"
+            col.docs[2]["p"] = "corrupted-non-dict"
             with self.assertRaises(LedgerTamperedError) as ctx2:
                 await ledger.get_latest("ord-1")
             self.assertIn("v3:schema_violation", ctx2.exception.reasons)
 
-            col.docs[2]["entry_hash"] = ""
+            col.docs[2]["eh"] = ""
             with self.assertRaises(LedgerTamperedError):
                 await storage.append_entry("orders", raw_latest)
 
@@ -436,7 +439,7 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
             )
 
             # Non-int doc version skipped and gap at v1 with v2 present leaves head_version=2
-            await db["orders"].insert_one({"stream_key": "ord-gap", "version": 2})
+            await db["orders"].insert_one({"sk": "ord-gap", "v": 2})
             await heads.insert_one(
                 {
                     "ledger_id": "orders",
@@ -448,11 +451,11 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
             orig_find = db["orders"].find
 
             def _find_with_bad(filt: dict[str, Any], sort: Any = None) -> _FakeAsyncCursor:
-                if filt.get("stream_key") == "ord-gap":
+                if filt.get("sk") == "ord-gap":
                     return _FakeAsyncCursor(
                         [
-                            {"stream_key": "ord-gap", "version": 2},
-                            {"stream_key": "ord-gap", "version": "bad"},
+                            {"sk": "ord-gap", "v": 2},
+                            {"sk": "ord-gap", "v": "bad"},
                         ]
                     )
                 return orig_find(filt, sort=sort)
@@ -637,6 +640,70 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
             snap_col.docs[-1]["snapshot"]["ledger_id"] = "wrong"
             with self.assertRaisesRegex(LedgerTamperedError, "corrupted_snapshot"):
                 await auto_idx_storage.get_latest_snapshot("orders", "s1")
+
+
+class TestCompactEntryStorageCodec(unittest.IsolatedAsyncioTestCase):
+    async def test_compact_entry_codec_defaults_roundtrip_and_collision(self) -> None:
+        from dapr_ledger import LocalPemKeyResolver
+        from dapr_ledger.storage import deserialize_stored_entry, serialize_stored_entry
+        from dapr_ledger.verification import verify_chain
+
+        # Genesis entry with default schema_version=0, allow_chain_reset=False, prev_hash=None
+        v1 = StoredLedgerEntry(
+            app_id="orders-svc",
+            ledger_id="orders",
+            ledger_module_version="0.3.0",
+            stream_key="ord-1",
+            version=1,
+            schema_version=0,
+            allow_chain_reset=False,
+            actor="alice@example.com",
+            notes="created",
+            timestamp="2026-12-21T00:00:00Z",
+            prev_hash=None,
+            payload={"total": 10},
+            entry_hash="a" * 64,
+            key_id="local-es256-test",
+            algorithm="ES256",
+            signature="sig-v1",
+        )
+        verbose_v1 = v1.model_dump(mode="json")
+        compact_v1 = serialize_stored_entry(v1)
+        self.assertNotIn("sv", compact_v1)
+        self.assertNotIn("acr", compact_v1)
+        self.assertNotIn("ph", compact_v1)
+        saved_v1 = len(json.dumps(verbose_v1, separators=(",", ":"))) - len(
+            json.dumps(compact_v1, separators=(",", ":"))
+        )
+        self.assertGreater(saved_v1, 120)
+        self.assertEqual(deserialize_stored_entry(compact_v1), v1)
+        self.assertEqual(deserialize_stored_entry(verbose_v1), v1)
+
+        # Non-default fields are preserved explicitly
+        v2 = v1.model_copy(
+            update={
+                "version": 2,
+                "schema_version": 5,
+                "allow_chain_reset": True,
+                "prev_hash": "a" * 64,
+            }
+        )
+        compact_v2 = serialize_stored_entry(v2)
+        self.assertEqual(compact_v2["sv"], 5)
+        self.assertIs(compact_v2["acr"], True)
+        self.assertEqual(compact_v2["ph"], "a" * 64)
+        self.assertEqual(deserialize_stored_entry({**compact_v2, "_id": "oid-1"}), v2)
+
+        # Colliding compact + verbose alias fails closed and is rejected by verify_chain
+        collided = {**compact_v2, "schema_version": 99}
+        decoded_bad = deserialize_stored_entry(collided)
+        self.assertIsInstance(decoded_bad, dict)
+        self.assertTrue(decoded_bad["corrupted_duplicate_alias"])  # type: ignore[index]
+        with tempfile.TemporaryDirectory() as tmp:
+            signer = LocalSigner(Path(tmp) / "k.pem")
+            resolver = LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
+            checked = await verify_chain([decoded_bad], key_resolver=resolver)
+            self.assertEqual(checked[0].status, "tampered")
 
 
 if __name__ == "__main__":

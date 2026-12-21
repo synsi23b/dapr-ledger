@@ -113,10 +113,55 @@ def checkpoint_to_stored_entry(record: CheckpointRecord) -> StoredLedgerEntry:
     )
 
 
+_COMPACT_TO_CANON: dict[str, str] = {
+    "aid": "app_id",
+    "lid": "ledger_id",
+    "lmv": "ledger_module_version",
+    "sk": "stream_key",
+    "v": "version",
+    "sv": "schema_version",
+    "acr": "allow_chain_reset",
+    "act": "actor",
+    "n": "notes",
+    "ts": "timestamp",
+    "ph": "prev_hash",
+    "p": "payload",
+    "eh": "entry_hash",
+    "kid": "key_id",
+    "alg": "algorithm",
+    "sig": "signature",
+}
+_CANON_TO_COMPACT: dict[str, str] = {c: s for s, c in _COMPACT_TO_CANON.items()}
+_ENTRY_OMIT_DEFAULTS: dict[str, Any] = {
+    "schema_version": 0,
+    "allow_chain_reset": False,
+    "prev_hash": None,
+}
+
+
+def serialize_stored_entry(record: StoredLedgerEntry) -> dict[str, Any]:
+    """Encode a StoredLedgerEntry into compact JSON/BSON keys, omitting default fields."""
+    return {
+        _CANON_TO_COMPACT.get(k, k): v
+        for k, v in record.model_dump(mode="json").items()
+        if k not in _ENTRY_OMIT_DEFAULTS
+        or type(v) is not type(_ENTRY_OMIT_DEFAULTS[k])
+        or v != _ENTRY_OMIT_DEFAULTS[k]
+    }
+
+
 def deserialize_stored_entry(raw: Mapping[str, Any]) -> StoredEntry:
-    """Convert raw storage mapping to StoredLedgerEntry, falling back to dict on corruption."""
-    data = dict(raw)
-    data.pop("_id", None)
+    """Decode compact or verbose storage mapping to StoredLedgerEntry or canonical fallback dict."""
+    data: dict[str, Any] = {}
+    for key, val in raw.items():
+        if key == "_id":
+            continue
+        canon = _COMPACT_TO_CANON.get(key, key)
+        if canon in data:
+            return {"version": data.get("version"), "corrupted_duplicate_alias": True}
+        data[canon] = val
+    if "prev_hash" not in data and "entry_hash" in data:
+        data["prev_hash"] = None
     if isinstance(data.get("timestamp"), datetime):
         try:
             data["timestamp"] = normalize_timestamp(data["timestamp"])
