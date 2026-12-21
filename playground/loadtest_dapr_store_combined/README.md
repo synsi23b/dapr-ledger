@@ -43,3 +43,8 @@ LOADTEST_OUTBOX_DRAIN_SCOPE=owned ./playground/loadtest_dapr_store_combined/run.
 ```bash
 cd playground/loadtest_dapr_store_combined && docker compose down -v
 ```
+
+## Worker Structure
+
+- `worker.py` — Wires mainline `DaprStateLedgerStorage` + `LedgerRuntime`, paces against the coordinator rate, and calls `await ledger.append(...)`.
+- `worker_test_harness.py` — Test-only scaffolding (local `daprd` sidecar, coordinator protocol, chaos-restart `seq` resync, drain-scope toggles, and shutdown outbox flush).
