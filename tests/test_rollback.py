@@ -250,29 +250,44 @@ class TestHeadAttestation(_Base):
         self.assertEqual(ctx.exception.reasons, [f"{STREAM}:rollback:known_v2_got_v1"])
         self.assertEqual(len(self.pub.attestations), 1)  # receiver still gets told
 
-        # Corrupted head entry_hash and corrupted fresh_docs in _guard_head
+        # Corrupted head entry_hash and corrupted fresh_docs in StreamVerifier.guard_heads
+        from unittest.mock import AsyncMock, patch
+
+        from dapr_ledger.signing import SignerKeyResolver
         from dapr_ledger.storage import extract_stored_head
+        from dapr_ledger.stream_verifier import StreamVerifier
 
         with self.assertRaises(ValueError):
             extract_stored_head({"version": 1, "entry_hash": ""})
-        from unittest.mock import AsyncMock, patch
 
+        v_bad_fresh = StreamVerifier(
+            self.storage,
+            app_id=APP,
+            ledger_id=LEDGER,
+            key_resolver=SignerKeyResolver(self.signer),
+            known_heads={STREAM: (2, "h2")},
+        )
         with (
             patch.object(
-                led, "_fetch_from_known", new=AsyncMock(return_value=[{"version": "bad"}])
+                self.storage, "get_history", new=AsyncMock(return_value=[{"version": "bad"}])
             ),
             self.assertRaises(LedgerTamperedError),
         ):
-            await led._guard_head(STREAM, (1, "h"))
+            await v_bad_fresh.guard_heads({STREAM: (1, "h")})
 
         # iter_history with min_version equal to known verified head skips prefix verification
-        fresh_led = self.ledger()
-        fresh_led._verified_heads[STREAM] = (
-            1,
-            (await fresh_led.get_latest_unverified(STREAM)).entry_hash,  # type: ignore[union-attr]
+        latest_unv = await led.get_latest_unverified(STREAM)
+        assert latest_unv is not None
+        h1 = latest_unv.entry_hash  # type: ignore[union-attr]
+        v_seeded = StreamVerifier(
+            self.storage,
+            app_id=APP,
+            ledger_id=LEDGER,
+            key_resolver=SignerKeyResolver(self.signer),
+            verified_heads={STREAM: (1, h1)},
         )
         self.assertEqual(
-            [e.version async for e in fresh_led.iter_history(STREAM, min_version=1)],
+            [e.version async for e in v_seeded.iter_history(STREAM, min_version=1)],
             [1],
         )
 

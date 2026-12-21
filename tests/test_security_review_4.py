@@ -396,22 +396,21 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
             )
             for i in range(1, 5):
                 await writer.append({"step": i}, actor="alice", notes=f"v{i}", stream_key="s1")
-            # Simulate warm _known_heads at v3 without _verified_heads (e.g. cold append at v3)
-            snap_ledger = Ledger(
+            # Simulate warm known_heads at v3 without verified_heads (e.g. cold append at v3)
+            from dapr_ledger.stream_verifier import StreamVerifier
+
+            snap_verifier = StreamVerifier(
+                snap_storage,
                 app_id="app1",
                 ledger_id="orders",
-                stream_key="stream_key",
-                storage=snap_storage,
-                signer=signer,
-                publisher=NullPublisher(),
                 key_resolver=resolver,
+                known_heads={"s1": (3, "0" * 64)},
             )
-            snap_ledger._remember_head("s1", (3, "0" * 64))
             snap_at_4 = await writer.create_snapshot("s1")
             assert snap_at_4 is not None
             with self.assertRaises(LedgerRollbackError):
-                await snap_ledger.get_latest("s1")
-            self.assertNotIn("s1", snap_ledger._verified_heads)
+                await snap_verifier.get_latest("s1")
+            self.assertNotIn("s1", snap_verifier.verified_heads)
 
             # 3. Adapter snapshot binding checks (DaprState + Postgres)
             sidecar = FakeDaprSidecar()

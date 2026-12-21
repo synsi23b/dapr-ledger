@@ -276,7 +276,7 @@ class TestSecurityReview3(unittest.IsolatedAsyncioTestCase):
             await led.get_latest(STREAM)
         self.assertTrue(any(r.startswith("fork:") for r in rb_ctx.exception.reasons))
 
-        # verify_stream checks _known_heads and _wrap_verified_docs marks bad envelope
+        # verify_stream checks known_heads and flags bad entry envelopes
         self.storage.docs[LEDGER][-1] = saved
         popped = self.storage.docs[LEDGER].pop()
         vs_rb = await led.verify_stream(STREAM)
@@ -284,12 +284,10 @@ class TestSecurityReview3(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(r.startswith("rollback:") for r in vs_rb[-1].tamper_reasons))
 
         self.storage.docs[LEDGER].append(popped)
-        bad_env = led._wrap_verified_docs(
-            await led._verify_docs(
-                STREAM,
-                [{**self.storage.docs[LEDGER][0], "notes": "n" * 501}],
-            )
-        )
+        saved_v1 = self.storage.docs[LEDGER][0]
+        self.storage.docs[LEDGER][0] = {**saved_v1, "notes": "n" * 501}
+        bad_env = await led.verify_stream(STREAM)
+        self.storage.docs[LEDGER][0] = saved_v1
         self.assertEqual(bad_env[0].status, "tampered")
         self.assertIn("invalid_entry_envelope", bad_env[0].tamper_reasons)
 
@@ -472,6 +470,10 @@ class TestSecurityReview3(unittest.IsolatedAsyncioTestCase):
                 publisher=self.pub,
                 allowed_key_ids=[],
             )
+        from dapr_ledger.errors import LedgerTamperedError
+        from dapr_ledger.signing import SignerKeyResolver
+        from dapr_ledger.stream_verifier import StreamVerifier
+
         rogue = LocalSigner(self.tmp / "rogue8.pem")
         led_r = Ledger(
             app_id=APP,
@@ -483,7 +485,28 @@ class TestSecurityReview3(unittest.IsolatedAsyncioTestCase):
             allowed_key_ids=[self.signer.key_id],
         )
         await led_r.append({"n": 1}, actor="mallory", notes="v1", stream_key=STREAM)
-        self.assertEqual(led_r._verified_heads, {})
+        with self.assertRaises(LedgerTamperedError):
+            await led_r.get_latest(STREAM)
+        rogue_store = InMemoryLedgerStorage()
+        v_rogue = StreamVerifier(
+            rogue_store,
+            app_id=APP,
+            ledger_id=LEDGER,
+            key_resolver=SignerKeyResolver(rogue),
+            allowed_key_ids=[self.signer.key_id],
+        )
+
+        async def _store_rogue(version: int, prev_hash: str | None):
+            from dapr_ledger.models import StoredLedgerEntry
+
+            rec = StoredLedgerEntry.model_validate(
+                {**self.storage.docs[LEDGER][0], "version": version, "prev_hash": prev_hash}
+            )
+            return await rogue_store.append_entry(LEDGER, rec)
+
+        commit_rogue = await v_rogue.commit_append(STREAM, _store_rogue)
+        self.assertFalse(commit_rogue.verified)
+        self.assertEqual(dict(v_rogue.verified_heads), {})
 
         # Reject URL/path/whitespace in allowed_vault_hosts
         for bad_host in (

@@ -667,7 +667,10 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res_del.action, "DROP")
         self.assertEqual((await rcv.get_cursor(APP, LEDGER, ".config")).status, "halted")
 
-        # Finding 11: _guard_head never swallows fork even if storage advances to v3' on re-read
+        # Finding 11: guard_heads never swallows fork or re-reads storage on fork
+        from dapr_ledger.signing import SignerKeyResolver
+        from dapr_ledger.stream_verifier import StreamVerifier
+
         adv_storage = InMemoryLedgerStorage()
         warm = Ledger(
             app_id=APP,
@@ -678,29 +681,25 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
             publisher=NullPublisher(),
         )
         await warm.append({"n": 1}, actor="a", notes="v1", stream_key="fk")
-        await warm.append({"n": 2}, actor="a", notes="v2", stream_key="fk")
-        v2_entry = adv_storage.docs[LEDGER].pop()
-        forker = Ledger(
+        e2_fk = await warm.append({"n": 2}, actor="a", notes="v2", stream_key="fk")
+        v_fk = StreamVerifier(
+            adv_storage,
             app_id=APP,
             ledger_id=LEDGER,
-            stream_key="stream_key",
-            storage=adv_storage,
-            signer=self.signer,
-            publisher=NullPublisher(),
+            key_resolver=SignerKeyResolver(self.signer),
+            known_heads={"fk": (2, e2_fk.entry_hash)},
         )
-        await forker.append({"n": 200}, actor="b", notes="v2'", stream_key="fk")
 
         orig_get_history = adv_storage.get_history
 
         async def _advancing_get_history(ledger_id: str, stream_key: str, *, min_version: int = 1):
-            raise AssertionError("_guard_head must not re-read on fork")
+            raise AssertionError("guard_heads must not re-read on fork")
 
         adv_storage.get_history = _advancing_get_history  # type: ignore[method-assign]
         with self.assertRaises(LedgerRollbackError) as fk_ctx:
-            await warm._guard_head("fk", (2, "forked-hash"))
-        self.assertEqual(fk_ctx.exception.reasons, ["fork:known_v2_hash_changed"])
+            await v_fk.guard_heads({"fk": (2, "forked-hash")})
+        self.assertEqual(fk_ctx.exception.reasons, ["fk:fork:known_v2_hash_changed"])
         adv_storage.get_history = orig_get_history  # type: ignore[method-assign]
-        _ = v2_entry
 
         # Finding 12: one corrupted stream does not abort attestation for healthy streams
         bad_storage = InMemoryLedgerStorage()
