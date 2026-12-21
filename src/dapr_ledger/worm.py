@@ -11,9 +11,14 @@ from dapr_ledger._internal import normalize_timestamp
 from dapr_ledger.allowlist import AllowlistPolicy
 from dapr_ledger.azure import download_blobs_with_prefix
 from dapr_ledger.errors import LedgerTamperedError
-from dapr_ledger.models import CheckpointRecord, SecurityIncident, validate_identifier
+from dapr_ledger.models import CheckpointRecord, SecurityIncident
 from dapr_ledger.signing import KeyResolver
-from dapr_ledger.storage import _encode_seg, checkpoint_blob_name, halt_blob_name
+from dapr_ledger.storage import (
+    checkpoint_blob_name,
+    halt_blob_name,
+    halt_stream_id,
+    stream_blob_prefix,
+)
 from dapr_ledger.verification import (
     checkpoint_records_equivalent,
     safe_compute_checkpoint_hash,
@@ -452,8 +457,8 @@ def load_worm_jsonl(
                         )
                     )
                     continue
-                if inc.halted and inc.app_id and inc.ledger_id and inc.stream_key:
-                    halts.setdefault((inc.app_id, inc.ledger_id, inc.stream_key), inc)
+                if sid := halt_stream_id(inc):
+                    halts.setdefault(sid, inc)
 
     return OfflineWormBatch(
         records=records,
@@ -463,19 +468,6 @@ def load_worm_jsonl(
         stream_issues={},
         corrupted_count=corrupted_count,
     )
-
-
-def _blob_prefix(app_id: str | None, ledger_id: str | None, stream_key: str | None) -> str:
-    if app_id is None:
-        return ""
-    parts = [_encode_seg(validate_identifier(app_id, field_name="app_id"))]
-    if ledger_id is not None:
-        parts.append(
-            _encode_seg(validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True))
-        )
-        if stream_key is not None:
-            parts.append(_encode_seg(validate_identifier(stream_key, field_name="stream_key")))
-    return "/".join(parts) + "/"
 
 
 async def load_worm_azure_blob(
@@ -492,7 +484,7 @@ async def load_worm_azure_blob(
     caller_name: str = "load_worm_azure_blob",
 ) -> OfflineWormBatch:
     """Load Checkpoints (and optional Halt Markers) from Azure Blob without short-circuiting."""
-    prefix = _blob_prefix(app_id, ledger_id, stream_key)
+    prefix = stream_blob_prefix(app_id, ledger_id, stream_key, validate=True)
     downloaded = await download_blobs_with_prefix(
         container_name=checkpoints_container,
         prefix=prefix,
@@ -541,9 +533,12 @@ async def load_worm_azure_blob(
 
     halts: dict[tuple[str, str, str], SecurityIncident] = {}
     if include_halts:
+        halt_prefix = stream_blob_prefix(
+            app_id, ledger_id, stream_key, namespace="halts", leaf=True, validate=True
+        )
         halt_blobs = await download_blobs_with_prefix(
             container_name=incidents_container,
-            prefix=f"halts/{prefix}",
+            prefix=halt_prefix,
             connection_string=connection_string,
             account_url=account_url,
             blob_service_client=blob_service_client,
@@ -557,11 +552,8 @@ async def load_worm_azure_blob(
                     WormRecordIssue(source=name, reasons=[f"corrupted_halt_blob:{name}"])
                 )
                 continue
-            if (
-                not inc.halted
-                or not (inc.app_id and inc.ledger_id and inc.stream_key)
-                or name != halt_blob_name(inc.app_id, inc.ledger_id, inc.stream_key)
-            ):
+            sid = halt_stream_id(inc)
+            if sid is None or name != halt_blob_name(*sid):
                 parse_issues.append(
                     WormRecordIssue(
                         source=name,
@@ -570,7 +562,7 @@ async def load_worm_azure_blob(
                     )
                 )
                 continue
-            halts.setdefault((inc.app_id, inc.ledger_id, inc.stream_key), inc)
+            halts.setdefault(sid, inc)
 
     return OfflineWormBatch(
         records=records,

@@ -5,7 +5,7 @@ import inspect
 import logging
 import re
 from collections.abc import Callable, Iterable
-from typing import Any, TypeVar
+from typing import Any
 from urllib.parse import urlparse
 
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -26,17 +26,24 @@ from dapr_ledger.models import (
     StreamCursor,
 )
 from dapr_ledger.storage import (
+    LEDGER_POLICY_MARKERS,
     checkpoint_blob_name,
     cursor_blob_name,
     halt_blob_name,
+    halt_stream_id,
     incident_blob_name,
+    latest_checkpoint_blob,
     parse_cursor_payload,
+    parse_cursor_records,
+    parse_incident_records,
+    parse_ledger_policy_markers,
     policy_blob_name,
+    stream_blob_prefix,
+    validate_incident_limit,
 )
 
 logger = logging.getLogger(__name__)
 _LIST_DOWNLOAD_CONCURRENCY = 16
-_TModel = TypeVar("_TModel", StreamCursor, SecurityIncident)
 _KV_SEGMENT_RE = re.compile(r"\A[A-Za-z0-9_-]{1,128}\Z")
 
 
@@ -501,23 +508,14 @@ class AzureBlobCheckpointStorage:
     async def get_latest_checkpoint(
         self, app_id: str, ledger_id: str, stream_key: str
     ) -> CheckpointRecord | None:
-        prefix = checkpoint_blob_name(app_id, ledger_id, stream_key, 0).rsplit("/", 1)[0] + "/"
+        prefix = stream_blob_prefix(app_id, ledger_id, stream_key)
         container = self._service.get_container_client(self._checkpoints_container)
-        best_ver, best_name = 0, ""
         try:
-            async for props in container.list_blobs(name_starts_with=prefix):
-                if not props.name.startswith(prefix):
-                    continue
-                rel = props.name[len(prefix) :]
-                if "/" not in rel and rel.endswith(".json"):
-                    stem = rel[:-5]
-                    if stem.isascii() and stem.isdigit():
-                        ver = int(stem)
-                        if ver > best_ver:
-                            best_ver, best_name = ver, props.name
+            names = [props.name async for props in container.list_blobs(name_starts_with=prefix)]
         except Exception as exc:
             raise StorageUnavailableError(f"Failed listing checkpoints: {exc}") from exc
-        if not best_name:
+        best_name = latest_checkpoint_blob(names, app_id, ledger_id, stream_key)
+        if best_name is None:
             return None
         blob = self._service.get_blob_client(self._checkpoints_container, best_name)
         try:
@@ -600,21 +598,15 @@ class AzureBlobCheckpointStorage:
                     return None
                 raise StorageUnavailableError(f"Failed reading blob {blob_name}: {exc}") from exc
 
-    async def _list_and_parse(
+    async def _fetch_blobs_with_prefix(
         self,
         container_name: str,
         prefix: str,
-        model_cls: type[_TModel],
         label: str,
         *,
         limit: int | None = None,
         reverse: bool = False,
-    ) -> list[_TModel]:
-        if limit is not None:
-            if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
-                raise ValueError("limit must be a non-negative integer")
-            if limit == 0:
-                return []
+    ) -> list[tuple[str, bytes | None]]:
         container = self._service.get_container_client(container_name)
         names: list[str] = []
         try:
@@ -631,28 +623,11 @@ class AzureBlobCheckpointStorage:
         blobs = await asyncio.gather(
             *(self._download_blob_bytes(container_name, n, sem=sem) for n in target)
         )
-        out: list[_TModel] = []
-        for n, raw in zip(target, blobs, strict=True):
-            if raw is None:
-                continue
-            try:
-                parsed = model_cls.model_validate_json(raw)
-                if isinstance(parsed, StreamCursor) and (
-                    cursor_blob_name(parsed.app_id, parsed.ledger_id, parsed.stream_key) != n
-                ):
-                    logger.warning("Ignoring mismatched cursor blob %s", n)
-                    continue
-                out.append(parsed)
-            except ValidationError as exc:
-                logger.warning("Skipping corrupted %s blob %s: %s", label, n, exc)
-        return out
+        return list(zip(target, blobs, strict=True))
 
     async def list_cursors(self) -> list[StreamCursor]:
-        cursors = await self._list_and_parse(
-            self._state_container, "cursors/", StreamCursor, "cursors"
-        )
-        cursors.sort(key=lambda c: (c.app_id, c.ledger_id, c.stream_key))
-        return cursors
+        pairs = await self._fetch_blobs_with_prefix(self._state_container, "cursors/", "cursors")
+        return parse_cursor_records(pairs, log=logger)
 
     @staticmethod
     def _is_already_exists_error(exc: Exception) -> bool:
@@ -671,10 +646,9 @@ class AzureBlobCheckpointStorage:
         except Exception as exc:
             if not self._is_already_exists_error(exc):
                 raise StorageUnavailableError(f"Failed writing incident: {exc}") from exc
-        if incident.halted and incident.app_id and incident.ledger_id and incident.stream_key:
+        if sid := halt_stream_id(incident):
             halt_blob = self._service.get_blob_client(
-                self._incidents_container,
-                halt_blob_name(incident.app_id, incident.ledger_id, incident.stream_key),
+                self._incidents_container, halt_blob_name(*sid)
             )
             try:
                 await halt_blob.upload_blob(payload, overwrite=False, if_none_match="*")
@@ -700,19 +674,16 @@ class AzureBlobCheckpointStorage:
             raise StorageUnavailableError(f"Corrupted halt blob: {exc}") from exc
 
     async def list_halts(self) -> list[SecurityIncident]:
-        return await self._list_and_parse(
-            self._incidents_container, "halts/", SecurityIncident, "halts"
-        )
+        pairs = await self._fetch_blobs_with_prefix(self._incidents_container, "halts/", "halts")
+        return parse_incident_records(pairs, label="halt", log=logger)
 
     async def list_incidents(self, limit: int = 100) -> list[SecurityIncident]:
-        return await self._list_and_parse(
-            self._incidents_container,
-            "incidents/",
-            SecurityIncident,
-            "incidents",
-            limit=limit,
-            reverse=True,
+        if validate_incident_limit(limit) == 0:
+            return []
+        pairs = await self._fetch_blobs_with_prefix(
+            self._incidents_container, "incidents/", "incidents", limit=limit, reverse=True
         )
+        return parse_incident_records(pairs, log=logger)
 
     async def put_ledger_policy_if_absent(self, record: LedgerPolicyRecord) -> None:
         blob = self._service.get_blob_client(
@@ -728,22 +699,15 @@ class AzureBlobCheckpointStorage:
                 raise StorageUnavailableError(f"Failed writing ledger policy: {exc}") from exc
 
     async def get_ledger_policy(self, app_id: str, ledger_id: str) -> frozenset[LedgerPolicyMarker]:
-        markers: set[LedgerPolicyMarker] = set()
-        for marker in ("opt_in", "sealed"):
-            blob = self._service.get_blob_client(
-                self._incidents_container, policy_blob_name(app_id, ledger_id, marker)
+        sem = asyncio.Semaphore(len(LEDGER_POLICY_MARKERS))
+        raws = await asyncio.gather(
+            *(
+                self._download_blob_bytes(
+                    self._incidents_container, policy_blob_name(app_id, ledger_id, marker), sem=sem
+                )
+                for marker in LEDGER_POLICY_MARKERS
             )
-            try:
-                raw = await (await blob.download_blob()).readall()
-            except Exception as exc:
-                if _is_azure_error(exc, "ResourceNotFoundError"):
-                    continue
-                raise StorageUnavailableError(f"Failed reading ledger policy: {exc}") from exc
-            try:
-                rec = LedgerPolicyRecord.model_validate_json(raw)
-            except ValidationError as exc:
-                raise StorageUnavailableError(f"Corrupted ledger policy blob: {exc}") from exc
-            if (rec.app_id, rec.ledger_id, rec.marker) != (app_id, ledger_id, marker):
-                raise StorageUnavailableError("Mismatched ledger policy blob")
-            markers.add(rec.marker)
-        return frozenset(markers)
+        )
+        return parse_ledger_policy_markers(
+            dict(zip(LEDGER_POLICY_MARKERS, raws, strict=True)), app_id, ledger_id
+        )

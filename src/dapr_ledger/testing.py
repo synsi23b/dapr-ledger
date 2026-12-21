@@ -6,13 +6,10 @@ import uuid
 from collections.abc import Callable, Collection, Sequence
 from typing import Any
 
-from pydantic import ValidationError
-
 from dapr_ledger._internal import KeyedAsyncLock
 from dapr_ledger.errors import (
     BlobAlreadyExistsError,
     PreconditionFailedError,
-    StorageUnavailableError,
 )
 from dapr_ledger.models import (
     CheckpointRecord,
@@ -26,20 +23,26 @@ from dapr_ledger.models import (
     StreamSnapshot,
 )
 from dapr_ledger.storage import (
+    LEDGER_POLICY_MARKERS,
     PublishCursor,
     StoredEntry,
-    _encode_seg,
     checkpoint_blob_name,
     cursor_blob_name,
     deserialize_stored_entry,
     halt_blob_name,
+    halt_stream_id,
     incident_blob_name,
+    latest_checkpoint_blob,
     normalize_published_versions,
     parse_cursor_payload,
+    parse_cursor_records,
+    parse_incident_records,
+    parse_ledger_policy_markers,
     policy_blob_name,
     resolve_unpublished_filter,
     select_unpublished_versions,
     validate_append_continuity,
+    validate_incident_limit,
     validate_lease_request,
 )
 
@@ -254,18 +257,8 @@ class InMemoryCheckpointStorage:
     async def get_latest_checkpoint(
         self, app_id: str, ledger_id: str, stream_key: str
     ) -> CheckpointRecord | None:
-        prefix = f"{_encode_seg(app_id)}/{_encode_seg(ledger_id)}/{_encode_seg(stream_key)}/"
-        best_ver, best_raw = 0, ""
-        for name, raw in self.checkpoints.items():
-            if name.startswith(prefix):
-                tail = name[len(prefix) :]
-                if (
-                    tail.endswith(".json")
-                    and tail[:-5].isdigit()
-                    and (v := int(tail[:-5])) > best_ver
-                ):
-                    best_ver, best_raw = v, raw
-        return CheckpointRecord.model_validate_json(best_raw) if best_raw else None
+        best = latest_checkpoint_blob(self.checkpoints, app_id, ledger_id, stream_key)
+        return CheckpointRecord.model_validate_json(self.checkpoints[best]) if best else None
 
     async def put_checkpoint_if_absent(self, record: CheckpointRecord) -> None:
         name = checkpoint_blob_name(
@@ -302,17 +295,7 @@ class InMemoryCheckpointStorage:
         self.cursors[name] = (cursor.model_dump_json(), new_etag)
 
     async def list_cursors(self) -> list[StreamCursor]:
-        out: list[StreamCursor] = []
-        for name, (raw, _) in self.cursors.items():
-            try:
-                cur = StreamCursor.model_validate_json(raw)
-            except ValidationError:
-                continue
-            if cursor_blob_name(cur.app_id, cur.ledger_id, cur.stream_key) != name:
-                continue
-            out.append(cur)
-        out.sort(key=lambda c: (c.app_id, c.ledger_id, c.stream_key))
-        return out
+        return parse_cursor_records(((k, raw) for k, (raw, _) in self.cursors.items()), log=logger)
 
     async def put_ledger_policy_if_absent(self, record: LedgerPolicyRecord) -> None:
         self.policies.setdefault(
@@ -321,27 +304,20 @@ class InMemoryCheckpointStorage:
         )
 
     async def get_ledger_policy(self, app_id: str, ledger_id: str) -> frozenset[LedgerPolicyMarker]:
-        markers: set[LedgerPolicyMarker] = set()
-        for marker in ("opt_in", "sealed"):
-            raw = self.policies.get(policy_blob_name(app_id, ledger_id, marker))
-            if raw is None:
-                continue
-            try:
-                rec = LedgerPolicyRecord.model_validate_json(raw)
-            except ValidationError as exc:
-                raise StorageUnavailableError(f"Corrupted ledger policy record: {exc}") from exc
-            if (rec.app_id, rec.ledger_id, rec.marker) != (app_id, ledger_id, marker):
-                raise StorageUnavailableError("Mismatched ledger policy record")
-            markers.add(rec.marker)
-        return frozenset(markers)
+        return parse_ledger_policy_markers(
+            {
+                m: self.policies.get(policy_blob_name(app_id, ledger_id, m))
+                for m in LEDGER_POLICY_MARKERS
+            },
+            app_id,
+            ledger_id,
+        )
 
     async def put_incident(self, incident: SecurityIncident) -> None:
         raw = incident.model_dump_json()
         self.incidents[incident_blob_name(incident.detected_at, incident.incident_id)] = raw
-        if incident.halted and incident.app_id and incident.ledger_id and incident.stream_key:
-            self.halts.setdefault(
-                halt_blob_name(incident.app_id, incident.ledger_id, incident.stream_key), raw
-            )
+        if sid := halt_stream_id(incident):
+            self.halts.setdefault(halt_blob_name(*sid), raw)
 
     async def get_halt(
         self, app_id: str, ledger_id: str, stream_key: str
@@ -350,23 +326,12 @@ class InMemoryCheckpointStorage:
         return SecurityIncident.model_validate_json(raw) if raw is not None else None
 
     async def list_halts(self) -> list[SecurityIncident]:
-        out: list[SecurityIncident] = []
-        for k in sorted(self.halts):
-            try:
-                out.append(SecurityIncident.model_validate_json(self.halts[k]))
-            except ValidationError:
-                continue
-        return out
+        return parse_incident_records(
+            ((k, self.halts[k]) for k in sorted(self.halts)), label="halt", log=logger
+        )
 
     async def list_incidents(self, limit: int = 100) -> list[SecurityIncident]:
-        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
-            raise ValueError("limit must be a non-negative integer")
-        if limit == 0:
+        if validate_incident_limit(limit) == 0:
             return []
-        out: list[SecurityIncident] = []
-        for n in sorted(self.incidents.keys(), reverse=True)[:limit]:
-            try:
-                out.append(SecurityIncident.model_validate_json(self.incidents[n]))
-            except ValidationError:
-                continue
-        return out
+        keys = sorted(self.incidents, reverse=True)[:limit]
+        return parse_incident_records(((k, self.incidents[k]) for k in keys), log=logger)

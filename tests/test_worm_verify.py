@@ -31,6 +31,7 @@ from dapr_ledger.models import (  # noqa: E402
     AppAllowlistEntry,
     CheckpointRecord,
     LedgerEntryData,
+    SecurityIncident,
 )
 from dapr_ledger.testing import (  # noqa: E402
     InMemoryCheckpointStorage,
@@ -38,6 +39,7 @@ from dapr_ledger.testing import (  # noqa: E402
     InMemoryLedgerStorage,
 )
 from dapr_ledger.verification import compute_checkpoint_hash  # noqa: E402
+from dapr_ledger.worm import load_worm_azure_blob  # noqa: E402
 
 
 class _ResourceNotFoundError(Exception):
@@ -636,6 +638,13 @@ class TestOfflineWormVerifier(unittest.IsolatedAsyncioTestCase):
                 stream_key="other-stream",
             )
             self.assertEqual(filtered.total_records, 0)
+            filtered_ldg = await verify_worm_jsonl(
+                jsonl_path,
+                key_resolver=resolver,
+                app_id="app1",
+                ledger_id="other-ledger",
+            )
+            self.assertEqual(filtered_ldg.total_records, 0)
 
         bad_ctx = await verify_stream_checkpoints(
             records,
@@ -646,6 +655,32 @@ class TestOfflineWormVerifier(unittest.IsolatedAsyncioTestCase):
         )
         self.assertFalse(bad_ctx.report.valid)
         self.assertIn("context_mismatch:app_id", bad_ctx.reasons_by_version[1])
+
+    async def test_load_worm_azure_blob_single_stream_includes_halt(self) -> None:
+        records, _, _ = await _make_checkpoints(self.signer, stream_counts={"s1": 1})
+        svc = _FakeBlobService()
+        storage = AzureBlobCheckpointStorage(blob_service_client=svc)
+        await storage.put_checkpoint_if_absent(records[0])
+        halt = SecurityIncident(
+            incident_id="inc-s1",
+            detected_at="2026-12-12T12:00:00Z",
+            reason="fork_detected:v1",
+            halted=True,
+            app_id="app1",
+            ledger_id="orders",
+            stream_key="s1",
+            raw_event={},
+        )
+        await storage.put_incident(halt)
+        batch = await load_worm_azure_blob(
+            blob_service_client=svc,
+            app_id="app1",
+            ledger_id="orders",
+            stream_key="s1",
+            include_halts=True,
+        )
+        self.assertEqual(len(batch.records), 1)
+        self.assertEqual(batch.halts.get(("app1", "orders", "s1")), halt)
 
 
 if __name__ == "__main__":

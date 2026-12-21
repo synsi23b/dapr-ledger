@@ -36,7 +36,7 @@ from dapr_ledger.models import (
     validate_identifier,
 )
 from dapr_ledger.signing import KeyResolver
-from dapr_ledger.storage import CheckpointStorage
+from dapr_ledger.storage import CheckpointStorage, validate_incident_limit
 from dapr_ledger.verification import (
     IncomingResult,
     RejectedEvent,
@@ -1073,9 +1073,7 @@ class CheckpointReceiver:
         return await self._storage.get_checkpoint(app_id, ledger_id, stream_key, version)
 
     async def list_incidents(self, limit: int = 100) -> list[SecurityIncident]:
-        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
-            raise ValueError("limit must be a non-negative integer")
-        if limit == 0:
+        if validate_incident_limit(limit) == 0:
             return []
         return await self._storage.list_incidents(limit=limit)
 

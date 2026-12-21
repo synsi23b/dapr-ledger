@@ -15,7 +15,7 @@ CORE_SLOC_BUDGET: dict[str, int] = {
     "_internal.py": 161,
     "allowlist.py": 192,
     "dapr_http.py": 329,
-    "checkpoint.py": 1007,
+    "checkpoint.py": 1005,
     "errors.py": 16,
     "jcs.py": 102,
     "ledger.py": 1338,
@@ -25,28 +25,28 @@ CORE_SLOC_BUDGET: dict[str, int] = {
     "registry.py": 624,
     "schema.py": 142,
     "signing.py": 240,
-    "storage.py": 403,
+    "storage.py": 517,
     "verification.py": 716,
     "version.py": 2,
-    "worm_state.py": 365,
+    "worm_state.py": 361,
 }
-MAX_CORE_SLOC = 6394
+MAX_CORE_SLOC = 6502
 
 # Backend/storage adapters, consumer/framework adapters, tools, and test doubles.
 # Capped per-file so existing adapters do not bloat; adding a new backend only
 # requires registering its own per-file entry here without raising MAX_CORE_SLOC.
 ADAPTER_SLOC_BUDGET: dict[str, int] = {
-    "azure.py": 677,
-    "dapr_state.py": 672,
+    "azure.py": 641,
+    "dapr_state.py": 637,
     "fastapi.py": 128,
-    "file_storage.py": 559,
+    "file_storage.py": 537,
     "mongo.py": 404,
     "postgres.py": 533,
     "reconcile.py": 1180,
-    "reconcile_io.py": 1093,
+    "reconcile_io.py": 1091,
     "subscriber.py": 179,
-    "testing.py": 326,
-    "worm.py": 604,
+    "testing.py": 292,
+    "worm.py": 598,
 }
 
 _IGNORED_TOKENS = frozenset(

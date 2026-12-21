@@ -334,6 +334,7 @@ class TestFileCheckpointStorageErrorPaths(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "cp"
             storage = FileCheckpointStorage(root)
+            self.assertEqual(await storage.list_cursors(), [])
             await storage.ensure_containers()
 
             # Subdir inside cursors_dir is skipped; vanished cursor file is skipped

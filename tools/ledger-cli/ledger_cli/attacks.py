@@ -3,7 +3,6 @@ from __future__ import annotations
 import base64
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import quote
 
 import httpx2
 from cryptography.hazmat.primitives import hashes
@@ -13,29 +12,33 @@ from dapr_ledger._internal import normalize_timestamp, utc_now_iso
 from dapr_ledger.dapr_http import DaprHttpClient
 from dapr_ledger.models import LedgerEntryAppendedEvent, LedgerEntryData
 from dapr_ledger.signing import compute_local_key_id
+from dapr_ledger.storage import encode_storage_segment
 from dapr_ledger.verification import canonical_entry_digest
 
 from ledger_cli.client import CliConfig, append_entry, entry_to_dict, open_ledger_context
 
 
-def _encode_seg(segment: str) -> str:
-    if segment in (".", ".."):
-        return "%2E" * len(segment)
-    return quote(segment, safe="-_.~")
-
-
 def _head_key(ledger_id: str, stream_key: str, *, key_prefix: str = "dapr-ledger") -> str:
-    return f"{key_prefix}:head:{_encode_seg(ledger_id)}:{_encode_seg(stream_key)}"
+    return (
+        f"{key_prefix}:head:{encode_storage_segment(ledger_id)}:"
+        f"{encode_storage_segment(stream_key)}"
+    )
 
 
 def _pub_cursor_key(ledger_id: str, stream_key: str, *, key_prefix: str = "dapr-ledger") -> str:
-    return f"{key_prefix}:pub-cursor:{_encode_seg(ledger_id)}:{_encode_seg(stream_key)}"
+    return (
+        f"{key_prefix}:pub-cursor:{encode_storage_segment(ledger_id)}:"
+        f"{encode_storage_segment(stream_key)}"
+    )
 
 
 def _entry_key(
     ledger_id: str, stream_key: str, version: int, *, key_prefix: str = "dapr-ledger"
 ) -> str:
-    return f"{key_prefix}:entry:{_encode_seg(ledger_id)}:{_encode_seg(stream_key)}:{version:010d}"
+    return (
+        f"{key_prefix}:entry:{encode_storage_segment(ledger_id)}:"
+        f"{encode_storage_segment(stream_key)}:{version:010d}"
+    )
 
 
 class _EphemeralSigner:

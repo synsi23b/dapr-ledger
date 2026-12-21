@@ -496,19 +496,32 @@ class TestDaprStateEdgeCases(unittest.IsolatedAsyncioTestCase):
 
             with patch.object(cp_storage._http, "state_save", _race_halt_save):
                 await cp_storage.put_incident(halt_inc)
+            # Duplicate incident write hits idempotent index update path
+            await cp_storage.put_incident(halt_inc)
 
             hkey = cp_storage._halt_key("app", "orders", "s1")
             sidecar.items[hkey] = ({"corrupt": True}, 1)
             with self.assertRaisesRegex(StorageUnavailableError, "Corrupted halt record"):
                 await cp_storage.get_halt("app", "orders", "s1")
 
-            # Non-dict incident payload in index is skipped cleanly by _parse_models
+            # Non-dict incident payload in index is skipped cleanly by parse_incident_records
             sidecar.items["bad-inc-key"] = ("not-a-dict", 1)
             idx_key = cp_storage._incidents_index_key()
             existing_idx, idx_etag = sidecar.items.get(idx_key, ([], 0))
             sidecar.items[idx_key] = ([*existing_idx, "bad-inc-key"], idx_etag + 1)
             listed_inc = await cp_storage.list_incidents(limit=10)
             self.assertTrue(all(i.incident_id != "bad-inc-key" for i in listed_inc))
+
+            # Cross-stream spoofed cursor key is rejected by list_cursors
+            spoof_key = cp_storage._cursor_key("app", "orders", "spoofed-stream")
+            sidecar.items[spoof_key] = (cur.model_dump(mode="json"), 1)
+            cidx_key = cp_storage._cursors_index_key()
+            cidx, cidx_etag = sidecar.items.get(cidx_key, ([], 0))
+            sidecar.items[cidx_key] = ([*cidx, spoof_key], cidx_etag + 1)
+            with self.assertLogs("dapr_ledger.dapr_state", level="WARNING") as logs:
+                listed_cursors = await cp_storage.list_cursors()
+            self.assertEqual([c.stream_key for c in listed_cursors], ["s1"])
+            self.assertTrue(any("Ignoring mismatched cursor" in m for m in logs.output))
 
     async def test_pub_cursor_round_robin_batch_and_stream_leases(self) -> None:
         sidecar = FakeDaprSidecar()

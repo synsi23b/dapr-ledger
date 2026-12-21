@@ -3,16 +3,16 @@ from __future__ import annotations
 import json
 import logging
 import math
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar
 from urllib.parse import quote
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from dapr_ledger._internal import normalize_timestamp
-from dapr_ledger.errors import ConcurrentWriteError, LedgerTamperedError
+from dapr_ledger.errors import ConcurrentWriteError, LedgerTamperedError, StorageUnavailableError
 from dapr_ledger.models import (
     CheckpointRecord,
     LedgerEntryData,
@@ -22,9 +22,13 @@ from dapr_ledger.models import (
     StoredLedgerEntry,
     StreamCursor,
     StreamSnapshot,
+    validate_identifier,
 )
 
 StoredEntry = StoredLedgerEntry | dict[str, Any]
+_logger = logging.getLogger(__name__)
+_TModel = TypeVar("_TModel", bound=BaseModel)
+LEDGER_POLICY_MARKERS: tuple[LedgerPolicyMarker, ...] = ("opt_in", "sealed")
 
 
 @dataclass(frozen=True, slots=True)
@@ -328,21 +332,47 @@ class CheckpointStorage(WormStreamReader, Protocol):
     ) -> frozenset[LedgerPolicyMarker]: ...
 
 
-def _encode_seg(segment: str) -> str:
+def encode_storage_segment(segment: str) -> str:
+    """Percent-encode one storage key or path segment, escaping dot-traversal segments."""
     if segment in (".", ".."):
         return "%2E" * len(segment)
     return quote(segment, safe="-_.~")
 
 
+def stream_blob_prefix(
+    app_id: str | None = None,
+    ledger_id: str | None = None,
+    stream_key: str | None = None,
+    *,
+    namespace: str = "",
+    leaf: bool = False,
+    validate: bool = False,
+) -> str:
+    """Build a slash-delimited WORM blob prefix (or exact `.json` leaf when stream_key is set)."""
+    parts: list[str] = [ns] if (ns := namespace.strip("/")) else []
+    for field, val, is_ledger in (
+        ("app_id", app_id, False),
+        ("ledger_id", ledger_id, True),
+        ("stream_key", stream_key, False),
+    ):
+        if val is None:
+            break
+        clean = (
+            validate_identifier(val, field_name=field, is_ledger_id=is_ledger) if validate else val
+        )
+        parts.append(encode_storage_segment(clean))
+    else:
+        if leaf:
+            return "/".join(parts) + ".json"
+    return "/".join(parts) + "/" if parts else ""
+
+
 def checkpoint_blob_name(app_id: str, ledger_id: str, stream_key: str, version: int) -> str:
-    return (
-        f"{_encode_seg(app_id)}/{_encode_seg(ledger_id)}/"
-        f"{_encode_seg(stream_key)}/{version:010d}.json"
-    )
+    return f"{stream_blob_prefix(app_id, ledger_id, stream_key)}{version:010d}.json"
 
 
 def cursor_blob_name(app_id: str, ledger_id: str, stream_key: str) -> str:
-    return f"cursors/{_encode_seg(app_id)}/{_encode_seg(ledger_id)}/{_encode_seg(stream_key)}.json"
+    return stream_blob_prefix(app_id, ledger_id, stream_key, namespace="cursors", leaf=True)
 
 
 def incident_blob_name(detected_at: str, incident_id: str) -> str:
@@ -351,11 +381,55 @@ def incident_blob_name(detected_at: str, incident_id: str) -> str:
 
 
 def halt_blob_name(app_id: str, ledger_id: str, stream_key: str) -> str:
-    return f"halts/{_encode_seg(app_id)}/{_encode_seg(ledger_id)}/{_encode_seg(stream_key)}.json"
+    return stream_blob_prefix(app_id, ledger_id, stream_key, namespace="halts", leaf=True)
 
 
 def policy_blob_name(app_id: str, ledger_id: str, marker: str) -> str:
-    return f"policies/{_encode_seg(app_id)}/{_encode_seg(ledger_id)}/{_encode_seg(marker)}.json"
+    return stream_blob_prefix(app_id, ledger_id, marker, namespace="policies", leaf=True)
+
+
+def latest_checkpoint_blob(
+    names: Iterable[str],
+    app_id: str,
+    ledger_id: str,
+    stream_key: str,
+) -> str | None:
+    """Return the blob name with the highest Checkpoint version (>= 1) for one Stream."""
+    prefix = stream_blob_prefix(app_id, ledger_id, stream_key)
+    best_ver, best_name = 0, ""
+    for name in names:
+        if name.startswith(prefix) and name.endswith(".json"):
+            stem = name[len(prefix) : -5]
+            if (
+                "/" not in stem
+                and stem.isascii()
+                and stem.isdigit()
+                and (ver := int(stem)) > best_ver
+            ):
+                best_ver, best_name = ver, name
+    return best_name or None
+
+
+def validate_incident_limit(limit: int) -> int:
+    """Validate a non-negative strict-int Security Incident limit."""
+    if not _is_strict_int(limit) or limit < 0:
+        raise ValueError("limit must be a non-negative integer")
+    return limit
+
+
+def halt_stream_id(incident: SecurityIncident) -> tuple[str, str, str] | None:
+    """Return (app_id, ledger_id, stream_key) iff incident is a Halt Marker for one Stream."""
+    if incident.halted and incident.app_id and incident.ledger_id and incident.stream_key:
+        return (incident.app_id, incident.ledger_id, incident.stream_key)
+    return None
+
+
+def _validate_storage_model(model_cls: type[_TModel], raw: Any) -> _TModel:
+    return (
+        model_cls.model_validate_json(raw)
+        if isinstance(raw, (bytes, bytearray, str))
+        else model_cls.model_validate(raw)
+    )
 
 
 def parse_cursor_payload(
@@ -364,23 +438,89 @@ def parse_cursor_payload(
     ledger_id: str,
     stream_key: str,
     *,
-    log: logging.Logger,
-    label: str,
+    log: logging.Logger | None = None,
+    label: str | None = None,
 ) -> StreamCursor | None:
     """Validate cursor payload and identity; log and return None on corruption or mismatch."""
+    active_log = log or _logger
+    lbl = label if label is not None else f"{app_id}/{ledger_id}/{stream_key}"
     try:
-        cursor = (
-            StreamCursor.model_validate_json(raw)
-            if isinstance(raw, (bytes, bytearray, str))
-            else StreamCursor.model_validate(raw)
-        )
+        cursor = _validate_storage_model(StreamCursor, raw)
     except ValidationError as exc:
-        log.warning("Ignoring corrupted cursor %s: %s", label, exc)
+        active_log.warning("Ignoring corrupted cursor %s: %s", lbl, exc)
         return None
     if (cursor.app_id, cursor.ledger_id, cursor.stream_key) != (app_id, ledger_id, stream_key):
-        log.warning("Ignoring mismatched cursor %s", label)
+        active_log.warning("Ignoring mismatched cursor %s", lbl)
         return None
     return cursor
+
+
+def _iter_storage_models(
+    items: Iterable[tuple[Any, Any]],
+    model_cls: type[_TModel],
+    label: str,
+    log: logging.Logger | None,
+) -> Iterator[tuple[Any, _TModel]]:
+    active_log = log or _logger
+    for key, raw in items:
+        if raw is None:
+            continue
+        try:
+            yield key, _validate_storage_model(model_cls, raw)
+        except ValidationError as exc:
+            active_log.warning("Skipping corrupted %s %s: %s", label, key, exc)
+
+
+def parse_cursor_records(
+    items: Iterable[tuple[Any, Any]],
+    *,
+    expected_key: Callable[[str, str, str], Any] = cursor_blob_name,
+    log: logging.Logger | None = None,
+) -> list[StreamCursor]:
+    """Parse, key-verify, warn-and-skip, and canonically sort Stream Cursor entries."""
+    active_log = log or _logger
+    out: list[StreamCursor] = []
+    for key, cur in _iter_storage_models(items, StreamCursor, "cursor", active_log):
+        if expected_key(cur.app_id, cur.ledger_id, cur.stream_key) != key:
+            active_log.warning("Ignoring mismatched cursor %s", key)
+            continue
+        out.append(cur)
+    out.sort(key=lambda c: (c.app_id, c.ledger_id, c.stream_key))
+    return out
+
+
+def parse_incident_records(
+    items: Iterable[tuple[Any, Any]],
+    *,
+    label: str = "incident",
+    log: logging.Logger | None = None,
+) -> list[SecurityIncident]:
+    """Parse Security Incident or Halt Marker records, preserving input order."""
+    return [inc for _, inc in _iter_storage_models(items, SecurityIncident, label, log)]
+
+
+def parse_ledger_policy_markers(
+    raw_by_marker: Mapping[LedgerPolicyMarker, Any],
+    app_id: str,
+    ledger_id: str,
+) -> frozenset[LedgerPolicyMarker]:
+    """Validate Chain Reset Seal / opt-in records and enforce (app_id, ledger_id, marker)."""
+    unknown = set(raw_by_marker) - set(LEDGER_POLICY_MARKERS)
+    if unknown:
+        raise ValueError(f"Unknown ledger policy marker(s): {sorted(unknown)}")
+    markers: set[LedgerPolicyMarker] = set()
+    for marker in LEDGER_POLICY_MARKERS:
+        raw = raw_by_marker.get(marker)
+        if raw is None:
+            continue
+        try:
+            rec = _validate_storage_model(LedgerPolicyRecord, raw)
+        except ValidationError as exc:
+            raise StorageUnavailableError(f"Corrupted ledger policy record: {exc}") from exc
+        if (rec.app_id, rec.ledger_id, rec.marker) != (app_id, ledger_id, marker):
+            raise StorageUnavailableError("Mismatched ledger policy record")
+        markers.add(rec.marker)
+    return frozenset(markers)
 
 
 def _is_strict_int(val: Any) -> bool:

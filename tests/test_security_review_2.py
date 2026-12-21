@@ -863,10 +863,11 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
 
             # Bulk get chunking (> 500 cursors)
             idx_key = cp_st._cursors_index_key()
-            many_keys = [f"k-{i}" for i in range(520)]
+            many_keys = [cp_st._cursor_key(APP, LEDGER, f"idx-{i}") for i in range(520)]
             sidecar.items[idx_key] = (many_keys, 99)
-            for k in many_keys:
-                sidecar.items[k] = (cur.model_dump(mode="json"), 1)
+            for i, k in enumerate(many_keys):
+                item_cur = cur.model_copy(update={"stream_key": f"idx-{i}"})
+                sidecar.items[k] = (item_cur.model_dump(mode="json"), 1)
             sidecar.requests.clear()
             listed = await cp_st.list_cursors()
             self.assertEqual(len(listed), 520)
@@ -879,7 +880,7 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
             sidecar.items[cp_st._cp_key(APP, LEDGER, STREAM, 1)] = ({"bad": 1}, 1)
             with self.assertRaises(StorageUnavailableError):
                 await cp_st.get_checkpoint(APP, LEDGER, STREAM, 1)
-            sidecar.items["k-0"] = ({"bad": 1}, 1)
+            sidecar.items[many_keys[0]] = ({"bad": 1}, 1)
             self.assertEqual(len(await cp_st.list_cursors()), 519)
 
 

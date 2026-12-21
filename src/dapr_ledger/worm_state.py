@@ -7,7 +7,7 @@ from typing import Any, Literal
 from dapr_ledger._internal import utc_now_iso
 from dapr_ledger.errors import PreconditionFailedError, StorageUnavailableError
 from dapr_ledger.models import CheckpointRecord, SecurityIncident, StreamCursor
-from dapr_ledger.storage import CheckpointStorage, WormStreamReader
+from dapr_ledger.storage import CheckpointStorage, WormStreamReader, halt_stream_id
 
 _UNSET: Any = object()
 
@@ -376,11 +376,7 @@ async def resolve_authoritative_cursors(storage: CheckpointStorage) -> list[Stre
     """List authoritative Stream Cursors without probing healthy active Streams."""
     cursors = await storage.list_cursors()
     halts = await storage.list_halts()
-    halt_by_sid = {
-        (h.app_id, h.ledger_id, h.stream_key): h
-        for h in halts
-        if h.halted and h.app_id and h.ledger_id and h.stream_key
-    }
+    halt_by_sid = {sid: h for h in halts if (sid := halt_stream_id(h)) is not None}
     by_sid: dict[tuple[str, str, str], StreamCursor] = {}
     for c in cursors:
         sid = (c.app_id, c.ledger_id, c.stream_key)

@@ -23,7 +23,7 @@ from dapr_ledger import (  # noqa: E402
 from dapr_ledger.azure import AzureKeyVaultKeyResolver  # noqa: E402
 from dapr_ledger.errors import KeyNotFoundError  # noqa: E402
 from dapr_ledger.models import AllowlistConfig, AppAllowlistEntry  # noqa: E402
-from dapr_ledger.storage import _encode_seg, cursor_blob_name  # noqa: E402
+from dapr_ledger.storage import cursor_blob_name, encode_storage_segment  # noqa: E402
 from dapr_ledger.testing import (  # noqa: E402
     InMemoryCheckpointStorage,
     InMemoryEventPublisher,
@@ -525,8 +525,8 @@ class TestJcsAndIdentifierAndKeyHardening(unittest.IsolatedAsyncioTestCase):
     async def test_identifier_hygiene_and_mongo_injection_blocked(self) -> None:
         from dapr_ledger.mongo import MongoLedgerStorage
 
-        self.assertEqual(_encode_seg("."), "%2E")
-        self.assertEqual(_encode_seg(".."), "%2E%2E")
+        self.assertEqual(encode_storage_segment("."), "%2E")
+        self.assertEqual(encode_storage_segment(".."), "%2E%2E")
 
         with tempfile.TemporaryDirectory() as tmp:
             signer = LocalSigner(Path(tmp) / "k.pem")

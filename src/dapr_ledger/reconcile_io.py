@@ -37,7 +37,7 @@ from dapr_ledger.mongo import MongoLedgerStorage
 from dapr_ledger.postgres import PostgresLedgerStorage
 from dapr_ledger.publisher import DaprEventPublisher, EventPublisher
 from dapr_ledger.signing import KeyResolver, LocalPemKeyResolver, LocalSigner
-from dapr_ledger.storage import LedgerStorage
+from dapr_ledger.storage import LedgerStorage, halt_stream_id, validate_incident_limit
 from dapr_ledger.storage import WormLedgerReader as WormLedgerReader
 from dapr_ledger.storage import WormStreamReader as WormStreamReader
 from dapr_ledger.worm import load_worm_azure_blob, load_worm_jsonl
@@ -329,9 +329,7 @@ class CheckpointReceiverClient:
 
     async def list_incidents(self, *, limit: int = 100) -> list[SecurityIncident]:
         """Fetch recent Security Incidents from GET /incidents."""
-        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
-            raise ValueError("limit must be a non-negative integer")
-        if limit == 0:
+        if validate_incident_limit(limit) == 0:
             return []
         data = await self._get_json("/incidents", params={"limit": limit})
         return [SecurityIncident.model_validate(item) for item in data]
@@ -399,8 +397,8 @@ class CheckpointReceiverClient:
             if isinstance(raw_list, list):
                 for item in raw_list:
                     inc = SecurityIncident.model_validate(item)
-                    if inc.halted and inc.app_id and inc.ledger_id and inc.stream_key:
-                        cache.setdefault((inc.app_id, inc.ledger_id, inc.stream_key), inc)
+                    if sid := halt_stream_id(inc):
+                        cache.setdefault(sid, inc)
             self._halted_incidents_cache = cache
         cached = self._halted_incidents_cache.get((app_id, ledger_id, stream_key))
         if cached is not None:

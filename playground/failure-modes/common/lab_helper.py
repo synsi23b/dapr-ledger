@@ -32,7 +32,6 @@ from dapr_ledger.models import (
     LedgerEntryData,
     validate_identifier,
 )
-from dapr_ledger.storage import _encode_seg
 from dapr_ledger.verification import canonical_entry_digest
 
 
@@ -224,9 +223,9 @@ async def wait_cursor(
     clean_ledger = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
     clean_stream = validate_identifier(stream, field_name="stream_key")
     path = (
-        f"/checkpoints/{quote(_encode_seg(clean_app), safe='')}/"
-        f"{quote(_encode_seg(clean_ledger), safe='')}/"
-        f"{quote(_encode_seg(clean_stream), safe='')}"
+        f"/checkpoints/{quote(clean_app, safe='')}/"
+        f"{quote(clean_ledger, safe='')}/"
+        f"{quote(clean_stream, safe='')}"
     )
     deadline = time.monotonic() + timeout_seconds
     last_body: Any = None
@@ -418,9 +417,9 @@ async def fm6_diff(
     prod_by_ver = {int(doc["version"]): doc for doc in prod_docs if "version" in doc}
     worm_by_ver: dict[int, dict[str, Any]] = {}
     base = (
-        f"/checkpoints/{quote(_encode_seg(app_id), safe='')}/"
-        f"{quote(_encode_seg(ledger_id), safe='')}/"
-        f"{quote(_encode_seg(stream), safe='')}"
+        f"/checkpoints/{quote(app_id, safe='')}/"
+        f"{quote(ledger_id, safe='')}/"
+        f"{quote(stream, safe='')}"
     )
     async with httpx2.AsyncClient(base_url=receiver_url.rstrip("/"), timeout=5.0) as client:
         for ver in sorted(prod_by_ver):
