@@ -239,6 +239,7 @@ class TestHotReloadPolicyAndKeys(unittest.IsolatedAsyncioTestCase):
                 publisher=pub2,
             )
             await l2.append({"x": 1}, actor="bob", notes="init", stream_key="stream-2")
+            await l2.flush()
             ev2 = pub2.events[0].model_dump(mode="json")
 
             # Rejected before onboarding

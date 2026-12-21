@@ -37,7 +37,7 @@ def init_playground(
         key_ids = list(entry.key_ids)
         if signer.key_id not in key_ids:
             key_ids.append(signer.key_id)
-        entry = AppAllowlistEntry(ledgers=ledgers, key_ids=key_ids)
+        entry = entry.model_copy(update={"ledgers": ledgers, "key_ids": key_ids})
 
     cfg.apps[app_id] = entry
     cfg.allow_all_local = False

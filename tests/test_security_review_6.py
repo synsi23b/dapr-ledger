@@ -67,6 +67,7 @@ class TestSecurityReview6(unittest.IsolatedAsyncioTestCase):
                 publisher=pub_a,
             )
             await ldg_a.append({"v": 1}, actor="alice", notes="first", stream_key="s1")
+            await ldg_a.flush()
             res_ok = await receiver.handle_event(pub_a.events[0].model_dump(mode="json"))
             self.assertEqual(res_ok.action, "SUCCESS")
 
@@ -80,6 +81,7 @@ class TestSecurityReview6(unittest.IsolatedAsyncioTestCase):
                 publisher=pub_b,
             )
             await ldg_b.append({"v": 999}, actor="mallory", notes="fork", stream_key="s1")
+            await ldg_b.flush()
             fork_ev = pub_b.events[0].model_dump(mode="json")
 
             # 1) Unsigned > 4096-byte padding on a halting fork must still be capped
@@ -158,24 +160,23 @@ class TestSecurityReview6(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(dropped, [])
 
     async def test_f3_mongo_outbox_reaps_nan_inf_and_future_orphans(self) -> None:
-        from tests.test_mongo import _FakeAsyncDatabase
+        from tests._fake_mongo import FakeAsyncDatabase as _FakeAsyncDatabase
 
         db = _FakeAsyncDatabase()
         now = 1000.0
         storage = MongoLedgerStorage(db, orphan_grace_seconds=60.0, clock=lambda: now)
-        outbox = db["dapr_ledger_outbox"]
+        heads = db["dapr_ledger_stream_heads"]
         for i, bad_created in enumerate((float("nan"), float("inf"), now + 10_000.0)):
-            await outbox.insert_one(
+            await heads.insert_one(
                 {
                     "ledger_id": "ldg1",
                     "stream_key": f"orphan-{i}",
-                    "version": 1,
-                    "entry_hash": f"eh-{i}",
-                    "created_at": bad_created,
+                    "head_version": 1,
+                    "updated_at": bad_created,
                 }
             )
         self.assertEqual(await storage.list_unpublished("ldg1"), [])
-        self.assertEqual(len(outbox.docs), 0)
+        self.assertTrue(all(d["head_version"] == 0 for d in heads.docs))
 
     async def test_f4_list_incidents_rejects_negative_and_bool_limit(self) -> None:
         class _FailTransport(httpx2.AsyncBaseTransport):

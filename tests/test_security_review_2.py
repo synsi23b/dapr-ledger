@@ -16,6 +16,7 @@ from cryptography.hazmat.primitives.asymmetric import ec, rsa
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from _fake_azure import FakeBlobServiceClient  # noqa: E402
 from _fake_dapr import FakeDaprSidecar  # noqa: E402
 
 import dapr_ledger  # noqa: E402
@@ -268,7 +269,6 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
                 "key_id": self.signer.key_id,
                 "algorithm": "ES256",
                 "signature": "AA==",
-                "published": False,
             }
         )
         with self.assertRaises(LedgerTamperedError):
@@ -291,7 +291,7 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
                 publisher=NullPublisher(),
             )
             await dled.append({"n": 1}, actor="a", notes="v1", stream_key="s")
-            sidecar.items[dst._head_key(LEDGER, "s")] = ({"version": "bad", "entry_hash": "x"}, 2)
+            sidecar.items[dst.head_key(LEDGER, "s")] = ({"version": "bad", "entry_hash": "x"}, 2)
             with self.assertRaises(LedgerTamperedError):
                 await dled.append({"n": 2}, actor="a", notes="v2", stream_key="s")
 
@@ -306,53 +306,10 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
         created_containers: list[str] = []
         closed_cred = False
 
-        class _FakeBlob:
-            def __init__(
-                self, container: str, name: str, store: dict[tuple[str, str], bytes]
-            ) -> None:
-                self._c, self._n, self._store = container, name, store
-
-            async def upload_blob(self, data: bytes, **_kw: object) -> None:
-                written_containers.append(self._c)
-                self._store[(self._c, self._n)] = data
-
-            async def download_blob(self):
-                data = self._store[(self._c, self._n)]
-
-                class _S:
-                    properties = SimpleNamespace(etag="1")
-
-                    async def readall(self) -> bytes:
-                        return data
-
-                return _S()
-
-        class _FakeSvc:
-            def __init__(self) -> None:
-                self.blobs: dict[tuple[str, str], bytes] = {}
-                self.closed = False
-
-            def get_container_client(self, name: str):
-                blobs = self.blobs
-
-                class _C:
-                    async def create_container(self) -> None:
-                        created_containers.append(name)
-
-                    async def list_blobs(self, *, name_starts_with: str = ""):
-                        for c, b in sorted(blobs):
-                            if c == name and b.startswith(name_starts_with):
-                                yield SimpleNamespace(name=b)
-
-                return _C()
-
-            def get_blob_client(self, container: str, blob: str):
-                return _FakeBlob(container, blob, self.blobs)
-
-            async def close(self) -> None:
-                self.closed = True
-
-        svc = _FakeSvc()
+        svc = FakeBlobServiceClient(
+            on_create_container=created_containers.append,
+            on_upload=lambda c, _n, _d: written_containers.append(c),
+        )
         az = AzureBlobCheckpointStorage(
             blob_service_client=svc,
             checkpoints_container="cp",
@@ -369,10 +326,10 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await az.list_incidents(), [inc])
 
         # Corrupted single blob -> StorageUnavailableError; corrupted listing item isolated
-        svc.blobs[("cp", checkpoint_blob_name(APP, LEDGER, STREAM, 1))] = b"{corrupt"
+        svc.containers["cp"][checkpoint_blob_name(APP, LEDGER, STREAM, 1)] = b"{corrupt"
         with self.assertRaises(StorageUnavailableError):
             await az.get_checkpoint(APP, LEDGER, STREAM, 1)
-        svc.blobs[("inc-worm", "incidents/2026-12-12T00-00-01Z_bad.json")] = b"{corrupt"
+        svc.containers["inc-worm"]["incidents/2026-12-12T00-00-01Z_bad.json"] = b"{corrupt"
         self.assertEqual(await az.list_incidents(), [inc])
 
         class _FakeCred:
@@ -395,6 +352,7 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
         )
         for i in range(1, 5):
             await led.append({"n": i}, actor="a", notes=f"v{i}", stream_key=STREAM)
+        await led.flush()
         evs = [e.model_dump(mode="json") for e in self.pub.events]
 
         # Onboard stream mid-history at v3 (start_version=3, last_version=4)
@@ -471,7 +429,7 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
 
             # Genesis clobber guard (simulating state.redis ignoring first-write on etag=None)
             def _clobber_genesis(_body: object) -> None:
-                hkey = st._head_key(LEDGER, "race-stream")
+                hkey = st.head_key(LEDGER, "race-stream")
                 sidecar.items[hkey] = ({"version": 1, "entry_hash": "other-pod"}, 1)
                 sidecar.partitions[hkey] = LEDGER
 
@@ -518,6 +476,7 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
             publisher=self.pub,
         )
         await led.append({"n": 1}, actor="a", notes="v1", stream_key=STREAM)
+        await led.flush()
         ev = self.pub.events[0].model_dump(mode="json")
         ev["key_id"] = "k" * 500
         ev["event_id"] = "e" * 500
@@ -551,6 +510,7 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
         with patch("dapr_ledger.ledger.utc_now_iso", return_value="2026-12-12T12:00:00Z"):
             for sk in ("a", "b", "c"):
                 await led1.append({"n": 1}, actor="a", notes="v1", stream_key=sk)
+            await led1.flush()
             for ev in self.pub.events:
                 self.assertEqual(
                     (await rcv.handle_event(ev.model_dump(mode="json"))).action, "SUCCESS"
@@ -563,6 +523,7 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
             self.pub.records.clear()
 
             await led1.append({"n": 1}, actor="a", notes="v1", stream_key="d")
+            await led1.flush()
             self.assertEqual(
                 (await rcv.handle_event(self.pub.events[-1].model_dump(mode="json"))).action,
                 "SUCCESS",
@@ -617,10 +578,12 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
                     return _make_cp(version)
                 return None
 
+        from dapr_ledger.worm_state import heal_worm_stream
+
         sparse = _SparseLargeStorage(25_000)
         rcv_large = self._receiver(sparse)
-        state = await rcv_large._resolve_stream_state(
-            APP, LEDGER, STREAM, probe_versions=[1, 25_005]
+        state = await heal_worm_stream(
+            rcv_large._storage, APP, LEDGER, STREAM, probe_versions=[1, 25_005]
         )
         self.assertEqual(state.status, "active")
         assert state.cursor is not None
@@ -638,6 +601,7 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
         )
         for i in range(1, 7):
             await led.append({"n": i}, actor="a", notes=f"v{i}", stream_key=STREAM)
+        await led.flush()
         evs = [e.model_dump(mode="json") for e in self.pub.events]
 
         backends: list[tuple[str, object]] = [
@@ -683,6 +647,7 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
             publisher=self.pub,
         )
         await led.append({"k": 1}, actor="a", notes="v1", stream_key=".config")
+        await led.flush()
         self.assertEqual(
             (await rcv.handle_event(self.pub.events[0].model_dump(mode="json"))).action, "SUCCESS"
         )
@@ -702,7 +667,10 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res_del.action, "DROP")
         self.assertEqual((await rcv.get_cursor(APP, LEDGER, ".config")).status, "halted")
 
-        # Finding 11: _guard_head never swallows fork even if storage advances to v3' on re-read
+        # Finding 11: guard_heads never swallows fork or re-reads storage on fork
+        from dapr_ledger.signing import SignerKeyResolver
+        from dapr_ledger.stream_verifier import StreamVerifier
+
         adv_storage = InMemoryLedgerStorage()
         warm = Ledger(
             app_id=APP,
@@ -713,29 +681,25 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
             publisher=NullPublisher(),
         )
         await warm.append({"n": 1}, actor="a", notes="v1", stream_key="fk")
-        await warm.append({"n": 2}, actor="a", notes="v2", stream_key="fk")
-        v2_entry = adv_storage.docs[LEDGER].pop()
-        forker = Ledger(
+        e2_fk = await warm.append({"n": 2}, actor="a", notes="v2", stream_key="fk")
+        v_fk = StreamVerifier(
+            adv_storage,
             app_id=APP,
             ledger_id=LEDGER,
-            stream_key="stream_key",
-            storage=adv_storage,
-            signer=self.signer,
-            publisher=NullPublisher(),
+            key_resolver=SignerKeyResolver(self.signer),
+            known_heads={"fk": (2, e2_fk.entry_hash)},
         )
-        await forker.append({"n": 200}, actor="b", notes="v2'", stream_key="fk")
 
         orig_get_history = adv_storage.get_history
 
         async def _advancing_get_history(ledger_id: str, stream_key: str, *, min_version: int = 1):
-            raise AssertionError("_guard_head must not re-read on fork")
+            raise AssertionError("guard_heads must not re-read on fork")
 
         adv_storage.get_history = _advancing_get_history  # type: ignore[method-assign]
         with self.assertRaises(LedgerRollbackError) as fk_ctx:
-            await warm._guard_head("fk", (2, "forked-hash"))
-        self.assertEqual(fk_ctx.exception.reasons, ["fork:known_v2_hash_changed"])
+            await v_fk.guard_heads({"fk": (2, "forked-hash")})
+        self.assertEqual(fk_ctx.exception.reasons, ["fk:fork:known_v2_hash_changed"])
         adv_storage.get_history = orig_get_history  # type: ignore[method-assign]
-        _ = v2_entry
 
         # Finding 12: one corrupted stream does not abort attestation for healthy streams
         bad_storage = InMemoryLedgerStorage()
@@ -856,10 +820,11 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
 
             # Bulk get chunking (> 500 cursors)
             idx_key = cp_st._cursors_index_key()
-            many_keys = [f"k-{i}" for i in range(520)]
+            many_keys = [cp_st._cursor_key(APP, LEDGER, f"idx-{i}") for i in range(520)]
             sidecar.items[idx_key] = (many_keys, 99)
-            for k in many_keys:
-                sidecar.items[k] = (cur.model_dump(mode="json"), 1)
+            for i, k in enumerate(many_keys):
+                item_cur = cur.model_copy(update={"stream_key": f"idx-{i}"})
+                sidecar.items[k] = (item_cur.model_dump(mode="json"), 1)
             sidecar.requests.clear()
             listed = await cp_st.list_cursors()
             self.assertEqual(len(listed), 520)
@@ -872,7 +837,7 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
             sidecar.items[cp_st._cp_key(APP, LEDGER, STREAM, 1)] = ({"bad": 1}, 1)
             with self.assertRaises(StorageUnavailableError):
                 await cp_st.get_checkpoint(APP, LEDGER, STREAM, 1)
-            sidecar.items["k-0"] = ({"bad": 1}, 1)
+            sidecar.items[many_keys[0]] = ({"bad": 1}, 1)
             self.assertEqual(len(await cp_st.list_cursors()), 519)
 
 

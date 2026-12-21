@@ -36,6 +36,14 @@ _Avoid_: Backup, archive.
 A mutable pointer tracking the latest accepted **Checkpoint** version and status for a **Stream**.
 _Avoid_: Pointer, offset, bookmark.
 
+**Publish Cursor**:
+A mutable producer-side watermark tracking which **Entries** of a **Stream** have been published to Pub/Sub.
+_Avoid_: Stream Cursor, pub cursor, outbox offset, published flag.
+
+**Stream Lease**:
+A time-bounded ownership claim on one **Stream** held by a producer worker while draining unpublished **Entries**.
+_Avoid_: Outbox lock, worker lock.
+
 **Halt Marker**:
 A write-once flag persisted when a **Security Incident** freezes a **Stream** against further writes.
 _Avoid_: Lock, stop flag.

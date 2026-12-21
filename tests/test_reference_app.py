@@ -66,12 +66,14 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 storage=InMemoryLedgerStorage(),
                 signer=signer,
                 publisher=pub,
+                background_worker=False,
             )
             asyncio.run(
                 runtime.get_ledger("app_config_ledger", stream_key="stream_key").append(
                     {"rps": 100}, actor="alice@example.com", notes="init", stream_key="rate-limits"
                 )
             )
+            asyncio.run(runtime.flush())
             ev1 = pub.events[0].model_dump(mode="json")
 
             class _TrackedCheckpointStorage(InMemoryCheckpointStorage):
@@ -146,12 +148,14 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 storage=InMemoryLedgerStorage(),
                 signer=signer,
                 publisher=pub,
+                background_worker=False,
             )
             asyncio.run(
                 runtime.get_ledger("app_config_ledger", stream_key="stream_key").append(
                     {"rps": 100}, actor="alice@example.com", notes="init", stream_key="rate-limits"
                 )
             )
+            asyncio.run(runtime.flush())
             ev1 = pub.events[0].model_dump(mode="json")
 
             dev_env = {"APP_API_TOKEN": "env-app-secret", "DAPR_LEDGER_INSECURE_DEV": "1"}
@@ -352,12 +356,14 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 storage=InMemoryLedgerStorage(),
                 signer=signer,
                 publisher=pub,
+                background_worker=False,
             )
             asyncio.run(
                 runtime.get_ledger("app_config_ledger", stream_key="stream_key").append(
                     {"rps": 100}, actor="alice@example.com", notes="init", stream_key="rate-limits"
                 )
             )
+            asyncio.run(runtime.flush())
             ev1 = pub.events[0].model_dump(mode="json")
             policy = AllowlistPolicy(
                 AllowlistConfig(
@@ -512,7 +518,7 @@ class TestReferenceFastApiApp(unittest.TestCase):
             ),
         )
         with TestClient(skew_app):
-            self.assertEqual(skew_app.state.receiver._attestation_skew, timedelta(seconds=5))
+            self.assertEqual(skew_app.state.receiver._attestations.clock_skew, timedelta(seconds=5))
 
         # AllowlistPolicy.from_env is strict; permissive variant is explicit
         with self.assertRaises(ValueError):
@@ -633,6 +639,7 @@ class TestReferenceFastApiApp(unittest.TestCase):
                             await ledger.append(
                                 {"amount": amount}, actor="alice", notes="init", stream_key="ord-1"
                             )
+                            await ledger.flush()
                             return pub.events[0].model_dump(mode="json")
                         finally:
                             await rt.close()
@@ -1019,12 +1026,14 @@ class TestReferenceFastApiApp(unittest.TestCase):
                     storage=InMemoryLedgerStorage(),
                     signer=signer,
                     publisher=pub,
+                    background_worker=False,
                 )
                 asyncio.run(
                     rt.get_ledger(ledger_id, stream_key="stream_key").append(
                         {"ok": 1}, actor="a", notes="n1", stream_key=stream_key
                     )
                 )
+                asyncio.run(rt.flush())
 
             # Fork app-a/l1/s2
             fork_pub = InMemoryEventPublisher()
@@ -1033,12 +1042,14 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 storage=InMemoryLedgerStorage(),
                 signer=signer,
                 publisher=fork_pub,
+                background_worker=False,
             )
             asyncio.run(
                 fork_rt.get_ledger("l1", stream_key="stream_key").append(
                     {"ok": 999}, actor="m", notes="fork", stream_key="s2"
                 )
             )
+            asyncio.run(fork_rt.flush())
 
             cp_store = InMemoryCheckpointStorage()
             policy = AllowlistPolicy(
@@ -1411,6 +1422,119 @@ class TestReferenceFastApiApp(unittest.TestCase):
                     }
                 ],
             )
+
+    def test_dashboard_fail_closed_config_and_security_headers(self) -> None:
+        import re
+
+        self.assertFalse(ReferenceConfig.from_env({}).dashboard_enabled)
+        for truthy in ("1", "true", "TRUE", " yes ", "Yes"):
+            self.assertTrue(
+                ReferenceConfig.from_env({"DASHBOARD_ENABLED": truthy}).dashboard_enabled
+            )
+        for falsy in ("", "0", "false", "no", "off"):
+            self.assertFalse(
+                ReferenceConfig.from_env({"DASHBOARD_ENABLED": falsy}).dashboard_enabled
+            )
+
+        # Disabled by default -> 404 on /dashboard and /dashboard/
+        default_app = create_app(
+            storage=InMemoryCheckpointStorage(),
+            policy=AllowlistPolicy(AllowlistConfig(allow_all_local=True)),
+            config=ReferenceConfig.from_env(
+                {"DAPR_LEDGER_INSECURE_DEV": "1", "AUTH_MODE": "insecure-headers"}
+            ),
+        )
+        with TestClient(default_app) as client:
+            self.assertEqual(client.get("/dashboard").status_code, 404)
+            self.assertEqual(client.get("/dashboard/").status_code, 404)
+
+        # Explicit dashboard_enabled=False overrides DASHBOARD_ENABLED=true
+        overridden_app = create_app(
+            storage=InMemoryCheckpointStorage(),
+            policy=AllowlistPolicy(AllowlistConfig(allow_all_local=True)),
+            dashboard_enabled=False,
+            config=ReferenceConfig.from_env(
+                {
+                    "DAPR_LEDGER_INSECURE_DEV": "1",
+                    "AUTH_MODE": "insecure-headers",
+                    "DASHBOARD_ENABLED": "true",
+                }
+            ),
+        )
+        with TestClient(overridden_app) as client:
+            self.assertEqual(client.get("/dashboard").status_code, 404)
+
+        # Production config with DASHBOARD_ENABLED=true starts without DAPR_LEDGER_INSECURE_DEV
+        class _DurableStorage:
+            def __init__(self) -> None:
+                self._inner = InMemoryCheckpointStorage()
+
+            def __getattr__(self, name: str) -> object:
+                return getattr(self._inner, name)
+
+        prod_app = create_app(
+            storage=_DurableStorage(),
+            key_resolver=LocalPemKeyResolver(inline_pems={}),
+            policy=AllowlistPolicy(
+                AllowlistConfig(
+                    apps={"app-a": AppAllowlistEntry(ledgers=["l1"], key_ids=["kid-1"])}
+                )
+            ),
+            authenticator=Authenticator(mode="easyauth", trust_easy_auth=True),
+            app_api_token="prod-secret",
+            config=ReferenceConfig.from_env({"DASHBOARD_ENABLED": "true"}),
+        )
+        with TestClient(prod_app) as client:
+            r1 = client.get("/dashboard")
+            r2 = client.get("/dashboard/")
+            self.assertEqual(r1.status_code, 200)
+            self.assertEqual(r2.status_code, 200)
+            self.assertTrue(r1.headers["content-type"].startswith("text/html"))
+
+            # Protected data endpoints remain authenticated even when dashboard is enabled
+            for protected in ("/metrics", "/checkpoints", "/incidents"):
+                self.assertEqual(client.get(protected).status_code, 401)
+
+            # /openapi.json excludes /dashboard
+            openapi_paths = client.get("/openapi.json").json()["paths"]
+            self.assertNotIn("/dashboard", openapi_paths)
+            self.assertNotIn("/dashboard/", openapi_paths)
+
+            # Strict security headers and per-request CSP nonce
+            for resp in (r1, r2):
+                self.assertEqual(resp.headers.get("cache-control"), "no-store")
+                self.assertEqual(resp.headers.get("x-content-type-options"), "nosniff")
+                self.assertEqual(resp.headers.get("x-frame-options"), "DENY")
+                self.assertEqual(resp.headers.get("referrer-policy"), "no-referrer")
+
+            csp1 = r1.headers["content-security-policy"]
+            csp2 = r2.headers["content-security-policy"]
+            self.assertIn("default-src 'none'", csp1)
+            self.assertIn("frame-ancestors 'none'", csp1)
+            self.assertNotIn("'unsafe-inline'", csp1)
+
+            m1 = re.search(r"script-src 'nonce-([^']+)'", csp1)
+            m2 = re.search(r"script-src 'nonce-([^']+)'", csp2)
+            self.assertIsNotNone(m1)
+            self.assertIsNotNone(m2)
+            assert m1 is not None and m2 is not None
+            nonce1, nonce2 = m1.group(1), m2.group(1)
+            self.assertNotEqual(nonce1, nonce2)
+            self.assertIn(f"style-src 'nonce-{nonce1}'", csp1)
+
+            html = r1.text
+            self.assertNotIn("__CSP_NONCE__", html)
+            self.assertIn(f'<style nonce="{nonce1}">', html)
+            self.assertIn(f'<script nonce="{nonce1}">', html)
+
+            # Static safety checks: read-only, no innerHTML, no inline event/style attrs
+            self.assertNotIn("innerHTML", html)
+            self.assertIsNone(re.search(r"\son[a-z]+\s*=", html, re.IGNORECASE))
+            self.assertIsNone(re.search(r"\sstyle\s*=", html, re.IGNORECASE))
+            for write_method in ('"POST"', '"PUT"', '"PATCH"', '"DELETE"'):
+                self.assertNotIn(write_method, html)
+            for endpoint in ("/readyz", "/metrics", "/checkpoints", "/incidents"):
+                self.assertIn(endpoint, html)
 
 
 if __name__ == "__main__":

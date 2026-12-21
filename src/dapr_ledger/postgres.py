@@ -3,16 +3,22 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
+from collections.abc import Callable, Collection, Sequence
 from types import TracebackType
 from typing import Any, Self
 
 from dapr_ledger.errors import ConcurrentWriteError
 from dapr_ledger.models import StoredLedgerEntry, StreamSnapshot, validate_identifier
 from dapr_ledger.storage import (
+    PublishCursor,
     StoredEntry,
     deserialize_stored_entry,
     deserialize_stream_snapshot,
+    normalize_published_versions,
+    resolve_unpublished_filter,
     validate_append_continuity,
+    validate_lease_request,
 )
 
 _PG_IDENT_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]{0,62}\Z")
@@ -69,12 +75,12 @@ def _row_to_stored_entry(row: tuple[Any, ...]) -> StoredEntry:
 
 
 class PostgresLedgerStorage:
-    """Transactional append-only PostgreSQL LedgerStorage adapter (`SELECT, INSERT`-only capable).
+    """Transactional PostgreSQL LedgerStorage with immutable entries and two-head cursors.
 
-    Persists entries in `{schema}.{table_prefix}_entries`, publication state in
-    `{schema}.{table_prefix}_published`, and stream snapshots in `{schema}.{table_prefix}_snapshots`
-    using pure `INSERT` statements (no `UPDATE` or `DELETE`), allowing the runtime database role
-    to hold only `SELECT` and `INSERT` privileges.
+    Persists immutable entries in `{schema}.{table_prefix}_entries` and snapshots in
+    `{schema}.{table_prefix}_snapshots` (`SELECT, INSERT`-only). Per-stream write heads live
+    in `{schema}.{table_prefix}_stream_heads` and publisher watermarks/leases live in
+    `{schema}.{table_prefix}_pub_cursors` (`SELECT, INSERT, UPDATE`; no `DELETE`).
     """
 
     def __init__(
@@ -87,6 +93,7 @@ class PostgresLedgerStorage:
         auto_create_tables: bool = True,
         min_size: int = 1,
         max_size: int = 10,
+        clock: Callable[[], float] = time.time,
     ) -> None:
         if pool is None and (not conninfo or not conninfo.strip()):
             raise ValueError("Either conninfo or pool is required")
@@ -95,8 +102,11 @@ class PostgresLedgerStorage:
         self.schema = _validate_pg_ident(schema, label="schema")
         self.table_prefix = _validate_pg_ident(table_prefix, label="table_prefix")
         self.entries_table = _validate_pg_ident(f"{self.table_prefix}_entries", label="table_name")
-        self.published_table = _validate_pg_ident(
-            f"{self.table_prefix}_published", label="table_name"
+        self.heads_table = _validate_pg_ident(
+            f"{self.table_prefix}_stream_heads", label="table_name"
+        )
+        self.cursors_table = _validate_pg_ident(
+            f"{self.table_prefix}_pub_cursors", label="table_name"
         )
         self.snapshots_table = _validate_pg_ident(
             f"{self.table_prefix}_snapshots", label="table_name"
@@ -112,16 +122,18 @@ class PostgresLedgerStorage:
         self._pool_opened = pool is not None
         self._pool_lock = asyncio.Lock()
         self._auto_create_tables = auto_create_tables
+        self._clock = clock
         self._tables_ensured = False
         self._initialized_ledgers: set[str] = set()
 
     @staticmethod
     def schema_ddl(*, schema: str = "public", table_prefix: str = "dapr_ledger") -> str:
-        """Return idempotent DDL creating the append-only entries and published tables."""
+        """Return idempotent DDL creating entries, stream_heads, pub_cursors, and snapshots."""
         sch = _validate_pg_ident(schema, label="schema")
         pfx = _validate_pg_ident(table_prefix, label="table_prefix")
         entries = _validate_pg_ident(f"{pfx}_entries", label="table_name")
-        published = _validate_pg_ident(f"{pfx}_published", label="table_name")
+        heads = _validate_pg_ident(f"{pfx}_stream_heads", label="table_name")
+        cursors = _validate_pg_ident(f"{pfx}_pub_cursors", label="table_name")
         snapshots = _validate_pg_ident(f"{pfx}_snapshots", label="table_name")
         idx = _validate_pg_ident(f"{pfx}_entries_stream_idx", label="index_name")
         return (
@@ -147,14 +159,23 @@ class PostgresLedgerStorage:
             ");\n"
             f'CREATE INDEX IF NOT EXISTS "{idx}" '
             f'ON "{sch}"."{entries}" (ledger_id, stream_key, version DESC);\n'
-            f'CREATE TABLE IF NOT EXISTS "{sch}"."{published}" (\n'
+            f'CREATE TABLE IF NOT EXISTS "{sch}"."{heads}" (\n'
             "  ledger_id TEXT NOT NULL,\n"
             "  stream_key TEXT NOT NULL,\n"
-            "  version INTEGER NOT NULL,\n"
-            "  published_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),\n"
-            "  PRIMARY KEY (ledger_id, stream_key, version),\n"
-            "  FOREIGN KEY (ledger_id, stream_key, version)\n"
-            f'    REFERENCES "{sch}"."{entries}" (ledger_id, stream_key, version)\n'
+            "  head_version INTEGER NOT NULL CHECK (head_version >= 1),\n"
+            "  head_hash TEXT NOT NULL,\n"
+            "  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),\n"
+            "  PRIMARY KEY (ledger_id, stream_key)\n"
+            ");\n"
+            f'CREATE TABLE IF NOT EXISTS "{sch}"."{cursors}" (\n'
+            "  ledger_id TEXT NOT NULL,\n"
+            "  stream_key TEXT NOT NULL,\n"
+            "  published_through INTEGER NOT NULL DEFAULT 0 CHECK (published_through >= 0),\n"
+            "  extra JSONB NOT NULL DEFAULT '[]'::jsonb,\n"
+            "  lease_owner TEXT,\n"
+            "  lease_expires_at DOUBLE PRECISION,\n"
+            "  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),\n"
+            "  PRIMARY KEY (ledger_id, stream_key)\n"
             ");\n"
             f'CREATE TABLE IF NOT EXISTS "{sch}"."{snapshots}" (\n'
             "  ledger_id TEXT NOT NULL,\n"
@@ -170,18 +191,21 @@ class PostgresLedgerStorage:
     def grant_append_only_role_sql(
         role_name: str, *, schema: str = "public", table_prefix: str = "dapr_ledger"
     ) -> str:
-        """Return SQL granting only SELECT and INSERT (no UPDATE/DELETE) to `role_name`."""
+        """Grant SELECT/INSERT on immutable audit tables and SELECT/INSERT/UPDATE on heads."""
         role = _validate_pg_ident(role_name, label="role_name")
         sch = _validate_pg_ident(schema, label="schema")
         pfx = _validate_pg_ident(table_prefix, label="table_prefix")
         entries = _validate_pg_ident(f"{pfx}_entries", label="table_name")
-        published = _validate_pg_ident(f"{pfx}_published", label="table_name")
+        heads = _validate_pg_ident(f"{pfx}_stream_heads", label="table_name")
+        cursors = _validate_pg_ident(f"{pfx}_pub_cursors", label="table_name")
         snapshots = _validate_pg_ident(f"{pfx}_snapshots", label="table_name")
-        tables = f'"{sch}"."{entries}", "{sch}"."{published}", "{sch}"."{snapshots}"'
+        audit_tables = f'"{sch}"."{entries}", "{sch}"."{snapshots}"'
+        state_tables = f'"{sch}"."{heads}", "{sch}"."{cursors}"'
         return (
             f'GRANT USAGE ON SCHEMA "{sch}" TO "{role}";\n'
-            f'REVOKE ALL ON TABLE {tables} FROM "{role}";\n'
-            f'GRANT SELECT, INSERT ON TABLE {tables} TO "{role}";'
+            f'REVOKE ALL ON TABLE {audit_tables}, {state_tables} FROM "{role}";\n'
+            f'GRANT SELECT, INSERT ON TABLE {audit_tables} TO "{role}";\n'
+            f'GRANT SELECT, INSERT, UPDATE ON TABLE {state_tables} TO "{role}";'
         )
 
     async def _get_pool(self) -> Any:
@@ -245,6 +269,7 @@ class PostgresLedgerStorage:
             await self.ensure_indexes(ledger_id)
 
         entries_tbl = self._tbl(sql, self.entries_table)
+        heads_tbl = self._tbl(sql, self.heads_table)
         select_head = sql.SQL(
             "SELECT version, entry_hash FROM {tbl} "
             "WHERE ledger_id = %s AND stream_key = %s "
@@ -257,6 +282,15 @@ class PostgresLedgerStorage:
             "actor, notes, timestamp, prev_hash, payload, entry_hash, key_id, algorithm, signature"
             ") VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s)"
         ).format(tbl=entries_tbl)
+        upsert_head = sql.SQL(
+            "INSERT INTO {heads} (ledger_id, stream_key, head_version, head_hash) "
+            "VALUES (%s, %s, %s, %s) "
+            "ON CONFLICT (ledger_id, stream_key) DO UPDATE "
+            "SET head_version = GREATEST({heads}.head_version, EXCLUDED.head_version), "
+            "head_hash = CASE WHEN EXCLUDED.head_version >= {heads}.head_version "
+            "THEN EXCLUDED.head_hash ELSE {heads}.head_hash END, "
+            "updated_at = NOW()"
+        ).format(heads=heads_tbl)
 
         pool = await self._get_pool()
         async with pool.connection() as conn:
@@ -298,54 +332,157 @@ class PostgresLedgerStorage:
                             f"Concurrent update detected for stream {stream_key!r}; retry."
                         ) from exc
                     raise
+                await conn.execute(
+                    upsert_head, (ledger_id, stream_key, record.version, record.entry_hash)
+                )
         return record
 
-    async def mark_published(self, ledger_id: str, stream_key: str, version: int) -> None:
+    async def mark_published(
+        self, ledger_id: str, stream_key: str, versions: int | Sequence[int]
+    ) -> None:
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
         stream_key = validate_identifier(stream_key, field_name="stream_key")
+        done_vers = normalize_published_versions(versions)
+        if not done_vers:
+            return
         sql, _, _ = _require_psycopg()
-        stmt = sql.SQL(
-            "INSERT INTO {pub} (ledger_id, stream_key, version) "
-            "VALUES (%s, %s, %s) "
-            "ON CONFLICT (ledger_id, stream_key, version) DO NOTHING"
-        ).format(pub=self._tbl(sql, self.published_table))
+        cursors_tbl = self._tbl(sql, self.cursors_table)
+        ensure_row = sql.SQL(
+            "INSERT INTO {cur} (ledger_id, stream_key) VALUES (%s, %s) "
+            "ON CONFLICT (ledger_id, stream_key) DO NOTHING"
+        ).format(cur=cursors_tbl)
+        lock_row = sql.SQL(
+            "SELECT published_through, extra FROM {cur} "
+            "WHERE ledger_id = %s AND stream_key = %s FOR UPDATE"
+        ).format(cur=cursors_tbl)
+        update_row = sql.SQL(
+            "UPDATE {cur} SET published_through = %s, extra = %s::jsonb, updated_at = NOW() "
+            "WHERE ledger_id = %s AND stream_key = %s"
+        ).format(cur=cursors_tbl)
         pool = await self._get_pool()
         async with pool.connection() as conn:
             async with conn.transaction():
-                await conn.execute(stmt, (ledger_id, stream_key, version))
+                await conn.execute(ensure_row, (ledger_id, stream_key))
+                cur = await conn.execute(lock_row, (ledger_id, stream_key))
+                row = await cur.fetchone()
+                updated = PublishCursor.from_fields(row[0], row[1]).advance(done_vers)
+                if updated is not None:
+                    await conn.execute(
+                        update_row,
+                        (
+                            updated.published_through,
+                            json.dumps(sorted(updated.extra)),
+                            ledger_id,
+                            stream_key,
+                        ),
+                    )
 
-    def _select_entries(self, sql: Any, *, join_unpublished: bool = False) -> Any:
-        query = sql.SQL(
+    async def try_acquire_stream_lease(
+        self,
+        ledger_id: str,
+        stream_key: str,
+        owner: str,
+        *,
+        ttl_seconds: float = 15.0,
+    ) -> bool:
+        ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
+        stream_key = validate_identifier(stream_key, field_name="stream_key")
+        validate_lease_request(owner, ttl_seconds)
+        now = self._clock()
+        sql, _, _ = _require_psycopg()
+        cursors_tbl = self._tbl(sql, self.cursors_table)
+        stmt = sql.SQL(
+            "INSERT INTO {cur} (ledger_id, stream_key, lease_owner, lease_expires_at) "
+            "VALUES (%s, %s, %s, %s) "
+            "ON CONFLICT (ledger_id, stream_key) DO UPDATE "
+            "SET lease_owner = EXCLUDED.lease_owner, "
+            "lease_expires_at = EXCLUDED.lease_expires_at, updated_at = NOW() "
+            "WHERE {cur}.lease_owner IS NULL "
+            "OR {cur}.lease_owner = EXCLUDED.lease_owner "
+            "OR {cur}.lease_expires_at IS NULL "
+            "OR {cur}.lease_expires_at <= %s "
+            "RETURNING lease_owner"
+        ).format(cur=cursors_tbl)
+        pool = await self._get_pool()
+        async with pool.connection() as conn:
+            async with conn.transaction():
+                cur = await conn.execute(
+                    stmt, (ledger_id, stream_key, owner, now + ttl_seconds, now)
+                )
+                row = await cur.fetchone()
+        return row is not None
+
+    def _select_entries(self, sql: Any) -> Any:
+        return sql.SQL(
             "SELECT e.app_id, e.ledger_id, e.ledger_module_version, e.stream_key, "
             "e.version, e.schema_version, e.allow_chain_reset, e.actor, e.notes, "
             "e.timestamp, e.prev_hash, e.payload, "
             "e.entry_hash, e.key_id, e.algorithm, e.signature FROM {entries} e "
         ).format(entries=self._tbl(sql, self.entries_table))
-        if not join_unpublished:
-            return query
-        return query + sql.SQL("LEFT JOIN {pub} p USING (ledger_id, stream_key, version) ").format(
-            pub=self._tbl(sql, self.published_table)
-        )
 
     async def list_unpublished(
-        self, ledger_id: str, *, limit: int | None = None
+        self,
+        ledger_id: str,
+        *,
+        limit: int | None = None,
+        stream_keys: Sequence[str] | None = None,
+        exclude_streams: Collection[str] | None = None,
     ) -> list[StoredEntry]:
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
-        if limit is not None and limit < 1:
-            raise ValueError("limit must be >= 1")
-        sql, _, _ = _require_psycopg()
-        base = (
-            "WHERE e.ledger_id = %s AND p.version IS NULL ORDER BY e.stream_key ASC, e.version ASC"
+        included, excluded = resolve_unpublished_filter(
+            limit=limit, stream_keys=stream_keys, exclude_streams=exclude_streams
         )
+        clauses = ["WHERE h.ledger_id = %s AND h.head_version > COALESCE(c.published_through, 0)"]
+        params: list[Any] = [ledger_id]
+        if included is not None:
+            if not included:
+                return []
+            clauses.append("AND h.stream_key = ANY(%s)")
+            params.append(included)
+        elif excluded:
+            clauses.append("AND NOT (h.stream_key = ANY(%s))")
+            params.append(sorted(excluded))
+        sql, _, _ = _require_psycopg()
+        cols = sql.SQL(", ").join(sql.Identifier("e", c) for c in _ENTRY_COLUMNS)
+        behind_cte = sql.SQL(
+            "WITH behind AS ("
+            "SELECT h.stream_key, "
+            "COALESCE(c.published_through, 0) AS pt, "
+            "CASE WHEN jsonb_typeof(c.extra) = 'array' THEN c.extra ELSE '[]'::jsonb END AS extra "
+            "FROM {heads} h LEFT JOIN {cur} c "
+            "ON c.ledger_id = h.ledger_id AND c.stream_key = h.stream_key "
+        ).format(
+            heads=self._tbl(sql, self.heads_table),
+            cur=self._tbl(sql, self.cursors_table),
+        ) + sql.SQL(" ".join(clauses) + ")")
         if limit is not None:
-            query = self._select_entries(sql, join_unpublished=True) + sql.SQL(f"{base} LIMIT %s")
-            params: tuple[Any, ...] = (ledger_id, limit)
+            query = behind_cte + sql.SQL(
+                ", ranked AS ("
+                "SELECT {cols}, "
+                "ROW_NUMBER() OVER (PARTITION BY e.stream_key ORDER BY e.version ASC) AS rn "
+                "FROM behind b "
+                "JOIN {entries} e ON e.ledger_id = %s AND e.stream_key = b.stream_key "
+                "AND e.version > b.pt "
+                "WHERE NOT (b.extra @> to_jsonb(e.version))"
+                ") SELECT {out_cols} FROM ranked ORDER BY rn ASC, stream_key ASC LIMIT %s"
+            ).format(
+                cols=cols,
+                out_cols=sql.SQL(", ").join(sql.Identifier(c) for c in _ENTRY_COLUMNS),
+                entries=self._tbl(sql, self.entries_table),
+            )
+            params.extend([ledger_id, limit])
         else:
-            query = self._select_entries(sql, join_unpublished=True) + sql.SQL(base)
-            params = (ledger_id,)
+            query = behind_cte + sql.SQL(
+                " SELECT {cols} FROM behind b "
+                "JOIN {entries} e ON e.ledger_id = %s AND e.stream_key = b.stream_key "
+                "AND e.version > b.pt "
+                "WHERE NOT (b.extra @> to_jsonb(e.version)) "
+                "ORDER BY e.stream_key ASC, e.version ASC"
+            ).format(cols=cols, entries=self._tbl(sql, self.entries_table))
+            params.append(ledger_id)
         pool = await self._get_pool()
         async with pool.connection() as conn:
-            cur = await conn.execute(query, params)
+            cur = await conn.execute(query, tuple(params))
             rows = await cur.fetchall()
         return [_row_to_stored_entry(r) for r in rows]
 

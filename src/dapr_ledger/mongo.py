@@ -4,16 +4,21 @@ import json
 import logging
 import math
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable, Sequence
 from typing import Any
 
 from dapr_ledger.errors import ConcurrentWriteError
 from dapr_ledger.models import StoredLedgerEntry, StreamSnapshot, validate_identifier
 from dapr_ledger.storage import (
+    PublishCursor,
     StoredEntry,
     deserialize_stored_entry,
     deserialize_stream_snapshot,
+    normalize_published_versions,
+    resolve_unpublished_filter,
+    serialize_stored_entry,
     validate_append_continuity,
+    validate_lease_request,
 )
 
 logger = logging.getLogger(__name__)
@@ -29,35 +34,45 @@ def _require_duplicate_key_error() -> type[Exception]:
     return DuplicateKeyError
 
 
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
 class MongoLedgerStorage:
-    """Append-only MongoDB LedgerStorage adapter using PyMongo AsyncMongoClient (or Motor).
+    """Append-only MongoDB LedgerStorage with two-head stream cursors and leases.
 
     Persists immutable entries in `{ledger_id}` and snapshots in `{ledger_id}__snapshots` using
-    `insert_one` only, and tracks unpublished entries in a separate `outbox_collection` using
-    `find`/`insert`/`remove`. No `update` permission is required anywhere, and `entry_hash`-scoped
-    outbox pointers prevent concurrent-write races without multi-document transactions.
+    `insert_one` only (`find`, `insert`). Tracks per-stream write heads in `heads_collection`
+    (write-ahead `$max`) and publisher watermarks/leases in `cursors_collection`
+    (`find`, `insert`, `update`; no `remove`). Requires no multi-document transactions.
     """
 
     def __init__(
         self,
         database: Any,
         *,
-        outbox_collection: str = "dapr_ledger_outbox",
+        heads_collection: str = "dapr_ledger_stream_heads",
+        cursors_collection: str = "dapr_ledger_pub_cursors",
         auto_create_indexes: bool = True,
         orphan_grace_seconds: float = 60.0,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._db = database
-        self.outbox_collection = validate_identifier(
-            outbox_collection, field_name="outbox_collection", is_ledger_id=True
+        self.heads_collection = validate_identifier(
+            heads_collection, field_name="heads_collection", is_ledger_id=True
         )
+        self.cursors_collection = validate_identifier(
+            cursors_collection, field_name="cursors_collection", is_ledger_id=True
+        )
+        if self.heads_collection == self.cursors_collection:
+            raise ValueError("heads_collection and cursors_collection must differ")
         if not math.isfinite(orphan_grace_seconds) or orphan_grace_seconds < 0:
             raise ValueError("orphan_grace_seconds must be finite and >= 0")
         self._auto_create_indexes = auto_create_indexes
         self._orphan_grace_seconds = orphan_grace_seconds
         self._clock = clock
         self._indexed_ledgers: set[str] = set()
-        self._outbox_indexed = False
+        self._meta_indexed = False
 
     @staticmethod
     def grant_append_only_role_js(
@@ -65,9 +80,10 @@ class MongoLedgerStorage:
         *,
         database: str,
         ledger_ids: Iterable[str],
-        outbox_collection: str = "dapr_ledger_outbox",
+        heads_collection: str = "dapr_ledger_stream_heads",
+        cursors_collection: str = "dapr_ledger_pub_cursors",
     ) -> str:
-        """Return a mongosh script creating a custom role with no update/remove on ledgers."""
+        """Return a mongosh script with find/insert on ledgers and find/insert/update on heads."""
         if (
             not isinstance(role_name, str)
             or not role_name.strip()
@@ -75,9 +91,14 @@ class MongoLedgerStorage:
         ):
             raise ValueError("role_name must be a non-empty string without control characters")
         db_name = validate_identifier(database, field_name="database")
-        outbox_name = validate_identifier(
-            outbox_collection, field_name="outbox_collection", is_ledger_id=True
+        heads_name = validate_identifier(
+            heads_collection, field_name="heads_collection", is_ledger_id=True
         )
+        cursors_name = validate_identifier(
+            cursors_collection, field_name="cursors_collection", is_ledger_id=True
+        )
+        if heads_name == cursors_name:
+            raise ValueError("heads_collection and cursors_collection must differ")
         clean_ledgers = [
             validate_identifier(lid, field_name="ledger_id", is_ledger_id=True)
             for lid in ledger_ids
@@ -93,12 +114,13 @@ class MongoLedgerStorage:
                         "actions": ["find", "insert"],
                     }
                 )
-        privileges.append(
-            {
-                "resource": {"db": db_name, "collection": outbox_name},
-                "actions": ["find", "insert", "remove"],
-            }
-        )
+        for col_name in (heads_name, cursors_name):
+            privileges.append(
+                {
+                    "resource": {"db": db_name, "collection": col_name},
+                    "actions": ["find", "insert", "update"],
+                }
+            )
         role_doc = {"role": role_name.strip(), "privileges": privileges, "roles": []}
         return (
             f"db.getSiblingDB({json.dumps(db_name)}).createRole({json.dumps(role_doc, indent=2)});"
@@ -118,19 +140,17 @@ class MongoLedgerStorage:
     async def ensure_indexes(self, ledger_id: str) -> None:
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
         col = self._collection(ledger_id)
-        await col.create_index([("stream_key", 1), ("version", 1)], unique=True)
+        await col.create_index([("sk", 1), ("v", 1)], unique=True)
         snap_col = self._collection(f"{ledger_id}__snapshots")
         await snap_col.create_index(
             [("snapshot.stream_key", 1), ("snapshot.version", 1)], unique=True
         )
-        if not self._outbox_indexed:
-            outbox = self._collection(self.outbox_collection)
-            await outbox.create_index(
-                [("ledger_id", 1), ("stream_key", 1), ("version", 1), ("entry_hash", 1)],
-                unique=True,
-            )
-            await outbox.create_index([("ledger_id", 1), ("stream_key", 1), ("version", 1)])
-            self._outbox_indexed = True
+        if not self._meta_indexed:
+            for name in (self.heads_collection, self.cursors_collection):
+                await self._collection(name).create_index(
+                    [("ledger_id", 1), ("stream_key", 1)], unique=True
+                )
+            self._meta_indexed = True
         self._indexed_ledgers.add(ledger_id)
 
     async def append_entry(self, ledger_id: str, record: StoredLedgerEntry) -> StoredLedgerEntry:
@@ -143,123 +163,223 @@ class MongoLedgerStorage:
 
         col = self._collection(ledger_id)
         latest = await col.find_one(
-            {"stream_key": stream_key},
-            projection={"version": 1, "entry_hash": 1},
-            sort=[("version", -1)],
+            {"sk": stream_key},
+            projection={"v": 1, "eh": 1},
+            sort=[("v", -1)],
         )
-        current_head = None if latest is None else (latest.get("version"), latest.get("entry_hash"))
+        current_head = None if latest is None else (latest.get("v"), latest.get("eh"))
         validate_append_continuity(stream_key, record, current_head)
 
-        outbox = self._collection(self.outbox_collection)
-        outbox_filter = {
-            "ledger_id": ledger_id,
-            "stream_key": stream_key,
-            "version": record.version,
-            "entry_hash": record.entry_hash,
+        heads = self._collection(self.heads_collection)
+        head_filter = {"ledger_id": ledger_id, "stream_key": stream_key}
+        head_update = {
+            "$max": {"head_version": record.version},
+            "$set": {"updated_at": self._clock()},
         }
         try:
-            await outbox.insert_one({**outbox_filter, "created_at": self._clock()})
+            await heads.update_one(head_filter, head_update, upsert=True)
         except duplicate_key_error:
-            pass
+            await heads.update_one(head_filter, head_update, upsert=True)
 
         try:
-            await col.insert_one(record.model_dump(mode="json"))
+            await col.insert_one(serialize_stored_entry(record))
         except duplicate_key_error as exc:
-            try:
-                await outbox.delete_one(outbox_filter)
-            except Exception as del_exc:
-                logger.warning("Failed cleaning up losing outbox pointer: %s", del_exc)
             raise ConcurrentWriteError(
                 f"Concurrent update detected for stream {stream_key!r}; retry."
             ) from exc
         return record
 
-    async def mark_published(self, ledger_id: str, stream_key: str, version: int) -> None:
+    async def mark_published(
+        self, ledger_id: str, stream_key: str, versions: int | Sequence[int]
+    ) -> None:
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
         stream_key = validate_identifier(stream_key, field_name="stream_key")
-        await self._collection(self.outbox_collection).delete_many(
-            {"ledger_id": ledger_id, "stream_key": stream_key, "version": version}
+        done_vers = normalize_published_versions(versions)
+        if not done_vers:
+            return
+        duplicate_key_error = _require_duplicate_key_error()
+        cursors = self._collection(self.cursors_collection)
+        key_filter = {"ledger_id": ledger_id, "stream_key": stream_key}
+        for _ in range(10):
+            cur = await cursors.find_one(key_filter)
+            updated = PublishCursor.from_raw(cur).advance(done_vers)
+            if updated is None:
+                return
+            if cur is None:
+                try:
+                    await cursors.insert_one(
+                        {
+                            **key_filter,
+                            **updated.to_dict(),
+                            "lease_owner": None,
+                            "lease_expires_at": None,
+                        }
+                    )
+                    return
+                except duplicate_key_error:
+                    continue
+            cas_filter = {
+                **key_filter,
+                "published_through": (
+                    cur["published_through"] if "published_through" in cur else {"$exists": False}
+                ),
+                "extra": cur["extra"] if "extra" in cur else {"$exists": False},
+            }
+            res = await cursors.update_one(cas_filter, {"$set": updated.to_dict()})
+            if res.matched_count == 1:
+                return
+        raise ConcurrentWriteError(
+            f"Concurrent pub-cursor update for stream {stream_key!r}; retry."
+        )
+
+    async def try_acquire_stream_lease(
+        self,
+        ledger_id: str,
+        stream_key: str,
+        owner: str,
+        *,
+        ttl_seconds: float = 15.0,
+    ) -> bool:
+        ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
+        stream_key = validate_identifier(stream_key, field_name="stream_key")
+        validate_lease_request(owner, ttl_seconds)
+        now = self._clock()
+        duplicate_key_error = _require_duplicate_key_error()
+        cursors = self._collection(self.cursors_collection)
+        key_filter = {"ledger_id": ledger_id, "stream_key": stream_key}
+        res = await cursors.update_one(
+            {
+                **key_filter,
+                "$or": [
+                    {"lease_owner": None},
+                    {"lease_owner": owner},
+                    {"lease_expires_at": None},
+                    {"lease_expires_at": {"$lte": now}},
+                ],
+            },
+            {"$set": {"lease_owner": owner, "lease_expires_at": now + ttl_seconds}},
+        )
+        if res.matched_count == 1:
+            return True
+        try:
+            await cursors.insert_one(
+                {
+                    **key_filter,
+                    "published_through": 0,
+                    "extra": [],
+                    "lease_owner": owner,
+                    "lease_expires_at": now + ttl_seconds,
+                }
+            )
+            return True
+        except duplicate_key_error:
+            return False
+
+    def _is_stale_head(self, updated_at: Any, now: float) -> bool:
+        valid_ts = (
+            isinstance(updated_at, (int, float))
+            and not isinstance(updated_at, bool)
+            and math.isfinite(updated_at)
+        )
+        return (
+            not valid_ts
+            or updated_at > now + self._orphan_grace_seconds
+            or (now - updated_at) >= self._orphan_grace_seconds
         )
 
     async def list_unpublished(
-        self, ledger_id: str, *, limit: int | None = None
+        self,
+        ledger_id: str,
+        *,
+        limit: int | None = None,
+        stream_keys: Sequence[str] | None = None,
+        exclude_streams: Collection[str] | None = None,
     ) -> list[StoredEntry]:
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
-        if limit is not None and limit < 1:
-            raise ValueError("limit must be >= 1")
+        included, excluded = resolve_unpublished_filter(
+            limit=limit, stream_keys=stream_keys, exclude_streams=exclude_streams
+        )
+        if included is not None and not included:
+            return []
+        allowed = set(included) if included is not None else None
+        heads = self._collection(self.heads_collection)
+        cursors = self._collection(self.cursors_collection)
+        head_docs = await heads.find({"ledger_id": ledger_id}, sort=[("stream_key", 1)]).to_list(
+            length=None
+        )
+        cursor_docs = await cursors.find({"ledger_id": ledger_id}).to_list(length=None)
+        cursor_map = {str(d.get("stream_key", "")): d for d in cursor_docs}
+
+        behind: list[tuple[str, int, PublishCursor]] = []
+        head_meta: dict[str, tuple[int, Any]] = {}
+        for hdoc in head_docs:
+            sk = hdoc.get("stream_key")
+            head_ver = hdoc.get("head_version")
+            if not isinstance(sk, str) or not _is_strict_int(head_ver) or head_ver < 1:
+                continue
+            if (allowed is not None and sk not in allowed) or sk in excluded:
+                continue
+            cursor = PublishCursor.from_raw(cursor_map.get(sk))
+            if cursor.published_through < head_ver:
+                behind.append((sk, head_ver, cursor))
+                head_meta[sk] = (head_ver, hdoc.get("updated_at"))
+        if not behind:
+            return []
+
         col = self._collection(ledger_id)
-        outbox = self._collection(self.outbox_collection)
-        results: list[StoredEntry] = []
-        seen: set[tuple[str, int]] = set()
-        offset = 0
-        while True:
-            cursor = outbox.find({"ledger_id": ledger_id}, sort=[("stream_key", 1), ("version", 1)])
-            if offset > 0:
-                cursor = cursor.skip(offset)
-            if limit is not None:
-                cursor = cursor.limit(limit)
-            queue_docs = await cursor.to_list(length=limit)
-            if not queue_docs:
-                break
-            kept = 0
-            now = self._clock()
-            for ptr in queue_docs:
-                sk, ver, eh = ptr.get("stream_key"), ptr.get("version"), ptr.get("entry_hash")
-                if not isinstance(sk, str) or not isinstance(ver, int) or isinstance(ver, bool):
-                    await outbox.delete_one({"_id": ptr["_id"]} if "_id" in ptr else dict(ptr))
+        now = self._clock()
+        per_stream: list[list[StoredEntry]] = []
+        for sk, head_ver, cursor in behind:
+            cap = (limit + len(cursor.extra)) if limit is not None else None
+            q = col.find({"sk": sk, "v": {"$gte": cursor.published_through + 1}}, sort=[("v", 1)])
+            if cap is not None:
+                q = q.limit(cap)
+            docs = await q.to_list(length=cap)
+            items: list[StoredEntry] = []
+            max_seen = 0
+            for doc in docs:
+                dv = doc.get("v")
+                if not _is_strict_int(dv):
                     continue
-                doc = await col.find_one({"stream_key": sk, "version": ver})
-                if doc is None:
-                    created = ptr.get("created_at")
-                    valid_created = (
-                        isinstance(created, (int, float))
-                        and not isinstance(created, bool)
-                        and math.isfinite(created)
-                    )
-                    if (
-                        not valid_created
-                        or created > now + self._orphan_grace_seconds
-                        or (now - created) >= self._orphan_grace_seconds
-                    ):
-                        await outbox.delete_one(
-                            {
-                                "ledger_id": ledger_id,
-                                "stream_key": sk,
-                                "version": ver,
-                                "entry_hash": eh,
-                            }
-                        )
-                    else:
-                        kept += 1
-                    continue
-                if doc.get("entry_hash") != eh:
-                    await outbox.delete_one(
+                max_seen = max(max_seen, dv)
+                if dv not in cursor.extra:
+                    items.append(deserialize_stored_entry(doc))
+            if items:
+                per_stream.append(items)
+            if (cap is None or len(docs) < cap) and max_seen < head_ver:
+                _, updated_at = head_meta[sk]
+                if self._is_stale_head(updated_at, now):
+                    await heads.update_one(
                         {
                             "ledger_id": ledger_id,
                             "stream_key": sk,
-                            "version": ver,
-                            "entry_hash": eh,
-                        }
+                            "head_version": head_ver,
+                        },
+                        {"$set": {"head_version": max_seen}},
                     )
-                    continue
-                kept += 1
-                if (sk, ver) in seen:
-                    continue
-                seen.add((sk, ver))
-                results.append(deserialize_stored_entry(doc))
-                if limit is not None and len(results) >= limit:
-                    return results
-            offset += kept
-            if limit is None or len(queue_docs) < limit:
+        if not per_stream:
+            return []
+        if limit is None:
+            return [entry for items in per_stream for entry in items]
+        results: list[StoredEntry] = []
+        round_idx = 0
+        while len(results) < limit:
+            added = False
+            for items in per_stream:
+                if round_idx < len(items):
+                    results.append(items[round_idx])
+                    added = True
+                    if len(results) >= limit:
+                        return results
+            if not added:
                 break
+            round_idx += 1
         return results
 
     async def get_latest(self, ledger_id: str, stream_key: str) -> StoredEntry | None:
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
         stream_key = validate_identifier(stream_key, field_name="stream_key")
-        doc = await self._collection(ledger_id).find_one(
-            {"stream_key": stream_key}, sort=[("version", -1)]
-        )
+        doc = await self._collection(ledger_id).find_one({"sk": stream_key}, sort=[("v", -1)])
         return deserialize_stored_entry(doc) if doc is not None else None
 
     async def get_history(
@@ -275,15 +395,15 @@ class MongoLedgerStorage:
         stream_key = validate_identifier(stream_key, field_name="stream_key")
         if limit is not None and limit < 1:
             raise ValueError("limit must be >= 1")
-        query: dict[str, Any] = {"stream_key": stream_key}
+        query: dict[str, Any] = {"sk": stream_key}
         ver_filter: dict[str, int] = {}
         if min_version > 1:
             ver_filter["$gte"] = min_version
         if max_version is not None:
             ver_filter["$lte"] = max_version
         if ver_filter:
-            query["version"] = ver_filter
-        cursor = self._collection(ledger_id).find(query, sort=[("version", 1)])
+            query["v"] = ver_filter
+        cursor = self._collection(ledger_id).find(query, sort=[("v", 1)])
         if limit is not None:
             cursor = cursor.limit(limit)
         docs = await cursor.to_list(length=limit)
@@ -316,5 +436,5 @@ class MongoLedgerStorage:
 
     async def list_stream_keys(self, ledger_id: str) -> list[str]:
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
-        keys = await self._collection(ledger_id).distinct("stream_key")
+        keys = await self._collection(ledger_id).distinct("sk")
         return sorted({str(k) for k in keys})

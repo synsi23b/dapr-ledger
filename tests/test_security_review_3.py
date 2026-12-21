@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import os  # noqa: E402
 from unittest.mock import patch  # noqa: E402
 
+from _fake_azure import FakeBlobServiceClient as _FakeBlobSvc  # noqa: E402
 from _fake_dapr import FakeDaprSidecar  # noqa: E402
 
 import dapr_ledger  # noqa: E402
@@ -50,64 +51,6 @@ from dapr_ledger.testing import (  # noqa: E402
 from dapr_ledger.verification import canonical_attestation_digest, canonical_entry_digest  # noqa: E402
 
 APP, LEDGER, STREAM = "svc", "cfg", "s1"
-
-
-class ResourceNotFoundError(Exception):
-    pass
-
-
-class ResourceExistsError(Exception):
-    pass
-
-
-class _FakeBlobClient:
-    def __init__(self, container: str, name: str, store: dict[tuple[str, str], bytes]) -> None:
-        self._c, self._n, self._store = container, name, store
-
-    async def upload_blob(
-        self, data: bytes, *, if_none_match: str | None = None, **_kw: object
-    ) -> None:
-        if if_none_match == "*" and (self._c, self._n) in self._store:
-            raise ResourceExistsError("BlobAlreadyExists")
-        self._store[(self._c, self._n)] = data
-
-    async def download_blob(self):
-        if (self._c, self._n) not in self._store:
-            raise ResourceNotFoundError("not found")
-        data = self._store[(self._c, self._n)]
-
-        class _Stream:
-            properties = SimpleNamespace(etag="1")
-
-            async def readall(self) -> bytes:
-                return data
-
-        return _Stream()
-
-
-class _FakeBlobSvc:
-    def __init__(self) -> None:
-        self.blobs: dict[tuple[str, str], bytes] = {}
-
-    def get_container_client(self, name: str):
-        blobs = self.blobs
-
-        class _Container:
-            async def create_container(self) -> None:
-                return None
-
-            async def list_blobs(self, *, name_starts_with: str = ""):
-                for c, b in sorted(blobs):
-                    if c == name and b.startswith(name_starts_with):
-                        yield SimpleNamespace(name=b)
-
-        return _Container()
-
-    def get_blob_client(self, container: str, blob: str):
-        return _FakeBlobClient(container, blob, self.blobs)
-
-    async def close(self) -> None:
-        return None
 
 
 class TestSecurityReview3(unittest.IsolatedAsyncioTestCase):
@@ -152,6 +95,7 @@ class TestSecurityReview3(unittest.IsolatedAsyncioTestCase):
         )
         for i in range(1, count + 1):
             await led.append({"n": i}, actor="alice", notes=f"v{i}", stream_key=STREAM)
+        await led.flush()
         return [e.model_dump(mode="json") for e in self.pub.events]
 
     async def test_f1_worm_halt_persistence_and_mid_history_v1_recovery(self) -> None:
@@ -168,6 +112,7 @@ class TestSecurityReview3(unittest.IsolatedAsyncioTestCase):
             publisher=fork_pub,
         )
         await fork_led.append({"n": 99}, actor="alice", notes="evil-v1", stream_key=STREAM)
+        await fork_led.flush()
         fork_v1 = fork_pub.events[0].model_dump(mode="json")
 
         fake_svc = _FakeBlobSvc()
@@ -200,7 +145,9 @@ class TestSecurityReview3(unittest.IsolatedAsyncioTestCase):
                     cur_d["status"] = "active"
                     sidecar.items[ck] = (cur_d, sidecar.items[ck][1])
                 else:
-                    fake_svc.blobs.pop(("receiver-state", f"cursors/{APP}/{LEDGER}/{STREAM}.json"))
+                    fake_svc.containers["receiver-state"].pop(
+                        f"cursors/{APP}/{LEDGER}/{STREAM}.json"
+                    )
 
                 rcv2 = self._receiver(st)
                 res_v2 = await rcv2.handle_event(evs[1])
@@ -251,8 +198,8 @@ class TestSecurityReview3(unittest.IsolatedAsyncioTestCase):
                 elif isinstance(st, DaprStateCheckpointStorage):
                     zero_sidecar.items.pop(st._cursor_key(APP, LEDGER, STREAM), None)
                 else:
-                    st._service.blobs.pop(
-                        ("receiver-state", f"cursors/{APP}/{LEDGER}/{STREAM}.json")
+                    st._service.containers["receiver-state"].pop(
+                        f"cursors/{APP}/{LEDGER}/{STREAM}.json"
                     )
                 rcv_z2 = self._receiver(st)
                 res = await rcv_z2.handle_event(evs[0])
@@ -329,7 +276,7 @@ class TestSecurityReview3(unittest.IsolatedAsyncioTestCase):
             await led.get_latest(STREAM)
         self.assertTrue(any(r.startswith("fork:") for r in rb_ctx.exception.reasons))
 
-        # verify_stream checks _known_heads and _wrap_verified_docs marks bad envelope
+        # verify_stream checks known_heads and flags bad entry envelopes
         self.storage.docs[LEDGER][-1] = saved
         popped = self.storage.docs[LEDGER].pop()
         vs_rb = await led.verify_stream(STREAM)
@@ -337,12 +284,10 @@ class TestSecurityReview3(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(r.startswith("rollback:") for r in vs_rb[-1].tamper_reasons))
 
         self.storage.docs[LEDGER].append(popped)
-        bad_env = led._wrap_verified_docs(
-            await led._verify_docs(
-                STREAM,
-                [{**self.storage.docs[LEDGER][0], "notes": "n" * 501}],
-            )
-        )
+        saved_v1 = self.storage.docs[LEDGER][0]
+        self.storage.docs[LEDGER][0] = {**saved_v1, "notes": "n" * 501}
+        bad_env = await led.verify_stream(STREAM)
+        self.storage.docs[LEDGER][0] = saved_v1
         self.assertEqual(bad_env[0].status, "tampered")
         self.assertIn("invalid_entry_envelope", bad_env[0].tamper_reasons)
 
@@ -525,6 +470,10 @@ class TestSecurityReview3(unittest.IsolatedAsyncioTestCase):
                 publisher=self.pub,
                 allowed_key_ids=[],
             )
+        from dapr_ledger.errors import LedgerTamperedError
+        from dapr_ledger.signing import SignerKeyResolver
+        from dapr_ledger.stream_verifier import StreamVerifier
+
         rogue = LocalSigner(self.tmp / "rogue8.pem")
         led_r = Ledger(
             app_id=APP,
@@ -536,7 +485,28 @@ class TestSecurityReview3(unittest.IsolatedAsyncioTestCase):
             allowed_key_ids=[self.signer.key_id],
         )
         await led_r.append({"n": 1}, actor="mallory", notes="v1", stream_key=STREAM)
-        self.assertEqual(led_r._verified_heads, {})
+        with self.assertRaises(LedgerTamperedError):
+            await led_r.get_latest(STREAM)
+        rogue_store = InMemoryLedgerStorage()
+        v_rogue = StreamVerifier(
+            rogue_store,
+            app_id=APP,
+            ledger_id=LEDGER,
+            key_resolver=SignerKeyResolver(rogue),
+            allowed_key_ids=[self.signer.key_id],
+        )
+
+        async def _store_rogue(version: int, prev_hash: str | None):
+            from dapr_ledger.models import StoredLedgerEntry
+
+            rec = StoredLedgerEntry.model_validate(
+                {**self.storage.docs[LEDGER][0], "version": version, "prev_hash": prev_hash}
+            )
+            return await rogue_store.append_entry(LEDGER, rec)
+
+        commit_rogue = await v_rogue.commit_append(STREAM, _store_rogue)
+        self.assertFalse(commit_rogue.verified)
+        self.assertEqual(dict(v_rogue.verified_heads), {})
 
         # Reject URL/path/whitespace in allowed_vault_hosts
         for bad_host in (

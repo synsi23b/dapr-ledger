@@ -16,14 +16,24 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, rsa, utils
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from _fake_azure import (  # noqa: E402
+    FakeBlobClient as _FakeBlobClient,
+)
+from _fake_azure import (  # noqa: E402
+    FakeBlobServiceClient as _FakeBlobServiceClient,
+)
+from _fake_azure import (  # noqa: E402
+    ResourceNotFoundError,
+)
+
+from dapr_ledger._internal import close_resource, close_resources  # noqa: E402
 from dapr_ledger.azure import (  # noqa: E402
     AzureBlobCheckpointStorage,
     AzureKeyVaultKeyResolver,
     AzureKeyVaultSigner,
     _close_on_init_error,
-    _close_resource,
-    _close_resources,
     _if_not_modified_match_condition,
     _is_azure_error,
     _jwk_to_ec_public_key,
@@ -43,18 +53,6 @@ from dapr_ledger.models import (  # noqa: E402
     StreamCursor,
 )
 from dapr_ledger.verification import verify_es256_signature  # noqa: E402
-
-
-class ResourceNotFoundError(Exception):
-    pass
-
-
-class ResourceExistsError(Exception):
-    pass
-
-
-class ResourceModifiedError(Exception):
-    pass
 
 
 class HttpResponseError(Exception):
@@ -94,91 +92,6 @@ class _FakeCryptoClient:
         return SimpleNamespace(signature=r.to_bytes(32, "big") + s.to_bytes(32, "big"))
 
 
-class _FakeDownloadStream:
-    def __init__(self, data: bytes, etag: str) -> None:
-        self._data = data
-        self.properties = SimpleNamespace(etag=etag)
-
-    async def readall(self) -> bytes:
-        return self._data
-
-
-class _FakeBlobClient:
-    def __init__(self, service: _FakeBlobServiceClient, container: str, name: str) -> None:
-        self._service = service
-        self._container = container
-        self._name = name
-
-    async def download_blob(self) -> _FakeDownloadStream:
-        if self._service.fail_next is not None:
-            err = self._service.fail_next
-            self._service.fail_next = None
-            raise err
-        bucket = self._service.containers.get(self._container, {})
-        if self._name not in bucket:
-            raise ResourceNotFoundError(self._name)
-        data, etag = bucket[self._name]
-        return _FakeDownloadStream(data, etag)
-
-    async def upload_blob(
-        self,
-        data: bytes,
-        *,
-        overwrite: bool = False,
-        if_none_match: str | None = None,
-        etag: str | None = None,
-        match_condition: Any = None,
-    ) -> dict[str, str]:
-        if self._service.fail_next is not None:
-            err = self._service.fail_next
-            self._service.fail_next = None
-            raise err
-        bucket = self._service.containers.setdefault(self._container, {})
-        existing = bucket.get(self._name)
-        if if_none_match == "*" and existing is not None:
-            raise ResourceExistsError(self._name)
-        if etag is not None:
-            if existing is None or existing[1] != etag:
-                raise ResourceModifiedError(self._name)
-        next_ver = (int(existing[1]) + 1) if existing else 1
-        new_etag = str(next_ver)
-        bucket[self._name] = (data, new_etag)
-        return {"etag": new_etag}
-
-
-class _FakeContainerClient:
-    def __init__(self, service: _FakeBlobServiceClient, name: str) -> None:
-        self._service = service
-        self._name = name
-
-    async def create_container(self) -> None:
-        if self._name in self._service.containers:
-            raise ResourceExistsError(self._name)
-        self._service.containers[self._name] = {}
-
-    async def list_blobs(self, *, name_starts_with: str = ""):
-        bucket = self._service.containers.get(self._name, {})
-        for blob_name in sorted(bucket):
-            if blob_name.startswith(name_starts_with):
-                yield SimpleNamespace(name=blob_name)
-
-
-class _FakeBlobServiceClient:
-    def __init__(self) -> None:
-        self.containers: dict[str, dict[str, tuple[bytes, str]]] = {}
-        self.closed = False
-        self.fail_next: Exception | None = None
-
-    def get_container_client(self, name: str) -> _FakeContainerClient:
-        return _FakeContainerClient(self, name)
-
-    def get_blob_client(self, container: str, blob: str) -> _FakeBlobClient:
-        return _FakeBlobClient(self, container, blob)
-
-    async def close(self) -> None:
-        self.closed = True
-
-
 class TestAzureAdapters(unittest.IsolatedAsyncioTestCase):
     async def test_keyvault_signer_and_resolver_with_injected_clients(self) -> None:
         priv = ec.generate_private_key(ec.SECP256R1())
@@ -211,6 +124,9 @@ class TestAzureAdapters(unittest.IsolatedAsyncioTestCase):
             allowed_vault_hosts=["my-vault.vault.azure.net"],
             key_client_factory=lambda _url: kc,
         )
+        self.assertEqual(resolver.allowed_vault_hosts, frozenset({"my-vault.vault.azure.net"}))
+        unsafe_resolver = AzureKeyVaultKeyResolver.create_unsafe(key_client_factory=lambda _url: kc)
+        self.assertIsNone(unsafe_resolver.allowed_vault_hosts)
         resolved1 = await resolver.get_public_key(kid)
         resolved2 = await resolver.get_public_key(kid)
         self.assertEqual(resolved1.public_numbers(), resolved2.public_numbers())
@@ -354,14 +270,14 @@ class TestAzureHelpersAndEdgeCases(unittest.IsolatedAsyncioTestCase):
                 events.append(f"fail:{self._msg}")
                 raise RuntimeError(self._msg)
 
-        await _close_resource(None)
-        await _close_resource(object())
-        await _close_resources(None, _SyncObj(), _AsyncObj())
+        await close_resource(None)
+        await close_resource(object())
+        await close_resources(None, _SyncObj(), _AsyncObj())
         self.assertEqual(events, ["sync", "async"])
 
         events.clear()
         with self.assertRaisesRegex(RuntimeError, "first"):
-            await _close_resources(_FailingSync("first"), _FailingSync("second"), _SyncObj())
+            await close_resources(_FailingSync("first"), _FailingSync("second"), _SyncObj())
         self.assertEqual(events, ["fail:first", "fail:second", "sync"])
 
     async def test_close_on_init_error_inside_running_loop(self) -> None:

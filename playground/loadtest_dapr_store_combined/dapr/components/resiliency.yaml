@@ -1,0 +1,16 @@
+apiVersion: dapr.io/v1alpha1
+kind: Resiliency
+metadata:
+  name: loadtest-resiliency
+spec:
+  policies:
+    retries:
+      ledgerGapRetry:
+        policy: constant
+        duration: 200ms
+        maxRetries: 20
+  targets:
+    components:
+      pubsub:
+        inbound:
+          retry: ledgerGapRetry

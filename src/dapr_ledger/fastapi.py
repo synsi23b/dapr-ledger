@@ -117,7 +117,7 @@ def mount_dapr_pubsub(
         if not expected:
             return
         provided = request.headers.get("dapr-api-token", "")
-        if not hmac.compare_digest(provided, expected):
+        if not hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid or missing dapr-api-token header",

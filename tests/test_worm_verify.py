@@ -7,11 +7,14 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import ModuleType
 from typing import Any
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from _fake_azure import FakeBlobServiceClient as _FakeBlobService  # noqa: E402
 
 from dapr_ledger import (  # noqa: E402
     AllowlistPolicy,
@@ -31,6 +34,7 @@ from dapr_ledger.models import (  # noqa: E402
     AppAllowlistEntry,
     CheckpointRecord,
     LedgerEntryData,
+    SecurityIncident,
 )
 from dapr_ledger.testing import (  # noqa: E402
     InMemoryCheckpointStorage,
@@ -38,73 +42,7 @@ from dapr_ledger.testing import (  # noqa: E402
     InMemoryLedgerStorage,
 )
 from dapr_ledger.verification import compute_checkpoint_hash  # noqa: E402
-
-
-class _ResourceNotFoundError(Exception):
-    pass
-
-
-class _ResourceExistsError(Exception):
-    pass
-
-
-class _FakeStream:
-    def __init__(self, data: bytes, etag: str) -> None:
-        self._data = data
-        self.properties = SimpleNamespace(etag=etag)
-
-    async def readall(self) -> bytes:
-        return self._data
-
-
-class _FakeBlobClient:
-    def __init__(self, service: _FakeBlobService, container: str, name: str) -> None:
-        self._service = service
-        self._container = container
-        self._name = name
-
-    async def download_blob(self) -> _FakeStream:
-        bucket = self._service.containers.get(self._container, {})
-        if self._name not in bucket:
-            raise _ResourceNotFoundError(self._name)
-        data, etag = bucket[self._name]
-        return _FakeStream(data, etag)
-
-    async def upload_blob(
-        self, data: bytes, *, overwrite: bool = False, if_none_match: str | None = None, **_: Any
-    ) -> None:
-        bucket = self._service.containers.setdefault(self._container, {})
-        if if_none_match == "*" and self._name in bucket:
-            raise _ResourceExistsError(self._name)
-        bucket[self._name] = (data, f'"{len(bucket) + 1}"')
-
-
-class _FakeContainerClient:
-    def __init__(self, service: _FakeBlobService, name: str) -> None:
-        self._service = service
-        self._name = name
-
-    async def create_container(self) -> None:
-        self._service.containers.setdefault(self._name, {})
-
-    async def list_blobs(self, *, name_starts_with: str = "") -> Any:
-        for blob_name in sorted(self._service.containers.get(self._name, {})):
-            if blob_name.startswith(name_starts_with):
-                yield SimpleNamespace(name=blob_name)
-
-
-class _FakeBlobService:
-    def __init__(self) -> None:
-        self.containers: dict[str, dict[str, tuple[bytes, str]]] = {}
-
-    def get_container_client(self, name: str) -> _FakeContainerClient:
-        return _FakeContainerClient(self, name)
-
-    def get_blob_client(self, container: str, name: str) -> _FakeBlobClient:
-        return _FakeBlobClient(self, container, name)
-
-    async def close(self) -> None:
-        return None
+from dapr_ledger.worm import _load_worm_azure_blob  # noqa: E402
 
 
 async def _make_checkpoints(
@@ -130,6 +68,7 @@ async def _make_checkpoints(
             await ledger.append(
                 {"seq": i}, actor="tester", notes=f"step {i}", stream_key=stream_key
             )
+    await ledger.flush()
 
     resolver = LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
     policy = AllowlistPolicy(
@@ -202,6 +141,7 @@ class TestOfflineWormVerifier(unittest.IsolatedAsyncioTestCase):
         )
         for i in range(1, 7):
             await ledger.append({"seq": i}, actor="tester", notes=f"n{i}", stream_key="pinned")
+        await ledger.flush()
         pinned_policy = AllowlistPolicy(
             AllowlistConfig(
                 apps={"app1": AppAllowlistEntry(ledgers=["orders"], key_ids=[self.signer.key_id])},
@@ -326,6 +266,7 @@ class TestOfflineWormVerifier(unittest.IsolatedAsyncioTestCase):
         )
         for i in range(1, 4):
             await ledger.append({"n": i}, actor="alice", notes=f"v{i}", stream_key="s1")
+        await ledger.flush()
         for ev in pub.events:
             self.assertEqual(
                 (await receiver.handle_event(ev.model_dump(mode="json"))).action, "SUCCESS"
@@ -633,6 +574,13 @@ class TestOfflineWormVerifier(unittest.IsolatedAsyncioTestCase):
                 stream_key="other-stream",
             )
             self.assertEqual(filtered.total_records, 0)
+            filtered_ldg = await verify_worm_jsonl(
+                jsonl_path,
+                key_resolver=resolver,
+                app_id="app1",
+                ledger_id="other-ledger",
+            )
+            self.assertEqual(filtered_ldg.total_records, 0)
 
         bad_ctx = await verify_stream_checkpoints(
             records,
@@ -643,6 +591,37 @@ class TestOfflineWormVerifier(unittest.IsolatedAsyncioTestCase):
         )
         self.assertFalse(bad_ctx.report.valid)
         self.assertIn("context_mismatch:app_id", bad_ctx.reasons_by_version[1])
+
+    async def test_load_worm_azure_blob_single_stream_includes_halt(self) -> None:
+        records, _, _ = await _make_checkpoints(self.signer, stream_counts={"s1": 1})
+        svc = _FakeBlobService()
+        storage = AzureBlobCheckpointStorage(blob_service_client=svc)
+        await storage.put_checkpoint_if_absent(records[0])
+        halt = SecurityIncident(
+            incident_id="inc-s1",
+            detected_at="2026-12-12T12:00:00Z",
+            reason="fork_detected:v1",
+            halted=True,
+            app_id="app1",
+            ledger_id="orders",
+            stream_key="s1",
+            raw_event={},
+        )
+        await storage.put_incident(halt)
+        batch = await _load_worm_azure_blob(
+            blob_service_client=svc,
+            app_id="app1",
+            ledger_id="orders",
+            stream_key="s1",
+            include_halts=True,
+        )
+        self.assertEqual(len(batch.records), 1)
+        self.assertEqual(batch.halts.get(("app1", "orders", "s1")), halt)
+
+        from dapr_ledger.worm import OfflineWormReader
+
+        async with OfflineWormReader.from_azure_blob(blob_service_client=svc) as reader:
+            self.assertIsNotNone(await reader.get_checkpoint("app1", "orders", "s1", 1))
 
 
 if __name__ == "__main__":

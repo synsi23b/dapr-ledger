@@ -72,6 +72,7 @@ class TestSecurityReview5(unittest.IsolatedAsyncioTestCase):
 
             await prod_a.append({"sk": STREAM, "v": 1}, actor="a", notes="v1")
             await prod_a.append({"sk": STREAM, "v": 2}, actor="a", notes="v2")
+            await prod_a.flush()
             for ev in prod_a._publisher.events:  # type: ignore[attr-defined]
                 res = await replica_a.handle_event(ev.model_dump(mode="json"))
                 self.assertEqual(res.action, "SUCCESS")
@@ -79,6 +80,7 @@ class TestSecurityReview5(unittest.IsolatedAsyncioTestCase):
             # Replica B detects a fork at v2 -> persists immutable halt in WORM
             await prod_b.append({"sk": STREAM, "v": 1}, actor="b", notes="v1")
             await prod_b.append({"sk": STREAM, "v": 999}, actor="b", notes="fork")
+            await prod_b.flush()
             fork_res = await replica_b.handle_event(
                 prod_b._publisher.events[1].model_dump(mode="json")  # type: ignore[attr-defined]
             )
@@ -93,6 +95,7 @@ class TestSecurityReview5(unittest.IsolatedAsyncioTestCase):
 
             # Replica A already saw v1/v2 active previously, yet MUST enforce WORM halt on v3
             await prod_a.append({"sk": STREAM, "v": 3}, actor="a", notes="v3")
+            await prod_a.flush()
             v3_ev = prod_a._publisher.events[2].model_dump(mode="json")  # type: ignore[attr-defined]
             v3_res = await replica_a.handle_event(v3_ev)
             self.assertEqual(v3_res.action, "DROP")
@@ -127,6 +130,7 @@ class TestSecurityReview5(unittest.IsolatedAsyncioTestCase):
 
             await ledger.append({"sk": STREAM, "v": 1}, actor="a", notes="v1")
             await ledger.append({"sk": STREAM, "v": 2}, actor="a", notes="v2")
+            await ledger.flush()
             for ev in pub.events:
                 self.assertEqual(
                     (await receiver.handle_event(ev.model_dump(mode="json"))).action, "SUCCESS"
@@ -149,6 +153,7 @@ class TestSecurityReview5(unittest.IsolatedAsyncioTestCase):
 
             # Valid v3 heals mutable cursor from WORM v2 and chains prev_checkpoint_hash properly
             await ledger.append({"sk": STREAM, "v": 3}, actor="a", notes="v3")
+            await ledger.flush()
             v3_res = await receiver.handle_event(pub.events[2].model_dump(mode="json"))
             self.assertEqual(v3_res.action, "SUCCESS", v3_res.detail)
 
@@ -181,6 +186,7 @@ class TestSecurityReview5(unittest.IsolatedAsyncioTestCase):
             await ledger.append({"sk": STREAM, "v": 1}, actor="a", notes="v1")
             await ledger.append({"sk": STREAM, "v": 2}, actor="a", notes="v2")
             await ledger.append({"sk": "other", "v": 1}, actor="a", notes="other-v1")
+            await ledger.flush()
             for ev in pub.events:
                 self.assertEqual(
                     (await receiver.handle_event(ev.model_dump(mode="json"))).action, "SUCCESS"
@@ -310,6 +316,8 @@ class TestSecurityReview5(unittest.IsolatedAsyncioTestCase):
             )
             await l1.append({"sk": STREAM, "v": 1}, actor="a", notes="v1")
             await l2.append({"sk": STREAM, "v": 99}, actor="a", notes="fork")
+            await l1.flush()
+            await l2.flush()
             self.assertEqual(
                 (await receiver.handle_event(pub.events[0].model_dump(mode="json"))).action,
                 "SUCCESS",
@@ -411,7 +419,7 @@ class TestSecurityReview5ReconcileAndWorm(unittest.IsolatedAsyncioTestCase):
     async def test_f4_epoch_cutover_schema_validation_and_atomic_genesis(self) -> None:
         from pydantic import BaseModel
 
-        from dapr_ledger.reconcile import cutover_stream_epoch, load_worm_checkpoints_for_stream
+        from dapr_ledger.reconcile import Reconciler
 
         class StrictPayload(BaseModel):
             sk: str
@@ -442,27 +450,23 @@ class TestSecurityReview5ReconcileAndWorm(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
             )
             await strict_led.append(StrictPayload(sk="s-old", val=1), actor="a", notes="n1")
+            await strict_led.flush()
             await receiver.handle_event(pub.events[-1].model_dump(mode="json"))
 
-            loaded = await load_worm_checkpoints_for_stream(
-                reader=cp_store,
+            loaded = await Reconciler(
                 app_id=APP,
-                ledger_id=LEDGER,
-                stream_key="s-old",
-            )
-            worm, halt = loaded.records, loaded.halt_incident
+                producer_storage=prod_store,
+                worm_reader=cp_store,
+                key_resolver=resolver,
+                policy=policy,
+            ).inspect(LEDGER, "s-old")
             with self.assertRaisesRegex(ValueError, "epoch_cutover"):
-                await cutover_stream_epoch(
+                await loaded.cutover(
                     ledger=strict_led,
-                    old_stream_key="s-old",
                     new_stream_key="s-new",
-                    worm_checkpoints=worm,
-                    key_resolver=resolver,
                     actor="ops",
                     notes="cutover",
-                    halt_incident=halt,
                     extra_payload={"sk": "s-new"},
-                    policy=policy,
                 )
 
             cutover_led = Ledger(
@@ -491,20 +495,16 @@ class TestSecurityReview5ReconcileAndWorm(unittest.IsolatedAsyncioTestCase):
 
             prod_store.get_latest = _racing_get_latest  # type: ignore[method-assign]
             with self.assertRaisesRegex(ValueError, "already exists"):
-                await cutover_stream_epoch(
+                await loaded.cutover(
                     ledger=cutover_led,
-                    old_stream_key="s-old",
                     new_stream_key="s-race",
-                    worm_checkpoints=worm,
-                    key_resolver=resolver,
                     actor="ops",
                     notes="race",
                     extra_payload={"sk": "s-race"},
-                    policy=policy,
                 )
 
     async def test_f4_reconcile_bounds_halt_derivation_and_non_jcs_worm(self) -> None:
-        from dapr_ledger.reconcile import load_worm_checkpoints_for_stream, reconcile_stream
+        from dapr_ledger.reconcile import Reconciler
         from dapr_ledger.worm import verify_checkpoint_chain
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -526,6 +526,7 @@ class TestSecurityReview5ReconcileAndWorm(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
             )
             await ledger.append({"sk": STREAM, "n": 1}, actor="a", notes="v1")
+            await ledger.flush()
             await receiver.handle_event(pub.events[-1].model_dump(mode="json"))
 
             # Inflate cursor.last_version to 10**9 -> loader must not loop 10**9 times
@@ -541,15 +542,17 @@ class TestSecurityReview5ReconcileAndWorm(unittest.IsolatedAsyncioTestCase):
                 return await orig_get_cp(a, l_id, s, v)
 
             cp_store.get_checkpoint = _counted_get_cp  # type: ignore[method-assign]
-            loaded_inf = await load_worm_checkpoints_for_stream(
-                reader=cp_store,
+            reconciler = Reconciler(
                 app_id=APP,
-                ledger_id=LEDGER,
-                stream_key=STREAM,
+                producer_storage=prod_store,
+                worm_reader=cp_store,
+                key_resolver=resolver,
+                policy=policy,
             )
-            worm = loaded_inf.records
+            loaded_inf = await reconciler.inspect(LEDGER, STREAM)
+            worm = loaded_inf.worm_records
             self.assertEqual([r.entry.version for r in worm], [1])
-            self.assertEqual(loaded_inf.missing_versions, [1_000_000_000])
+            self.assertEqual(loaded_inf.missing_worm_versions, (1_000_000_000,))
             self.assertLess(get_calls, 10)
 
             # Trigger fork halt at v1 via legitimately signed conflicting v1
@@ -564,6 +567,7 @@ class TestSecurityReview5ReconcileAndWorm(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
             )
             await fork_led.append({"sk": STREAM, "n": 999}, actor="a", notes="forked")
+            await fork_led.flush()
             await receiver.handle_event(fork_pub.events[-1].model_dump(mode="json"))
             halt_cur, halt_etag = await cp_store.get_cursor(APP, LEDGER, STREAM)
             assert halt_cur is not None
@@ -571,24 +575,7 @@ class TestSecurityReview5ReconcileAndWorm(unittest.IsolatedAsyncioTestCase):
                 halt_cur.model_copy(update={"status": "active", "halted_reason": None}),
                 halt_etag,
             )
-            loaded2 = await load_worm_checkpoints_for_stream(
-                reader=cp_store,
-                app_id=APP,
-                ledger_id=LEDGER,
-                stream_key=STREAM,
-            )
-            worm2, cur2, halt2 = loaded2.records, loaded2.cursor, loaded2.halt_incident
-            rep = await reconcile_stream(
-                app_id=APP,
-                ledger_id=LEDGER,
-                stream_key=STREAM,
-                producer_storage=prod_store,
-                worm_checkpoints=worm2,
-                key_resolver=resolver,
-                cursor=cur2,
-                halt_incident=halt2,
-                policy=policy,
-            )
+            rep = (await reconciler.inspect(LEDGER, STREAM)).report
             self.assertEqual(rep.cursor_status, "halted")
             self.assertEqual(rep.recommended_action, "cutover_new_epoch")
 
@@ -602,14 +589,13 @@ class TestSecurityReview5ReconcileAndWorm(unittest.IsolatedAsyncioTestCase):
             )
             off_rep = await verify_checkpoint_chain([worm[0], non_jcs_rec], key_resolver=resolver)
             self.assertFalse(off_rep.valid)
-            rec_rep = await reconcile_stream(
-                app_id=APP,
-                ledger_id=LEDGER,
-                stream_key=STREAM,
-                producer_storage=prod_store,
-                worm_checkpoints=[worm[0], non_jcs_rec],
-                key_resolver=resolver,
-            )
+            rec_rep = (
+                await Reconciler(
+                    app_id=APP,
+                    producer_storage=prod_store,
+                    key_resolver=resolver,
+                ).inspect(LEDGER, STREAM, worm_checkpoints=[worm[0], non_jcs_rec])
+            ).report
             self.assertEqual(rec_rep.classification, "tampered")
 
             # Mid-history WORM rollback missing prefix recommends cutover_new_epoch
@@ -634,31 +620,19 @@ class TestSecurityReview5ReconcileAndWorm(unittest.IsolatedAsyncioTestCase):
             )
             for idx in range(1, 5):
                 await led_mid.append({"sk": "mid", "i": idx}, actor="a", notes=f"n{idx}")
+            await led_mid.flush()
             for ev in pub_mid.events[2:]:
                 await mid_rec.handle_event(ev.model_dump(mode="json"))
             prod_mid.docs[LEDGER].clear()
-            mid_loaded = await load_worm_checkpoints_for_stream(
-                reader=cp_store,
-                app_id=APP,
-                ledger_id=LEDGER,
-                stream_key="mid",
-            )
-            mid_worm, mid_cur, mid_halt = (
-                mid_loaded.records,
-                mid_loaded.cursor,
-                mid_loaded.halt_incident,
-            )
-            mid_rep = await reconcile_stream(
-                app_id=APP,
-                ledger_id=LEDGER,
-                stream_key="mid",
-                producer_storage=prod_mid,
-                worm_checkpoints=mid_worm,
-                key_resolver=resolver,
-                cursor=mid_cur,
-                halt_incident=mid_halt,
-                policy=mid_policy,
-            )
+            mid_rep = (
+                await Reconciler(
+                    app_id=APP,
+                    producer_storage=prod_mid,
+                    worm_reader=cp_store,
+                    key_resolver=resolver,
+                    policy=mid_policy,
+                ).inspect(LEDGER, "mid")
+            ).report
             self.assertEqual(mid_rep.classification, "rollback_detected")
             self.assertEqual(mid_rep.recommended_action, "cutover_new_epoch")
 
@@ -690,6 +664,7 @@ class TestSecurityReview5ReconcileAndWorm(unittest.IsolatedAsyncioTestCase):
                 )
                 for idx in range(1, 4):
                     await ledger.append({"sk": STREAM, "n": idx}, actor="a", notes=f"v{idx}")
+                    await ledger.flush()
                     await receiver.handle_event(pub.events[-1].model_dump(mode="json"))
                     latest = await cp_storage.get_latest_checkpoint(APP, LEDGER, STREAM)
                     assert latest is not None
@@ -708,6 +683,7 @@ class TestSecurityReview5ReconcileAndWorm(unittest.IsolatedAsyncioTestCase):
                 )
                 for idx in range(1, 4):
                     await mid_led.append({"sk": "s-mono", "n": idx}, actor="a", notes=f"m{idx}")
+                await mid_led.flush()
                 cp2 = await cp_storage.get_checkpoint(APP, LEDGER, STREAM, 2)
                 cp3 = await cp_storage.get_checkpoint(APP, LEDGER, STREAM, 3)
                 assert cp2 is not None and cp3 is not None
@@ -735,7 +711,7 @@ class TestSecurityReview5ReconcileAndWorm(unittest.IsolatedAsyncioTestCase):
 class TestSecurityReview5Medium(unittest.IsolatedAsyncioTestCase):
     async def test_f6_mongo_outbox_pagination_and_malformed_reap(self) -> None:
         from dapr_ledger.mongo import MongoLedgerStorage
-        from tests.test_mongo import _FakeAsyncDatabase
+        from tests._fake_mongo import FakeAsyncDatabase as _FakeAsyncDatabase
 
         with tempfile.TemporaryDirectory() as tmp:
             pub_path = Path(tmp) / "k.pub.pem"
@@ -752,74 +728,74 @@ class TestSecurityReview5Medium(unittest.IsolatedAsyncioTestCase):
             e1 = await led.append({"sk": "z-valid-1", "v": 1}, actor="a", notes="v1")
             e2 = await led.append({"sk": "z-valid-2", "v": 2}, actor="a", notes="v2")
 
+            from dapr_ledger.models import StoredLedgerEntry
+            from dapr_ledger.storage import serialize_stored_entry
+
             db = _FakeAsyncDatabase()
             for raw in mem.docs[LEDGER]:
-                db[LEDGER].docs.append(dict(raw))
+                db[LEDGER].docs.append(
+                    serialize_stored_entry(StoredLedgerEntry.model_validate(raw))
+                )
 
-            outbox = db["dapr_ledger_outbox"]
-            outbox.docs.extend(
+            heads = db["dapr_ledger_stream_heads"]
+            heads.docs.extend(
                 [
                     {
                         "_id": "oid-fresh-1",
                         "ledger_id": LEDGER,
                         "stream_key": "a0-fresh-1",
-                        "version": 1,
-                        "entry_hash": "h0",
-                        "created_at": 995.0,
+                        "head_version": 1,
+                        "updated_at": 995.0,
                     },
                     {
                         "_id": "oid-fresh-2",
                         "ledger_id": LEDGER,
                         "stream_key": "a1-fresh-2",
-                        "version": 1,
-                        "entry_hash": "h1",
-                        "created_at": 995.0,
+                        "head_version": 1,
+                        "updated_at": 995.0,
                     },
                     {
                         "_id": "oid-malformed-ver",
                         "ledger_id": LEDGER,
                         "stream_key": "a2-malformed",
-                        "version": True,
-                        "entry_hash": "h2",
-                        "created_at": 995.0,
+                        "head_version": True,
+                        "updated_at": 995.0,
                     },
                     {
                         "_id": "oid-nonnum-ts",
                         "ledger_id": LEDGER,
                         "stream_key": "a3-badts",
-                        "version": 1,
-                        "entry_hash": "h3",
-                        "created_at": True,
+                        "head_version": 1,
+                        "updated_at": True,
                     },
                     {
                         "_id": "oid-valid-1",
                         "ledger_id": LEDGER,
                         "stream_key": "z-valid-1",
-                        "version": 1,
-                        "entry_hash": e1.entry_hash,
-                        "created_at": 995.0,
+                        "head_version": 1,
+                        "updated_at": 995.0,
                     },
                     {
                         "_id": "oid-valid-2",
                         "ledger_id": LEDGER,
                         "stream_key": "z-valid-2",
-                        "version": 1,
-                        "entry_hash": e2.entry_hash,
-                        "created_at": 995.0,
+                        "head_version": 1,
+                        "updated_at": 995.0,
                     },
                 ]
             )
+            _ = (e1, e2)
 
             mongo = MongoLedgerStorage(
                 db, auto_create_indexes=False, orphan_grace_seconds=60.0, clock=lambda: 1000.0
             )
             page1 = await mongo.list_unpublished(LEDGER, limit=1)
             self.assertEqual([d.stream_key for d in page1], ["z-valid-1"])
-            # Malformed pointer and bool-timestamp orphan were reaped; fresh orphans stayed
-            remaining_ids = [d["_id"] for d in outbox.docs]
-            self.assertNotIn("oid-malformed-ver", remaining_ids)
-            self.assertNotIn("oid-nonnum-ts", remaining_ids)
-            self.assertIn("oid-fresh-1", remaining_ids)
+            # Bool-timestamp orphan head was healed to 0; malformed head skipped; fresh stayed
+            by_id = {d["_id"]: d for d in heads.docs}
+            self.assertEqual(by_id["oid-nonnum-ts"]["head_version"], 0)
+            self.assertEqual(by_id["oid-fresh-1"]["head_version"], 1)
+            self.assertEqual(by_id["oid-fresh-2"]["head_version"], 1)
 
             page2 = await mongo.list_unpublished(LEDGER, limit=2)
             self.assertEqual([d.stream_key for d in page2], ["z-valid-1", "z-valid-2"])
@@ -1078,6 +1054,7 @@ class TestSecurityReview5Medium(unittest.IsolatedAsyncioTestCase):
                 publisher=pub,
             )
             await led.append({"sk": STREAM, "n": 1}, actor="a", notes="v1")
+            await led.flush()
             ev_rec_cp = InMemoryCheckpointStorage()
             rcv = CheckpointReceiver(
                 storage=ev_rec_cp,

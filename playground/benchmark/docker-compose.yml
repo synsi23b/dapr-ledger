@@ -1,0 +1,89 @@
+name: dapr-ledger-benchmark
+
+# Micro-benchmark comparing full dapr-ledger (MongoLedgerStorage + DaprEventPublisher + LocalSigner)
+# against a ~50-SLOC bare MongoDB + Dapr Pub/Sub + local ES256 baseline.
+#
+# Host ports differ from playground/basic (8000/3500) and playground/loadtest (8100/8090).
+
+services:
+  mongo:
+    image: mongo:8.0
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${BENCH_MONGO_PORT:-27018}:27017"
+    volumes:
+      - benchmark-mongo:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.runCommand({ ping: 1 }).ok"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 2s
+      retries: 10
+
+  bench-dapr:
+    image: daprio/daprd:1.15.4
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:${BENCH_DAPR_PORT:-3502}:3500"
+    command:
+      - "./daprd"
+      - "--app-id"
+      - "bench-producer"
+      - "--dapr-http-port"
+      - "3500"
+      - "--dapr-listen-addresses"
+      - "0.0.0.0"
+      - "--resources-path"
+      - "/components"
+      - "--log-level"
+      - "warn"
+    volumes:
+      - ./dapr/components:/components:ro
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  benchmark:
+    image: ${BENCHMARK_IMAGE:-dapr-ledger-benchmark:local}
+    build:
+      context: ../..
+      dockerfile: playground/benchmark/Dockerfile
+      args:
+        DAPR_LEDGER_SPEC: ${DAPR_LEDGER_SPEC:-/tmp/dapr-ledger-src[mongo]}
+    restart: "no"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
+    environment:
+      MONGO_URI: mongodb://mongo:27017
+      MONGO_DB: ${MONGO_DB:-dapr_ledger_bench}
+      DAPR_HTTP_URL: http://bench-dapr:3500
+      DAPR_PUBSUB_NAME: ${DAPR_PUBSUB_NAME:-pubsub}
+      LEDGER_TOPIC: ${LEDGER_TOPIC:-ledger-entries}
+      BENCH_ITERATIONS: ${BENCH_ITERATIONS:-100}
+      BENCH_REPEATS: ${BENCH_REPEATS:-5}
+      BENCH_WARMUP: ${BENCH_WARMUP:-10}
+    depends_on:
+      mongo:
+        condition: service_healthy
+      bench-dapr:
+        condition: service_started
+
+volumes:
+  benchmark-mongo:

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import copy
 import importlib.util
 import sys
 import tempfile
@@ -23,6 +22,7 @@ from dapr_ledger import (  # noqa: E402
 )
 from dapr_ledger.mongo import MongoLedgerStorage  # noqa: E402
 from dapr_ledger.testing import InMemoryEventPublisher, InMemoryLedgerStorage  # noqa: E402
+from tests._fake_mongo import FakeAsyncDatabase as _MongoDB  # noqa: E402
 from tests.test_dapr_state import FakeDaprSidecar  # noqa: E402
 
 
@@ -44,114 +44,6 @@ class _SpyInMemoryStorage(InMemoryLedgerStorage):
         return await super().get_history(
             ledger_id, stream_key, min_version=min_version, max_version=max_version, limit=limit
         )
-
-
-class _MongoCursor:
-    def __init__(self, docs: list[dict[str, Any]]) -> None:
-        self._docs = docs
-        self._limit: int | None = None
-
-    def limit(self, n: int) -> _MongoCursor:
-        self._limit = n
-        return self
-
-    async def to_list(self, length: int | None = None) -> list[dict[str, Any]]:
-        effective = self._limit if length is None else length
-        if effective is None:
-            return [copy.deepcopy(d) for d in self._docs]
-        return [copy.deepcopy(d) for d in self._docs[:effective]]
-
-
-class _MongoCollection:
-    def __init__(self) -> None:
-        self.docs: list[dict[str, Any]] = []
-        self.limits_seen: list[int | None] = []
-
-    def with_options(self, *, read_preference: Any = None) -> _MongoCollection:
-        return self
-
-    async def create_index(self, keys: list[tuple[str, int]], unique: bool = False) -> str:
-        return "idx"
-
-    @staticmethod
-    def _get_nested(doc: dict[str, Any], path: str) -> Any:
-        cur: Any = doc
-        for part in path.split("."):
-            if not isinstance(cur, dict):
-                return None
-            cur = cur.get(part)
-        return cur
-
-    @staticmethod
-    def _matches_field(val: Any, cond: Any) -> bool:
-        if isinstance(cond, dict):
-            if "$gte" in cond and (not isinstance(val, int) or val < cond["$gte"]):
-                return False
-            if "$lte" in cond and (not isinstance(val, int) or val > cond["$lte"]):
-                return False
-            return True
-        return val == cond
-
-    def _matches(self, doc: dict[str, Any], filt: dict[str, Any]) -> bool:
-        return all(self._matches_field(self._get_nested(doc, k), v) for k, v in filt.items())
-
-    async def find_one(
-        self,
-        filt: dict[str, Any],
-        *,
-        projection: dict[str, int] | None = None,
-        sort: list[tuple[str, int]] | None = None,
-    ) -> dict[str, Any] | None:
-        matches = [d for d in self.docs if self._matches(d, filt)]
-        if not matches:
-            return None
-        if sort:
-            for field, direction in reversed(sort):
-                matches.sort(key=lambda d: self._get_nested(d, field), reverse=(direction < 0))
-        chosen = copy.deepcopy(matches[0])
-        if projection:
-            chosen = {k: v for k, v in chosen.items() if projection.get(k)}
-        return chosen
-
-    def find(
-        self, filt: dict[str, Any], *, sort: list[tuple[str, int]] | None = None
-    ) -> _MongoCursor:
-        matches = [d for d in self.docs if self._matches(d, filt)]
-        if sort:
-            for field, direction in reversed(sort):
-                matches.sort(key=lambda d: self._get_nested(d, field), reverse=(direction < 0))
-        cur = _MongoCursor(matches)
-        orig_limit = cur.limit
-
-        def _tracked_limit(n: int) -> _MongoCursor:
-            self.limits_seen.append(n)
-            return orig_limit(n)
-
-        cur.limit = _tracked_limit  # type: ignore[method-assign]
-        return cur
-
-    async def insert_one(self, doc: dict[str, Any]) -> None:
-        self.docs.append(copy.deepcopy(doc))
-
-    async def delete_one(self, filt: dict[str, Any]) -> None:
-        for idx, doc in enumerate(self.docs):
-            if self._matches(doc, filt):
-                self.docs.pop(idx)
-                return
-
-    async def delete_many(self, filt: dict[str, Any]) -> None:
-        self.docs = [doc for doc in self.docs if not self._matches(doc, filt)]
-
-    async def distinct(self, field: str) -> list[Any]:
-        return list({d[field] for d in self.docs if field in d})
-
-
-class _MongoDB:
-    def __init__(self) -> None:
-        self.cols: dict[str, _MongoCollection] = {}
-
-    def __getitem__(self, name: str) -> _MongoCollection:
-        return self.cols.setdefault(name, _MongoCollection())
 
 
 class TestSnapshotsAndPagination(unittest.IsolatedAsyncioTestCase):
@@ -261,7 +153,7 @@ class TestSnapshotsAndPagination(unittest.IsolatedAsyncioTestCase):
         manual = await writer.create_snapshot("nonexistent")
         self.assertIsNone(manual)
 
-    async def test_iter_history_pagination_and_bounded_retry_unpublished(self) -> None:
+    async def test_iter_history_pagination_and_bounded_flush(self) -> None:
         class _FailFirstPublisher(InMemoryEventPublisher):
             def __init__(self) -> None:
                 super().__init__()
@@ -287,12 +179,30 @@ class TestSnapshotsAndPagination(unittest.IsolatedAsyncioTestCase):
         )
         for i in range(1, 6):
             await ledger.append({"idx": i}, actor="alice", notes=f"m{i}", stream_key="s1")
+        await ledger.append({"idx": 1}, actor="alice", notes="s2-1", stream_key="s2")
 
-        # Bounded retry_unpublished: v1 permanently fails, v2..v5 recover across batches of 2
+        # Strict per-stream FIFO: when s1 v1 fails, s1 v2..v5 stay queued while sibling s2 drains
         pub.fail_versions = {1}
-        drained = await ledger.retry_unpublished(batch_size=2)
-        self.assertEqual(drained, 4)
-        self.assertEqual(len(await storage.list_unpublished("events")), 1)
+        self.assertFalse(await ledger.flush(batch_size=2))
+        self.assertEqual(len(await storage.list_unpublished("events")), 6)
+        pub.fail_versions = set()
+        # Fail only s1 v1 by failing the first event on s1 while letting s2 succeed
+        orig_pub = pub.publish
+
+        async def _fail_s1_v1(topic: str, event: Any) -> None:
+            e = getattr(event, "entry", None)
+            if e is not None and e.stream_key == "s1" and e.version == 1:
+                raise RuntimeError("s1 v1 blocked")
+            await orig_pub(topic, event)
+
+        pub.publish = _fail_s1_v1  # type: ignore[method-assign]
+        self.assertFalse(await ledger.flush(batch_size=2))
+        self.assertEqual(len(await storage.list_unpublished("events")), 5)
+
+        # Recover s1 v1: all 5 entries drain strictly in ascending order
+        pub.publish = orig_pub  # type: ignore[method-assign]
+        self.assertTrue(await ledger.flush(batch_size=2))
+        self.assertEqual(await storage.list_unpublished("events"), [])
 
         # iter_history with page_size=2 verifies all 5 entries across 3 bounded pages
         storage.history_calls.clear()
@@ -389,7 +299,6 @@ class TestSnapshotsAndPagination(unittest.IsolatedAsyncioTestCase):
             self.assertIn(2, db["orders"].limits_seen)
             m_unpub = await mongo_st.list_unpublished("orders", limit=2)
             self.assertEqual(len(m_unpub), 2)
-            self.assertIn(2, db["dapr_ledger_outbox"].limits_seen)
 
             cold_mongo = Ledger(
                 app_id="m-app",

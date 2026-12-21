@@ -25,7 +25,14 @@ from dapr_ledger.models import (
     SecurityIncident,
     StreamCursor,
 )
-from dapr_ledger.storage import _encode_seg, parse_cursor_payload
+from dapr_ledger.storage import (
+    cursor_blob_name,
+    halt_stream_id,
+    parse_cursor_payload,
+    parse_cursor_records,
+    parse_incident_records,
+    validate_incident_limit,
+)
 
 try:
     import fcntl
@@ -211,10 +218,8 @@ class FileCheckpointStorage:
         def _on_inc(rec: SecurityIncident, pos: int, length: int) -> None:
             sort_key = f"{rec.detected_at}_{rec.incident_id}"
             self._inc_offsets.setdefault(rec.incident_id, (sort_key, pos, length))
-            if rec.halted and rec.app_id and rec.ledger_id and rec.stream_key:
-                self._halt_offsets.setdefault(
-                    (rec.app_id, rec.ledger_id, rec.stream_key), (pos, length)
-                )
+            if sid := halt_stream_id(rec):
+                self._halt_offsets.setdefault(sid, (pos, length))
 
         new_size, new_inode, reset = self._sync_log(
             self.incidents_path,
@@ -275,12 +280,7 @@ class FileCheckpointStorage:
             os.close(fd)
 
     def _cursor_path(self, app_id: str, ledger_id: str, stream_key: str) -> Path:
-        return (
-            self.cursors_dir
-            / _encode_seg(app_id)
-            / _encode_seg(ledger_id)
-            / f"{_encode_seg(stream_key)}.json"
-        )
+        return self.root_dir / cursor_blob_name(app_id, ledger_id, stream_key)
 
     @contextmanager
     def _cursor_flock(self) -> Iterator[None]:
@@ -474,23 +474,12 @@ class FileCheckpointStorage:
                     items.append((p, p.read_bytes()))
                 except FileNotFoundError:
                     continue
-        cursors: list[StreamCursor] = []
-        for p, raw in items:
-            try:
-                c = StreamCursor.model_validate_json(raw)
-                if self._cursor_path(c.app_id, c.ledger_id, c.stream_key) != p:
-                    logger.warning("Ignoring mismatched cursor file %s", p)
-                    continue
-                cursors.append(c)
-            except ValidationError as exc:
-                logger.warning("Skipping corrupted cursor file %s: %s", p, exc)
-        cursors.sort(key=lambda c: (c.app_id, c.ledger_id, c.stream_key))
-        return cursors
+        return parse_cursor_records(items, expected_key=self._cursor_path, log=logger)
 
     async def list_cursors(self) -> list[StreamCursor]:
         try:
             return await asyncio.to_thread(self._list_cursors_sync)
-        except (OSError, ValidationError) as exc:
+        except OSError as exc:
             raise StorageUnavailableError(f"Failed listing cursors: {exc}") from exc
 
     def _put_incident_sync(self, incident: SecurityIncident) -> None:
@@ -503,10 +492,8 @@ class FileCheckpointStorage:
                 sync_fn=self._sync_incidents_locked,
             )
             self._inc_offsets.setdefault(incident.incident_id, (sort_key, offset, length))
-            if incident.halted and incident.app_id and incident.ledger_id and incident.stream_key:
-                self._halt_offsets.setdefault(
-                    (incident.app_id, incident.ledger_id, incident.stream_key), (offset, length)
-                )
+            if sid := halt_stream_id(incident):
+                self._halt_offsets.setdefault(sid, (offset, length))
             self._inc_indexed_size = new_size
             self._inc_inode = inode
 
@@ -526,25 +513,20 @@ class FileCheckpointStorage:
                 key=lambda item: item[0],
                 reverse=True,
             )[:limit]
-            raws = [_read_slice(self.incidents_path, off, length) for _, off, length in targets]
-        out: list[SecurityIncident] = []
-        for raw in raws:
-            try:
-                out.append(SecurityIncident.model_validate_json(raw))
-            except ValidationError as exc:
-                logger.warning("Skipping corrupted incident record: %s", exc)
-        return out
+            items = [
+                (sort_key, _read_slice(self.incidents_path, off, length))
+                for sort_key, off, length in targets
+            ]
+        return parse_incident_records(items, log=logger)
 
     async def list_incidents(self, limit: int = 100) -> list[SecurityIncident]:
-        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
-            raise ValueError("limit must be a non-negative integer")
-        if limit == 0:
+        if validate_incident_limit(limit) == 0:
             return []
         try:
             return await asyncio.to_thread(self._list_incidents_sync, limit)
         except StorageUnavailableError:
             raise
-        except (OSError, ValidationError) as exc:
+        except OSError as exc:
             raise StorageUnavailableError(f"Failed listing incidents: {exc}") from exc
 
     def _get_halt_sync(
@@ -571,22 +553,18 @@ class FileCheckpointStorage:
     def _list_halts_sync(self) -> list[SecurityIncident]:
         with self._lock:
             self._sync_incidents_locked()
-            targets = [self._halt_offsets[k] for k in sorted(self._halt_offsets)]
-            raws = [_read_slice(self.incidents_path, off, length) for off, length in targets]
-        out: list[SecurityIncident] = []
-        for raw in raws:
-            try:
-                out.append(SecurityIncident.model_validate_json(raw))
-            except ValidationError as exc:
-                logger.warning("Skipping corrupted halt record: %s", exc)
-        return out
+            items = [
+                (k, _read_slice(self.incidents_path, *self._halt_offsets[k]))
+                for k in sorted(self._halt_offsets)
+            ]
+        return parse_incident_records(items, label="halt", log=logger)
 
     async def list_halts(self) -> list[SecurityIncident]:
         try:
             return await asyncio.to_thread(self._list_halts_sync)
         except StorageUnavailableError:
             raise
-        except (OSError, ValidationError) as exc:
+        except OSError as exc:
             raise StorageUnavailableError(f"Failed listing halt markers: {exc}") from exc
 
     def _put_ledger_policy_sync(self, record: LedgerPolicyRecord) -> None:

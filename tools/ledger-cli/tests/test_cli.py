@@ -1,13 +1,11 @@
 from __future__ import annotations
 
 import asyncio
-import copy
-import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote
 
 import httpx2
 from dapr_ledger import (
@@ -20,8 +18,14 @@ from dapr_ledger import (
 from dapr_ledger.models import AllowlistConfig, AppAllowlistEntry
 from dapr_ledger.testing import InMemoryCheckpointStorage
 
-from ledger_cli import cli
-from ledger_cli.attacks import (
+_REPO_TESTS_DIR = str(Path(__file__).resolve().parents[3] / "tests")
+if _REPO_TESTS_DIR not in sys.path:
+    sys.path.insert(0, _REPO_TESTS_DIR)
+
+from _fake_dapr import FakeDaprSidecar  # noqa: E402
+
+from ledger_cli import cli  # noqa: E402
+from ledger_cli.attacks import (  # noqa: E402
     attack_bad_signature,
     attack_fork,
     attack_malformed,
@@ -33,7 +37,7 @@ from ledger_cli.attacks import (
     attack_untrusted_key,
     attack_version_gap,
 )
-from ledger_cli.client import (
+from ledger_cli.client import (  # noqa: E402
     CliConfig,
     op_append,
     op_attest,
@@ -48,8 +52,8 @@ from ledger_cli.client import (
 )
 
 
-class _EndToEndFakeDapr:
-    """In-memory Dapr sidecar (State + Pub/Sub) forwarding events to a real CheckpointReceiver."""
+class _EndToEndFakeDapr(FakeDaprSidecar):
+    """FakeDaprSidecar forwarding published events to a real CheckpointReceiver."""
 
     def __init__(
         self,
@@ -57,110 +61,15 @@ class _EndToEndFakeDapr:
         store_name: str = "statestore",
         receiver: CheckpointReceiver | None = None,
     ) -> None:
-        self.store_name = store_name
+        super().__init__(store_name=store_name)
         self.receiver = receiver
-        self.items: dict[str, tuple[Any, int]] = {}
-        self.partitions: dict[str, str] = {}
-        self.published: list[tuple[str, str, dict[str, Any]]] = []
         self.receiver_results: list[tuple[str, str]] = []
-        self.drop_next_publish: bool = False
+        self.on_publish = self._forward_to_receiver
 
-    def transport(self) -> httpx2.AsyncBaseTransport:
-        return httpx2.MockTransport(self._handle)
-
-    def _apply_upsert(
-        self,
-        req: dict[str, Any],
-        staging: dict[str, tuple[Any, int]],
-        staging_parts: dict[str, str],
-        pk: str,
-    ) -> bool:
-        key = req["key"]
-        val = copy.deepcopy(req["value"])
-        opts = req.get("options") or {}
-        concurrency = opts.get("concurrency")
-        etag = req.get("etag")
-        current = staging.get(key) if staging_parts.get(key, pk) == pk else None
-        if etag is not None:
-            if current is None or str(current[1]) != str(etag):
-                return False
-        elif concurrency == "first-write":
-            if current is not None:
-                return False
-        next_ver = (current[1] + 1) if current is not None else 1
-        staging[key] = (val, next_ver)
-        staging_parts[key] = pk
-        return True
-
-    async def _handle(self, request: httpx2.Request) -> httpx2.Response:
-        body: Any = None
-        if request.content:
-            body = json.loads(request.content.decode("utf-8"))
-        path = request.url.path
-
-        if request.method == "POST" and path.startswith("/v1.0/publish/"):
-            if self.drop_next_publish:
-                self.drop_next_publish = False
-                return httpx2.Response(503, json={"error": "simulated_pubsub_outage"})
-            parts = path[len("/v1.0/publish/") :].split("/", 1)
-            if len(parts) == 2:
-                self.published.append((parts[0], parts[1], body))
-                if self.receiver is not None:
-                    res = await self.receiver.handle_event(body)
-                    self.receiver_results.append((res.action, res.detail))
-                return httpx2.Response(204)
-
-        prefix = f"/v1.0/state/{self.store_name}"
-        if not path.startswith(prefix):
-            return httpx2.Response(404)
-        tail = path[len(prefix) :]
-        pk = request.url.params.get("metadata.partitionKey", "")
-
-        if request.method == "GET" and tail.startswith("/"):
-            key = unquote(tail[1:])
-            if key not in self.items or self.partitions.get(key, "") != pk:
-                return httpx2.Response(204)
-            val, ver = self.items[key]
-            return httpx2.Response(200, json=val, headers={"ETag": str(ver)})
-
-        if request.method == "DELETE" and tail.startswith("/"):
-            key = unquote(tail[1:])
-            if key in self.items and self.partitions.get(key, "") == pk:
-                del self.items[key]
-                del self.partitions[key]
-            return httpx2.Response(204)
-
-        if request.method == "POST" and tail == "":
-            staging = copy.deepcopy(self.items)
-            staging_parts = dict(self.partitions)
-            for item in body:
-                if not self._apply_upsert(item, staging, staging_parts, pk):
-                    return httpx2.Response(409, json={"error": "etag_conflict"})
-            self.items = staging
-            self.partitions = staging_parts
-            return httpx2.Response(204)
-
-        if request.method == "POST" and tail == "/transaction":
-            tx_pk = (body.get("metadata") or {}).get("partitionKey") or pk
-            staging = copy.deepcopy(self.items)
-            staging_parts = dict(self.partitions)
-            for op in body.get("operations", []):
-                if op.get("operation") == "upsert":
-                    if not self._apply_upsert(op["request"], staging, staging_parts, tx_pk):
-                        return httpx2.Response(409, json={"error": "tx_etag_conflict"})
-            self.items = staging
-            self.partitions = staging_parts
-            return httpx2.Response(204)
-
-        if request.method == "POST" and tail == "/bulk":
-            result = []
-            for key in body.get("keys", []):
-                if key in self.items and self.partitions.get(key, "") == pk:
-                    val, ver = self.items[key]
-                    result.append({"key": key, "data": val, "etag": str(ver)})
-            return httpx2.Response(200, json=result)
-
-        return httpx2.Response(404)
+    async def _forward_to_receiver(self, _pubsub: str, _topic: str, body: dict[str, Any]) -> None:
+        if self.receiver is not None:
+            res = await self.receiver.handle_event(body)
+            self.receiver_results.append((res.action, res.detail))
 
 
 class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
@@ -276,10 +185,28 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.dapr.published), 0)
 
         retried = await op_retry_unpublished(self.cfg, transport=tr)
-        self.assertEqual(retried["retried_published"], 1)
+        self.assertTrue(retried["flushed"])
         cursor = await self.receiver.get_cursor("playground-producer", "demo_ledger", "outbox-test")
         self.assertIsNotNone(cursor)
         self.assertEqual(cursor.last_version, 1)
+
+        from unittest.mock import AsyncMock, patch
+
+        args = cli.build_parser().parse_args(["retry-unpublished"])
+        with patch.object(
+            cli,
+            "op_retry_unpublished",
+            AsyncMock(return_value={"app_id": "a", "ledger_id": "l", "flushed": True}),
+        ):
+            code, payload = await cli._dispatch(args, self.cfg)
+        self.assertEqual((code, payload["flushed"]), (0, True))
+        with patch.object(
+            cli,
+            "op_retry_unpublished",
+            AsyncMock(return_value={"app_id": "a", "ledger_id": "l", "flushed": False}),
+        ):
+            code, payload = await cli._dispatch(args, self.cfg)
+        self.assertEqual((code, payload["flushed"]), (1, False))
 
     async def test_non_halting_attacks(self) -> None:
         tr = self.dapr.transport()
@@ -458,22 +385,102 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cursor.halted_reason, "fork_detected:v2")
 
     async def test_receiver_client_and_cli_parser(self) -> None:
+        from dapr_ledger.errors import StorageUnavailableError
+        from dapr_ledger.models import CheckpointRecord, LedgerEntryData
+
+        sample_entry = LedgerEntryData(
+            app_id="playground-producer",
+            ledger_id="demo_ledger",
+            ledger_module_version="0.3.0",
+            stream_key="s1",
+            version=3,
+            prev_hash="0" * 64,
+            actor="alice",
+            notes="n3",
+            timestamp="2026-12-21T00:00:00Z",
+            payload={"ok": True},
+        )
+        sample_cp = CheckpointRecord(
+            entry=sample_entry,
+            entry_hash="abc",
+            checkpoint_hash="def",
+            prev_checkpoint_hash="ghi",
+            start_version=1,
+            key_id="kid-1",
+            algorithm="ES256",
+            signature="sig",
+            accepted_at="2026-12-21T00:00:01Z",
+        )
+
         def _recv_handler(request: httpx2.Request) -> httpx2.Response:
             self.assertEqual(request.headers.get("x-actor"), "ledger-cli")
             if request.url.path == "/metrics":
-                return httpx2.Response(200, json={"total_streams": 1, "active_streams": 1})
+                return httpx2.Response(
+                    200,
+                    json={
+                        "total_streams": 1,
+                        "active_streams": 1,
+                        "halted_streams": 0,
+                        "checkpoints_written": 0,
+                        "duplicates_accepted": 0,
+                        "gaps_deferred": 0,
+                        "incidents_recorded": 0,
+                    },
+                )
             if request.url.path == "/incidents":
-                return httpx2.Response(200, json=[{"incident_id": "inc-1"}])
+                return httpx2.Response(
+                    200,
+                    json=[
+                        {
+                            "incident_id": "inc-1",
+                            "detected_at": "2026-12-21T00:00:00Z",
+                            "reason": "test",
+                            "halted": False,
+                            "raw_event": {},
+                        }
+                    ],
+                )
             if request.url.path == "/checkpoints":
                 self.assertEqual(request.url.params.get("status"), "halted")
                 return httpx2.Response(
                     200,
-                    json={"items": [{"stream_key": "s1", "status": "halted"}], "total": 1},
+                    json={
+                        "items": [
+                            {
+                                "app_id": "playground-producer",
+                                "ledger_id": "demo_ledger",
+                                "stream_key": "s1",
+                                "start_version": 1,
+                                "last_version": 3,
+                                "last_entry_hash": "abc",
+                                "last_checkpoint_hash": "def",
+                                "status": "halted",
+                                "updated_at": "2026-12-21T00:00:01Z",
+                            }
+                        ],
+                        "total": 1,
+                        "limit": 10,
+                        "offset": 0,
+                        "has_more": False,
+                    },
                 )
             if request.url.path == "/checkpoints/playground-producer/demo_ledger/s1":
-                return httpx2.Response(200, json={"last_version": 3})
+                return httpx2.Response(
+                    200,
+                    json={
+                        "app_id": "playground-producer",
+                        "ledger_id": "demo_ledger",
+                        "stream_key": "s1",
+                        "start_version": 1,
+                        "last_version": 3,
+                        "last_entry_hash": "abc",
+                        "last_checkpoint_hash": "def",
+                        "status": "active",
+                        "updated_at": "2026-12-21T00:00:01Z",
+                    },
+                )
             if request.url.path == "/checkpoints/playground-producer/demo_ledger/s1/3":
-                return httpx2.Response(200, json={"entry_hash": "abc"})
+                return httpx2.Response(200, json=sample_cp.model_dump(mode="json"))
             return httpx2.Response(404)
 
         tr = httpx2.MockTransport(_recv_handler)
@@ -489,6 +496,12 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cur["last_version"], 3)
         cp = await op_receiver(self.cfg, action="checkpoint", stream="s1", version=3, transport=tr)
         self.assertEqual(cp["entry_hash"], "abc")
+        with self.assertRaises(StorageUnavailableError):
+            await op_receiver(self.cfg, action="cursor", stream="missing", transport=tr)
+        with self.assertRaises(StorageUnavailableError):
+            await op_receiver(
+                self.cfg, action="checkpoint", stream="missing", version=1, transport=tr
+            )
 
         # Verify parser accepts all primary commands cleanly
         parser = cli.build_parser()
@@ -598,7 +611,7 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
                 {
                     "version": 1,
                     "entry_hash": dapr.items["dapr-ledger:entry:demo_ledger:rec-s1:0000000001"][0][
-                        "entry_hash"
+                        "eh"
                     ],
                 },
                 99,
@@ -701,6 +714,10 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
             CliConfig(dapr_http_url="http://user@evil.example:3500")
         with self.assertRaises(ValueError):
             CliConfig(receiver_url="http://evil.example:8000?leak=1")
+        with self.assertRaises(ValueError):
+            CliConfig(app_id="bad/app")
+        with self.assertRaises(ValueError):
+            CliConfig(ledger_id="../escape")
 
         seen_requests: list[str] = []
 
@@ -715,15 +732,25 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
             await op_receiver(self.cfg, action="checkpoint", stream="a/b", version=1, transport=tr)
         self.assertEqual(seen_requests, [])
 
+        # Finding 7: invalid dry_run / restore+cutover_to combinations fail closed before I/O
+        with self.assertRaises(ValueError):
+            await op_reconcile(self.cfg, stream="s1", cutover_to="s2", dry_run=True, transport=tr)
+        with self.assertRaises(ValueError):
+            await op_reconcile(self.cfg, stream="s1", restore=False, dry_run=True, transport=tr)
+        with self.assertRaises(ValueError):
+            await op_reconcile(self.cfg, stream="s1", restore=True, cutover_to="s2", transport=tr)
+        self.assertEqual(seen_requests, [])
+
     async def test_f5_fetch_worm_from_receiver_cursor_tamper_and_incidents_limit(self) -> None:
+        from dapr_ledger import LocalPemKeyResolver, Reconciler
         from dapr_ledger.models import (
             LedgerEntryAppendedEvent,
             LedgerEntryData,
             SecurityIncident,
             StreamCursor,
         )
-
-        from ledger_cli.client import _fetch_worm_from_receiver
+        from dapr_ledger.receiver_client import CheckpointReceiverClient
+        from dapr_ledger.testing import InMemoryLedgerStorage
 
         for idx in range(1, 3):
             res = await op_append(
@@ -786,10 +813,22 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
                     return httpx2.Response(200, json=[inc.model_dump(mode="json")])
                 return httpx2.Response(404)
 
-            loaded = await _fetch_worm_from_receiver(
-                self.cfg, stream="f5-s1", transport=httpx2.MockTransport(_handler)
-            )
-            return loaded.records, loaded.cursor, loaded.halt_incident, calls
+            async with CheckpointReceiverClient(
+                self.cfg.receiver_url,
+                actor=self.cfg.receiver_actor,
+                transport=httpx2.MockTransport(_handler),
+            ) as reader:
+                loaded = await Reconciler(
+                    app_id=self.cfg.app_id,
+                    producer_storage=InMemoryLedgerStorage(),
+                    worm_reader=reader,
+                    key_resolver=LocalPemKeyResolver(key_path=self.pub_path),
+                ).inspect(self.cfg.ledger_id, "f5-s1")
+            if loaded.missing_worm_versions:
+                raise LedgerTamperedError(
+                    "f5-s1", [f"missing_worm_checkpoint:v{v}" for v in loaded.missing_worm_versions]
+                )
+            return loaded.worm_records, loaded.cursor, loaded.halt_incident, calls
 
         # 1. Deleted cursor (404) still recovers v1..v2, halt incident, and queries limit=1000
         w404, c404, h404, calls404 = await _run_case(None, cur_status=404)
@@ -911,7 +950,7 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
             ]
         )
         with (
-            patch("ledger_cli.cli.AzureKeyVaultKeyResolver") as mock_kv,
+            patch("dapr_ledger.azure.AzureKeyVaultKeyResolver") as mock_kv,
             self.assertRaises((OSError, ValueError)),
         ):
             await cli._run_verify_worm(ns)
@@ -1028,6 +1067,20 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
             self.cfg, stream="edge-s", version=1, payload={"override": True}, transport=tr
         )
         self.assertEqual(tamper_res.details["mutated_payload"], {"override": True})
+        from dapr_ledger.dapr_state import state_entry_key
+
+        self.dapr.items[state_entry_key(self.cfg.ledger_id, "edge-s", 1)] = ({"bad": 1}, 1)
+        with self.assertRaisesRegex(ValueError, "is corrupted"):
+            await attack_tamper_storage(self.cfg, stream="edge-s", version=1, transport=tr)
+        await op_append(
+            self.cfg, stream="edge-rb", payload={"step": 1}, actor="alice", notes="1", transport=tr
+        )
+        await op_append(
+            self.cfg, stream="edge-rb", payload={"step": 2}, actor="alice", notes="2", transport=tr
+        )
+        del self.dapr.items[state_entry_key(self.cfg.ledger_id, "edge-rb", 1)]
+        with self.assertRaisesRegex(ValueError, "missing in Dapr state store"):
+            await attack_rollback_storage(self.cfg, stream="edge-rb", to_version=1, transport=tr)
         with self.assertRaisesRegex(ValueError, "to_version must be between"):
             await attack_rollback_storage(self.cfg, stream="edge-s", to_version=1, transport=tr)
 
@@ -1069,8 +1122,10 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
             on_tamper="continue",
         )
         await ldg.append({"stream_key": "cli-rst", "v": 1}, actor="a", notes="v1")
+        await ldg.flush()
         prod.docs[self.cfg.ledger_id][0]["notes"] = "tampered"
         await ldg.append({"stream_key": "cli-rst", "v": 2}, actor="a", notes="v2-reset")
+        await ldg.flush()
         for _, ev in pub.records:
             await rx.handle_event(ev.model_dump(mode="json"))
 
@@ -1273,6 +1328,51 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             await op_receiver(
                 self.cfg, action="checkpoint", stream="s1", version=0, transport=rx_tr
+            )
+        with self.assertRaises(ValueError):
+            await op_receiver(
+                self.cfg,
+                action="bogus",  # type: ignore[arg-type]
+                transport=rx_tr,
+            )
+
+        from ledger_cli.client import entry_to_dict
+
+        self.assertEqual(entry_to_dict({"raw": 1}), {"raw": 1})
+        loop_kw = {
+            "stream": "s1",
+            "interval": 0.0,
+            "actor": "a",
+            "notes": "n",
+            "payload_template": {"k": 1},
+        }
+        with self.assertRaises(ValueError):
+            await op_loop(self.cfg, **loop_kw, count=-1, transport=rx_tr)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            await op_loop(self.cfg, **loop_kw, count=1, attest_every=-1, transport=rx_tr)  # type: ignore[arg-type]
+        ticks: list[dict[str, object]] = []
+        loop_err = await op_loop(
+            self.cfg,
+            stream="s1",
+            interval=0.001,
+            actor="a",
+            notes="n",
+            payload_template={"k": 1},
+            count=2,
+            on_tick=ticks.append,
+            transport=httpx2.MockTransport(lambda _r: httpx2.Response(503)),
+        )
+        self.assertEqual(len(loop_err["errors"]), 2)
+        self.assertEqual(ticks[0]["event"], "error")
+        from dapr_ledger.errors import StorageUnavailableError
+
+        with self.assertRaises(StorageUnavailableError):
+            await op_loop(
+                self.cfg,
+                **loop_kw,  # type: ignore[arg-type]
+                count=1,
+                stop_on_error=True,
+                transport=httpx2.MockTransport(lambda _r: httpx2.Response(503)),
             )
 
 

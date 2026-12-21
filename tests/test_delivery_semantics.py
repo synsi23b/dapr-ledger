@@ -88,6 +88,7 @@ class TestDeliverySemantics(unittest.IsolatedAsyncioTestCase):
     async def test_unpinned_out_of_order_v2_before_v1_retries_then_recovers(self) -> None:
         await self.ledger.append({"n": 1}, actor="a", notes="v1", stream_key=STREAM)
         await self.ledger.append({"n": 2}, actor="a", notes="v2", stream_key=STREAM)
+        await self.ledger.flush()
         ev1, ev2 = [e.model_dump(mode="json") for e in self.pub.events]
 
         rcv = self._receiver()
@@ -110,6 +111,7 @@ class TestDeliverySemantics(unittest.IsolatedAsyncioTestCase):
     async def test_any_pin_and_numeric_pin_validation(self) -> None:
         await self.ledger.append({"n": 1}, actor="a", notes="v1", stream_key=STREAM)
         await self.ledger.append({"n": 2}, actor="a", notes="v2", stream_key=STREAM)
+        await self.ledger.flush()
         ev1, ev2 = [e.model_dump(mode="json") for e in self.pub.events]
 
         # Normal mid-stream onboarding with "any"
@@ -174,6 +176,7 @@ class TestDeliverySemantics(unittest.IsolatedAsyncioTestCase):
         await self.ledger.append({"n": 1}, actor="a", notes="v1", stream_key=STREAM)
         await self.ledger.append({"n": 2}, actor="a", notes="v2", stream_key=STREAM)
         await self.ledger.append({"n": 3}, actor="a", notes="v3", stream_key=STREAM)
+        await self.ledger.flush()
         ev1, ev2, ev3 = [e.model_dump(mode="json") for e in self.pub.events]
 
         clock = _FakeClock()
@@ -212,11 +215,12 @@ class TestDeliverySemantics(unittest.IsolatedAsyncioTestCase):
         # Late v2 and v3 recover cleanly and clear gap state
         self.assertEqual((await rcv.handle_event(ev2)).action, "SUCCESS")
         self.assertEqual((await rcv.handle_event(ev3)).action, "SUCCESS")
-        self.assertEqual(rcv._gap_states, {})
+        self.assertEqual(rcv._incidents.pending_gaps, {})
 
     async def test_missing_genesis_gap_timeout_and_recovery(self) -> None:
         await self.ledger.append({"n": 1}, actor="a", notes="v1", stream_key=STREAM)
         await self.ledger.append({"n": 2}, actor="a", notes="v2", stream_key=STREAM)
+        await self.ledger.flush()
         ev1, ev2 = [e.model_dump(mode="json") for e in self.pub.events]
 
         clock = _FakeClock()
@@ -244,10 +248,12 @@ class TestDeliverySemantics(unittest.IsolatedAsyncioTestCase):
     async def test_head_attestation_lag_timeout_for_tail_and_unknown_stream(self) -> None:
         await self.ledger.append({"n": 1}, actor="a", notes="v1", stream_key="tail")
         await self.ledger.append({"n": 2}, actor="a", notes="v2 lost", stream_key="tail")
+        await self.ledger.flush()
         tail_v1, tail_v2 = [e.model_dump(mode="json") for e in self.pub.events]
         self.pub.records.clear()
 
         await self.ledger.append({"n": 1}, actor="a", notes="v1 lost", stream_key="genesis-lost")
+        await self.ledger.flush()
         gen_v1 = self.pub.events[0].model_dump(mode="json")
         self.pub.records.clear()
 
@@ -290,7 +296,7 @@ class TestDeliverySemantics(unittest.IsolatedAsyncioTestCase):
         # Late events recover cleanly
         self.assertEqual((await rcv.handle_event(tail_v2)).action, "SUCCESS")
         self.assertEqual((await rcv.handle_event(gen_v1)).action, "SUCCESS")
-        self.assertEqual(rcv._gap_states, {})
+        self.assertEqual(rcv._incidents.pending_gaps, {})
 
     async def test_publisher_ordering_metadata(self) -> None:
         sidecar = FakeDaprSidecar()
@@ -309,6 +315,7 @@ class TestDeliverySemantics(unittest.IsolatedAsyncioTestCase):
                 publisher=pub_ordered,
             )
             await led.append({"n": 1}, actor="a", notes="v1", stream_key=STREAM)
+            await led.flush()
             await led.publish_head_attestation()
 
         self.assertEqual(len(sidecar.requests), 2)
@@ -333,6 +340,7 @@ class TestDeliverySemantics(unittest.IsolatedAsyncioTestCase):
                 publisher=pub_plain,
             )
             await led_plain.append({"n": 1}, actor="a", notes="v1", stream_key=STREAM)
+            await led_plain.flush()
         self.assertEqual(urlparse(sidecar_default.requests[0][1]).query, "")
 
 

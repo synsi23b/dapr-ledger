@@ -1,5 +1,16 @@
+name: dapr-ledger-fm6
+
 services:
-  redis:
+  redis-state:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 2s
+      retries: 10
+
+  redis-pubsub:
     image: redis:7.4-alpine
     restart: unless-stopped
     healthcheck:
@@ -9,10 +20,10 @@ services:
       retries: 10
 
   init-keys:
-    image: ${PLAYGROUND_PRODUCER_IMAGE:-dapr-ledger-playground-producer:local}
+    image: ${PLAYGROUND_FM_IMAGE:-dapr-ledger-playground-fm:local}
     build:
-      context: ..
-      dockerfile: playground/Dockerfile
+      context: ../../..
+      dockerfile: playground/failure-modes/Dockerfile
       args:
         DAPR_LEDGER_SPEC: ${DAPR_LEDGER_SPEC:-/tmp/dapr-ledger-src}
     command: ["python", "/app/init_keys.py"]
@@ -30,15 +41,15 @@ services:
       ALLOWLIST_PATH: /data/config/allowlist.json
       CHECKPOINT_DIR: /data/checkpoint-store
     volumes:
-      - playground-keys:/data/keys
-      - playground-public-keys:/data/public-keys
-      - playground-config:/data/config
-      - playground-checkpoints:/data/checkpoint-store
+      - fm6-keys:/data/keys
+      - fm6-public-keys:/data/public-keys
+      - fm6-config:/data/config
+      - fm6-checkpoints:/data/checkpoint-store
 
   checkpoint-receiver:
     image: ${CHECKPOINT_IMAGE:-dapr-ledger-checkpoint:local}
     build:
-      context: ..
+      context: ../../..
       dockerfile: Dockerfile
       args:
         EXTRAS: ${CHECKPOINT_EXTRAS:-fastapi}
@@ -49,7 +60,7 @@ services:
     security_opt:
       - no-new-privileges:true
     ports:
-      - "127.0.0.1:${PLAYGROUND_RECEIVER_PORT:-8000}:8000"
+      - "127.0.0.1:${FM6_RECEIVER_PORT:-8206}:8000"
     environment:
       CHECKPOINT_STORAGE_BACKEND: file
       CHECKPOINT_DIR: /data/checkpoint-store
@@ -63,11 +74,12 @@ services:
       DAPR_LEDGER_INSECURE_DEV: "1"
       ATTESTATION_CLOCK_SKEW_SECONDS: "5"
       GAP_TIMEOUT_SECONDS: "15"
+      DASHBOARD_ENABLED: ${DASHBOARD_ENABLED:-true}
       LOG_FORMAT: ${LOG_FORMAT:-text}
     volumes:
-      - playground-public-keys:/data/public-keys:ro
-      - playground-config:/data/config:ro
-      - playground-checkpoints:/data/checkpoint-store
+      - fm6-public-keys:/data/public-keys:ro
+      - fm6-config:/data/config:ro
+      - fm6-checkpoints:/data/checkpoint-store
     healthcheck:
       test:
         [
@@ -107,11 +119,13 @@ services:
     environment:
       APP_API_TOKEN: ${PLAYGROUND_APP_API_TOKEN:-playground-dapr-app-token}
     volumes:
-      - ./dapr/components:/components:ro
+      - ../common/dapr/components-split:/components:ro
     depends_on:
       checkpoint-receiver:
         condition: service_healthy
-      redis:
+      redis-state:
+        condition: service_healthy
+      redis-pubsub:
         condition: service_healthy
 
   producer-dapr:
@@ -122,7 +136,7 @@ services:
     security_opt:
       - no-new-privileges:true
     ports:
-      - "127.0.0.1:${PLAYGROUND_DAPR_PORT:-3500}:3500"
+      - "127.0.0.1:${FM6_DAPR_PORT:-3606}:3500"
     command:
       - "./daprd"
       - "--app-id"
@@ -136,16 +150,18 @@ services:
       - "--log-level"
       - "info"
     volumes:
-      - ./dapr/components:/components:ro
+      - ../common/dapr/components-split:/components:ro
     depends_on:
-      redis:
+      redis-state:
+        condition: service_healthy
+      redis-pubsub:
         condition: service_healthy
 
   reconcile-gate:
-    image: ${PLAYGROUND_PRODUCER_IMAGE:-dapr-ledger-playground-producer:local}
+    image: ${PLAYGROUND_FM_IMAGE:-dapr-ledger-playground-fm:local}
     build:
-      context: ..
-      dockerfile: playground/Dockerfile
+      context: ../../..
+      dockerfile: playground/failure-modes/Dockerfile
       args:
         DAPR_LEDGER_SPEC: ${DAPR_LEDGER_SPEC:-/tmp/dapr-ledger-src}
     command: ["python", "-m", "dapr_ledger.reconcile", "--json"]
@@ -155,6 +171,8 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    tmpfs:
+      - /tmp
     environment:
       DAPR_HTTP_URL: http://producer-dapr:3500
       RECEIVER_URL: http://checkpoint-receiver:8000
@@ -167,8 +185,8 @@ services:
       ALLOWLIST_PATH: /data/config/allowlist.json
       RECONCILE_MODE: ${RECONCILE_MODE:-verify}
     volumes:
-      - playground-public-keys:/data/public-keys:ro
-      - playground-config:/data/config:ro
+      - fm6-public-keys:/data/public-keys:ro
+      - fm6-config:/data/config:ro
     depends_on:
       init-keys:
         condition: service_completed_successfully
@@ -180,10 +198,10 @@ services:
         condition: service_started
 
   producer:
-    image: ${PLAYGROUND_PRODUCER_IMAGE:-dapr-ledger-playground-producer:local}
+    image: ${PLAYGROUND_FM_IMAGE:-dapr-ledger-playground-fm:local}
     build:
-      context: ..
-      dockerfile: playground/Dockerfile
+      context: ../../..
+      dockerfile: playground/failure-modes/Dockerfile
       args:
         DAPR_LEDGER_SPEC: ${DAPR_LEDGER_SPEC:-/tmp/dapr-ledger-src}
     restart: unless-stopped
@@ -192,6 +210,8 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    tmpfs:
+      - /tmp
     environment:
       DAPR_HTTP_URL: http://producer-dapr:3500
       DAPR_APP_ID: ${PRODUCER_APP_ID:-playground-producer}
@@ -201,9 +221,9 @@ services:
       SIGNING_KEY_PATH: /data/keys/producer.pem
       PRODUCER_STREAM: ${PRODUCER_STREAM:-heartbeat}
       PRODUCER_INTERVAL_SECONDS: ${PRODUCER_INTERVAL_SECONDS:-5}
-      PRODUCER_ATTEST_EVERY: ${PRODUCER_ATTEST_EVERY:-3}
+      PRODUCER_ATTEST_EVERY: ${PRODUCER_ATTEST_EVERY:-0}
     volumes:
-      - playground-keys:/data/keys:ro
+      - fm6-keys:/data/keys:ro
     depends_on:
       init-keys:
         condition: service_completed_successfully
@@ -217,10 +237,10 @@ services:
   cli:
     profiles:
       - cli
-    image: ${PLAYGROUND_PRODUCER_IMAGE:-dapr-ledger-playground-producer:local}
+    image: ${PLAYGROUND_FM_IMAGE:-dapr-ledger-playground-fm:local}
     build:
-      context: ..
-      dockerfile: playground/Dockerfile
+      context: ../../..
+      dockerfile: playground/failure-modes/Dockerfile
       args:
         DAPR_LEDGER_SPEC: ${DAPR_LEDGER_SPEC:-/tmp/dapr-ledger-src}
     entrypoint: ["dapr-ledger-cli"]
@@ -240,15 +260,44 @@ services:
       LEDGER_TOPIC: ${LEDGER_TOPIC:-ledger-entries}
       SIGNING_KEY_PATH: /data/keys/producer.pem
     volumes:
-      - playground-keys:/data/keys:ro
+      - fm6-keys:/data/keys:ro
+      - fm6-public-keys:/data/public-keys:ro
+      - fm6-config:/data/config:ro
+      - fm6-checkpoints:/data/checkpoint-store:ro
     depends_on:
       init-keys:
         condition: service_completed_successfully
       producer-dapr:
         condition: service_started
 
+  lab:
+    profiles:
+      - lab
+    image: ${PLAYGROUND_FM_IMAGE:-dapr-ledger-playground-fm:local}
+    build:
+      context: ../../..
+      dockerfile: playground/failure-modes/Dockerfile
+      args:
+        DAPR_LEDGER_SPEC: ${DAPR_LEDGER_SPEC:-/tmp/dapr-ledger-src}
+    entrypoint: []
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
+    volumes:
+      - fm6-keys:/data/keys
+      - fm6-public-keys:/data/public-keys
+      - fm6-config:/data/config
+      - fm6-checkpoints:/data/checkpoint-store
+    depends_on:
+      init-keys:
+        condition: service_completed_successfully
+
 volumes:
-  playground-keys:
-  playground-public-keys:
-  playground-config:
-  playground-checkpoints:
+  fm6-keys:
+  fm6-public-keys:
+  fm6-config:
+  fm6-checkpoints:

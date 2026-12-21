@@ -113,6 +113,8 @@ dists = {d.metadata['Name'].lower() for d in importlib.metadata.distributions()}
 for forbidden in ('pip', 'setuptools', 'wheel', 'hatchling', 'pymongo', 'psycopg', 'psycopg-pool', 'ruff', 'uvloop', 'pyyaml', 'websockets', 'watchfiles', 'python-dotenv', 'httptools', 'httpx'):
     assert forbidden not in dists, f'unexpected dist: {forbidden}'
 assert 'httpx2' in dists and importlib.util.find_spec('httpx') is None
+from dapr_ledger.reference.dashboard import load_dashboard_template
+assert '__CSP_NONCE__' in load_dashboard_template()
 with httpx2.Client() as c:
     assert c is not None
 assert ssl.create_default_context().cert_store_stats()['x509_ca'] > 50
@@ -162,6 +164,11 @@ for _ in range(20):
         time.sleep(0.5)
 else:
     raise SystemExit('server did not become healthy')
+try:
+    urllib.request.urlopen('http://127.0.0.1:8000/dashboard', timeout=2)
+    raise AssertionError('expected 404 when DASHBOARD_ENABLED is unset')
+except urllib.error.HTTPError as e:
+    assert e.code == 404
 try:
     urllib.request.urlopen('http://127.0.0.1:8000/dapr/subscribe', timeout=2)
     raise AssertionError('expected 401 without token')

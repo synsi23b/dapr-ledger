@@ -44,8 +44,21 @@ class _StaleOnceStorage(InMemoryLedgerStorage):
 
 def _delete_newest(storage: InMemoryLedgerStorage, count: int = 1) -> None:
     docs = storage.docs[LEDGER]
+    touched: set[str] = set()
     for _ in range(count):
-        docs.remove(max(docs, key=lambda d: d["version"]))
+        victim = max(docs, key=lambda d: d["version"])
+        docs.remove(victim)
+        touched.add(victim["stream_key"])
+    for sk in touched:
+        key = (LEDGER, sk)
+        if key not in storage.pub_cursors:
+            continue
+        remaining = [d["version"] for d in docs if d["stream_key"] == sk]
+        if not remaining:
+            storage.pub_cursors.pop(key, None)
+        else:
+            cur_pt = storage.pub_cursors[key].get("published_through", 0)
+            storage.pub_cursors[key] = {"published_through": min(cur_pt, max(remaining))}
 
 
 class _Base(unittest.IsolatedAsyncioTestCase):
@@ -85,6 +98,7 @@ class _Base(unittest.IsolatedAsyncioTestCase):
         )
 
     async def deliver(self, rcv: CheckpointReceiver) -> list[str]:
+        await self.ledger().flush()
         out = []
         for event in self.pub.events:
             out.append((await rcv.handle_event(event.model_dump(mode="json"))).detail)
@@ -236,6 +250,47 @@ class TestHeadAttestation(_Base):
         self.assertEqual(ctx.exception.reasons, [f"{STREAM}:rollback:known_v2_got_v1"])
         self.assertEqual(len(self.pub.attestations), 1)  # receiver still gets told
 
+        # Corrupted head entry_hash and corrupted fresh_docs in StreamVerifier.guard_heads
+        from unittest.mock import AsyncMock, patch
+
+        from dapr_ledger.signing import SignerKeyResolver
+        from dapr_ledger.storage import extract_stored_head
+        from dapr_ledger.stream_verifier import StreamVerifier
+
+        with self.assertRaises(ValueError):
+            extract_stored_head({"version": 1, "entry_hash": ""})
+
+        v_bad_fresh = StreamVerifier(
+            self.storage,
+            app_id=APP,
+            ledger_id=LEDGER,
+            key_resolver=SignerKeyResolver(self.signer),
+            known_heads={STREAM: (2, "h2")},
+        )
+        with (
+            patch.object(
+                self.storage, "get_history", new=AsyncMock(return_value=[{"version": "bad"}])
+            ),
+            self.assertRaises(LedgerTamperedError),
+        ):
+            await v_bad_fresh.guard_heads({STREAM: (1, "h")})
+
+        # iter_history with min_version equal to known verified head skips prefix verification
+        latest_unv = await led.get_latest_unverified(STREAM)
+        assert latest_unv is not None
+        h1 = latest_unv.entry_hash  # type: ignore[union-attr]
+        v_seeded = StreamVerifier(
+            self.storage,
+            app_id=APP,
+            ledger_id=LEDGER,
+            key_resolver=SignerKeyResolver(self.signer),
+            verified_heads={STREAM: (1, h1)},
+        )
+        self.assertEqual(
+            [e.version async for e in v_seeded.iter_history(STREAM, min_version=1)],
+            [1],
+        )
+
     async def test_attestation_chunking(self) -> None:
         led = self.ledger()
         for i in range(5):
@@ -248,6 +303,7 @@ class TestForkVersusDuplicate(_Base):
     async def test_malleated_signature_is_a_duplicate_not_a_halt(self) -> None:
         rcv = self.receiver()
         await self.ledger().append({"n": 1}, actor="a", notes="v1", stream_key=STREAM)
+        await self.ledger().flush()
         event = self.pub.events[0].model_dump(mode="json")
         await self.deliver(rcv)
 

@@ -1,97 +1,46 @@
 from __future__ import annotations
 
 import argparse
-import asyncio
-import inspect
 import logging
 import math
 import os
-import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, Protocol
-from urllib.parse import quote
+from typing import Any, Literal
 
-import httpx2
-from pydantic import BaseModel, Field, ValidationError
-
+from dapr_ledger._internal import close_resource
 from dapr_ledger.allowlist import AllowlistPolicy
-from dapr_ledger.azure import AzureKeyVaultKeyResolver, download_blobs_with_prefix
+from dapr_ledger.config import (
+    ENV_API_TOKEN,
+    build_allowlist_policy,
+    build_key_resolver,
+    parse_env_bool,
+    resolve_app_id,
+    resolve_dapr_api_token,
+    resolve_key_resolver_backend,
+    split_env_csv,
+)
 from dapr_ledger.dapr_http import (
+    DaprHttpClient,
     resolve_dapr_http_url,
     validate_dapr_url,
     validate_path_segment,
 )
 from dapr_ledger.dapr_state import DaprStateLedgerStorage
-from dapr_ledger.errors import LedgerTamperedError, StorageUnavailableError
-from dapr_ledger.models import (
-    CheckpointRecord,
-    SecurityIncident,
-    StreamCursor,
-    StreamCursorPage,
-    validate_identifier,
-)
+from dapr_ledger.models import validate_identifier
 from dapr_ledger.mongo import MongoLedgerStorage
 from dapr_ledger.postgres import PostgresLedgerStorage
 from dapr_ledger.publisher import DaprEventPublisher, EventPublisher
-from dapr_ledger.signing import KeyResolver, LocalPemKeyResolver, LocalSigner
-from dapr_ledger.storage import LedgerStorage, _encode_seg, checkpoint_blob_name, halt_blob_name
-from dapr_ledger.verification import checkpoint_records_equivalent
+from dapr_ledger.receiver_client import CheckpointReceiverClient
+from dapr_ledger.signing import KeyResolver
+from dapr_ledger.storage import LedgerStorage
+from dapr_ledger.storage import WormLedgerReader as WormLedgerReader
+from dapr_ledger.storage import WormStreamReader as WormStreamReader
+from dapr_ledger.worm import OfflineWormReader
 
 logger = logging.getLogger(__name__)
-
-_TRANSIENT_HTTP_STATUSES = frozenset({429, 502, 503, 504})
-_CURSOR_PROBE_CONCURRENCY = 16
-
-
-class WormStreamReader(Protocol):
-    """Read-only seam for loading WORM checkpoints, cursor, and halt state for one stream."""
-
-    async def get_checkpoint(
-        self, app_id: str, ledger_id: str, stream_key: str, version: int
-    ) -> CheckpointRecord | None: ...
-
-    async def get_latest_checkpoint(
-        self, app_id: str, ledger_id: str, stream_key: str
-    ) -> CheckpointRecord | None: ...
-
-    async def get_cursor(
-        self, app_id: str, ledger_id: str, stream_key: str
-    ) -> tuple[StreamCursor | None, str | None]: ...
-
-    async def get_halt(
-        self, app_id: str, ledger_id: str, stream_key: str
-    ) -> SecurityIncident | None: ...
-
-
-class WormLedgerReader(WormStreamReader, Protocol):
-    """Extended WORM reader capable of listing stream cursors for an entire ledger."""
-
-    async def list_stream_cursors(self, app_id: str, ledger_id: str) -> list[StreamCursor]: ...
-
-    async def close(self) -> None: ...
-
-
-class LoadedWormStream(BaseModel):
-    """Loaded WORM checkpoints, cursor, halt marker, and missing versions for one stream."""
-
-    records: list[CheckpointRecord]
-    cursor: StreamCursor | None = None
-    halt_incident: SecurityIncident | None = None
-    missing_versions: list[int] = Field(default_factory=list)
-
-
-def _require_default_azure_credential() -> type[Any]:
-    try:
-        from azure.identity.aio import DefaultAzureCredential
-    except ImportError as exc:
-        raise ImportError(
-            'Entra Managed Identity auth requires the "azure" extra: '
-            'pip install "dapr-ledger[azure]"'
-        ) from exc
-    return DefaultAzureCredential
 
 
 def _require_async_mongo_client() -> type[Any]:
@@ -102,676 +51,6 @@ def _require_async_mongo_client() -> type[Any]:
             'MongoLedgerStorage requires the "mongo" extra: pip install "dapr-ledger[mongo]"'
         ) from exc
     return AsyncMongoClient
-
-
-async def _close_obj(obj: Any) -> None:
-    if obj is None:
-        return
-    close_fn = getattr(obj, "close", None)
-    if callable(close_fn):
-        res = close_fn()
-        if inspect.isawaitable(res):
-            await res
-        return
-    aclose_fn = getattr(obj, "aclose", None)
-    if callable(aclose_fn):
-        res = aclose_fn()
-        if inspect.isawaitable(res):
-            await res
-
-
-async def wait_for_dapr_sidecar(
-    dapr_http_url: str,
-    *,
-    api_token: str | None = None,
-    timeout_seconds: float = 30.0,
-    poll_interval_seconds: float = 0.5,
-    client: httpx2.AsyncClient | None = None,
-    transport: httpx2.AsyncBaseTransport | None = None,
-    sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
-) -> None:
-    """Poll the Dapr sidecar outbound health endpoint until it responds 2xx or times out."""
-    base = validate_dapr_url(dapr_http_url)
-    if timeout_seconds <= 0:
-        return
-    url = f"{base}/v1.0/healthz/outbound"
-    headers = {"dapr-api-token": api_token.strip()} if api_token and api_token.strip() else None
-    owns_client = client is None
-    http = client or httpx2.AsyncClient(timeout=min(2.0, timeout_seconds), transport=transport)
-    deadline = time.monotonic() + timeout_seconds
-    last_exc: Exception | None = None
-    try:
-        while True:
-            try:
-                resp = await http.get(url, headers=headers)
-                if 200 <= resp.status_code < 300:
-                    return
-                last_exc = StorageUnavailableError(
-                    f"Dapr sidecar healthz returned HTTP {resp.status_code}"
-                )
-            except httpx2.HTTPError as exc:
-                last_exc = exc
-            if time.monotonic() >= deadline:
-                raise StorageUnavailableError(
-                    f"Dapr sidecar not ready at {url} within {timeout_seconds}s: {last_exc}"
-                ) from last_exc
-            await sleep(poll_interval_seconds)
-    finally:
-        if owns_client:
-            await http.aclose()
-
-
-async def shutdown_dapr_sidecar(
-    dapr_http_url: str,
-    *,
-    api_token: str | None = None,
-    timeout_seconds: float = 5.0,
-    client: httpx2.AsyncClient | None = None,
-    transport: httpx2.AsyncBaseTransport | None = None,
-) -> bool:
-    """Request clean Dapr sidecar shutdown for one-shot Jobs without masking job exit codes."""
-    base = validate_dapr_url(dapr_http_url)
-    url = f"{base}/v1.0/shutdown"
-    headers = {"dapr-api-token": api_token.strip()} if api_token and api_token.strip() else None
-    owns_client = client is None
-    http = client or httpx2.AsyncClient(timeout=timeout_seconds, transport=transport)
-    try:
-        resp = await http.post(url, headers=headers)
-        if 200 <= resp.status_code < 300:
-            return True
-        logger.warning("Dapr sidecar shutdown returned HTTP %s", resp.status_code)
-        return False
-    except httpx2.HTTPError as exc:
-        logger.warning("Dapr sidecar shutdown request failed: %s", exc)
-        return False
-    finally:
-        if owns_client:
-            await http.aclose()
-
-
-def _stream_path(app_id: str, ledger_id: str, stream_key: str) -> str:
-    return (
-        f"/checkpoints/{quote(app_id, safe='')}/"
-        f"{quote(ledger_id, safe='')}/{quote(stream_key, safe='')}"
-    )
-
-
-def _clean_header_value(raw: str | None, name: str) -> str | None:
-    if raw is None:
-        return None
-    cleaned = raw.strip()
-    if not cleaned:
-        return None
-    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in cleaned):
-        raise ValueError(f"Invalid {name}")
-    return cleaned
-
-
-class ReceiverHttpWormReader:
-    """Production HTTP WormLedgerReader backed by CheckpointReceiver's read endpoints."""
-
-    def __init__(
-        self,
-        receiver_url: str,
-        *,
-        bearer_token: str | None = None,
-        entra_scope: str | None = None,
-        actor: str = "dapr-ledger-reconcile",
-        roles: str | None = None,
-        timeout_seconds: float = 10.0,
-        max_retries: int = 4,
-        retry_base_delay: float = 0.25,
-        credential: Any = None,
-        client: httpx2.AsyncClient | None = None,
-        transport: httpx2.AsyncBaseTransport | None = None,
-        clock: Callable[[], float] = time.time,
-        sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
-    ) -> None:
-        self.receiver_url = validate_dapr_url(receiver_url)
-        self._bearer_token = _clean_header_value(bearer_token, "bearer_token")
-        self._entra_scope = _clean_header_value(entra_scope, "entra_scope")
-        self._actor = _clean_header_value(actor, "actor") or "dapr-ledger-reconcile"
-        self._roles = _clean_header_value(roles, "roles")
-        if (
-            isinstance(timeout_seconds, bool)
-            or not isinstance(timeout_seconds, (int, float))
-            or not math.isfinite(timeout_seconds)
-            or timeout_seconds <= 0
-        ):
-            raise ValueError("timeout_seconds must be finite and > 0")
-        if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 1:
-            raise ValueError("max_retries must be >= 1")
-        if (
-            isinstance(retry_base_delay, bool)
-            or not isinstance(retry_base_delay, (int, float))
-            or not math.isfinite(retry_base_delay)
-            or retry_base_delay < 0
-        ):
-            raise ValueError("retry_base_delay must be finite and >= 0")
-        self._timeout_seconds = float(timeout_seconds)
-        self._max_retries = max_retries
-        self._retry_base_delay = float(retry_base_delay)
-        self._token_lock = asyncio.Lock()
-        self._injected_credential = credential
-        self._owned_credential: Any = None
-        self._cached_token: str | None = None
-        self._cached_token_expiry: float = 0.0
-        self._injected_client = client
-        self._owned_client: httpx2.AsyncClient | None = None
-        self._transport = transport
-        self._clock = clock
-        self._sleep = sleep
-        self._halted_incidents_cache: dict[tuple[str, str, str], SecurityIncident] | None = None
-
-    def _get_client(self) -> httpx2.AsyncClient:
-        if self._injected_client is not None:
-            return self._injected_client
-        if self._owned_client is None or self._owned_client.is_closed:
-            self._owned_client = httpx2.AsyncClient(
-                base_url=self.receiver_url,
-                timeout=self._timeout_seconds,
-                transport=self._transport,
-            )
-        return self._owned_client
-
-    async def close(self) -> None:
-        if self._owned_client is not None and not self._owned_client.is_closed:
-            await self._owned_client.aclose()
-        self._owned_client = None
-        if self._owned_credential is not None:
-            await _close_obj(self._owned_credential)
-            self._owned_credential = None
-
-    async def _auth_headers(self) -> dict[str, str]:
-        if self._bearer_token is not None:
-            return {"Authorization": f"Bearer {self._bearer_token}"}
-        if self._entra_scope is not None:
-            async with self._token_lock:
-                now = self._clock()
-                if self._cached_token is None or now >= self._cached_token_expiry - 60.0:
-                    cred = self._injected_credential or self._owned_credential
-                    if cred is None:
-                        cred_cls = _require_default_azure_credential()
-                        cred = cred_cls()
-                        self._owned_credential = cred
-                    access = await cred.get_token(self._entra_scope)
-                    self._cached_token = access.token
-                    self._cached_token_expiry = float(access.expires_on)
-                return {"Authorization": f"Bearer {self._cached_token}"}
-        headers = {"X-Actor": self._actor}
-        if self._roles is not None:
-            headers["X-Roles"] = self._roles
-        return headers
-
-    async def _get_json(
-        self,
-        path: str,
-        *,
-        params: dict[str, Any] | None = None,
-        allow_404: bool = False,
-    ) -> Any:
-        client = self._get_client()
-        for attempt in range(self._max_retries):
-            headers = await self._auth_headers()
-            try:
-                resp = await client.get(path, params=params, headers=headers)
-            except httpx2.HTTPError as exc:
-                if attempt == self._max_retries - 1:
-                    raise StorageUnavailableError(f"Receiver request {path} failed: {exc}") from exc
-                await self._sleep(self._retry_base_delay * (2**attempt))
-                continue
-
-            if allow_404 and resp.status_code == 404:
-                return None
-            if resp.status_code in _TRANSIENT_HTTP_STATUSES:
-                if attempt == self._max_retries - 1:
-                    raise StorageUnavailableError(
-                        f"Receiver {path} returned transient HTTP {resp.status_code}"
-                    )
-                await self._sleep(self._retry_base_delay * (2**attempt))
-                continue
-            if resp.status_code >= 400:
-                raise StorageUnavailableError(
-                    f"Receiver {path} returned HTTP {resp.status_code}: {resp.text[:200]}"
-                )
-            try:
-                return resp.json()
-            except ValueError as exc:
-                raise StorageUnavailableError(f"Invalid JSON from receiver {path}: {exc}") from exc
-        raise AssertionError("unreachable")  # pragma: no cover
-
-    async def get_cursor(
-        self, app_id: str, ledger_id: str, stream_key: str
-    ) -> tuple[StreamCursor | None, str | None]:
-        data = await self._get_json(_stream_path(app_id, ledger_id, stream_key), allow_404=True)
-        if data is None:
-            return None, None
-        return StreamCursor.model_validate(data), None
-
-    async def get_checkpoint(
-        self, app_id: str, ledger_id: str, stream_key: str, version: int
-    ) -> CheckpointRecord | None:
-        data = await self._get_json(
-            f"{_stream_path(app_id, ledger_id, stream_key)}/{version}", allow_404=True
-        )
-        if data is None:
-            return None
-        return CheckpointRecord.model_validate(data)
-
-    async def get_latest_checkpoint(
-        self, app_id: str, ledger_id: str, stream_key: str
-    ) -> CheckpointRecord | None:
-        return None
-
-    async def get_halt(
-        self, app_id: str, ledger_id: str, stream_key: str
-    ) -> SecurityIncident | None:
-        if self._halted_incidents_cache is None:
-            raw_list = await self._get_json("/incidents", params={"limit": 200}, allow_404=True)
-            cache: dict[tuple[str, str, str], SecurityIncident] = {}
-            if isinstance(raw_list, list):
-                for item in raw_list:
-                    inc = SecurityIncident.model_validate(item)
-                    if inc.halted and inc.app_id and inc.ledger_id and inc.stream_key:
-                        cache.setdefault((inc.app_id, inc.ledger_id, inc.stream_key), inc)
-            self._halted_incidents_cache = cache
-        cached = self._halted_incidents_cache.get((app_id, ledger_id, stream_key))
-        if cached is not None:
-            return cached
-        cursor, _ = await self.get_cursor(app_id, ledger_id, stream_key)
-        if cursor is None or cursor.status != "halted":
-            return None
-        return SecurityIncident(
-            incident_id="cursor-halted",
-            detected_at=cursor.halted_at or cursor.updated_at,
-            reason=cursor.halted_reason or "stream_halted",
-            app_id=cursor.app_id,
-            ledger_id=cursor.ledger_id,
-            stream_key=cursor.stream_key,
-            version=cursor.last_version or None,
-            halted=True,
-            raw_event={},
-        )
-
-    async def _fast_forward_cursor(
-        self, cursor: StreamCursor, sem: asyncio.Semaphore
-    ) -> StreamCursor | None:
-        if cursor.status == "halted":
-            return cursor
-        async with sem:
-            latest_rec: CheckpointRecord | None = None
-            probe_ver = cursor.last_version + 1
-            while True:
-                rec = await self.get_checkpoint(
-                    cursor.app_id, cursor.ledger_id, cursor.stream_key, probe_ver
-                )
-                if rec is None:
-                    break
-                latest_rec = rec
-                probe_ver += 1
-            if latest_rec is None and cursor.last_version >= 1:
-                latest_rec = await self.get_checkpoint(
-                    cursor.app_id, cursor.ledger_id, cursor.stream_key, cursor.last_version
-                )
-            if latest_rec is None:
-                for cand in dict.fromkeys((cursor.start_version, 1)):
-                    if cand < 1 or cand == cursor.last_version:
-                        continue
-                    rec = await self.get_checkpoint(
-                        cursor.app_id, cursor.ledger_id, cursor.stream_key, cand
-                    )
-                    if rec is not None:
-                        latest_rec = rec
-                        probe_ver = cand + 1
-                        while (
-                            nxt := await self.get_checkpoint(
-                                cursor.app_id, cursor.ledger_id, cursor.stream_key, probe_ver
-                            )
-                        ) is not None:
-                            latest_rec = nxt
-                            probe_ver += 1
-                        break
-            if latest_rec is None:
-                return None
-        return cursor.model_copy(
-            update={
-                "start_version": latest_rec.start_version,
-                "last_version": latest_rec.entry.version,
-                "last_entry_hash": latest_rec.entry_hash,
-                "last_checkpoint_hash": latest_rec.checkpoint_hash,
-                "updated_at": latest_rec.accepted_at,
-            }
-        )
-
-    async def list_stream_cursors(self, app_id: str, ledger_id: str) -> list[StreamCursor]:
-        app_clean = validate_identifier(app_id, field_name="app_id")
-        ledger_clean = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
-        cursors: list[StreamCursor] = []
-        offset = 0
-        limit = 1000
-        while True:
-            data = await self._get_json(
-                "/checkpoints",
-                params={
-                    "app_id": app_clean,
-                    "ledger_id": ledger_clean,
-                    "limit": limit,
-                    "offset": offset,
-                },
-            )
-            page = StreamCursorPage.model_validate(data)
-            cursors.extend(page.items)
-            if not page.has_more or not page.items:
-                break
-            offset += len(page.items)
-        sem = asyncio.Semaphore(_CURSOR_PROBE_CONCURRENCY)
-        gathered = await asyncio.gather(*(self._fast_forward_cursor(c, sem) for c in cursors))
-        return [c for c in gathered if c is not None]
-
-
-def _synthesize_cursor(
-    app_id: str,
-    ledger_id: str,
-    stream_key: str,
-    recs_by_ver: Mapping[int, CheckpointRecord],
-    halt_inc: SecurityIncident | None,
-) -> StreamCursor | None:
-    if not recs_by_ver and halt_inc is None:
-        return None
-    if not recs_by_ver and halt_inc is not None:
-        return StreamCursor(
-            app_id=app_id,
-            ledger_id=ledger_id,
-            stream_key=stream_key,
-            start_version=halt_inc.version or 1,
-            last_version=0,
-            last_entry_hash="",
-            last_checkpoint_hash="",
-            status="halted",
-            halted_reason=halt_inc.reason,
-            halted_at=halt_inc.detected_at,
-            updated_at=halt_inc.detected_at,
-        )
-    tip = recs_by_ver[max(recs_by_ver)]
-    return StreamCursor(
-        app_id=app_id,
-        ledger_id=ledger_id,
-        stream_key=stream_key,
-        start_version=tip.start_version,
-        last_version=tip.entry.version,
-        last_entry_hash=tip.entry_hash,
-        last_checkpoint_hash=tip.checkpoint_hash,
-        status="halted" if halt_inc is not None else "active",
-        halted_reason=halt_inc.reason if halt_inc is not None else None,
-        halted_at=halt_inc.detected_at if halt_inc is not None else None,
-        updated_at=tip.accepted_at,
-    )
-
-
-class JsonlWormReader:
-    """Offline WormLedgerReader reading append-only JSONL WORM logs directly."""
-
-    def __init__(
-        self,
-        checkpoints_path: Path | str,
-        *,
-        incidents_path: Path | str | None = None,
-    ) -> None:
-        self.checkpoints_path = Path(checkpoints_path)
-        self.incidents_path = (
-            Path(incidents_path)
-            if incidents_path is not None
-            else (
-                cand
-                if (cand := self.checkpoints_path.with_name("incidents.jsonl")).is_file()
-                else None
-            )
-        )
-        self._records: dict[tuple[str, str, str], dict[int, CheckpointRecord]] = {}
-        self._halts: dict[tuple[str, str, str], SecurityIncident] = {}
-        self._loaded = False
-
-    def _ensure_loaded(self) -> None:
-        if self._loaded:
-            return
-        if not self.checkpoints_path.is_file():
-            raise FileNotFoundError(f"WORM checkpoints JSONL not found: {self.checkpoints_path}")
-        for lineno, raw in enumerate(self.checkpoints_path.read_bytes().splitlines(), start=1):
-            stripped = raw.strip()
-            if not stripped:
-                continue
-            try:
-                rec = CheckpointRecord.model_validate_json(stripped)
-            except (ValidationError, ValueError) as exc:
-                raise LedgerTamperedError("__worm__", [f"corrupted_jsonl_line:{lineno}"]) from exc
-            sid = (rec.entry.app_id, rec.entry.ledger_id, rec.entry.stream_key)
-            by_ver = self._records.setdefault(sid, {})
-            existing = by_ver.get(rec.entry.version)
-            if existing is not None:
-                reason = (
-                    f"duplicate_version:v{rec.entry.version}"
-                    if checkpoint_records_equivalent(existing, rec)
-                    else f"fork_detected:v{rec.entry.version}"
-                )
-                raise LedgerTamperedError(rec.entry.stream_key, [reason])
-            by_ver[rec.entry.version] = rec
-
-        if self.incidents_path is not None and self.incidents_path.is_file():
-            for lineno, raw in enumerate(self.incidents_path.read_bytes().splitlines(), start=1):
-                stripped = raw.strip()
-                if not stripped:
-                    continue
-                try:
-                    inc = SecurityIncident.model_validate_json(stripped)
-                except (ValidationError, ValueError) as exc:
-                    raise LedgerTamperedError(
-                        "__worm__", [f"corrupted_incident_jsonl_line:{lineno}"]
-                    ) from exc
-                if inc.halted and inc.app_id and inc.ledger_id and inc.stream_key:
-                    self._halts.setdefault((inc.app_id, inc.ledger_id, inc.stream_key), inc)
-        self._loaded = True
-
-    async def get_checkpoint(
-        self, app_id: str, ledger_id: str, stream_key: str, version: int
-    ) -> CheckpointRecord | None:
-        self._ensure_loaded()
-        return self._records.get((app_id, ledger_id, stream_key), {}).get(version)
-
-    async def get_latest_checkpoint(
-        self, app_id: str, ledger_id: str, stream_key: str
-    ) -> CheckpointRecord | None:
-        self._ensure_loaded()
-        by_ver = self._records.get((app_id, ledger_id, stream_key))
-        if not by_ver:
-            return None
-        return by_ver[max(by_ver)]
-
-    async def get_halt(
-        self, app_id: str, ledger_id: str, stream_key: str
-    ) -> SecurityIncident | None:
-        self._ensure_loaded()
-        return self._halts.get((app_id, ledger_id, stream_key))
-
-    async def get_cursor(
-        self, app_id: str, ledger_id: str, stream_key: str
-    ) -> tuple[StreamCursor | None, str | None]:
-        self._ensure_loaded()
-        sid = (app_id, ledger_id, stream_key)
-        cursor = _synthesize_cursor(
-            app_id, ledger_id, stream_key, self._records.get(sid, {}), self._halts.get(sid)
-        )
-        return cursor, None
-
-    async def list_stream_cursors(self, app_id: str, ledger_id: str) -> list[StreamCursor]:
-        self._ensure_loaded()
-        app_clean = validate_identifier(app_id, field_name="app_id")
-        ledger_clean = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
-        keys = {
-            sid
-            for sid in (*self._records.keys(), *self._halts.keys())
-            if sid[0] == app_clean and sid[1] == ledger_clean
-        }
-        cursors: list[StreamCursor] = []
-        for sid in sorted(keys):
-            cur = _synthesize_cursor(
-                sid[0], sid[1], sid[2], self._records.get(sid, {}), self._halts.get(sid)
-            )
-            if cur is not None:
-                cursors.append(cur)
-        return cursors
-
-    async def close(self) -> None:
-        return None
-
-
-class AzureBlobWormReader:
-    """Read-only WormLedgerReader scanning Azure Blob WORM containers without cursors."""
-
-    def __init__(
-        self,
-        *,
-        connection_string: str | None = None,
-        account_url: str | None = None,
-        checkpoints_container: str = "checkpoints",
-        incidents_container: str = "incidents",
-        blob_service_client: Any = None,
-    ) -> None:
-        self._connection_string = connection_string
-        self._account_url = account_url
-        self._checkpoints_container = checkpoints_container
-        self._incidents_container = incidents_container
-        self._blob_service_client = blob_service_client
-        self._loaded_ledgers: set[tuple[str, str]] = set()
-        self._records: dict[tuple[str, str, str], dict[int, CheckpointRecord]] = {}
-        self._halts: dict[tuple[str, str, str], SecurityIncident] = {}
-
-    async def _ensure_ledger_loaded(self, app_id: str, ledger_id: str) -> None:
-        pair = (app_id, ledger_id)
-        if pair in self._loaded_ledgers:
-            return
-        cp_prefix = f"{_encode_seg(app_id)}/{_encode_seg(ledger_id)}/"
-        cp_blobs = await download_blobs_with_prefix(
-            container_name=self._checkpoints_container,
-            prefix=cp_prefix,
-            connection_string=self._connection_string,
-            account_url=self._account_url,
-            blob_service_client=self._blob_service_client,
-            caller_name="AzureBlobWormReader",
-        )
-        for name, raw in cp_blobs:
-            try:
-                rec = CheckpointRecord.model_validate_json(raw)
-            except (ValidationError, ValueError) as exc:
-                raise LedgerTamperedError(
-                    "__worm__", [f"corrupted_checkpoint_blob:{name}"]
-                ) from exc
-            expected_name = checkpoint_blob_name(
-                rec.entry.app_id, rec.entry.ledger_id, rec.entry.stream_key, rec.entry.version
-            )
-            if name != expected_name:
-                raise LedgerTamperedError(
-                    rec.entry.stream_key, [f"blob_path_mismatch:expected_{expected_name}"]
-                )
-            sid = (rec.entry.app_id, rec.entry.ledger_id, rec.entry.stream_key)
-            by_ver = self._records.setdefault(sid, {})
-            existing = by_ver.get(rec.entry.version)
-            if existing is not None:
-                reason = (
-                    f"duplicate_version:v{rec.entry.version}"
-                    if checkpoint_records_equivalent(existing, rec)
-                    else f"fork_detected:v{rec.entry.version}"
-                )
-                raise LedgerTamperedError(rec.entry.stream_key, [reason])
-            by_ver[rec.entry.version] = rec
-
-        halt_prefix = f"halts/{_encode_seg(app_id)}/{_encode_seg(ledger_id)}/"
-        halt_blobs = await download_blobs_with_prefix(
-            container_name=self._incidents_container,
-            prefix=halt_prefix,
-            connection_string=self._connection_string,
-            account_url=self._account_url,
-            blob_service_client=self._blob_service_client,
-            caller_name="AzureBlobWormReader",
-        )
-        for name, raw in halt_blobs:
-            try:
-                inc = SecurityIncident.model_validate_json(raw)
-            except (ValidationError, ValueError) as exc:
-                raise LedgerTamperedError("__worm__", [f"corrupted_halt_blob:{name}"]) from exc
-            if (
-                not inc.halted
-                or not (inc.app_id and inc.ledger_id and inc.stream_key)
-                or name != halt_blob_name(inc.app_id, inc.ledger_id, inc.stream_key)
-            ):
-                raise LedgerTamperedError(
-                    inc.stream_key or "__worm__", [f"invalid_halt_blob:{name}"]
-                )
-            self._halts.setdefault((inc.app_id, inc.ledger_id, inc.stream_key), inc)
-        self._loaded_ledgers.add(pair)
-
-    async def get_checkpoint(
-        self, app_id: str, ledger_id: str, stream_key: str, version: int
-    ) -> CheckpointRecord | None:
-        await self._ensure_ledger_loaded(app_id, ledger_id)
-        return self._records.get((app_id, ledger_id, stream_key), {}).get(version)
-
-    async def get_latest_checkpoint(
-        self, app_id: str, ledger_id: str, stream_key: str
-    ) -> CheckpointRecord | None:
-        await self._ensure_ledger_loaded(app_id, ledger_id)
-        by_ver = self._records.get((app_id, ledger_id, stream_key))
-        if not by_ver:
-            return None
-        return by_ver[max(by_ver)]
-
-    async def get_halt(
-        self, app_id: str, ledger_id: str, stream_key: str
-    ) -> SecurityIncident | None:
-        await self._ensure_ledger_loaded(app_id, ledger_id)
-        return self._halts.get((app_id, ledger_id, stream_key))
-
-    async def get_cursor(
-        self, app_id: str, ledger_id: str, stream_key: str
-    ) -> tuple[StreamCursor | None, str | None]:
-        await self._ensure_ledger_loaded(app_id, ledger_id)
-        sid = (app_id, ledger_id, stream_key)
-        cursor = _synthesize_cursor(
-            app_id, ledger_id, stream_key, self._records.get(sid, {}), self._halts.get(sid)
-        )
-        return cursor, None
-
-    async def list_stream_cursors(self, app_id: str, ledger_id: str) -> list[StreamCursor]:
-        app_clean = validate_identifier(app_id, field_name="app_id")
-        ledger_clean = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
-        await self._ensure_ledger_loaded(app_clean, ledger_clean)
-        keys = {
-            sid
-            for sid in (*self._records.keys(), *self._halts.keys())
-            if sid[0] == app_clean and sid[1] == ledger_clean
-        }
-        cursors: list[StreamCursor] = []
-        for sid in sorted(keys):
-            cur = _synthesize_cursor(
-                sid[0], sid[1], sid[2], self._records.get(sid, {}), self._halts.get(sid)
-            )
-            if cur is not None:
-                cursors.append(cur)
-        return cursors
-
-    async def close(self) -> None:
-        return None
-
-
-def _parse_bool(raw: str | None, *, default: bool = False) -> bool:
-    if raw is None or not raw.strip():
-        return default
-    return raw.strip().lower() in ("1", "true", "yes", "on")
-
-
-def _split_csv(raw: str | None) -> tuple[str, ...]:
-    if not raw or not raw.strip():
-        return ()
-    return tuple(item.strip() for item in raw.split(",") if item.strip())
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -847,7 +126,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--mongo-uri", help="MongoDB connection URI")
     parser.add_argument("--mongo-db", help="MongoDB database name")
-    parser.add_argument("--mongo-outbox-collection", help="MongoDB outbox collection name")
+    parser.add_argument("--mongo-heads-collection", help="MongoDB stream heads collection name")
+    parser.add_argument("--mongo-cursors-collection", help="MongoDB pub cursors collection name")
     parser.add_argument(
         "--mongo-auto-create-indexes",
         action="store_true",
@@ -920,7 +200,8 @@ class ReconcileGateConfig:
     postgres_auto_create_tables: bool
     mongo_uri: str | None
     mongo_db: str | None
-    mongo_outbox_collection: str
+    mongo_heads_collection: str
+    mongo_cursors_collection: str
     mongo_auto_create_indexes: bool
     worm_source: Literal["receiver", "azure", "jsonl"]
     receiver_url: str | None
@@ -955,15 +236,16 @@ class ReconcileGateConfig:
         env = dict(os.environ if environ is None else environ)
         args = build_arg_parser().parse_args(list(argv) if argv is not None else None)
 
-        raw_app = args.app_id or env.get("DAPR_APP_ID", "").strip() or env.get("APP_ID", "").strip()
-        if not raw_app:
-            raise ValueError("app_id is required (--app-id, DAPR_APP_ID, or APP_ID)")
-        app_id = validate_identifier(raw_app.strip(), field_name="app_id")
+        app_id = resolve_app_id(
+            args.app_id,
+            environ=env,
+            missing_message="app_id is required (--app-id, DAPR_APP_ID, or APP_ID)",
+        )
 
         raw_ledgers = (
             tuple(args.ledger_ids)
             if args.ledger_ids
-            else _split_csv(env.get("LEDGER_IDS") or env.get("LEDGER_ID"))
+            else split_env_csv(env.get("LEDGER_IDS") or env.get("LEDGER_ID"))
         )
         if not raw_ledgers:
             raise ValueError(
@@ -975,7 +257,7 @@ class ReconcileGateConfig:
         )
 
         raw_streams = (
-            tuple(args.streams) if args.streams else _split_csv(env.get("RECONCILE_STREAMS"))
+            tuple(args.streams) if args.streams else split_env_csv(env.get("RECONCILE_STREAMS"))
         )
         streams = tuple(validate_identifier(s, field_name="stream_key") for s in raw_streams)
 
@@ -989,11 +271,11 @@ class ReconcileGateConfig:
             raise ValueError(f"Unsupported RECONCILE_MODE: {mode_raw!r} (expected verify/restore)")
         mode: Literal["verify", "restore"] = mode_raw  # type: ignore[assignment]
 
-        dry_run = bool(args.dry_run or _parse_bool(env.get("RECONCILE_DRY_RUN"), default=False))
+        dry_run = bool(args.dry_run or parse_env_bool(env.get("RECONCILE_DRY_RUN"), default=False))
         replay_ahead = (
             False
             if args.no_replay_ahead
-            else _parse_bool(env.get("RECONCILE_REPLAY_AHEAD"), default=True)
+            else parse_env_bool(env.get("RECONCILE_REPLAY_AHEAD"), default=True)
         )
 
         postgres_dsn = (
@@ -1031,7 +313,7 @@ class ReconcileGateConfig:
         shutdown_dapr = (
             args.shutdown_dapr_sidecar
             if args.shutdown_dapr_sidecar is not None
-            else _parse_bool(env.get("DAPR_SHUTDOWN_ON_EXIT"), default=False)
+            else parse_env_bool(env.get("DAPR_SHUTDOWN_ON_EXIT"), default=False)
         )
         dapr_env_present = bool(
             args.dapr_url
@@ -1043,10 +325,9 @@ class ReconcileGateConfig:
         dapr_http_url = (
             resolve_dapr_http_url(args.dapr_url, environ=env) if has_dapr_sidecar else None
         )
-        dapr_api_token = (
-            args.dapr_api_token.strip() or None
-            if args.dapr_api_token is not None
-            else (env.get("DAPR_API_TOKEN", "").strip() or None)
+        dapr_api_token = resolve_dapr_api_token(
+            args.dapr_api_token if args.dapr_api_token is not None else ENV_API_TOKEN,
+            environ=env,
         )
 
         wait_timeout_raw = (
@@ -1101,18 +382,16 @@ class ReconcileGateConfig:
             or None
         )
 
-        kv_hosts = _split_csv(args.key_vault_allowed_hosts or env.get("KEY_VAULT_ALLOWED_HOSTS"))
-        kv_names = _split_csv(
+        kv_hosts = split_env_csv(args.key_vault_allowed_hosts or env.get("KEY_VAULT_ALLOWED_HOSTS"))
+        kv_names = split_env_csv(
             args.key_vault_allowed_key_names or env.get("KEY_VAULT_ALLOWED_KEY_NAMES")
         )
-        kr_raw = (
-            args.key_resolver_backend
-            or env.get("KEY_RESOLVER_BACKEND", "").strip().lower()
-            or ("azure" if kv_hosts else "local")
+        key_resolver_backend = resolve_key_resolver_backend(
+            args.key_resolver_backend,
+            environ=env,
+            allowed_vault_hosts=kv_hosts,
+            auto_detect_azure=True,
         )
-        if kr_raw not in ("local", "azure"):
-            raise ValueError(f"Unsupported KEY_RESOLVER_BACKEND: {kr_raw!r}")
-        key_resolver_backend: Literal["local", "azure"] = kr_raw  # type: ignore[assignment]
 
         pub_key_path = args.public_key_path or (
             Path(raw) if (raw := env.get("LOCAL_PUBLIC_KEY_PATH", "").strip()) else None
@@ -1123,7 +402,7 @@ class ReconcileGateConfig:
         allowed_kids = (
             tuple(args.allowed_key_ids)
             if args.allowed_key_ids
-            else (_split_csv(env.get("ALLOWED_KEY_IDS")) or None)
+            else (split_env_csv(env.get("ALLOWED_KEY_IDS")) or None)
         )
         allowlist_path = args.allowlist_path or (
             Path(raw) if (raw := env.get("ALLOWLIST_PATH", "").strip()) else None
@@ -1173,19 +452,24 @@ class ReconcileGateConfig:
             postgres_auto_create_tables=(
                 args.postgres_auto_create_tables
                 if args.postgres_auto_create_tables is not None
-                else _parse_bool(env.get("POSTGRES_AUTO_CREATE_TABLES"), default=False)
+                else parse_env_bool(env.get("POSTGRES_AUTO_CREATE_TABLES"), default=False)
             ),
             mongo_uri=mongo_uri,
             mongo_db=mongo_db,
-            mongo_outbox_collection=(
-                args.mongo_outbox_collection
-                or env.get("MONGO_OUTBOX_COLLECTION", "").strip()
-                or "dapr_ledger_outbox"
+            mongo_heads_collection=(
+                args.mongo_heads_collection
+                or env.get("MONGO_HEADS_COLLECTION", "").strip()
+                or "dapr_ledger_stream_heads"
+            ),
+            mongo_cursors_collection=(
+                args.mongo_cursors_collection
+                or env.get("MONGO_CURSORS_COLLECTION", "").strip()
+                or "dapr_ledger_pub_cursors"
             ),
             mongo_auto_create_indexes=(
                 args.mongo_auto_create_indexes
                 if args.mongo_auto_create_indexes is not None
-                else _parse_bool(env.get("MONGO_AUTO_CREATE_INDEXES"), default=False)
+                else parse_env_bool(env.get("MONGO_AUTO_CREATE_INDEXES"), default=False)
             ),
             worm_source=worm_source,
             receiver_url=receiver_url,
@@ -1229,31 +513,6 @@ class ReconcileGateConfig:
         )
 
 
-def _build_key_resolver(cfg: ReconcileGateConfig) -> KeyResolver:
-    if cfg.key_resolver_backend == "azure":
-        return AzureKeyVaultKeyResolver(
-            allowed_vault_hosts=cfg.key_vault_allowed_hosts,
-            allowed_key_names=cfg.key_vault_allowed_key_names or None,
-        )
-    if cfg.public_key_path is not None:
-        return LocalPemKeyResolver(key_path=cfg.public_key_path)
-    if cfg.signing_key_path is not None:
-        signer = LocalSigner(cfg.signing_key_path)
-        return LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
-    raise ValueError(
-        "KeyResolver requires --public-key-path / LOCAL_PUBLIC_KEY_PATH, "
-        "--signing-key-path / SIGNING_KEY_PATH, or KEY_RESOLVER_BACKEND=azure"
-    )
-
-
-def _build_policy(cfg: ReconcileGateConfig) -> AllowlistPolicy | None:
-    if cfg.allowlist_path is not None:
-        return AllowlistPolicy.from_env({"ALLOWLIST_PATH": str(cfg.allowlist_path)})
-    if cfg._environ.get("ALLOWLIST_JSON", "").strip():
-        return AllowlistPolicy.from_env(cfg._environ)
-    return None
-
-
 @asynccontextmanager
 async def open_gate_resources(
     cfg: ReconcileGateConfig,
@@ -1268,14 +527,17 @@ async def open_gate_resources(
 ]:
     """Open configured storage, publisher, WORM reader, and key resolver, closing cleanly."""
     async with AsyncExitStack() as stack:
+        dapr_http: DaprHttpClient | None = None
         if cfg.has_dapr_sidecar and cfg.dapr_http_url is not None:
-            await wait_for_dapr_sidecar(
-                cfg.dapr_http_url,
-                api_token=cfg.dapr_api_token or "",
-                timeout_seconds=cfg.dapr_wait_timeout,
+            dapr_http = DaprHttpClient(
+                dapr_http_url=cfg.dapr_http_url,
+                api_token=cfg.dapr_api_token,
             )
+            stack.push_async_callback(dapr_http.close)
 
         try:
+            if dapr_http is not None:
+                await dapr_http.wait_for_healthz(timeout_seconds=cfg.dapr_wait_timeout)
             storage: LedgerStorage
             if cfg.storage_backend == "postgres":
                 if not cfg.postgres_dsn:
@@ -1288,7 +550,7 @@ async def open_gate_resources(
                     table_prefix=cfg.postgres_table_prefix,
                     auto_create_tables=cfg.postgres_auto_create_tables,
                 )
-                stack.push_async_callback(_close_obj, pg_storage)
+                stack.push_async_callback(close_resource, pg_storage)
                 storage = pg_storage
             elif cfg.storage_backend == "mongo":
                 if not cfg.mongo_uri or not cfg.mongo_db:
@@ -1297,30 +559,31 @@ async def open_gate_resources(
                     )
                 client_cls = _require_async_mongo_client()
                 mongo_client = client_cls(cfg.mongo_uri)
-                stack.push_async_callback(_close_obj, mongo_client)
+                stack.push_async_callback(close_resource, mongo_client)
                 storage = MongoLedgerStorage(
                     mongo_client[cfg.mongo_db],
-                    outbox_collection=cfg.mongo_outbox_collection,
+                    heads_collection=cfg.mongo_heads_collection,
+                    cursors_collection=cfg.mongo_cursors_collection,
                     auto_create_indexes=cfg.mongo_auto_create_indexes,
                 )
             else:
                 dapr_storage = DaprStateLedgerStorage(
                     store_name=cfg.statestore,
                     dapr_http_url=cfg.dapr_http_url,
-                    api_token=cfg.dapr_api_token or "",
+                    api_token=cfg.dapr_api_token,
+                    http=dapr_http,
                 )
-                stack.push_async_callback(_close_obj, dapr_storage)
+                stack.push_async_callback(close_resource, dapr_storage)
                 storage = dapr_storage
 
             publisher: EventPublisher | None = None
-            if cfg.has_dapr_sidecar and cfg.dapr_http_url is not None:
+            if dapr_http is not None:
                 dapr_pub = DaprEventPublisher(
-                    dapr_http_url=cfg.dapr_http_url,
                     pubsub_name=cfg.pubsub,
-                    api_token=cfg.dapr_api_token or "",
                     ordering_metadata_key=cfg.ordering_metadata_key,
+                    http=dapr_http,
                 )
-                stack.push_async_callback(_close_obj, dapr_pub)
+                stack.push_async_callback(close_resource, dapr_pub)
                 publisher = dapr_pub
 
             worm_reader: WormLedgerReader
@@ -1329,14 +592,16 @@ async def open_gate_resources(
                     raise ValueError(
                         "WORM_SOURCE=jsonl requires --worm-jsonl or CHECKPOINT_WORM_FILE"
                     )
-                worm_reader = JsonlWormReader(cfg.worm_jsonl, incidents_path=cfg.incidents_jsonl)
+                worm_reader = OfflineWormReader.from_jsonl(
+                    cfg.worm_jsonl, incidents_path=cfg.incidents_jsonl
+                )
             elif cfg.worm_source == "azure":
                 if not cfg.azure_account_url and not cfg.azure_connection_string:
                     raise ValueError(
                         "WORM_SOURCE=azure requires AZURE_STORAGE_ACCOUNT_URL or "
                         "AZURE_STORAGE_CONNECTION_STRING"
                     )
-                worm_reader = AzureBlobWormReader(
+                worm_reader = OfflineWormReader.from_azure_blob(
                     connection_string=cfg.azure_connection_string,
                     account_url=cfg.azure_account_url,
                     checkpoints_container=cfg.checkpoints_container,
@@ -1345,7 +610,7 @@ async def open_gate_resources(
             else:
                 if not cfg.receiver_url:
                     raise ValueError("WORM_SOURCE=receiver requires RECEIVER_URL")
-                worm_reader = ReceiverHttpWormReader(
+                worm_reader = CheckpointReceiverClient(
                     cfg.receiver_url,
                     bearer_token=cfg.receiver_bearer_token,
                     entra_scope=cfg.receiver_entra_scope,
@@ -1354,16 +619,23 @@ async def open_gate_resources(
                     timeout_seconds=cfg.http_timeout,
                     max_retries=cfg.http_retries,
                 )
-            stack.push_async_callback(_close_obj, worm_reader)
+            stack.push_async_callback(close_resource, worm_reader)
 
-            key_resolver = _build_key_resolver(cfg)
-            stack.push_async_callback(_close_obj, key_resolver)
-            policy = _build_policy(cfg)
+            key_resolver = build_key_resolver(
+                backend=cfg.key_resolver_backend,
+                public_key_path=cfg.public_key_path,
+                signing_key_path=cfg.signing_key_path,
+                allowed_vault_hosts=cfg.key_vault_allowed_hosts,
+                allowed_key_names=cfg.key_vault_allowed_key_names,
+            )
+            stack.push_async_callback(close_resource, key_resolver)
+            policy = build_allowlist_policy(
+                cfg._environ,
+                allowlist_path=cfg.allowlist_path,
+                optional=True,
+            )
 
             yield storage, publisher, worm_reader, key_resolver, policy
         finally:
-            if cfg.shutdown_dapr_sidecar and cfg.has_dapr_sidecar and cfg.dapr_http_url is not None:
-                await shutdown_dapr_sidecar(
-                    cfg.dapr_http_url,
-                    api_token=cfg.dapr_api_token or "",
-                )
+            if cfg.shutdown_dapr_sidecar and dapr_http is not None:
+                await dapr_http.shutdown()

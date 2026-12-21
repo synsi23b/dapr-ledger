@@ -70,6 +70,7 @@ class TestFileCheckpointStorage(unittest.IsolatedAsyncioTestCase):
 
             await led.append({"total": 10}, actor="alice", notes="v1", stream_key="ord-1")
             await led.append({"total": 20}, actor="alice", notes="v2", stream_key="ord-1")
+            await led.flush()
             for ev in pub.events:
                 res = await rcv.handle_event(ev.model_dump(mode="json"))
                 self.assertEqual(res.action, "SUCCESS")
@@ -333,6 +334,7 @@ class TestFileCheckpointStorageErrorPaths(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "cp"
             storage = FileCheckpointStorage(root)
+            self.assertEqual(await storage.list_cursors(), [])
             await storage.ensure_containers()
 
             # Subdir inside cursors_dir is skipped; vanished cursor file is skipped

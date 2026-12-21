@@ -7,7 +7,6 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 
 import httpx2
 from pydantic import BaseModel
@@ -122,6 +121,7 @@ class TestAuditedBugFixes(unittest.IsolatedAsyncioTestCase):
         for sk in ("s1", "s2", "s3"):
             await led.append({"n": 1}, actor="alice", notes="v1", stream_key=sk)
         await led.append({"n": 2}, actor="alice", notes="v2", stream_key="s1")
+        await led.flush()
         for ev in self.pub.events:
             res = await rcv.handle_event(ev.model_dump(mode="json"))
             self.assertEqual(res.action, "SUCCESS")
@@ -152,6 +152,7 @@ class TestAuditedBugFixes(unittest.IsolatedAsyncioTestCase):
         # s1 (halted) and s2 (deleted) absent; add s4, s5 so 3 active streams split across 2 chunks
         await fresh.append({"n": 1}, actor="alice", notes="v1", stream_key="s4")
         await fresh.append({"n": 1}, actor="alice", notes="v1", stream_key="s5")
+        await fresh.flush()
         for ev in self.pub.events[-2:]:
             await rcv.handle_event(ev.model_dump(mode="json"))
         self.pub.records.clear()
@@ -195,6 +196,7 @@ class TestAuditedBugFixes(unittest.IsolatedAsyncioTestCase):
         )
         rcv = self._receiver(skew=0.0)
         await led.append({"n": 1}, actor="alice", notes="v1", stream_key="s1")
+        await led.flush()
         await rcv.handle_event(self.pub.events[0].model_dump(mode="json"))
 
         data = HeadAttestationData(
@@ -250,11 +252,11 @@ class TestAuditedBugFixes(unittest.IsolatedAsyncioTestCase):
         )
         await deferred_led.append({"ok": True}, actor="alice", notes="valid", stream_key="s1")
         await deferred_led.append({"ok": True}, actor="alice", notes="valid", stream_key="s2")
-        # Corrupt s1 unpublished doc so _build_event fails; s2 must still retry cleanly
+        # Corrupt s1 unpublished doc so stored_entry_to_event fails; s2 must still drain cleanly
         self.storage.tamper_doc("cfg", 0, timestamp="not-a-timestamp")
-        retried = await led.retry_unpublished()
-        self.assertEqual(retried, 1)
-        self.assertTrue(self.storage.docs["cfg"][1]["published"])
+        self.assertFalse(await led.flush())
+        remaining = await self.storage.list_unpublished("cfg")
+        self.assertEqual([e.stream_key for e in remaining], ["s1"])  # type: ignore[union-attr]
 
         # Corrupt notes length in storage -> verify_chain & get_latest raise LedgerTamperedError
         self.storage.clear_stream("cfg", "s1")
@@ -331,6 +333,7 @@ class TestAuditedBugFixes(unittest.IsolatedAsyncioTestCase):
         )
         rcv = self._receiver(skew=0.0)
         await led.append({"n": 1}, actor="alice", notes="v1", stream_key="s1")
+        await led.flush()
         ev1 = self.pub.events[0].model_dump(mode="json")
         self.assertEqual((await rcv.handle_event(ev1)).action, "SUCCESS")
 
@@ -431,7 +434,7 @@ class TestAuditedBugFixes(unittest.IsolatedAsyncioTestCase):
                 publisher=NullPublisher(),
             )
             await led.append({"n": 1}, actor="alice", notes="v1", stream_key="s1")
-            hkey = storage._head_key("cfg", "s1")
+            hkey = storage.head_key("cfg", "s1")
             sidecar.items[hkey] = ({"version": 100_000_000, "entry_hash": "x"}, 2)
             req_before = len(sidecar.requests)
             with self.assertRaises(LedgerTamperedError):
@@ -493,44 +496,17 @@ class TestAuditedBugFixes(unittest.IsolatedAsyncioTestCase):
             await again.publish_head_attestation()
 
     async def test_footgun9_azure_lists_download_concurrently(self) -> None:
+        from _fake_azure import FakeBlobServiceClient
+
         active = 0
         max_active = 0
 
-        class _ConcurrentBlobClient:
-            def __init__(self, data: bytes) -> None:
-                self._data = data
-
-            async def download_blob(self):
-                nonlocal active, max_active
-                active += 1
-                max_active = max(max_active, active)
-                await asyncio.sleep(0.02)
-                active -= 1
-                data = self._data
-
-                class _Stream:
-                    async def readall(self) -> bytes:
-                        return data
-
-                return _Stream()
-
-        class _FakeService:
-            def __init__(self, blobs: dict[str, bytes]) -> None:
-                self._blobs = blobs
-
-            def get_container_client(self, _name: str):
-                blobs = self._blobs
-
-                class _Container:
-                    async def list_blobs(self, *, name_starts_with: str = ""):
-                        for name in sorted(blobs):
-                            if name.startswith(name_starts_with):
-                                yield SimpleNamespace(name=name)
-
-                return _Container()
-
-            def get_blob_client(self, _container: str, blob_name: str):
-                return _ConcurrentBlobClient(self._blobs[blob_name])
+        async def _track_download(_container: str, _name: str) -> None:
+            nonlocal active, max_active
+            active += 1
+            max_active = max(max_active, active)
+            await asyncio.sleep(0.02)
+            active -= 1
 
         blobs: dict[str, bytes] = {}
         for i in range(6):
@@ -553,7 +529,12 @@ class TestAuditedBugFixes(unittest.IsolatedAsyncioTestCase):
             )
             blobs[f"incidents/2026-12-12T00-00-0{i}Z_id-{i}.json"] = inc.model_dump_json().encode()
 
-        az = AzureBlobCheckpointStorage(blob_service_client=_FakeService(blobs))
+        az = AzureBlobCheckpointStorage(
+            blob_service_client=FakeBlobServiceClient(
+                {"receiver-state": blobs, "incidents": blobs},
+                on_download=_track_download,
+            )
+        )
         cursors = await az.list_cursors()
         self.assertGreater(max_active, 1)
         self.assertEqual([c.stream_key for c in cursors], [f"s-{i}" for i in range(6)])

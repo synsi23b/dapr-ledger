@@ -2,32 +2,170 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Mapping
+import math
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar
 from urllib.parse import quote
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from dapr_ledger._internal import normalize_timestamp
-from dapr_ledger.errors import ConcurrentWriteError, LedgerTamperedError
+from dapr_ledger.errors import ConcurrentWriteError, LedgerTamperedError, StorageUnavailableError
 from dapr_ledger.models import (
     CheckpointRecord,
+    LedgerEntryData,
     LedgerPolicyMarker,
     LedgerPolicyRecord,
     SecurityIncident,
     StoredLedgerEntry,
     StreamCursor,
     StreamSnapshot,
+    validate_identifier,
 )
 
 StoredEntry = StoredLedgerEntry | dict[str, Any]
+_logger = logging.getLogger(__name__)
+_TModel = TypeVar("_TModel", bound=BaseModel)
+LEDGER_POLICY_MARKERS: tuple[LedgerPolicyMarker, ...] = ("opt_in", "sealed")
+
+
+@dataclass(frozen=True, slots=True)
+class StoredEntryMeta:
+    """Zero-copy metadata view over a valid StoredLedgerEntry or corrupted raw mapping."""
+
+    app_id: str | None
+    stream_key: str | None
+    version: int | None
+    entry_hash: str | None
+    has_null_prev_hash: bool
+    allow_chain_reset: bool
+
+    def is_chain_reset(self, *, min_version: int = 2) -> bool:
+        """True iff version >= min_version, prev_hash is None, and reset opted in."""
+        return (
+            self.version is not None
+            and self.version >= min_version
+            and self.has_null_prev_hash
+            and self.allow_chain_reset
+        )
+
+
+def inspect_stored_entry(raw: StoredEntry | Mapping[str, Any]) -> StoredEntryMeta:
+    """Extract safe metadata from a StoredEntry or mapping without calling model_dump()."""
+    if isinstance(raw, StoredLedgerEntry):
+        return StoredEntryMeta(
+            app_id=raw.app_id,
+            stream_key=raw.stream_key,
+            version=raw.version if _is_strict_int(raw.version) and raw.version >= 1 else None,
+            entry_hash=raw.entry_hash or None,
+            has_null_prev_hash=raw.prev_hash is None,
+            allow_chain_reset=raw.allow_chain_reset is True,
+        )
+    rv, rp, reh = raw.get("version"), raw.get("prev_hash"), raw.get("entry_hash")
+    ra, rsk = raw.get("app_id"), raw.get("stream_key")
+    return StoredEntryMeta(
+        app_id=ra if isinstance(ra, str) else None,
+        stream_key=rsk if isinstance(rsk, str) else None,
+        version=rv if _is_strict_int(rv) and rv >= 1 else None,
+        entry_hash=reh if isinstance(reh, str) and reh else None,
+        has_null_prev_hash=rp is None,
+        allow_chain_reset=raw.get("allow_chain_reset") is True,
+    )
+
+
+def stored_entry_to_dict(raw: StoredEntry | LedgerEntryData | Mapping[str, Any]) -> dict[str, Any]:
+    """Convert a StoredEntry, LedgerEntryData, or mapping to a dict, preserving bad fields."""
+    if isinstance(raw, (StoredLedgerEntry, LedgerEntryData)):
+        return raw.model_dump(mode="json")
+    return dict(raw)
+
+
+def extract_stored_head(raw: StoredEntry | Mapping[str, Any] | None) -> tuple[int, str] | None:
+    """Return validated (version, entry_hash) or None; raise ValueError on corrupted head."""
+    if raw is None:
+        return None
+    meta = inspect_stored_entry(raw)
+    if meta.version is None:
+        raise ValueError("corrupted head version")
+    if meta.entry_hash is None:
+        raise ValueError("corrupted head entry_hash")
+    return meta.version, meta.entry_hash
+
+
+def iter_chain_reset_candidates(
+    docs: Sequence[StoredEntry | Mapping[str, Any]],
+    *,
+    min_version: int = 2,
+) -> Iterator[tuple[int, int, StoredEntryMeta]]:
+    """Yield (index, version, meta) from tail to head for every Chain Reset candidate."""
+    for idx in range(len(docs) - 1, -1, -1):
+        meta = inspect_stored_entry(docs[idx])
+        if meta.version is not None and meta.is_chain_reset(min_version=min_version):
+            yield idx, meta.version, meta
+
+
+def checkpoint_to_stored_entry(record: CheckpointRecord) -> StoredLedgerEntry:
+    """Convert a verified CheckpointRecord into an immutable StoredLedgerEntry."""
+    return StoredLedgerEntry(
+        **record.entry.model_dump(mode="python"),
+        entry_hash=record.entry_hash,
+        key_id=record.key_id,
+        algorithm=record.algorithm,
+        signature=record.signature,
+    )
+
+
+_COMPACT_TO_CANON: dict[str, str] = {
+    "aid": "app_id",
+    "lid": "ledger_id",
+    "lmv": "ledger_module_version",
+    "sk": "stream_key",
+    "v": "version",
+    "sv": "schema_version",
+    "acr": "allow_chain_reset",
+    "act": "actor",
+    "n": "notes",
+    "ts": "timestamp",
+    "ph": "prev_hash",
+    "p": "payload",
+    "eh": "entry_hash",
+    "kid": "key_id",
+    "alg": "algorithm",
+    "sig": "signature",
+}
+_CANON_TO_COMPACT: dict[str, str] = {c: s for s, c in _COMPACT_TO_CANON.items()}
+_ENTRY_OMIT_DEFAULTS: dict[str, Any] = {
+    "schema_version": 0,
+    "allow_chain_reset": False,
+    "prev_hash": None,
+}
+
+
+def serialize_stored_entry(record: StoredLedgerEntry) -> dict[str, Any]:
+    """Encode a StoredLedgerEntry into compact JSON/BSON keys, omitting default fields."""
+    return {
+        _CANON_TO_COMPACT.get(k, k): v
+        for k, v in record.model_dump(mode="json").items()
+        if k not in _ENTRY_OMIT_DEFAULTS
+        or type(v) is not type(_ENTRY_OMIT_DEFAULTS[k])
+        or v != _ENTRY_OMIT_DEFAULTS[k]
+    }
 
 
 def deserialize_stored_entry(raw: Mapping[str, Any]) -> StoredEntry:
-    """Convert raw storage mapping to StoredLedgerEntry, falling back to dict on corruption."""
-    data = dict(raw)
-    data.pop("_id", None)
+    """Decode compact or verbose storage mapping to StoredLedgerEntry or canonical fallback dict."""
+    data: dict[str, Any] = {}
+    for key, val in raw.items():
+        if key == "_id":
+            continue
+        canon = _COMPACT_TO_CANON.get(key, key)
+        if canon in data:
+            return {"version": data.get("version"), "corrupted_duplicate_alias": True}
+        data[canon] = val
+    if "prev_hash" not in data and "entry_hash" in data:
+        data["prev_hash"] = None
     if isinstance(data.get("timestamp"), datetime):
         try:
             data["timestamp"] = normalize_timestamp(data["timestamp"])
@@ -111,11 +249,27 @@ class LedgerStorage(Protocol):
         self, ledger_id: str, record: StoredLedgerEntry
     ) -> StoredLedgerEntry: ...
 
-    async def mark_published(self, ledger_id: str, stream_key: str, version: int) -> None: ...
+    async def mark_published(
+        self, ledger_id: str, stream_key: str, versions: int | Sequence[int]
+    ) -> None: ...
 
     async def list_unpublished(
-        self, ledger_id: str, *, limit: int | None = None
+        self,
+        ledger_id: str,
+        *,
+        limit: int | None = None,
+        stream_keys: Sequence[str] | None = None,
+        exclude_streams: Collection[str] | None = None,
     ) -> list[StoredEntry]: ...
+
+    async def try_acquire_stream_lease(
+        self,
+        ledger_id: str,
+        stream_key: str,
+        owner: str,
+        *,
+        ttl_seconds: float = 15.0,
+    ) -> bool: ...
 
     async def get_latest(self, ledger_id: str, stream_key: str) -> StoredEntry | None: ...
 
@@ -138,8 +292,8 @@ class LedgerStorage(Protocol):
     async def list_stream_keys(self, ledger_id: str) -> list[str]: ...
 
 
-class CheckpointStorage(Protocol):
-    async def ensure_containers(self) -> None: ...
+class WormStreamReader(Protocol):
+    """Read-only seam for loading Checkpoints, Stream Cursor, and Halt Marker of one WORM Stream."""
 
     async def get_checkpoint(
         self, app_id: str, ledger_id: str, stream_key: str, version: int
@@ -149,19 +303,28 @@ class CheckpointStorage(Protocol):
         self, app_id: str, ledger_id: str, stream_key: str
     ) -> CheckpointRecord | None: ...
 
-    async def put_checkpoint_if_absent(self, record: CheckpointRecord) -> None: ...
-
     async def get_cursor(
         self, app_id: str, ledger_id: str, stream_key: str
     ) -> tuple[StreamCursor | None, str | None]: ...
 
+    async def get_halt(
+        self, app_id: str, ledger_id: str, stream_key: str
+    ) -> SecurityIncident | None: ...
+
+
+class WormLedgerReader(WormStreamReader, Protocol):
+    """Extended WORM Stream reader capable of listing Stream Cursors for an entire Ledger."""
+
+    async def list_stream_cursors(self, app_id: str, ledger_id: str) -> list[StreamCursor]: ...
+
+
+class CheckpointStorage(WormStreamReader, Protocol):
+    async def ensure_containers(self) -> None: ...
+    async def put_checkpoint_if_absent(self, record: CheckpointRecord) -> None: ...
     async def put_cursor(self, cursor: StreamCursor, etag: str | None) -> None: ...
     async def list_cursors(self) -> list[StreamCursor]: ...
     async def put_incident(self, incident: SecurityIncident) -> None: ...
     async def list_incidents(self, limit: int = 100) -> list[SecurityIncident]: ...
-    async def get_halt(
-        self, app_id: str, ledger_id: str, stream_key: str
-    ) -> SecurityIncident | None: ...
     async def list_halts(self) -> list[SecurityIncident]: ...
     async def put_ledger_policy_if_absent(self, record: LedgerPolicyRecord) -> None: ...
     async def get_ledger_policy(
@@ -169,21 +332,47 @@ class CheckpointStorage(Protocol):
     ) -> frozenset[LedgerPolicyMarker]: ...
 
 
-def _encode_seg(segment: str) -> str:
+def encode_storage_segment(segment: str) -> str:
+    """Percent-encode one storage key or path segment, escaping dot-traversal segments."""
     if segment in (".", ".."):
         return "%2E" * len(segment)
     return quote(segment, safe="-_.~")
 
 
+def stream_blob_prefix(
+    app_id: str | None = None,
+    ledger_id: str | None = None,
+    stream_key: str | None = None,
+    *,
+    namespace: str = "",
+    leaf: bool = False,
+    validate: bool = False,
+) -> str:
+    """Build a slash-delimited WORM blob prefix (or exact `.json` leaf when stream_key is set)."""
+    parts: list[str] = [ns] if (ns := namespace.strip("/")) else []
+    for field, val, is_ledger in (
+        ("app_id", app_id, False),
+        ("ledger_id", ledger_id, True),
+        ("stream_key", stream_key, False),
+    ):
+        if val is None:
+            break
+        clean = (
+            validate_identifier(val, field_name=field, is_ledger_id=is_ledger) if validate else val
+        )
+        parts.append(encode_storage_segment(clean))
+    else:
+        if leaf:
+            return "/".join(parts) + ".json"
+    return "/".join(parts) + "/" if parts else ""
+
+
 def checkpoint_blob_name(app_id: str, ledger_id: str, stream_key: str, version: int) -> str:
-    return (
-        f"{_encode_seg(app_id)}/{_encode_seg(ledger_id)}/"
-        f"{_encode_seg(stream_key)}/{version:010d}.json"
-    )
+    return f"{stream_blob_prefix(app_id, ledger_id, stream_key)}{version:010d}.json"
 
 
 def cursor_blob_name(app_id: str, ledger_id: str, stream_key: str) -> str:
-    return f"cursors/{_encode_seg(app_id)}/{_encode_seg(ledger_id)}/{_encode_seg(stream_key)}.json"
+    return stream_blob_prefix(app_id, ledger_id, stream_key, namespace="cursors", leaf=True)
 
 
 def incident_blob_name(detected_at: str, incident_id: str) -> str:
@@ -192,11 +381,55 @@ def incident_blob_name(detected_at: str, incident_id: str) -> str:
 
 
 def halt_blob_name(app_id: str, ledger_id: str, stream_key: str) -> str:
-    return f"halts/{_encode_seg(app_id)}/{_encode_seg(ledger_id)}/{_encode_seg(stream_key)}.json"
+    return stream_blob_prefix(app_id, ledger_id, stream_key, namespace="halts", leaf=True)
 
 
 def policy_blob_name(app_id: str, ledger_id: str, marker: str) -> str:
-    return f"policies/{_encode_seg(app_id)}/{_encode_seg(ledger_id)}/{_encode_seg(marker)}.json"
+    return stream_blob_prefix(app_id, ledger_id, marker, namespace="policies", leaf=True)
+
+
+def latest_checkpoint_blob(
+    names: Iterable[str],
+    app_id: str,
+    ledger_id: str,
+    stream_key: str,
+) -> str | None:
+    """Return the blob name with the highest Checkpoint version (>= 1) for one Stream."""
+    prefix = stream_blob_prefix(app_id, ledger_id, stream_key)
+    best_ver, best_name = 0, ""
+    for name in names:
+        if name.startswith(prefix) and name.endswith(".json"):
+            stem = name[len(prefix) : -5]
+            if (
+                "/" not in stem
+                and stem.isascii()
+                and stem.isdigit()
+                and (ver := int(stem)) > best_ver
+            ):
+                best_ver, best_name = ver, name
+    return best_name or None
+
+
+def validate_incident_limit(limit: int) -> int:
+    """Validate a non-negative strict-int Security Incident limit."""
+    if not _is_strict_int(limit) or limit < 0:
+        raise ValueError("limit must be a non-negative integer")
+    return limit
+
+
+def halt_stream_id(incident: SecurityIncident) -> tuple[str, str, str] | None:
+    """Return (app_id, ledger_id, stream_key) iff incident is a Halt Marker for one Stream."""
+    if incident.halted and incident.app_id and incident.ledger_id and incident.stream_key:
+        return (incident.app_id, incident.ledger_id, incident.stream_key)
+    return None
+
+
+def _validate_storage_model(model_cls: type[_TModel], raw: Any) -> _TModel:
+    return (
+        model_cls.model_validate_json(raw)
+        if isinstance(raw, (bytes, bytearray, str))
+        else model_cls.model_validate(raw)
+    )
 
 
 def parse_cursor_payload(
@@ -205,20 +438,216 @@ def parse_cursor_payload(
     ledger_id: str,
     stream_key: str,
     *,
-    log: logging.Logger,
-    label: str,
+    log: logging.Logger | None = None,
+    label: str | None = None,
 ) -> StreamCursor | None:
     """Validate cursor payload and identity; log and return None on corruption or mismatch."""
+    active_log = log or _logger
+    lbl = label if label is not None else f"{app_id}/{ledger_id}/{stream_key}"
     try:
-        cursor = (
-            StreamCursor.model_validate_json(raw)
-            if isinstance(raw, (bytes, bytearray, str))
-            else StreamCursor.model_validate(raw)
-        )
+        cursor = _validate_storage_model(StreamCursor, raw)
     except ValidationError as exc:
-        log.warning("Ignoring corrupted cursor %s: %s", label, exc)
+        active_log.warning("Ignoring corrupted cursor %s: %s", lbl, exc)
         return None
     if (cursor.app_id, cursor.ledger_id, cursor.stream_key) != (app_id, ledger_id, stream_key):
-        log.warning("Ignoring mismatched cursor %s", label)
+        active_log.warning("Ignoring mismatched cursor %s", lbl)
         return None
     return cursor
+
+
+def _iter_storage_models(
+    items: Iterable[tuple[Any, Any]],
+    model_cls: type[_TModel],
+    label: str,
+    log: logging.Logger | None,
+) -> Iterator[tuple[Any, _TModel]]:
+    active_log = log or _logger
+    for key, raw in items:
+        if raw is None:
+            continue
+        try:
+            yield key, _validate_storage_model(model_cls, raw)
+        except ValidationError as exc:
+            active_log.warning("Skipping corrupted %s %s: %s", label, key, exc)
+
+
+def parse_cursor_records(
+    items: Iterable[tuple[Any, Any]],
+    *,
+    expected_key: Callable[[str, str, str], Any] = cursor_blob_name,
+    log: logging.Logger | None = None,
+) -> list[StreamCursor]:
+    """Parse, key-verify, warn-and-skip, and canonically sort Stream Cursor entries."""
+    active_log = log or _logger
+    out: list[StreamCursor] = []
+    for key, cur in _iter_storage_models(items, StreamCursor, "cursor", active_log):
+        if expected_key(cur.app_id, cur.ledger_id, cur.stream_key) != key:
+            active_log.warning("Ignoring mismatched cursor %s", key)
+            continue
+        out.append(cur)
+    out.sort(key=lambda c: (c.app_id, c.ledger_id, c.stream_key))
+    return out
+
+
+def parse_incident_records(
+    items: Iterable[tuple[Any, Any]],
+    *,
+    label: str = "incident",
+    log: logging.Logger | None = None,
+) -> list[SecurityIncident]:
+    """Parse Security Incident or Halt Marker records, preserving input order."""
+    return [inc for _, inc in _iter_storage_models(items, SecurityIncident, label, log)]
+
+
+def parse_ledger_policy_markers(
+    raw_by_marker: Mapping[LedgerPolicyMarker, Any],
+    app_id: str,
+    ledger_id: str,
+) -> frozenset[LedgerPolicyMarker]:
+    """Validate Chain Reset Seal / opt-in records and enforce (app_id, ledger_id, marker)."""
+    unknown = set(raw_by_marker) - set(LEDGER_POLICY_MARKERS)
+    if unknown:
+        raise ValueError(f"Unknown ledger policy marker(s): {sorted(unknown)}")
+    markers: set[LedgerPolicyMarker] = set()
+    for marker in LEDGER_POLICY_MARKERS:
+        raw = raw_by_marker.get(marker)
+        if raw is None:
+            continue
+        try:
+            rec = _validate_storage_model(LedgerPolicyRecord, raw)
+        except ValidationError as exc:
+            raise StorageUnavailableError(f"Corrupted ledger policy record: {exc}") from exc
+        if (rec.app_id, rec.ledger_id, rec.marker) != (app_id, ledger_id, marker):
+            raise StorageUnavailableError("Mismatched ledger policy record")
+        markers.add(rec.marker)
+    return frozenset(markers)
+
+
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def normalize_published_versions(versions: int | Sequence[int]) -> tuple[int, ...]:
+    """Normalize an int or sequence of versions into sorted unique strict ints >= 1."""
+    if isinstance(versions, (str, bytes, bytearray)):
+        raise TypeError("versions must be an int or sequence of ints")
+    if isinstance(versions, bool):
+        return ()
+    if isinstance(versions, int):
+        return (versions,) if versions >= 1 else ()
+    return tuple(sorted({v for v in versions if _is_strict_int(v) and v >= 1}))
+
+
+@dataclass(frozen=True, slots=True)
+class PublishCursor:
+    """Two-head watermark tracking published Entry versions for one Stream."""
+
+    published_through: int = 0
+    extra: frozenset[int] = frozenset()
+
+    @classmethod
+    def from_fields(cls, published_through: Any, extra: Any = None) -> PublishCursor:
+        pt = (
+            published_through if _is_strict_int(published_through) and published_through >= 0 else 0
+        )
+        if isinstance(extra, str):
+            try:
+                raw_extra = json.loads(extra)
+            except (ValueError, RecursionError):
+                raw_extra = None
+        else:
+            raw_extra = extra
+        parsed_extra = (
+            frozenset(v for v in raw_extra if _is_strict_int(v) and v > pt)
+            if isinstance(raw_extra, (list, set, frozenset, tuple))
+            else frozenset()
+        )
+        return cls(published_through=pt, extra=parsed_extra)
+
+    @classmethod
+    def from_raw(cls, raw: Any) -> PublishCursor:
+        if not isinstance(raw, Mapping):
+            return cls()
+        return cls.from_fields(raw.get("published_through"), raw.get("extra"))
+
+    def advance(self, versions: int | Sequence[int]) -> PublishCursor | None:
+        """Fold newly published versions into this cursor; return None if unchanged."""
+        new_pt = self.published_through
+        new_extra = set(self.extra)
+        for v in normalize_published_versions(versions):
+            if v > new_pt:
+                new_extra.add(v)
+        while (new_pt + 1) in new_extra:
+            new_extra.remove(new_pt + 1)
+            new_pt += 1
+        frozen = frozenset(new_extra)
+        if new_pt == self.published_through and frozen == self.extra:
+            return None
+        return PublishCursor(published_through=new_pt, extra=frozen)
+
+    def to_dict(self, *, omit_empty_extra: bool = False) -> dict[str, Any]:
+        """Serialize this Publish Cursor watermark."""
+        if omit_empty_extra and not self.extra:
+            return {"published_through": self.published_through}
+        return {"published_through": self.published_through, "extra": sorted(self.extra)}
+
+
+def resolve_unpublished_filter(
+    *,
+    limit: int | None,
+    stream_keys: Sequence[str] | None,
+    exclude_streams: Collection[str] | None,
+) -> tuple[list[str] | None, frozenset[str]]:
+    """Validate limit >= 1 and normalize (stream_keys, exclude_streams)."""
+    if limit is not None and (isinstance(limit, bool) or limit < 1):
+        raise ValueError("limit must be >= 1")
+    excluded = frozenset(exclude_streams) if exclude_streams else frozenset()
+    if stream_keys is not None:
+        return sorted({s for s in stream_keys if s not in excluded}), excluded
+    return None, excluded
+
+
+def validate_lease_request(owner: str, ttl_seconds: float) -> None:
+    """Validate Stream Lease owner and finite positive TTL."""
+    if (
+        isinstance(ttl_seconds, bool)
+        or not isinstance(ttl_seconds, (int, float))
+        or not math.isfinite(ttl_seconds)
+        or ttl_seconds <= 0
+    ):
+        raise ValueError("ttl_seconds must be finite and > 0")
+    if not isinstance(owner, str) or not owner.strip():
+        raise ValueError("owner is required")
+
+
+def select_unpublished_versions(
+    behind: Sequence[tuple[str, int, PublishCursor]],
+    *,
+    limit: int | None,
+) -> list[tuple[str, int]]:
+    """Select unpublished (stream_key, version) pairs, round-robin when limit is set."""
+    pairs: list[tuple[str, int]] = []
+    if limit is None:
+        for sk, head_ver, cur in behind:
+            pairs.extend(
+                (sk, v)
+                for v in range(cur.published_through + 1, head_ver + 1)
+                if v not in cur.extra
+            )
+        return pairs
+    active = [[sk, cur.published_through + 1, head_ver, cur.extra] for sk, head_ver, cur in behind]
+    while active and len(pairs) < limit:
+        next_active: list[list[Any]] = []
+        for state in active:
+            sk, cur_v, head_ver, extra = state
+            while cur_v <= head_ver and cur_v in extra:
+                cur_v += 1
+            if cur_v <= head_ver:
+                pairs.append((sk, cur_v))
+                state[1] = cur_v + 1
+                if state[1] <= head_ver:
+                    next_active.append(state)
+                if len(pairs) >= limit:
+                    break
+        active = next_active
+    return pairs

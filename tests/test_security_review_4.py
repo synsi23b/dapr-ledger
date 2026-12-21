@@ -6,12 +6,12 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from _fake_azure import FakeBlobServiceClient as _BlobServiceFake  # noqa: E402
 from _fake_dapr import FakeDaprSidecar  # noqa: E402
 
 import dapr_ledger  # noqa: E402
@@ -27,10 +27,7 @@ from dapr_ledger import (  # noqa: E402
     LocalPemKeyResolver,
     LocalSigner,
     NullPublisher,
-    cutover_stream_epoch,
-    load_worm_checkpoints_for_stream,
-    reconcile_stream,
-    restore_stream_from_worm,
+    Reconciler,
     verify_worm_azure_blob,
     verify_worm_jsonl,
 )
@@ -55,73 +52,6 @@ class ResourceNotFoundError(Exception):
 
 class ResourceExistsError(Exception):
     pass
-
-
-class _BlobStream:
-    def __init__(self, data: bytes, etag: str) -> None:
-        self._data = data
-        self.properties = SimpleNamespace(etag=etag)
-
-    async def readall(self) -> bytes:
-        return self._data
-
-
-class _BlobClient:
-    def __init__(self, svc: _BlobServiceFake, container: str, name: str) -> None:
-        self._svc = svc
-        self._container = container
-        self._name = name
-
-    async def download_blob(self) -> _BlobStream:
-        bucket = self._svc.containers.get(self._container, {})
-        if self._name not in bucket:
-            raise ResourceNotFoundError(self._name)
-        data, etag = bucket[self._name]
-        return _BlobStream(data, etag)
-
-    async def upload_blob(
-        self,
-        data: bytes,
-        *,
-        overwrite: bool = False,
-        if_none_match: str | None = None,
-        etag: str | None = None,
-        **_: Any,
-    ) -> None:
-        bucket = self._svc.containers.setdefault(self._container, {})
-        if if_none_match == "*" and self._name in bucket:
-            raise ResourceExistsError(self._name)
-        if etag is not None and (self._name not in bucket or bucket[self._name][1] != etag):
-            raise ResourceExistsError(f"etag mismatch: {self._name}")
-        bucket[self._name] = (data, f'"{len(bucket) + 1}"')
-
-
-class _ContainerClient:
-    def __init__(self, svc: _BlobServiceFake, name: str) -> None:
-        self._svc = svc
-        self._name = name
-
-    async def create_container(self) -> None:
-        self._svc.containers.setdefault(self._name, {})
-
-    async def list_blobs(self, *, name_starts_with: str = "") -> Any:
-        for name in sorted(self._svc.containers.get(self._name, {})):
-            if name.startswith(name_starts_with):
-                yield SimpleNamespace(name=name)
-
-
-class _BlobServiceFake:
-    def __init__(self) -> None:
-        self.containers: dict[str, dict[str, tuple[bytes, str]]] = {}
-
-    def get_container_client(self, name: str) -> _ContainerClient:
-        return _ContainerClient(self, name)
-
-    def get_blob_client(self, container: str, name: str) -> _BlobClient:
-        return _BlobClient(self, container, name)
-
-    async def close(self) -> None:
-        return None
 
 
 class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
@@ -149,6 +79,7 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
             )
             await l1.append({"n": 1}, actor="alice", notes="v1", stream_key="s1")
+            await l1.flush()
             ev1 = pub_ok.events[0].model_dump(mode="json")
 
             pub_fork = InMemoryEventPublisher()
@@ -162,6 +93,7 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
             )
             await l2.append({"n": 999}, actor="mallory", notes="fork", stream_key="s1")
+            await l2.flush()
             ev_fork = pub_fork.events[0].model_dump(mode="json")
 
             # 1. InMemoryCheckpointStorage: reset cursor -> active, then delete cursor
@@ -288,6 +220,7 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
             )
             for i in range(1, 5):
                 await l1.append({"v": i}, actor="alice", notes=f"v{i}", stream_key="s1")
+            await l1.flush()
             cp_store = InMemoryCheckpointStorage()
             rec = CheckpointReceiver(storage=cp_store, key_resolver=shared_resolver, policy=policy)
             for ev in pub1.events:
@@ -302,13 +235,13 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
                 '"tampered-start"',
             )
             worm = (
-                await load_worm_checkpoints_for_stream(
-                    reader=cp_store,
+                await Reconciler(
                     app_id="app1",
-                    ledger_id="orders",
-                    stream_key="s1",
-                )
-            ).records
+                    producer_storage=InMemoryLedgerStorage(),
+                    worm_reader=cp_store,
+                    key_resolver=shared_resolver,
+                ).inspect("orders", "s1")
+            ).worm_records
             self.assertEqual([w.entry.version for w in worm], [1, 2, 3, 4])
 
             # 2. Unauthorized key_id / policy / wrong app_id rejected by reconcile/restore/cutover
@@ -324,6 +257,7 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
                 key_resolver=shared_resolver,
             )
             await l_other.append({"v": 1}, actor="bob", notes="v1", stream_key="rogue")
+            await l_other.flush()
             cp_rogue = InMemoryCheckpointStorage()
             rec_permissive = CheckpointReceiver(
                 storage=cp_rogue,
@@ -336,47 +270,30 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
                 ).action,
                 "SUCCESS",
             )
-            rogue_worm = (
-                await load_worm_checkpoints_for_stream(
-                    reader=cp_rogue,
-                    app_id="app1",
-                    ledger_id="orders",
-                    stream_key="rogue",
-                )
-            ).records
-            rep_unauth = await reconcile_stream(
+            rogue_rec = await Reconciler(
                 app_id="app1",
-                ledger_id="orders",
-                stream_key="rogue",
                 producer_storage=prod_other,
-                worm_checkpoints=rogue_worm,
+                worm_reader=cp_rogue,
                 key_resolver=shared_resolver,
                 allowed_key_ids=[s_good.key_id],
                 policy=policy,
-            )
-            self.assertEqual(rep_unauth.classification, "tampered")
+            ).inspect("orders", "rogue")
+            self.assertEqual(rogue_rec.report.classification, "tampered")
             with self.assertRaises(LedgerTamperedError):
-                await restore_stream_from_worm(
+                wrong_app_rec = await Reconciler(
                     app_id="app2",
-                    ledger_id="orders",
-                    stream_key="s1",
                     producer_storage=InMemoryLedgerStorage(),
-                    worm_checkpoints=worm,
                     key_resolver=shared_resolver,
                     allowed_key_ids=[s_good.key_id],
                     policy=policy,
-                )
+                ).inspect("orders", "s1", worm_checkpoints=worm)
+                await wrong_app_rec.restore()
             with self.assertRaises(LedgerTamperedError):
-                await cutover_stream_epoch(
+                await rogue_rec.cutover(
                     ledger=l1,
-                    old_stream_key="rogue",
                     new_stream_key="rogue-epoch2",
-                    worm_checkpoints=rogue_worm,
-                    key_resolver=shared_resolver,
                     actor="sre@example.com",
                     notes="cutover",
-                    allowed_key_ids=[s_good.key_id],
-                    policy=policy,
                 )
 
             # 3. Mid-history stream (start_version=3): v1..v2 valid prefix + restore v4 only
@@ -393,58 +310,32 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
             )
             for i in range(1, 5):
                 await l_mid.append({"step": i}, actor="alice", notes=f"m{i}", stream_key="mid")
+            await l_mid.flush()
             for ev in pub_mid.events[2:]:  # only v3..v4 sent to WORM (start_version=3)
                 self.assertEqual(
                     (await rec.handle_event(ev.model_dump(mode="json"))).action, "SUCCESS"
                 )
-            mid_loaded = await load_worm_checkpoints_for_stream(
-                reader=cp_store,
+            mid_reconciler = Reconciler(
                 app_id="app1",
-                ledger_id="orders",
-                stream_key="mid",
-            )
-            mid_worm, mid_cur = mid_loaded.records, mid_loaded.cursor
-            rep_mid = await reconcile_stream(
-                app_id="app1",
-                ledger_id="orders",
-                stream_key="mid",
                 producer_storage=prod_mid,
-                worm_checkpoints=mid_worm,
+                worm_reader=cp_store,
                 key_resolver=shared_resolver,
-                cursor=mid_cur,
                 allowed_key_ids=[s_good.key_id],
                 policy=policy,
             )
-            self.assertEqual(rep_mid.classification, "in_sync")
-            self.assertEqual(rep_mid.missing_in_worm_versions, [])
+            mid_loaded = await mid_reconciler.inspect("orders", "mid")
+            self.assertEqual(mid_loaded.report.classification, "in_sync")
+            self.assertEqual(mid_loaded.report.missing_in_worm_versions, [])
 
-            # Roll back v4 from producer -> restore_stream_from_worm succeeds keeping v1..v3 prefix
+            # Roll back v4 from producer -> restore succeeds keeping v1..v3 prefix
             prod_mid.docs["orders"] = [d for d in prod_mid.docs["orders"] if d["version"] <= 3]
-            res_mid = await restore_stream_from_worm(
-                app_id="app1",
-                ledger_id="orders",
-                stream_key="mid",
-                producer_storage=prod_mid,
-                worm_checkpoints=mid_worm,
-                key_resolver=shared_resolver,
-                allowed_key_ids=[s_good.key_id],
-                policy=policy,
-            )
+            res_mid = await (await mid_reconciler.inspect("orders", "mid")).restore()
             self.assertEqual(res_mid.restored_versions, [4])
 
             # Wipe v1..v4 completely on mid-history stream -> fails loudly (missing_pre_worm_prefix)
             prod_mid.docs["orders"] = []
             with self.assertRaises(LedgerTamperedError):
-                await restore_stream_from_worm(
-                    app_id="app1",
-                    ledger_id="orders",
-                    stream_key="mid",
-                    producer_storage=prod_mid,
-                    worm_checkpoints=mid_worm,
-                    key_resolver=shared_resolver,
-                    allowed_key_ids=[s_good.key_id],
-                    policy=policy,
-                )
+                await (await mid_reconciler.inspect("orders", "mid")).restore()
 
     async def test_f3_iter_history_and_snapshot_binding_guards(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -505,22 +396,21 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
             )
             for i in range(1, 5):
                 await writer.append({"step": i}, actor="alice", notes=f"v{i}", stream_key="s1")
-            # Simulate warm _known_heads at v3 without _verified_heads (e.g. cold append at v3)
-            snap_ledger = Ledger(
+            # Simulate warm known_heads at v3 without verified_heads (e.g. cold append at v3)
+            from dapr_ledger.stream_verifier import StreamVerifier
+
+            snap_verifier = StreamVerifier(
+                snap_storage,
                 app_id="app1",
                 ledger_id="orders",
-                stream_key="stream_key",
-                storage=snap_storage,
-                signer=signer,
-                publisher=NullPublisher(),
                 key_resolver=resolver,
+                known_heads={"s1": (3, "0" * 64)},
             )
-            snap_ledger._remember_head("s1", (3, "0" * 64))
             snap_at_4 = await writer.create_snapshot("s1")
             assert snap_at_4 is not None
             with self.assertRaises(LedgerRollbackError):
-                await snap_ledger.get_latest("s1")
-            self.assertNotIn("s1", snap_ledger._verified_heads)
+                await snap_verifier.get_latest("s1")
+            self.assertNotIn("s1", snap_verifier.verified_heads)
 
             # 3. Adapter snapshot binding checks (DaprState + Postgres)
             sidecar = FakeDaprSidecar()
@@ -597,27 +487,43 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
             pub.fail_streams = {"a-bad", "b-bad"}
 
             # Also inject a corrupted unpublished doc with non-numeric version
-            st.docs["orders"].append(
-                {
-                    "app_id": "app1",
-                    "ledger_id": "orders",
-                    "ledger_module_version": "0.1.1",
-                    "stream_key": "0-corrupt",
-                    "version": None,
-                    "actor": "a",
-                    "notes": "bad",
-                    "timestamp": "2026-01-01T00:00:00Z",
-                    "prev_hash": None,
-                    "payload": {},
-                    "entry_hash": "0" * 64,
-                    "key_id": signer.key_id,
-                    "algorithm": "ES256",
-                    "signature": "A" * 86 + "==",
-                    "published": False,
-                }
-            )
-            drained = await ledger.retry_unpublished(batch_size=2)
-            self.assertEqual(drained, 2)
+            corrupt_doc = {
+                "app_id": "app1",
+                "ledger_id": "orders",
+                "ledger_module_version": "0.1.1",
+                "stream_key": "0-corrupt",
+                "version": None,
+                "actor": "a",
+                "notes": "bad",
+                "timestamp": "2026-01-01T00:00:00Z",
+                "prev_hash": None,
+                "payload": {},
+                "entry_hash": "0" * 64,
+                "key_id": signer.key_id,
+                "algorithm": "ES256",
+                "signature": "A" * 86 + "==",
+            }
+            orig_list = st.list_unpublished
+
+            async def _list_with_corrupt(
+                ledger_id: str,
+                *,
+                limit: int | None = None,
+                stream_keys: Any = None,
+                exclude_streams: Any = None,
+            ) -> list[Any]:
+                items = await orig_list(
+                    ledger_id,
+                    limit=limit,
+                    stream_keys=stream_keys,
+                    exclude_streams=exclude_streams,
+                )
+                if exclude_streams and "0-corrupt" in exclude_streams:
+                    return items
+                return [corrupt_doc, *items][:limit] if limit is not None else [corrupt_doc, *items]
+
+            st.list_unpublished = _list_with_corrupt  # type: ignore[method-assign]
+            self.assertFalse(await ledger.flush(batch_size=2))
             self.assertEqual(len(pub.events), 2)
 
             # 2. DaprStateLedgerStorage.list_unpublished filters published & sorts BEFORE limit
@@ -639,11 +545,8 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
                 await dl.append({"v": 1}, actor="a", notes="a1", stream_key="s-a")
                 await dl.append({"v": 1}, actor="a", notes="c1", stream_key="s-c")
 
-                # Simulate stale published item still lingering at head of unpublished index
-                b_ekey = dapr_st._entry_key("orders", "s-b", 1)
-                doc, ver = sidecar.items[b_ekey]
-                doc["published"] = True
-                sidecar.items[b_ekey] = (doc, ver + 1)
+                # Mark s-b published via pub-cursor; list_unpublished sorts & filters before limit
+                await dapr_st.mark_published("orders", "s-b", 1)
 
                 got = await dapr_st.list_unpublished("orders", limit=2)
                 self.assertEqual([e.stream_key for e in got], ["s-a", "s-c"])  # type: ignore[union-attr]
@@ -678,6 +581,7 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
                 publisher=pub,
             )
             await l1.append({"n": 1}, actor="a", notes="v1", stream_key="s1")
+            await l1.flush()
             base_ev = pub.events[0].model_dump(mode="json")
 
             meter = _Meter()
@@ -740,6 +644,7 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
                 publisher=p1,
             )
             await l1.append({"n": 1}, actor="alice", notes="v1", stream_key="s1")
+            await l1.flush()
             await rec_az.handle_event(p1.events[0].model_dump(mode="json"))
 
             p2 = InMemoryEventPublisher()
@@ -752,6 +657,7 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
                 publisher=p2,
             )
             await l2.append({"n": 1}, actor="bob", notes="v1", stream_key="s2")
+            await l2.flush()
             await rec_az.handle_event(p2.events[0].model_dump(mode="json"))
             foreign_blob = blob_svc.containers["checkpoints"]["app2/orders/s2/0000000001.json"]
             blob_svc.containers["checkpoints"]["app1/orders/s1/0000000002.json"] = foreign_blob
@@ -788,6 +694,7 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
             await lm.append(
                 {"n": 1}, actor="alice", notes="t1", stream_key="target"
             )  # line 10 overall -> wait:
+            await lm.flush()
             p_fork = InMemoryEventPublisher()
             lf = Ledger(
                 app_id="app1",
@@ -798,13 +705,16 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
                 publisher=p_fork,
             )
             await lf.append({"n": 999}, actor="mallory", notes="fork", stream_key="target")
+            await lf.flush()
 
             file_cp = FileCheckpointStorage(root / "file-cp")
             await file_cp.ensure_containers()
             rec_file = CheckpointReceiver(storage=file_cp, key_resolver=resolver, policy=policy)
-            for ev in p_multi.events[:8]:
+            other_evs = [ev for ev in p_multi.events if ev.entry.stream_key == "other"]
+            target_ev = next(ev for ev in p_multi.events if ev.entry.stream_key == "target")
+            for ev in other_evs[:8]:
                 await rec_file.handle_event(ev.model_dump(mode="json"))
-            await rec_file.handle_event(p_multi.events[-1].model_dump(mode="json"))  # line 9
+            await rec_file.handle_event(target_ev.model_dump(mode="json"))  # line 9
             # Append conflicting target v1 directly to JSONL on line 10
             tmp_mem = InMemoryCheckpointStorage()
             rec_tmp = CheckpointReceiver(storage=tmp_mem, key_resolver=resolver, policy=policy)

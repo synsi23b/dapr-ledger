@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import json
 import logging
 import logging.config
@@ -13,11 +12,12 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi import Path as PathParam
 from fastapi.responses import JSONResponse, PlainTextResponse
 
+from dapr_ledger._internal import close_resource
 from dapr_ledger.allowlist import AllowlistPolicy
 from dapr_ledger.checkpoint import CheckpointReceiver
 from dapr_ledger.errors import StorageUnavailableError
 from dapr_ledger.fastapi import DaprPubSubRoute, mount_dapr_pubsub
-from dapr_ledger.jcs import _MAX_SAFE_INT
+from dapr_ledger.jcs import MAX_SAFE_INT
 from dapr_ledger.models import (
     CheckpointRecord,
     MetricsSummary,
@@ -28,6 +28,7 @@ from dapr_ledger.models import (
 )
 from dapr_ledger.reference.auth import AuthenticatedActor, Authenticator, get_current_actor
 from dapr_ledger.reference.config import INSECURE_DEV_ENV, ReferenceConfig, insecure_settings
+from dapr_ledger.reference.dashboard import render_dashboard_response
 from dapr_ledger.signing import KeyResolver
 from dapr_ledger.storage import CheckpointStorage
 from dapr_ledger.version import __version__
@@ -168,6 +169,7 @@ def create_app(
     app_api_token: str | None = None,
     read_role: str | None = None,
     readyz_fail_on_halted: bool | None = None,
+    dashboard_enabled: bool | None = None,
     config: ReferenceConfig | None = None,
 ) -> FastAPI:
     """Create the reference FastAPI Checkpoint Receiver application.
@@ -202,17 +204,10 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        async def _close_obj(obj: Any) -> None:
-            close_fn = getattr(obj, "close", None)
-            if callable(close_fn):
-                res = close_fn()
-                if inspect.isawaitable(res):
-                    await res
-
         async with AsyncExitStack() as stack:
             resolved_storage = storage or cfg.build_storage()
             if owns_storage:
-                stack.push_async_callback(_close_obj, resolved_storage)
+                stack.push_async_callback(close_resource, resolved_storage)
             attempt = 0
             while True:
                 try:
@@ -232,7 +227,7 @@ def create_app(
 
             resolved_key = key_resolver or cfg.build_key_resolver()
             if owns_key_resolver:
-                stack.push_async_callback(_close_obj, resolved_key)
+                stack.push_async_callback(close_resource, resolved_key)
             resolved_policy = policy or cfg.build_policy()
             receiver = CheckpointReceiver(
                 storage=resolved_storage,
@@ -269,6 +264,16 @@ def create_app(
     @app.get("/health")
     async def health():
         return {"status": "ok", "service": "dapr-ledger-checkpoint"}
+
+    resolved_dashboard_enabled = (
+        cfg.dashboard_enabled if dashboard_enabled is None else dashboard_enabled
+    )
+    if resolved_dashboard_enabled:
+
+        @app.get("/dashboard", include_in_schema=False)
+        @app.get("/dashboard/", include_in_schema=False)
+        async def get_dashboard():
+            return render_dashboard_response()
 
     @app.get("/readyz")
     async def readyz(request: Request):
@@ -351,7 +356,7 @@ def create_app(
         ledger_id: str | None = Query(default=None),
         cursor_status: Literal["active", "halted"] | None = Query(default=None, alias="status"),
         limit: int = Query(100, ge=1, le=1000),
-        offset: int = Query(0, ge=0, le=_MAX_SAFE_INT),
+        offset: int = Query(0, ge=0, le=MAX_SAFE_INT),
         _actor: AuthenticatedActor = Depends(get_current_actor),
     ):
         try:
@@ -399,7 +404,7 @@ def create_app(
         ledger_id: str,
         stream_key: str,
         request: Request,
-        version: int = PathParam(..., ge=1, le=_MAX_SAFE_INT),
+        version: int = PathParam(..., ge=1, le=MAX_SAFE_INT),
         _actor: AuthenticatedActor = Depends(get_current_actor),
     ):
         _validate_path_ids(app_id, ledger_id, stream_key)

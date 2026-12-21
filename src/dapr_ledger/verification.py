@@ -8,7 +8,7 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import Any, Literal, cast
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes
@@ -17,29 +17,26 @@ from pydantic import ValidationError
 
 from dapr_ledger._internal import _cap_str, normalize_timestamp, parse_utc_timestamp
 from dapr_ledger.allowlist import AllowlistDenialReason, AllowlistPolicy
-from dapr_ledger.errors import KeyNotFoundError, LedgerTamperedError
+from dapr_ledger.errors import KeyNotFoundError
 from dapr_ledger.jcs import canonicalize
 from dapr_ledger.models import (
-    MAX_SCHEMA_VERSION,
-    POLICY_OPT_IN_HASH,
-    POLICY_SEALED_HASH,
-    POLICY_STREAM_KEY,
     CheckpointRecord,
     HeadAttestationData,
     HeadAttestationEvent,
     LedgerEntryAppendedEvent,
     LedgerEntryData,
-    SchemaSpec,
     StoredLedgerEntry,
     StreamSnapshot,
     StreamSnapshotData,
-    compile_schema_table,
-    resolve_schema_for_version,
+)
+from dapr_ledger.schema import (
+    LedgerSchema,
+    SchemaSpec,
+    UnregisteredSchemaVersionError,
+    extract_schema_version,
 )
 from dapr_ledger.signing import KeyResolver
-
-if TYPE_CHECKING:
-    from dapr_ledger.storage import LedgerStorage
+from dapr_ledger.storage import stored_entry_to_dict
 
 logger = logging.getLogger(__name__)
 
@@ -66,24 +63,10 @@ class ChainEntryResult:
     tamper_reasons: list[str]
 
 
-def _valid_schema_version(value: Any) -> bool:
-    return (
-        isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= MAX_SCHEMA_VERSION
-    )
-
-
-def _extract_schema_version(
-    entry: LedgerEntryData | StoredLedgerEntry | Mapping[str, Any],
-) -> Any:
-    if isinstance(entry, (LedgerEntryData, StoredLedgerEntry)):
-        return entry.schema_version
-    return entry["schema_version"] if "schema_version" in entry else 0
-
-
 def _extract_allow_chain_reset(
     entry: LedgerEntryData | StoredLedgerEntry | Mapping[str, Any],
 ) -> Any:
-    if isinstance(entry, (LedgerEntryData, StoredLedgerEntry)):
+    if not isinstance(entry, Mapping):
         return entry.allow_chain_reset
     return entry["allow_chain_reset"] if "allow_chain_reset" in entry else False
 
@@ -96,9 +79,9 @@ def _entry_to_canonical_dict(
     entry: LedgerEntryData | StoredLedgerEntry | Mapping[str, Any],
 ) -> dict[str, Any]:
     val = entry.get if isinstance(entry, Mapping) else lambda k, d=None: getattr(entry, k, d)
-    sv = _extract_schema_version(entry)
-    if not _valid_schema_version(sv):
-        raise ValueError(f"Invalid schema_version: {sv!r}")
+    sv = extract_schema_version(entry)
+    if sv is None:
+        raise ValueError("Invalid schema_version")
     acr = _extract_allow_chain_reset(entry)
     if not _valid_allow_chain_reset(acr):
         raise ValueError(f"Invalid allow_chain_reset: {acr!r}")
@@ -161,18 +144,14 @@ async def verify_entry(
     allowed_key_ids: Collection[str] | None = None,
 ) -> EntryVerificationResult:
     """Verify a single Ledger Entry's canonical SHA-256 hash and ES256 proof."""
-    raw_ts = (
-        entry.timestamp
-        if isinstance(entry, (LedgerEntryData, StoredLedgerEntry))
-        else entry.get("timestamp")
-    )
+    raw_ts = entry.get("timestamp") if isinstance(entry, Mapping) else entry.timestamp
     try:
         normalize_timestamp(raw_ts)  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return EntryVerificationResult(
             entry_hash="", digest=b"", tamper_reasons=["invalid_timestamp"]
         )
-    if not _valid_schema_version(_extract_schema_version(entry)):
+    if extract_schema_version(entry) is None:
         return EntryVerificationResult(
             entry_hash="", digest=b"", tamper_reasons=["schema_version_missing_or_invalid"]
         )
@@ -319,7 +298,7 @@ async def verify_chain(
     docs: Sequence[StoredLedgerEntry | Mapping[str, Any]],
     *,
     key_resolver: KeyResolver,
-    schema: SchemaSpec | None = None,
+    schema: SchemaSpec | LedgerSchema | None = None,
     expected_start_version: int = 1,
     expected_app_id: str | None = None,
     expected_ledger_id: str | None = None,
@@ -332,7 +311,7 @@ async def verify_chain(
     `expected_*` bind every entry to the ledger/stream being read, so a validly signed chain
     copied from another app, ledger or stream (same signing key) is reported as tampered.
     """
-    schema_table, _, _ = compile_schema_table(schema)
+    schemas = LedgerSchema.compile(schema)
     expected_context = {
         "app_id": expected_app_id,
         "ledger_id": expected_ledger_id,
@@ -345,7 +324,7 @@ async def verify_chain(
     seen_any = False
 
     for raw in docs:
-        doc = raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else dict(raw)
+        doc = stored_entry_to_dict(raw)
         reasons: list[str] = [
             f"context_mismatch:{field}"
             for field, expected in expected_context.items()
@@ -381,8 +360,8 @@ async def verify_chain(
         ):
             reasons.append("prev_hash_mismatch")
 
-        raw_sv = doc["schema_version"] if "schema_version" in doc else 0
-        valid_sv = _valid_schema_version(raw_sv)
+        raw_sv = extract_schema_version(doc)
+        valid_sv = raw_sv is not None
         if not valid_sv:
             reasons.append("schema_version_missing_or_invalid")
 
@@ -392,15 +371,11 @@ async def verify_chain(
             canonical_payload: dict[str, Any] = {}
         else:
             canonical_payload = raw_payload
-            if schema_table is not None and valid_sv:
-                model_cls = resolve_schema_for_version(schema_table, raw_sv)
-                if model_cls is None:
+            if schemas.is_typed and raw_sv is not None:
+                try:
+                    schemas.parse_payload(raw_sv, raw_payload)
+                except (UnregisteredSchemaVersionError, ValidationError):
                     reasons.append("schema_violation")
-                else:
-                    try:
-                        model_cls.model_validate(raw_payload)
-                    except ValidationError:
-                        reasons.append("schema_violation")
 
         raw_notes = doc.get("notes")
         if not isinstance(raw_notes, str) or not raw_notes.strip() or len(raw_notes) > 500:
@@ -503,42 +478,6 @@ def safe_compute_checkpoint_hash(
         )
     except (TypeError, ValueError, RecursionError):
         return None
-
-
-async def verify_producer_policy_snapshot(
-    storage: LedgerStorage,
-    *,
-    app_id: str,
-    ledger_id: str,
-    key_resolver: KeyResolver,
-    allowed_key_ids: Collection[str] | None = None,
-    policy: AllowlistPolicy | None = None,
-) -> Literal["unset", "opt_in", "sealed"]:
-    """Read and verify the signed producer-side ledger policy snapshot."""
-    snap = await storage.get_latest_snapshot(ledger_id, POLICY_STREAM_KEY)
-    if snap is None:
-        return "unset"
-    snap_check = await verify_stream_snapshot(
-        snap,
-        key_resolver=key_resolver,
-        expected_app_id=app_id,
-        expected_ledger_id=ledger_id,
-        expected_stream_key=POLICY_STREAM_KEY,
-        allowed_key_ids=allowed_key_ids,
-    )
-    reasons = list(snap_check.tamper_reasons)
-    if policy is not None:
-        decision = policy.is_authorized(app_id, ledger_id, snap.key_id)
-        if not decision:
-            reasons.append(decision.detail or "unauthorized_producer")
-    if reasons:
-        raise LedgerTamperedError(POLICY_STREAM_KEY, [f"policy:{r}" for r in reasons])
-    ver, eh = snap.snapshot.version, snap.snapshot.entry_hash
-    if ver == 1 and eh == POLICY_OPT_IN_HASH:
-        return "opt_in"
-    if ver == 2 and eh == POLICY_SEALED_HASH:
-        return "sealed"
-    raise LedgerTamperedError(POLICY_STREAM_KEY, ["policy:invalid_policy_state"])
 
 
 def _normalized_entry_dict(entry: LedgerEntryData) -> dict[str, Any]:
@@ -753,8 +692,13 @@ async def verify_incoming_attestation(
     *,
     key_resolver: KeyResolver,
     policy: AllowlistPolicy | None = None,
-) -> VerifiedHeadAttestation | RejectedEvent:
+    ledger_ids: Collection[str] | None = None,
+    expected_app_ids: Collection[str] | None = None,
+    allowed_key_ids: Collection[str] | None = None,
+) -> VerifiedHeadAttestation | IgnoredEvent | RejectedEvent:
     """Validate, authorize, and cryptographically verify an unwrapped Head Attestation dict."""
+    if policy is not None and (expected_app_ids is not None or allowed_key_ids is not None):
+        raise ValueError("Cannot pass both policy and expected_app_id/allowed_key_ids")
     if not isinstance(raw_event, dict):
         return _reject(DropReason.INVALID_EVENT_PAYLOAD, "invalid_event_payload", raw_event)
     try:
@@ -767,6 +711,8 @@ async def verify_incoming_attestation(
         )
 
     data = event.attestation
+    if ledger_ids is not None and data.ledger_id not in ledger_ids:
+        return IgnoredEvent(detail="ignored_ledger", raw_event=raw_event)
     if event.event_version != 1 or event.algorithm != "ES256":
         return _reject(
             DropReason.UNSUPPORTED_VERSION_OR_ALGORITHM,
@@ -799,7 +745,14 @@ async def verify_incoming_attestation(
             event,
         )
 
-    auth_err = _authorize_producer(data.app_id, data.ledger_id, event.key_id, policy=policy)
+    auth_err = _authorize_producer(
+        data.app_id,
+        data.ledger_id,
+        event.key_id,
+        policy=policy,
+        expected_app_ids=expected_app_ids,
+        allowed_key_ids=allowed_key_ids,
+    )
     if auth_err is not None:
         return _reject(auth_err[0], f"attestation_rejected:{auth_err[1]}", raw_event, event)
 
@@ -853,7 +806,12 @@ async def verify_incoming(
         if not accept_attestations:
             return IgnoredEvent(detail="ignored_head_attestation", raw_event=raw_event)
         return await verify_incoming_attestation(
-            raw_event, key_resolver=key_resolver, policy=policy
+            raw_event,
+            key_resolver=key_resolver,
+            policy=policy,
+            ledger_ids=ledger_ids,
+            expected_app_ids=expected_app_ids,
+            allowed_key_ids=allowed_key_ids,
         )
     return await verify_incoming_entry(
         raw_event,

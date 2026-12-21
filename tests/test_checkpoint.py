@@ -23,19 +23,19 @@ from dapr_ledger import (  # noqa: E402
     LocalPemKeyResolver,
     LocalSigner,
 )
-from dapr_ledger._internal import parse_reload_interval  # noqa: E402
-from dapr_ledger.checkpoint import (  # noqa: E402
-    _MAX_INFLIGHT_ATTESTATION_CHUNKS,
+from dapr_ledger._internal import (  # noqa: E402
     _cap_str,
-    _parse_utc,
-    _resolve_otel_meter,
+    parse_reload_interval,
+    parse_utc_timestamp,
 )
+from dapr_ledger.attestation import MAX_INFLIGHT_ATTESTATION_CHUNKS  # noqa: E402
 from dapr_ledger.errors import (  # noqa: E402
     BlobAlreadyExistsError,
     KeyResolutionTransientError,
     PreconditionFailedError,
     StorageUnavailableError,
 )
+from dapr_ledger.incidents import resolve_otel_meter  # noqa: E402
 from dapr_ledger.jcs import canonicalize  # noqa: E402
 from dapr_ledger.models import (  # noqa: E402
     AllowlistConfig,
@@ -48,7 +48,22 @@ from dapr_ledger.models import (  # noqa: E402
     StreamCursor,
     StreamHead,
 )
-from dapr_ledger.storage import checkpoint_blob_name, cursor_blob_name  # noqa: E402
+from dapr_ledger.storage import (  # noqa: E402
+    LEDGER_POLICY_MARKERS,
+    checkpoint_blob_name,
+    cursor_blob_name,
+    encode_storage_segment,
+    halt_blob_name,
+    halt_stream_id,
+    latest_checkpoint_blob,
+    parse_cursor_payload,
+    parse_cursor_records,
+    parse_incident_records,
+    parse_ledger_policy_markers,
+    policy_blob_name,
+    stream_blob_prefix,
+    validate_incident_limit,
+)
 from dapr_ledger.testing import (  # noqa: E402
     InMemoryCheckpointStorage,
     InMemoryEventPublisher,
@@ -89,11 +104,13 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
                 storage=InMemoryLedgerStorage(),
                 signer=signer,
                 publisher=pub,
+                background_worker=False,
             )
             ledger = runtime.get_ledger("app_config_ledger", stream_key="stream_key")
 
             await ledger.append({"rps": 100.0}, actor="alice", notes="v1", stream_key="rate-limits")
             await ledger.append({"rps": 250.0}, actor="bob", notes="v2", stream_key="rate-limits")
+            await ledger.flush()
 
             storage = InMemoryCheckpointStorage()
             receiver = CheckpointReceiver(
@@ -140,10 +157,13 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
             pub = InMemoryEventPublisher()
             storage = InMemoryLedgerStorage()
 
-            rt1 = LedgerRuntime.create(app_id="orders", storage=storage, signer=s1, publisher=pub)
+            rt1 = LedgerRuntime.create(
+                app_id="orders", storage=storage, signer=s1, publisher=pub, background_worker=False
+            )
             await rt1.get_ledger("orders_ledger", stream_key="stream_key").append(
                 {"total": 10}, actor="svc", notes="created", stream_key="ord-1"
             )
+            await rt1.flush()
             # Rotate key on producer (pass key_resolver so pre-rotation head verifies)
             resolver = LocalPemKeyResolver(
                 keys_by_id={
@@ -152,11 +172,17 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
                 }
             )
             rt2 = LedgerRuntime.create(
-                app_id="orders", storage=storage, signer=s2, publisher=pub, key_resolver=resolver
+                app_id="orders",
+                storage=storage,
+                signer=s2,
+                publisher=pub,
+                key_resolver=resolver,
+                background_worker=False,
             )
             await rt2.get_ledger("orders_ledger", stream_key="stream_key").append(
                 {"total": 20}, actor="svc", notes="updated", stream_key="ord-1"
             )
+            await rt2.flush()
 
             cp_storage = InMemoryCheckpointStorage()
             receiver = CheckpointReceiver(
@@ -198,11 +224,16 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
             s1 = LocalSigner(Path(tmp) / "k1.pem", public_key_export_path=Path(tmp) / "k1.pub.pem")
             pub = InMemoryEventPublisher()
             runtime = LedgerRuntime.create(
-                app_id="orders", storage=InMemoryLedgerStorage(), signer=s1, publisher=pub
+                app_id="orders",
+                storage=InMemoryLedgerStorage(),
+                signer=s1,
+                publisher=pub,
+                background_worker=False,
             )
             await runtime.get_ledger("orders_ledger", stream_key="stream_key").append(
                 {"ok": True}, actor="svc", notes="v1", stream_key="ord-1"
             )
+            await runtime.flush()
 
             cp_storage = _FaultyCheckpointStorage()
             receiver = CheckpointReceiver(
@@ -229,11 +260,16 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
             s1 = LocalSigner(Path(tmp) / "k1.pem", public_key_export_path=pub_path)
             pub = InMemoryEventPublisher()
             runtime = LedgerRuntime.create(
-                app_id="orders", storage=InMemoryLedgerStorage(), signer=s1, publisher=pub
+                app_id="orders",
+                storage=InMemoryLedgerStorage(),
+                signer=s1,
+                publisher=pub,
+                background_worker=False,
             )
             await runtime.get_ledger("orders_ledger", stream_key="stream_key").append(
                 {"ok": True}, actor="svc", notes="v1", stream_key="ord-1"
             )
+            await runtime.flush()
             ev = pub.events[0].model_dump(mode="json")
 
             cp_storage = _FaultyCheckpointStorage()
@@ -259,11 +295,16 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
             # (never leave a forked stream active)
             fork_pub = InMemoryEventPublisher()
             fork_rt = LedgerRuntime.create(
-                app_id="orders", storage=InMemoryLedgerStorage(), signer=s1, publisher=fork_pub
+                app_id="orders",
+                storage=InMemoryLedgerStorage(),
+                signer=s1,
+                publisher=fork_pub,
+                background_worker=False,
             )
             await fork_rt.get_ledger("orders_ledger", stream_key="stream_key").append(
                 {"ok": False}, actor="svc", notes="forked v1", stream_key="ord-1"
             )
+            await fork_rt.flush()
             fork = fork_pub.events[0].model_dump(mode="json")
             cp_storage.put_cursor_errors = [
                 PreconditionFailedError("c1"),
@@ -338,6 +379,7 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
                     publisher=pub,
                 )
                 await ledger.append({"ok": True}, actor="a", notes="v1", stream_key=stream_key)
+                await ledger.flush()
                 res = await receiver.handle_event(pub.events[0].model_dump(mode="json"))
                 self.assertEqual(res.action, "SUCCESS")
 
@@ -352,6 +394,7 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
                 publisher=fork_pub,
             )
             await fork_ledger.append({"ok": False}, actor="m", notes="fork", stream_key="s2")
+            await fork_ledger.flush()
             self.assertEqual(
                 (await receiver.handle_event(fork_pub.events[0].model_dump(mode="json"))).action,
                 "DROP",
@@ -397,7 +440,7 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
             AllowlistPolicy(AllowlistConfig(allow_all_local=True), reload_interval_seconds=-1.0)
         self.assertIsNone(_cap_str(None))
         with self.assertRaises(ValueError):
-            _parse_utc("not-a-date")
+            parse_utc_timestamp("not-a-date")
 
         pol_no_src = AllowlistPolicy(
             AllowlistConfig(apps={"a": AppAllowlistEntry(ledgers=["l1"], key_ids=["k1"])})
@@ -416,7 +459,7 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
         assert env_json is not None and env_json.allow_all_local
 
         with patch.dict(sys.modules, {"opentelemetry": object()}):
-            self.assertIsNone(_resolve_otel_meter(None))
+            self.assertIsNone(resolve_otel_meter(None))
 
         with tempfile.TemporaryDirectory() as tmp:
             priv_pem = Path(tmp) / "priv.pem"
@@ -451,7 +494,7 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
                 attestation_clock_skew_seconds=0.0,
                 meter=None,
             )
-            receiver._emit_counter("dapr_ledger.test")
+            receiver._incidents.emit_counter("dapr_ledger.test")
 
             # Transient storage error when dropping invalid non-dict payload -> RETRY
             cp_storage.put_incident_errors = [StorageUnavailableError("inc disk full")]
@@ -526,6 +569,7 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
             await ledger.append({"v": 1}, actor="a", notes="v1", stream_key="s1")
             await ledger.append({"v": 2}, actor="a", notes="v2", stream_key="s1")
             await ledger.append({"v": 3}, actor="a", notes="v3", stream_key="s1")
+            await ledger.flush()
 
             # Transient KeyResolutionTransientError -> RETRY
             with patch.object(
@@ -595,7 +639,10 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
                 updated_at="2026-12-12T12:00:00Z",
             )
             await cp_storage.put_cursor(halted_cur, None)
-            got_h, _ = await receiver._persist_halted_cursor(
+            from dapr_ledger.worm_state import heal_worm_stream, persist_halted_cursor
+
+            got_h, _ = await persist_halted_cursor(
+                receiver._storage,
                 "app1",
                 "orders",
                 "s-halted",
@@ -613,7 +660,7 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
                 update={"stream_key": "s-orphan", "status": "active", "halted_reason": None}
             )
             await cp_storage.put_cursor(orphan_cur, None)
-            orphan_state = await receiver._resolve_stream_state("app1", "orders", "s-orphan")
+            orphan_state = await heal_worm_stream(receiver._storage, "app1", "orders", "s-orphan")
             self.assertEqual(
                 (orphan_state.status, orphan_state.cursor, orphan_state.tip),
                 ("empty", None, None),
@@ -690,9 +737,17 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
             res_unauth = await receiver.handle_event(await _make_attest_ev(app_id="rogue-app"))
             self.assertIn("unauthorized_app_id:rogue-app", res_unauth.detail or "")
 
-            # Eviction in _attestation_chunks when exceeding _MAX_INFLIGHT_ATTESTATION_CHUNKS
-            for i in range(_MAX_INFLIGHT_ATTESTATION_CHUNKS):
-                receiver._attestation_chunks[("app1", "orders", f"old-{i}", "t", 2)] = {0: set()}
+            # Eviction in AttestationEvaluator when exceeding MAX_INFLIGHT_ATTESTATION_CHUNKS
+            for i in range(MAX_INFLIGHT_ATTESTATION_CHUNKS):
+                receiver._attestations.record_chunk(
+                    app_id="app1",
+                    ledger_id="orders",
+                    batch_id=f"old-{i}",
+                    attested_at_iso="t",
+                    chunk_index=0,
+                    total_chunks=2,
+                    stream_keys=set(),
+                )
             await receiver.handle_event(
                 await _make_attest_ev(
                     heads=[StreamHead(stream_key="s-halted", version=1, entry_hash="a" * 64)],
@@ -702,17 +757,17 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
                 )
             )
             self.assertLessEqual(
-                len(receiver._attestation_chunks), _MAX_INFLIGHT_ATTESTATION_CHUNKS
+                receiver._attestations.inflight_batch_count, MAX_INFLIGHT_ATTESTATION_CHUNKS
             )
 
-            # _check_attested_head skip branches: halted, below pinned, missing checkpoint
+            # check_head skip branches: halted, below pinned, missing checkpoint
             pinned_pol = AllowlistPolicy(
                 AllowlistConfig(
                     apps={"app1": AppAllowlistEntry(ledgers=["orders"], key_ids=[signer.key_id])},
                     expected_start_versions={"app1/orders/s-pinned": 5},
                 )
             )
-            receiver._policy = pinned_pol
+            policy.config = pinned_pol.config
             att_skip = await _make_attest_ev(
                 heads=[
                     StreamHead(stream_key="s-halted", version=1, entry_hash="a" * 64),
@@ -726,13 +781,13 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
             att_obj = HeadAttestationEvent.model_validate(att_skip)
             now_dt = datetime.now(tz=UTC)
             self.assertEqual(
-                await receiver._check_missing_attested_stream(
+                await receiver._attestations.check_missing_stream(
                     att_skip, att_obj, "never-seen", attested_at=now_dt
                 ),
                 "skipped",
             )
             self.assertEqual(
-                await receiver._check_missing_attested_stream(
+                await receiver._attestations.check_missing_stream(
                     att_skip, att_obj, "s-halted", attested_at=now_dt
                 ),
                 "skipped",
@@ -743,7 +798,7 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
             )
             await cp_storage.put_cursor(ghost_cur, None)
             self.assertEqual(
-                await receiver._check_missing_attested_stream(
+                await receiver._attestations.check_missing_stream(
                     att_skip, att_obj, "s-ghost", attested_at=now_dt
                 ),
                 "skipped",
@@ -828,6 +883,7 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
             )
             await ledger_race.append({"v": 1}, actor="a", notes="v1", stream_key="s-race")
             await ledger_race.append({"v": 2}, actor="a", notes="v2", stream_key="s-race")
+            await ledger_race.flush()
             self.assertEqual(
                 (
                     await race_receiver.handle_event(pub_race.events[0].model_dump(mode="json"))
@@ -849,6 +905,168 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
             await race_storage.put_checkpoint_if_absent(fork_v2)
             res_fork = await race_receiver.handle_event(v2_ev)
             self.assertEqual((res_fork.action, res_fork.detail), ("DROP", "fork_detected:v2"))
+
+
+class TestCheckpointStorageHelpers(unittest.TestCase):
+    def test_encode_prefix_and_latest_checkpoint(self) -> None:
+        self.assertEqual(encode_storage_segment("."), "%2E")
+        self.assertEqual(encode_storage_segment(".."), "%2E%2E")
+        self.assertEqual(encode_storage_segment("a/b:c"), "a%2Fb%3Ac")
+        self.assertEqual(encode_storage_segment("plain-_.~"), "plain-_.~")
+
+        self.assertEqual(stream_blob_prefix(), "")
+        self.assertEqual(stream_blob_prefix("app1"), "app1/")
+        self.assertEqual(stream_blob_prefix("app1", "orders"), "app1/orders/")
+        self.assertEqual(stream_blob_prefix("app1", "orders", "s1"), "app1/orders/s1/")
+        self.assertEqual(
+            stream_blob_prefix("app1", "orders", "s1", namespace="/halts/", leaf=True),
+            "halts/app1/orders/s1.json",
+        )
+        self.assertEqual(
+            stream_blob_prefix("app1", "orders", namespace="halts"), "halts/app1/orders/"
+        )
+        self.assertEqual(stream_blob_prefix(None, "orders", "s1"), "")
+        self.assertEqual(
+            stream_blob_prefix("app1", "orders", "s1", validate=True), "app1/orders/s1/"
+        )
+        for bad_args in (
+            ("bad/app", "orders", "s1"),
+            ("app1", "system.users", "s1"),
+            ("app1", "orders", "a/b"),
+        ):
+            with self.assertRaises(ValueError):
+                stream_blob_prefix(*bad_args, validate=True)
+
+        self.assertEqual(halt_blob_name("app1", "orders", "s1"), "halts/app1/orders/s1.json")
+        self.assertEqual(
+            policy_blob_name("app1", "orders", "sealed"), "policies/app1/orders/sealed.json"
+        )
+
+        prefix = "app1/orders/s1/"
+        candidates = [
+            "other/orders/s1/0000000099.json",
+            f"{prefix}sub/0000000099.json",
+            f"{prefix}0000000099.txt",
+            f"{prefix}١.json",
+            f"{prefix}0000000000.json",
+            f"{prefix}0000000002.json",
+            f"{prefix}0000000005.json",
+            f"{prefix}0000000003.json",
+        ]
+        self.assertEqual(
+            latest_checkpoint_blob(candidates, "app1", "orders", "s1"),
+            f"{prefix}0000000005.json",
+        )
+        self.assertIsNone(latest_checkpoint_blob(candidates[:5], "app1", "orders", "s1"))
+
+    def test_limit_and_halt_stream_guards(self) -> None:
+        self.assertEqual(validate_incident_limit(0), 0)
+        self.assertEqual(validate_incident_limit(25), 25)
+        for bad in (-1, True, False, "1"):
+            with self.assertRaises(ValueError):
+                validate_incident_limit(bad)  # type: ignore[arg-type]
+
+        base = dict(incident_id="i1", detected_at="2026-12-12T00:00:00Z", reason="r", raw_event={})
+        self.assertEqual(
+            halt_stream_id(
+                SecurityIncident(**base, halted=True, app_id="a", ledger_id="l", stream_key="s")
+            ),
+            ("a", "l", "s"),
+        )
+        self.assertIsNone(
+            halt_stream_id(
+                SecurityIncident(**base, halted=False, app_id="a", ledger_id="l", stream_key="s")
+            )
+        )
+        self.assertIsNone(
+            halt_stream_id(
+                SecurityIncident(**base, halted=True, app_id="a", ledger_id=None, stream_key="s")
+            )
+        )
+
+    def test_cursor_incident_and_policy_parsers(self) -> None:
+        cur_b = StreamCursor(
+            app_id="a",
+            ledger_id="l",
+            stream_key="b",
+            start_version=1,
+            last_version=1,
+            last_entry_hash="1" * 64,
+            last_checkpoint_hash="2" * 64,
+            updated_at="2026-12-12T00:00:00Z",
+        )
+        cur_a = cur_b.model_copy(update={"stream_key": "a"})
+
+        with self.assertLogs("dapr_ledger.storage", level="WARNING"):
+            self.assertIsNone(parse_cursor_payload(b"{bad", "a", "l", "b"))
+            self.assertIsNone(
+                parse_cursor_payload(cur_b.model_dump(mode="json"), "a", "l", "other")
+            )
+        self.assertEqual(parse_cursor_payload(cur_b.model_dump_json(), "a", "l", "b"), cur_b)
+
+        with self.assertLogs("dapr_ledger.storage", level="WARNING") as cur_logs:
+            parsed_cursors = parse_cursor_records(
+                [
+                    ("gone", None),
+                    ("bad", b"{bad"),
+                    (cursor_blob_name("a", "l", "wrong"), cur_b.model_dump(mode="json")),
+                    (cursor_blob_name("a", "l", "b"), cur_b.model_dump_json()),
+                    (cursor_blob_name("a", "l", "a"), cur_a.model_dump(mode="json")),
+                ]
+            )
+        self.assertEqual([c.stream_key for c in parsed_cursors], ["a", "b"])
+        self.assertTrue(any("Skipping corrupted cursor" in m for m in cur_logs.output))
+        self.assertTrue(any("Ignoring mismatched cursor" in m for m in cur_logs.output))
+
+        custom_cursors = parse_cursor_records(
+            [("custom:b", cur_b.model_dump_json())],
+            expected_key=lambda _a, _l, s: f"custom:{s}",
+        )
+        self.assertEqual(custom_cursors, [cur_b])
+
+        inc1 = SecurityIncident(
+            incident_id="i1", detected_at="2026-12-12T00:00:01Z", reason="r1", raw_event={}
+        )
+        inc2 = SecurityIncident(
+            incident_id="i2", detected_at="2026-12-12T00:00:02Z", reason="r2", raw_event={}
+        )
+        with self.assertLogs("dapr_ledger.storage", level="WARNING") as inc_logs:
+            parsed_incs = parse_incident_records(
+                [
+                    ("gone", None),
+                    ("k2", inc2.model_dump_json()),
+                    ("bad", "not-json"),
+                    ("k1", inc1.model_dump(mode="json")),
+                ],
+                label="halt",
+            )
+        self.assertEqual([i.incident_id for i in parsed_incs], ["i2", "i1"])
+        self.assertTrue(any("Skipping corrupted halt" in m for m in inc_logs.output))
+
+        self.assertEqual(LEDGER_POLICY_MARKERS, ("opt_in", "sealed"))
+        self.assertEqual(parse_ledger_policy_markers({}, "a", "l"), frozenset())
+        self.assertEqual(
+            parse_ledger_policy_markers({"opt_in": None, "sealed": None}, "a", "l"), frozenset()
+        )
+        opt_json = (
+            '{"app_id":"a","ledger_id":"l","marker":"opt_in","recorded_at":"2026-12-12T00:00:00Z"}'
+        )
+        sealed_dict = {
+            "app_id": "a",
+            "ledger_id": "l",
+            "marker": "sealed",
+            "recorded_at": "2026-12-12T00:00:01Z",
+        }
+        self.assertEqual(
+            parse_ledger_policy_markers({"opt_in": opt_json, "sealed": sealed_dict}, "a", "l"),
+            frozenset({"opt_in", "sealed"}),
+        )
+        with self.assertRaises(ValueError):
+            parse_ledger_policy_markers({"bogus": None}, "a", "l")  # type: ignore[dict-item]
+        with self.assertRaises(StorageUnavailableError):
+            parse_ledger_policy_markers({"opt_in": b"{bad"}, "a", "l")
+        with self.assertRaises(StorageUnavailableError):
+            parse_ledger_policy_markers({"opt_in": {**sealed_dict, "marker": "sealed"}}, "a", "l")
 
 
 if __name__ == "__main__":

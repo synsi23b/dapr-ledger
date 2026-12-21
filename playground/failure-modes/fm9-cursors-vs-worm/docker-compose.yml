@@ -1,0 +1,305 @@
+name: dapr-ledger-fm9
+
+services:
+  redis-state:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 2s
+      retries: 10
+
+  redis-pubsub:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 2s
+      retries: 10
+
+  init-keys:
+    image: ${PLAYGROUND_FM_IMAGE:-dapr-ledger-playground-fm:local}
+    build:
+      context: ../../..
+      dockerfile: playground/failure-modes/Dockerfile
+      args:
+        DAPR_LEDGER_SPEC: ${DAPR_LEDGER_SPEC:-/tmp/dapr-ledger-src}
+    command: ["python", "/app/init_keys.py"]
+    restart: "no"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      PRODUCER_APP_ID: ${PRODUCER_APP_ID:-playground-producer}
+      PRODUCER_LEDGER_ID: ${PRODUCER_LEDGER_ID:-demo_ledger}
+      SIGNING_KEY_PATH: /data/keys/producer.pem
+      PUBLIC_KEY_EXPORT_PATH: /data/public-keys/producer.pub.pem
+      ALLOWLIST_PATH: /data/config/allowlist.json
+      CHECKPOINT_DIR: ${FM9_CHECKPOINT_DIR:-/data/checkpoint-store/gen1}
+    volumes:
+      - fm9-keys:/data/keys
+      - fm9-public-keys:/data/public-keys
+      - fm9-config:/data/config
+      - fm9-checkpoints:/data/checkpoint-store
+
+  checkpoint-receiver:
+    image: ${CHECKPOINT_IMAGE:-dapr-ledger-checkpoint:local}
+    build:
+      context: ../../..
+      dockerfile: Dockerfile
+      args:
+        EXTRAS: ${CHECKPOINT_EXTRAS:-fastapi}
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:${FM9_RECEIVER_PORT:-8209}:8000"
+    environment:
+      CHECKPOINT_STORAGE_BACKEND: file
+      CHECKPOINT_DIR: ${FM9_CHECKPOINT_DIR:-/data/checkpoint-store/gen1}
+      KEY_RESOLVER_BACKEND: local
+      LOCAL_PUBLIC_KEY_PATH: /data/public-keys
+      ALLOWLIST_PATH: /data/config/allowlist.json
+      ALLOWLIST_RELOAD_INTERVAL_SECONDS: "2"
+      DAPR_PUBSUB_NAME: ${DAPR_PUBSUB_NAME:-pubsub}
+      LEDGER_TOPIC: ${LEDGER_TOPIC:-ledger-entries}
+      APP_API_TOKEN: ${PLAYGROUND_APP_API_TOKEN:-playground-dapr-app-token}
+      AUTH_MODE: insecure-headers
+      DAPR_LEDGER_INSECURE_DEV: "1"
+      ATTESTATION_CLOCK_SKEW_SECONDS: "5"
+      GAP_TIMEOUT_SECONDS: "15"
+      DASHBOARD_ENABLED: ${DASHBOARD_ENABLED:-true}
+      LOG_FORMAT: ${LOG_FORMAT:-text}
+    volumes:
+      - fm9-public-keys:/data/public-keys:ro
+      - fm9-config:/data/config:ro
+      - fm9-checkpoints:/data/checkpoint-store
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "/app/.venv/bin/python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)",
+        ]
+      interval: 3s
+      timeout: 2s
+      retries: 10
+      start_period: 2s
+    depends_on:
+      init-keys:
+        condition: service_completed_successfully
+
+  checkpoint-dapr:
+    image: daprio/daprd:1.15.4
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    network_mode: "service:checkpoint-receiver"
+    command:
+      - "./daprd"
+      - "--app-id"
+      - "checkpoint-receiver"
+      - "--app-port"
+      - "8000"
+      - "--dapr-http-port"
+      - "3501"
+      - "--resources-path"
+      - "/components"
+      - "--log-level"
+      - "info"
+    environment:
+      APP_API_TOKEN: ${PLAYGROUND_APP_API_TOKEN:-playground-dapr-app-token}
+    volumes:
+      - ../common/dapr/components-split:/components:ro
+    depends_on:
+      checkpoint-receiver:
+        condition: service_healthy
+      redis-state:
+        condition: service_healthy
+      redis-pubsub:
+        condition: service_healthy
+
+  producer-dapr:
+    image: daprio/daprd:1.15.4
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:${FM9_DAPR_PORT:-3609}:3500"
+    command:
+      - "./daprd"
+      - "--app-id"
+      - "${PRODUCER_APP_ID:-playground-producer}"
+      - "--dapr-http-port"
+      - "3500"
+      - "--dapr-listen-addresses"
+      - "0.0.0.0"
+      - "--resources-path"
+      - "/components"
+      - "--log-level"
+      - "info"
+    volumes:
+      - ../common/dapr/components-split:/components:ro
+    depends_on:
+      redis-state:
+        condition: service_healthy
+      redis-pubsub:
+        condition: service_healthy
+
+  reconcile-gate:
+    image: ${PLAYGROUND_FM_IMAGE:-dapr-ledger-playground-fm:local}
+    build:
+      context: ../../..
+      dockerfile: playground/failure-modes/Dockerfile
+      args:
+        DAPR_LEDGER_SPEC: ${DAPR_LEDGER_SPEC:-/tmp/dapr-ledger-src}
+    command: ["python", "-m", "dapr_ledger.reconcile", "--json"]
+    restart: "no"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
+    environment:
+      DAPR_HTTP_URL: http://producer-dapr:3500
+      RECEIVER_URL: http://checkpoint-receiver:8000
+      DAPR_APP_ID: ${PRODUCER_APP_ID:-playground-producer}
+      LEDGER_IDS: ${PRODUCER_LEDGER_ID:-demo_ledger}
+      DAPR_STATESTORE_NAME: ${DAPR_STATESTORE_NAME:-statestore}
+      DAPR_PUBSUB_NAME: ${DAPR_PUBSUB_NAME:-pubsub}
+      LEDGER_TOPIC: ${LEDGER_TOPIC:-ledger-entries}
+      LOCAL_PUBLIC_KEY_PATH: /data/public-keys
+      ALLOWLIST_PATH: /data/config/allowlist.json
+      RECONCILE_MODE: ${RECONCILE_MODE:-verify}
+    volumes:
+      - fm9-public-keys:/data/public-keys:ro
+      - fm9-config:/data/config:ro
+      - fm9-checkpoints:/data/checkpoint-store:ro
+    depends_on:
+      init-keys:
+        condition: service_completed_successfully
+      checkpoint-receiver:
+        condition: service_healthy
+      producer-dapr:
+        condition: service_started
+      checkpoint-dapr:
+        condition: service_started
+
+  producer:
+    image: ${PLAYGROUND_FM_IMAGE:-dapr-ledger-playground-fm:local}
+    build:
+      context: ../../..
+      dockerfile: playground/failure-modes/Dockerfile
+      args:
+        DAPR_LEDGER_SPEC: ${DAPR_LEDGER_SPEC:-/tmp/dapr-ledger-src}
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
+    environment:
+      DAPR_HTTP_URL: http://producer-dapr:3500
+      DAPR_APP_ID: ${PRODUCER_APP_ID:-playground-producer}
+      LEDGER_ID: ${PRODUCER_LEDGER_ID:-demo_ledger}
+      DAPR_PUBSUB_NAME: ${DAPR_PUBSUB_NAME:-pubsub}
+      LEDGER_TOPIC: ${LEDGER_TOPIC:-ledger-entries}
+      SIGNING_KEY_PATH: /data/keys/producer.pem
+      PRODUCER_STREAM: ${PRODUCER_STREAM:-heartbeat}
+      PRODUCER_INTERVAL_SECONDS: ${PRODUCER_INTERVAL_SECONDS:-5}
+      PRODUCER_ATTEST_EVERY: ${PRODUCER_ATTEST_EVERY:-0}
+    volumes:
+      - fm9-keys:/data/keys:ro
+    depends_on:
+      init-keys:
+        condition: service_completed_successfully
+      reconcile-gate:
+        condition: service_completed_successfully
+      producer-dapr:
+        condition: service_started
+      checkpoint-dapr:
+        condition: service_started
+
+  cli:
+    profiles:
+      - cli
+    image: ${PLAYGROUND_FM_IMAGE:-dapr-ledger-playground-fm:local}
+    build:
+      context: ../../..
+      dockerfile: playground/failure-modes/Dockerfile
+      args:
+        DAPR_LEDGER_SPEC: ${DAPR_LEDGER_SPEC:-/tmp/dapr-ledger-src}
+    entrypoint: ["dapr-ledger-cli"]
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
+    environment:
+      DAPR_HTTP_URL: http://producer-dapr:3500
+      RECEIVER_URL: http://checkpoint-receiver:8000
+      DAPR_APP_ID: ${PRODUCER_APP_ID:-playground-producer}
+      LEDGER_ID: ${PRODUCER_LEDGER_ID:-demo_ledger}
+      DAPR_PUBSUB_NAME: ${DAPR_PUBSUB_NAME:-pubsub}
+      LEDGER_TOPIC: ${LEDGER_TOPIC:-ledger-entries}
+      SIGNING_KEY_PATH: /data/keys/producer.pem
+    volumes:
+      - fm9-keys:/data/keys:ro
+      - fm9-public-keys:/data/public-keys:ro
+      - fm9-config:/data/config:ro
+      - fm9-checkpoints:/data/checkpoint-store:ro
+    depends_on:
+      init-keys:
+        condition: service_completed_successfully
+      producer-dapr:
+        condition: service_started
+
+  lab:
+    profiles:
+      - lab
+    image: ${PLAYGROUND_FM_IMAGE:-dapr-ledger-playground-fm:local}
+    build:
+      context: ../../..
+      dockerfile: playground/failure-modes/Dockerfile
+      args:
+        DAPR_LEDGER_SPEC: ${DAPR_LEDGER_SPEC:-/tmp/dapr-ledger-src}
+    entrypoint: []
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
+    volumes:
+      - fm9-keys:/data/keys
+      - fm9-public-keys:/data/public-keys
+      - fm9-config:/data/config
+      - fm9-checkpoints:/data/checkpoint-store
+    depends_on:
+      init-keys:
+        condition: service_completed_successfully
+
+volumes:
+  fm9-keys:
+  fm9-public-keys:
+  fm9-config:
+  fm9-checkpoints:

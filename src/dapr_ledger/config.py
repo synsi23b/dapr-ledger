@@ -1,0 +1,100 @@
+from __future__ import annotations
+
+import os
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Literal
+
+from dapr_ledger._internal import parse_env_bool as parse_env_bool
+from dapr_ledger._internal import parse_reload_interval as parse_reload_interval
+from dapr_ledger._internal import resolve_app_id as resolve_app_id
+from dapr_ledger._internal import split_env_csv as split_env_csv
+from dapr_ledger.allowlist import AllowlistPolicy
+from dapr_ledger.dapr_http import ENV_API_TOKEN as ENV_API_TOKEN
+from dapr_ledger.dapr_http import resolve_dapr_api_token as resolve_dapr_api_token
+from dapr_ledger.dapr_http import resolve_dapr_http_url as resolve_dapr_http_url
+from dapr_ledger.signing import KeyResolver, LocalPemKeyResolver, LocalSigner
+
+
+def resolve_key_resolver_backend(
+    backend: str | None = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+    allowed_vault_hosts: Sequence[str] = (),
+    auto_detect_azure: bool = False,
+) -> Literal["local", "azure"]:
+    """Resolve and validate the KeyResolver backend ('local' or 'azure')."""
+    env = os.environ if environ is None else environ
+    raw = (
+        (backend.strip().lower() if backend is not None else "")
+        or env.get("KEY_RESOLVER_BACKEND", "").strip().lower()
+        or ("azure" if auto_detect_azure and allowed_vault_hosts else "local")
+    )
+    if raw not in ("local", "azure"):
+        raise ValueError(f"Unsupported KEY_RESOLVER_BACKEND: {raw!r}")
+    return raw  # type: ignore[return-value]
+
+
+def build_key_resolver(
+    *,
+    backend: str = "local",
+    public_key_path: Path | None = None,
+    signing_key_path: Path | None = None,
+    allowed_vault_hosts: Sequence[str] = (),
+    allowed_key_names: Sequence[str] = (),
+    reload_interval_seconds: float | None = None,
+    allow_unsafe_azure: bool = False,
+) -> KeyResolver:
+    """Construct the configured KeyResolver adapter for local PEM or Azure Key Vault."""
+    if backend == "azure":
+        from dapr_ledger.azure import AzureKeyVaultKeyResolver
+
+        key_names = tuple(allowed_key_names) or None
+        if allow_unsafe_azure and not allowed_vault_hosts:
+            return AzureKeyVaultKeyResolver.create_unsafe(allowed_key_names=key_names)
+        return AzureKeyVaultKeyResolver(
+            allowed_vault_hosts=tuple(allowed_vault_hosts),
+            allowed_key_names=key_names,
+        )
+    if public_key_path is not None:
+        return LocalPemKeyResolver(
+            key_path=public_key_path,
+            reload_interval_seconds=reload_interval_seconds,
+        )
+    if signing_key_path is not None:
+        signer = LocalSigner(signing_key_path)
+        return LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
+    raise ValueError(
+        "KeyResolver requires --public-key-path / LOCAL_PUBLIC_KEY_PATH, "
+        "--signing-key-path / SIGNING_KEY_PATH, or KEY_RESOLVER_BACKEND=azure"
+    )
+
+
+def build_allowlist_policy(
+    environ: Mapping[str, str] | None = None,
+    *,
+    allowlist_path: Path | None = None,
+    insecure_dev: bool = False,
+    optional: bool = False,
+    reload_interval_seconds: float | None = None,
+) -> AllowlistPolicy | None:
+    """Construct an AllowlistPolicy from an explicit path or environment mapping."""
+    if allowlist_path is not None:
+        return AllowlistPolicy.from_env(
+            {"ALLOWLIST_PATH": str(allowlist_path)},
+            reload_interval_seconds=reload_interval_seconds,
+        )
+    env = os.environ if environ is None else environ
+    if optional and not (
+        env.get("ALLOWLIST_PATH", "").strip() or env.get("ALLOWLIST_JSON", "").strip()
+    ):
+        return None
+    if insecure_dev:
+        return AllowlistPolicy.from_env_insecure_dev(
+            env,
+            reload_interval_seconds=reload_interval_seconds,
+        )
+    return AllowlistPolicy.from_env(
+        env,
+        reload_interval_seconds=reload_interval_seconds,
+    )

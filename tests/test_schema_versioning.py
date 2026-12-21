@@ -17,19 +17,20 @@ from dapr_ledger import (  # noqa: E402
     LedgerEntry,
     LedgerEntryAppendedEvent,
     LedgerRuntime,
+    LedgerSchema,
     LedgerSubscriber,
     LedgerTamperedError,
     LocalPemKeyResolver,
     LocalSigner,
     NullPublisher,
+    UnregisteredSchemaVersionError,
 )
 from dapr_ledger.models import (  # noqa: E402
     CheckpointRecord,
     LedgerEntryData,
-    compile_schema_table,
-    resolve_schema_for_version,
 )
-from dapr_ledger.reconcile import replay_ahead_entries, restore_stream_from_worm  # noqa: E402
+from dapr_ledger.reconcile import Reconciler  # noqa: E402
+from dapr_ledger.schema import extract_schema_version  # noqa: E402
 from dapr_ledger.testing import InMemoryLedgerStorage  # noqa: E402
 from dapr_ledger.verification import (  # noqa: E402
     canonical_entry_digest,
@@ -57,64 +58,120 @@ class _OtherModel(BaseModel):
 
 
 class TestSchemaVersioning(unittest.IsolatedAsyncioTestCase):
-    def test_compile_schema_table_flattening_and_validation(self) -> None:
-        table, pairs, active_sv = compile_schema_table([(5, _OrderV2), (0, _OrderV1)])
-        self.assertEqual(
-            table,
-            (_OrderV1, _OrderV1, _OrderV1, _OrderV1, _OrderV1, _OrderV2),
-        )
-        self.assertEqual(pairs, ((0, _OrderV1), (5, _OrderV2)))
-        self.assertEqual(active_sv, 5)
-        assert table is not None
+    def test_ledger_schema_compilation_lookup_validation_and_reconcile(self) -> None:
+        # Singleton untyped v0 & idempotent pre-compiled passthrough
+        self.assertIs(LedgerSchema.compile(), LedgerSchema.compile(None))
+        self.assertFalse(LedgerSchema.compile().is_typed)
+        self.assertIsNone(LedgerSchema.compile().active)
+        self.assertEqual(LedgerSchema.compile().version, 0)
+        self.assertIsNone(LedgerSchema.compile().resolve(0))
+        self.assertEqual(LedgerSchema.compile().parse_payload(0, {"raw": 1}), {"raw": 1})
+
+        compiled = LedgerSchema.compile([(5, _OrderV2), (0, _OrderV1)])
+        self.assertTrue(compiled.is_typed)
+        self.assertIs(compiled.active, _OrderV2)
+        self.assertEqual(compiled.version, 5)
+        self.assertIs(LedgerSchema.compile(compiled), compiled)
+        self.assertIs(LedgerSchema.compile(compiled, schema_version=5), compiled)
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            LedgerSchema.compile(compiled, schema_version=4)
         for sv in range(5):
-            self.assertIs(resolve_schema_for_version(table, sv), _OrderV1)
-        self.assertIs(resolve_schema_for_version(table, 5), _OrderV2)
-        self.assertIs(resolve_schema_for_version(table, 99), _OrderV2)
+            self.assertIs(compiled.resolve(sv), _OrderV1)
+        self.assertIs(compiled.resolve(5), _OrderV2)
+        self.assertIs(compiled.resolve(99), _OrderV2)
 
-        single_table, single_pairs, single_sv = compile_schema_table(_OrderV1)
-        self.assertEqual(single_table, (_OrderV1,))
-        self.assertEqual(single_pairs, ((0, _OrderV1),))
-        self.assertEqual(single_sv, 0)
+        # Canonical minimal-prefix trimming & high write_version avoids 65536-slot allocation
+        single = LedgerSchema.compile(_OrderV1)
+        self.assertEqual(single._table, (_OrderV1,))
+        bumped = LedgerSchema.compile(_OrderV1, schema_version=MAX_SCHEMA_VERSION)
+        self.assertEqual(bumped.version, MAX_SCHEMA_VERSION)
+        self.assertEqual(bumped._table, (_OrderV1,))
+        trimmed = LedgerSchema.compile([(0, _OrderV1), (3, _OrderV1)])
+        self.assertEqual(trimmed._table, (_OrderV1,))
+        self.assertEqual(trimmed.version, 3)
 
-        bumped_table, _, bumped_sv = compile_schema_table(_OrderV1, schema_version=3)
-        self.assertEqual(bumped_table, (_OrderV1, _OrderV1, _OrderV1, _OrderV1))
-        self.assertEqual(bumped_sv, 3)
+        gapped = LedgerSchema.compile([(2, _OrderV2)])
+        self.assertEqual(gapped.version, 2)
+        self.assertIsNone(gapped.resolve(0))
+        self.assertIsNone(gapped.resolve(1))
+        self.assertIs(gapped.resolve(2), _OrderV2)
+        with self.assertRaises(UnregisteredSchemaVersionError) as unreg_ctx:
+            gapped.parse_payload(1, {"order_id": "o-1"})
+        self.assertEqual(unreg_ctx.exception.schema_version, 1)
 
-        gapped_table, _, gapped_sv = compile_schema_table([(2, _OrderV2)])
-        self.assertEqual(gapped_table, (None, None, _OrderV2))
-        self.assertEqual(gapped_sv, 2)
-        assert gapped_table is not None
-        self.assertIsNone(resolve_schema_for_version(gapped_table, 0))
-        self.assertIsNone(resolve_schema_for_version(gapped_table, 1))
-        self.assertIs(resolve_schema_for_version(gapped_table, 2), _OrderV2)
+        # Fast-path parse_payload skips re-validation when already target model instance
+        inst = _OrderV1(order_id="o-1", amount=5.0)
+        self.assertIs(compiled.parse_payload(0, inst), inst)
+        validated, dumped = compiled.validate_write(
+            {"order_id": "o-2", "total_cents": 100, "currency": "USD"}
+        )
+        self.assertIsInstance(validated, _OrderV2)
+        self.assertEqual(dumped["total_cents"], 100)
 
-        none_table, none_pairs, none_sv = compile_schema_table(None, schema_version=4)
-        self.assertIsNone(none_table)
-        self.assertIsNone(none_pairs)
-        self.assertEqual(none_sv, 4)
+        # Untyped validate_write accepts BaseModel/dict and rejects scalars
+        untyped = LedgerSchema.compile(None, schema_version=4)
+        self.assertEqual(untyped.version, 4)
+        bm_out, bm_dict = untyped.validate_write(inst)
+        self.assertEqual(bm_out, bm_dict)
+        self.assertEqual(bm_dict["order_id"], "o-1")
+        with self.assertRaises(TypeError):
+            untyped.validate_write("not-a-dict")
 
+        # reconcile full matrix (no-op, identical typed, conflict, late binding)
+        self.assertIs(compiled.reconcile(), compiled)
+        self.assertIs(compiled.reconcile([(5, _OrderV2), (0, _OrderV1)]), compiled)
+        self.assertIs(compiled.reconcile(compiled, schema_version=5), compiled)
+        self.assertIs(compiled.reconcile(None, schema_version=5), compiled)
+        with self.assertRaisesRegex(ValueError, "schema conflict"):
+            compiled.reconcile(_OtherModel)
+        with self.assertRaisesRegex(ValueError, "schema_version conflict"):
+            compiled.reconcile(None, schema_version=9)
+        self.assertIs(untyped.reconcile(None, schema_version=4), untyped)
+        with self.assertRaisesRegex(ValueError, "schema_version conflict"):
+            untyped.reconcile(_OrderV1, schema_version=2)
+        late = LedgerSchema.compile().reconcile(_OrderV1, schema_version=2)
+        self.assertTrue(late.is_typed)
+        self.assertEqual(late.version, 2)
+
+        # extract_schema_version across Mapping, model, scalar, and invalid values
+        self.assertEqual(extract_schema_version({}), 0)
+        self.assertEqual(extract_schema_version({"schema_version": 7}), 7)
+        self.assertIsNone(extract_schema_version({"schema_version": None}))
+        self.assertIsNone(extract_schema_version({"schema_version": True}))
+        self.assertIsNone(extract_schema_version({"schema_version": -1}))
+        self.assertEqual(extract_schema_version(3), 3)
+        self.assertIsNone(extract_schema_version(True))
+        self.assertIsNone(extract_schema_version(MAX_SCHEMA_VERSION + 1))
+
+        class _HasSv:
+            schema_version = 9
+
+        self.assertEqual(extract_schema_version(_HasSv()), 9)
+        self.assertIsNone(extract_schema_version(object()))
+
+        # Compilation validation errors
         with self.assertRaises(TypeError):
-            compile_schema_table(None, schema_version=True)  # type: ignore[arg-type]
+            LedgerSchema.compile(None, schema_version=True)  # type: ignore[arg-type]
         with self.assertRaises(TypeError):
-            compile_schema_table(None, schema_version="1")  # type: ignore[arg-type]
+            LedgerSchema.compile(None, schema_version="1")  # type: ignore[arg-type]
         with self.assertRaises(ValueError):
-            compile_schema_table(None, schema_version=-1)
+            LedgerSchema.compile(None, schema_version=-1)
         with self.assertRaises(ValueError):
-            compile_schema_table(None, schema_version=MAX_SCHEMA_VERSION + 1)
+            LedgerSchema.compile(None, schema_version=MAX_SCHEMA_VERSION + 1)
         with self.assertRaises(TypeError):
-            compile_schema_table(dict)  # type: ignore[arg-type]
+            LedgerSchema.compile(dict)  # type: ignore[arg-type]
         with self.assertRaises(TypeError):
-            compile_schema_table("bad")  # type: ignore[arg-type]
+            LedgerSchema.compile("bad")  # type: ignore[arg-type]
         with self.assertRaises(ValueError):
-            compile_schema_table([])
+            LedgerSchema.compile([])
         with self.assertRaises(TypeError):
-            compile_schema_table([(0, _OrderV1, "extra")])  # type: ignore[list-item]
+            LedgerSchema.compile([(0, _OrderV1, "extra")])  # type: ignore[list-item]
         with self.assertRaises(TypeError):
-            compile_schema_table([(0, dict)])  # type: ignore[list-item]
+            LedgerSchema.compile([(0, dict)])  # type: ignore[list-item]
         with self.assertRaises(ValueError):
-            compile_schema_table([(0, _OrderV1), (0, _OrderV2)])
+            LedgerSchema.compile([(0, _OrderV1), (0, _OrderV2)])
         with self.assertRaises(ValueError):
-            compile_schema_table([(5, _OrderV2), (0, _OrderV1)], schema_version=4)
+            LedgerSchema.compile([(5, _OrderV2), (0, _OrderV1)], schema_version=4)
 
     async def test_stream_evolution_across_schema_versions_and_reads(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -132,7 +189,6 @@ class TestSchemaVersioning(unittest.IsolatedAsyncioTestCase):
             )
             l1 = rt1.get_ledger("orders", _OrderV1, stream_key="order_id")
             self.assertEqual(l1.schema_version, 0)
-            self.assertEqual(l1.schema_table, (_OrderV1,))
             self.assertIs(l1.schema_for_version(0), _OrderV1)
             e1 = await l1.append(
                 _OrderV1(order_id="o-1", amount=10.5),
@@ -168,10 +224,9 @@ class TestSchemaVersioning(unittest.IsolatedAsyncioTestCase):
             l3 = rt3.get_ledger("orders", schemas, stream_key="order_id")
             self.assertIs(l3.schema, _OrderV2)
             self.assertEqual(l3.schema_version, 5)
-            self.assertEqual(
-                l3.schema_table,
-                (_OrderV1, _OrderV1, _OrderV1, _OrderV1, _OrderV1, _OrderV2),
-            )
+            for sv in range(5):
+                self.assertIs(l3.schema_for_version(sv), _OrderV1)
+            self.assertIs(l3.schema_for_version(5), _OrderV2)
             e3 = await l3.append(
                 _OrderV2(order_id="o-1", total_cents=2500, currency="USD"),
                 actor="bob",
@@ -335,6 +390,7 @@ class TestSchemaVersioning(unittest.IsolatedAsyncioTestCase):
                 signer=signer,
                 publisher=_CapturePublisher(),
                 key_resolver=resolver,
+                background_worker=False,
             )
             l_v1 = rt.get_ledger("orders", _OrderV1, stream_key="order_id")
             await l_v1.append(
@@ -342,12 +398,14 @@ class TestSchemaVersioning(unittest.IsolatedAsyncioTestCase):
                 actor="alice",
                 notes="v1",
             )
+            await l_v1.flush()
             rt2 = LedgerRuntime.create(
                 app_id="shop",
                 storage=storage,
                 signer=signer,
                 publisher=_CapturePublisher(),
                 key_resolver=resolver,
+                background_worker=False,
             )
             l_v2 = rt2.get_ledger("orders", [(5, _OrderV2), (0, _OrderV1)], stream_key="order_id")
             await l_v2.append(
@@ -355,6 +413,7 @@ class TestSchemaVersioning(unittest.IsolatedAsyncioTestCase):
                 actor="alice",
                 notes="v2",
             )
+            await l_v2.flush()
 
             received: list[tuple[int, Any]] = []
             sub = LedgerSubscriber(
@@ -363,11 +422,8 @@ class TestSchemaVersioning(unittest.IsolatedAsyncioTestCase):
                 ledger_id="orders",
                 on_entry=lambda ev, payload: received.append((ev.entry.schema_version, payload)),
             )
-            self.assertEqual(
-                sub.schema_table,
-                (_OrderV1, _OrderV1, _OrderV1, _OrderV1, _OrderV1, _OrderV2),
-            )
             self.assertIs(sub.schema_for_version(0), _OrderV1)
+            self.assertIs(sub.schema_for_version(4), _OrderV1)
             self.assertIs(sub.schema_for_version(5), _OrderV2)
 
             for ev in published:
@@ -468,13 +524,12 @@ class TestSchemaVersioning(unittest.IsolatedAsyncioTestCase):
 
             restored_pool = _FakePool()
             restored_pg = PostgresLedgerStorage(pool=restored_pool)
-            res = await restore_stream_from_worm(
-                ledger_id="orders",
-                stream_key="o-1",
-                worm_checkpoints=[cp],
+            restored_rec = await Reconciler(
+                app_id="shop",
                 producer_storage=restored_pg,
                 key_resolver=resolver,
-            )
+            ).inspect("orders", "o-1", worm_checkpoints=[cp])
+            res = await restored_rec.restore()
             self.assertEqual(res.restored_versions, [1])
             self.assertEqual(restored_pool.entries[0]["schema_version"], 5)
 
@@ -493,23 +548,21 @@ class TestSchemaVersioning(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(got.schema_version, 5)
             self.assertIsInstance(got.payload, _OrderV2)
 
-            # Verify replay_ahead_entries preserves schema_version via _doc_to_event
+            # Verify replay_ahead preserves schema_version via stored_entry_to_event
             replayed: list[LedgerEntryAppendedEvent] = []
 
             class _ReplayPub:
                 async def publish(self, topic: str, event: LedgerEntryAppendedEvent) -> None:
                     replayed.append(event)
 
-            replayed_vers = await replay_ahead_entries(
+            replay_rec = await Reconciler(
                 app_id="shop",
-                ledger_id="orders",
-                stream_key="o-1",
                 producer_storage=restored_pg,
                 publisher=_ReplayPub(),
                 key_resolver=resolver,
                 topic_name="ledger-entries",
-                after_version=0,
-            )
+            ).inspect("orders", "o-1", worm_checkpoints=[])
+            replayed_vers = await replay_rec.replay_ahead()
             self.assertEqual(replayed_vers, [1])
             self.assertEqual(replayed[0].entry.schema_version, 5)
 

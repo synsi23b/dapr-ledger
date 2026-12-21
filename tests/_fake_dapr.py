@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
 from urllib.parse import unquote
 
@@ -32,9 +32,11 @@ class FakeDaprSidecar:
         self.published: list[tuple[str, str, dict[str, Any]]] = []
         self.requests: list[tuple[str, str, dict[str, str], Any]] = []
         self.fail_next_status: int | None = None
+        self.drop_next_publish: bool = False
         self.inject_conflict_on_next_tx: bool = False
         self.on_before_transaction: Callable[[dict[str, Any]], None] | None = None
         self.on_before_save: Callable[[list[dict[str, Any]]], None] | None = None
+        self.on_publish: Callable[[str, str, dict[str, Any]], Awaitable[None]] | None = None
         self.aclose_count: int = 0
 
     def transport(self) -> httpx2.AsyncBaseTransport:
@@ -81,9 +83,14 @@ class FakeDaprSidecar:
 
         path = request.url.path
         if request.method == "POST" and path.startswith("/v1.0/publish/"):
+            if self.drop_next_publish:
+                self.drop_next_publish = False
+                return httpx2.Response(503, json={"error": "simulated_pubsub_outage"})
             parts = path[len("/v1.0/publish/") :].split("/", 1)
             if len(parts) == 2:
                 self.published.append((parts[0], parts[1], body))
+                if self.on_publish is not None:
+                    await self.on_publish(parts[0], parts[1], body)
                 return httpx2.Response(204)
 
         prefix = f"/v1.0/state/{self.store_name}"
@@ -99,6 +106,13 @@ class FakeDaprSidecar:
                 return httpx2.Response(204)
             val, ver = self.items[key]
             return httpx2.Response(200, json=val, headers={"ETag": str(ver)})
+
+        if request.method == "DELETE" and tail.startswith("/"):
+            key = unquote(tail[1:])
+            if key in self.items and self.partitions.get(key, "") == pk:
+                del self.items[key]
+                del self.partitions[key]
+            return httpx2.Response(204)
 
         if request.method == "POST" and tail == "":
             if self.on_before_save is not None:

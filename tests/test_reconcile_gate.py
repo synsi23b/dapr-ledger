@@ -16,6 +16,9 @@ from unittest.mock import patch
 import httpx2
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from _fake_azure import FakeBlobServiceClient as _FakeBlobServiceClient  # noqa: E402
 
 from dapr_ledger import (  # noqa: E402
     AllowlistPolicy,
@@ -25,24 +28,16 @@ from dapr_ledger import (  # noqa: E402
     LedgerTamperedError,
     LocalPemKeyResolver,
     LocalSigner,
-    restore_stream_from_worm,
+    Reconciler,
 )
+from dapr_ledger.dapr_http import DaprHttpClient  # noqa: E402
 from dapr_ledger.errors import StorageUnavailableError  # noqa: E402
 from dapr_ledger.models import AllowlistConfig, AppAllowlistEntry  # noqa: E402
-from dapr_ledger.reconcile import (  # noqa: E402
-    async_main,
-    main,
-    reconcile_ledgers,
-    replay_ahead_entries,
-)
+from dapr_ledger.receiver_client import CheckpointReceiverClient  # noqa: E402
+from dapr_ledger.reconcile import async_main, main  # noqa: E402
 from dapr_ledger.reconcile_io import (  # noqa: E402
-    AzureBlobWormReader,
-    JsonlWormReader,
-    ReceiverHttpWormReader,
     ReconcileGateConfig,
     open_gate_resources,
-    shutdown_dapr_sidecar,
-    wait_for_dapr_sidecar,
 )
 from dapr_ledger.storage import checkpoint_blob_name  # noqa: E402
 from dapr_ledger.testing import (  # noqa: E402
@@ -51,6 +46,7 @@ from dapr_ledger.testing import (  # noqa: E402
     InMemoryLedgerStorage,
 )
 from dapr_ledger.verification import compute_checkpoint_hash  # noqa: E402
+from dapr_ledger.worm import OfflineWormReader  # noqa: E402
 
 
 class _ConcurrentConflictStorage(InMemoryLedgerStorage):
@@ -87,46 +83,6 @@ class _FakeCredential:
 
     async def close(self) -> None:
         self.closed = True
-
-
-class _FakeBlobStream:
-    def __init__(self, data: bytes) -> None:
-        self._data = data
-
-    async def readall(self) -> bytes:
-        return self._data
-
-
-class _FakeBlobClient:
-    def __init__(self, data: bytes) -> None:
-        self._data = data
-
-    async def download_blob(self) -> _FakeBlobStream:
-        return _FakeBlobStream(self._data)
-
-
-class _FakeContainerClient:
-    def __init__(self, blobs: dict[str, bytes]) -> None:
-        self._blobs = blobs
-
-    async def list_blobs(self, name_starts_with: str = ""):
-        for name in sorted(self._blobs):
-            if name.startswith(name_starts_with):
-                yield types.SimpleNamespace(name=name)
-
-
-class _FakeBlobServiceClient:
-    def __init__(self, containers: dict[str, dict[str, bytes]]) -> None:
-        self._containers = containers
-
-    def get_container_client(self, name: str) -> _FakeContainerClient:
-        return _FakeContainerClient(self._containers.get(name, {}))
-
-    def get_blob_client(self, container: str, blob: str) -> _FakeBlobClient:
-        return _FakeBlobClient(self._containers[container][blob])
-
-    async def close(self) -> None:
-        return None
 
 
 class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
@@ -182,6 +138,8 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         self._tmp.cleanup()
 
     async def _flush_to_receiver(self, start_idx: int = 0) -> int:
+        await self.orders.flush()
+        await self.payments.flush()
         for ev in self.pub.events[start_idx:]:
             res = await self.receiver.handle_event(ev.model_dump(mode="json"))
             self.assertEqual(res.action, "SUCCESS")
@@ -277,13 +235,13 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             "orders",
             (await self.prod_storage.get_history("orders", "s1"))[0],
         )
-        res = await restore_stream_from_worm(
-            ledger_id="orders",
-            stream_key="s1",
-            producer_storage=conflict_ok,
-            worm_checkpoints=[cp1, cp2],
-            key_resolver=self.resolver,
-        )
+        res = await (
+            await Reconciler(
+                app_id="app1",
+                producer_storage=conflict_ok,
+                key_resolver=self.resolver,
+            ).inspect("orders", "s1", worm_checkpoints=[cp1, cp2])
+        ).restore()
         self.assertEqual(res.restored_versions, [2])
         self.assertEqual(await conflict_ok.list_unpublished("orders"), [])
 
@@ -292,13 +250,13 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             conflict_bad = _ConcurrentConflictStorage(conflict_version=2, override_hash=bad_hash)
             conflict_bad.docs["orders"] = list(self.prod_storage.docs["orders"])
             with self.assertRaises(LedgerTamperedError) as ctx:
-                await restore_stream_from_worm(
-                    ledger_id="orders",
-                    stream_key="s1",
-                    producer_storage=conflict_bad,
-                    worm_checkpoints=[cp1, cp2],
-                    key_resolver=self.resolver,
-                )
+                await (
+                    await Reconciler(
+                        app_id="app1",
+                        producer_storage=conflict_bad,
+                        key_resolver=self.resolver,
+                    ).inspect("orders", "s1", worm_checkpoints=[cp1, cp2])
+                ).restore()
             self.assertIn("fork_detected:v2", ctx.exception.reasons)
 
     async def test_replay_ahead_and_reconcile_ledgers_verify_and_restore(self) -> None:
@@ -314,20 +272,18 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         await self.prod_storage.mark_published("orders", "a2", 1)
 
         transport, _ = self._make_receiver_transport(lag_cursor_by_one=True)
-        worm_reader = ReceiverHttpWormReader("http://receiver.local", transport=transport)
+        worm_reader = CheckpointReceiverClient("http://receiver.local", transport=transport)
         replay_pub = InMemoryEventPublisher()
 
         try:
-            report = await reconcile_ledgers(
+            report = await Reconciler(
                 app_id="app1",
-                ledger_ids=["orders", "payments"],
                 producer_storage=self.prod_storage,
                 worm_reader=worm_reader,
                 key_resolver=self.resolver,
-                mode="verify",
                 publisher=replay_pub,
                 policy=self.policy,
-            )
+            ).run_gate(["orders", "payments"], mode="verify")
             self.assertTrue(report.ok)
             self.assertEqual(len(replay_pub.events), 2)
             # Flush replayed events to receiver and confirm WORM catches up cleanly
@@ -336,15 +292,13 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(res.action, "SUCCESS")
             idx = len(self.pub.events)
 
-            report_synced = await reconcile_ledgers(
+            report_synced = await Reconciler(
                 app_id="app1",
-                ledger_ids=["orders", "payments"],
                 producer_storage=self.prod_storage,
                 worm_reader=worm_reader,
                 key_resolver=self.resolver,
-                mode="verify",
                 publisher=replay_pub,
-            )
+            ).run_gate(["orders", "payments"], mode="verify")
             self.assertTrue(report_synced.ok)
             self.assertEqual(report_synced.ledgers[0].streams[0].status, "in_sync")
 
@@ -352,26 +306,22 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             self.prod_storage.docs["orders"] = [
                 d for d in self.prod_storage.docs["orders"] if d["stream_key"] != "a1"
             ]
-            fail_report = await reconcile_ledgers(
+            fail_report = await Reconciler(
                 app_id="app1",
-                ledger_ids=["orders"],
                 producer_storage=self.prod_storage,
                 worm_reader=worm_reader,
                 key_resolver=self.resolver,
-                mode="verify",
-            )
+            ).run_gate(["orders"], mode="verify")
             self.assertFalse(fail_report.ok)
             self.assertEqual(fail_report.ledgers[0].streams[0].status, "rollback_detected")
 
-            restore_report = await reconcile_ledgers(
+            restore_report = await Reconciler(
                 app_id="app1",
-                ledger_ids=["orders"],
                 producer_storage=self.prod_storage,
                 worm_reader=worm_reader,
                 key_resolver=self.resolver,
-                mode="restore",
                 publisher=replay_pub,
-            )
+            ).run_gate(["orders"], mode="restore")
             self.assertTrue(restore_report.ok)
             self.assertEqual(restore_report.ledgers[0].streams[0].status, "restored")
             self.assertEqual(restore_report.ledgers[0].streams[0].restored_versions, [1, 2, 3])
@@ -383,6 +333,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             self.prod_storage.docs["orders"] = [
                 d for d in self.prod_storage.docs["orders"] if d["stream_key"] != "a2"
             ]
+            self.prod_storage.pub_cursors.pop(("orders", "a2"), None)
             fork_ledger = Ledger(
                 app_id="app1",
                 ledger_id="orders",
@@ -393,56 +344,57 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 key_resolver=self.resolver,
             )
             await fork_ledger.append({"v": 999}, actor="mallory", notes="fork", stream_key="a2")
+            await fork_ledger.flush()
             fork_res = await self.receiver.handle_event(
                 self.pub.events[idx].model_dump(mode="json")
             )
             self.assertEqual(fork_res.action, "DROP")
 
-            halted_verify = await reconcile_ledgers(
+            halted_verify = await Reconciler(
                 app_id="app1",
-                ledger_ids=["orders"],
                 producer_storage=self.prod_storage,
                 worm_reader=worm_reader,
                 key_resolver=self.resolver,
-                mode="verify",
-                stream_keys=["a2"],
-            )
+            ).run_gate(["orders"], mode="verify", stream_keys=["a2"])
             self.assertFalse(halted_verify.ok)
             self.assertEqual(halted_verify.ledgers[0].streams[0].status, "halted")
 
-            halted_restore = await reconcile_ledgers(
+            halted_restore = await Reconciler(
                 app_id="app1",
-                ledger_ids=["orders"],
                 producer_storage=self.prod_storage,
                 worm_reader=worm_reader,
                 key_resolver=self.resolver,
-                mode="restore",
-                stream_keys=["a2"],
-            )
+            ).run_gate(["orders"], mode="restore", stream_keys=["a2"])
             self.assertFalse(halted_restore.ok)
             self.assertEqual(halted_restore.ledgers[0].streams[0].status, "halted")
         finally:
             await worm_reader.close()
 
     async def test_replay_ahead_and_verify_edge_cases(self) -> None:
+        # run_gate without a WormLedgerReader raises ValueError
+        with self.assertRaisesRegex(ValueError, "WormLedgerReader"):
+            await Reconciler(
+                app_id="app1",
+                producer_storage=self.prod_storage,
+                key_resolver=self.resolver,
+            ).run_gate(["orders"])
+
         # Empty ledger stream in verify mode
         transport, _ = self._make_receiver_transport()
-        worm_reader = ReceiverHttpWormReader("http://receiver.local", transport=transport)
+        worm_reader = CheckpointReceiverClient("http://receiver.local", transport=transport)
         try:
-            empty_rep = await reconcile_ledgers(
+            empty_rep = await Reconciler(
                 app_id="app1",
-                ledger_ids=["orders"],
                 producer_storage=self.prod_storage,
                 worm_reader=worm_reader,
                 key_resolver=self.resolver,
-                stream_keys=["missing"],
-            )
+            ).run_gate(["orders"], stream_keys=["missing"])
             self.assertTrue(empty_rep.ok)
             self.assertEqual(empty_rep.ledgers[0].streams[0].status, "empty")
         finally:
             await worm_reader.close()
 
-        # Pin enforcement in replay_ahead_entries
+        # Pin enforcement in replay_ahead
         await self.orders.append({"v": 1}, actor="a", notes="v1", stream_key="pin")
         pin_policy = AllowlistPolicy(
             AllowlistConfig(
@@ -450,17 +402,14 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 expected_start_versions={"app1/orders/pin": 5},
             )
         )
+        pin_rec = await Reconciler(
+            app_id="app1",
+            producer_storage=self.prod_storage,
+            key_resolver=self.resolver,
+            policy=pin_policy,
+        ).inspect("orders", "pin", worm_checkpoints=[])
         with self.assertRaises(LedgerTamperedError):
-            await replay_ahead_entries(
-                app_id="app1",
-                ledger_id="orders",
-                stream_key="pin",
-                producer_storage=self.prod_storage,
-                publisher=None,
-                key_resolver=self.resolver,
-                policy=pin_policy,
-                dry_run=True,
-            )
+            await pin_rec.replay_ahead(dry_run=True)
 
     async def test_receiver_http_reader_auth_pagination_and_retries(self) -> None:
         await self.orders.append({"v": 1}, actor="a", notes="v1", stream_key="s1")
@@ -471,7 +420,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         now = {"t": 1000.0}
         cred = _FakeCredential([("tok-1", 1200.0), ("tok-2", 1500.0)])
         transport, seen = self._make_receiver_transport(fail_first_n=2, page_limit=1)
-        reader = ReceiverHttpWormReader(
+        reader = CheckpointReceiverClient(
             "http://receiver.local",
             entra_scope="api://receiver/.default",
             credential=cred,
@@ -494,7 +443,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
 
         # 2. Static bearer token + TransportError exhaustion raises StorageUnavailableError
         t_err, seen_b = self._make_receiver_transport(fail_first_n=5, transport_error=True)
-        r_bearer = ReceiverHttpWormReader(
+        r_bearer = CheckpointReceiverClient(
             "http://receiver.local",
             bearer_token="static-jwt",
             max_retries=2,
@@ -508,7 +457,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
 
         # 3. Dev X-Actor / X-Roles headers + HTTP 401 fail-closed
         t_401, seen_dev = self._make_receiver_transport(fail_first_n=1, fail_status=401)
-        r_dev = ReceiverHttpWormReader(
+        r_dev = CheckpointReceiverClient(
             "http://receiver.local",
             actor="ops-gate",
             roles="Ledger.Reader",
@@ -539,15 +488,13 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             cp1.model_dump_json() + "\n" + cp2.model_dump_json() + "\n",
             encoding="utf-8",
         )
-        jsonl_reader = JsonlWormReader(cp_file)
-        rep_jsonl = await reconcile_ledgers(
+        jsonl_reader = OfflineWormReader.from_jsonl(cp_file)
+        rep_jsonl = await Reconciler(
             app_id="app1",
-            ledger_ids=["orders"],
             producer_storage=self.prod_storage,
             worm_reader=jsonl_reader,
             key_resolver=self.resolver,
-            mode="restore",
-        )
+        ).run_gate(["orders"], mode="restore")
         self.assertTrue(rep_jsonl.ok)
         self.assertEqual(rep_jsonl.ledgers[0].streams[0].restored_versions, [1, 2])
         await jsonl_reader.close()
@@ -563,15 +510,13 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 "incidents": {},
             }
         )
-        az_reader = AzureBlobWormReader(blob_service_client=fake_blobs)
-        rep_az = await reconcile_ledgers(
+        az_reader = OfflineWormReader.from_azure_blob(blob_service_client=fake_blobs)
+        rep_az = await Reconciler(
             app_id="app1",
-            ledger_ids=["orders"],
             producer_storage=self.prod_storage,
             worm_reader=az_reader,
             key_resolver=self.resolver,
-            mode="restore",
-        )
+        ).run_gate(["orders"], mode="restore")
         self.assertTrue(rep_az.ok)
         self.assertEqual(rep_az.ledgers[0].streams[0].restored_versions, [1, 2])
         await az_reader.close()
@@ -582,7 +527,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 "incidents": {},
             }
         )
-        bad_az = AzureBlobWormReader(blob_service_client=bad_blobs)
+        bad_az = OfflineWormReader.from_azure_blob(blob_service_client=bad_blobs)
         with self.assertRaises(LedgerTamperedError):
             await bad_az.list_stream_cursors("app1", "orders")
         await bad_az.close()
@@ -601,38 +546,34 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             return httpx2.Response(404)
 
         transport = httpx2.MockTransport(handler)
-        await wait_for_dapr_sidecar(
-            "http://127.0.0.1:3500",
+        async with DaprHttpClient(
+            dapr_http_url="http://127.0.0.1:3500",
             api_token="tok-1",
-            timeout_seconds=5.0,
-            poll_interval_seconds=0.0,
             transport=transport,
-            sleep=lambda _: self._noop(),
-        )
-        self.assertTrue(
-            await shutdown_dapr_sidecar(
-                "http://127.0.0.1:3500", api_token="tok-1", transport=transport
+        ) as http:
+            await http.wait_for_healthz(
+                timeout_seconds=5.0,
+                poll_interval_seconds=0.0,
+                sleep=lambda _: self._noop(),
             )
-        )
+            self.assertTrue(await http.shutdown())
         self.assertEqual(calls[0], ("GET", "/v1.0/healthz/outbound", "tok-1"))
         self.assertEqual(calls[-1], ("POST", "/v1.0/shutdown", "tok-1"))
 
         async def always_503(request: httpx2.Request) -> httpx2.Response:
             return httpx2.Response(503)
 
-        with self.assertRaises(StorageUnavailableError):
-            await wait_for_dapr_sidecar(
-                "http://127.0.0.1:3500",
-                timeout_seconds=0.001,
-                poll_interval_seconds=0.0,
-                transport=httpx2.MockTransport(always_503),
-                sleep=lambda _: self._noop(),
-            )
-        self.assertFalse(
-            await shutdown_dapr_sidecar(
-                "http://127.0.0.1:3500", transport=httpx2.MockTransport(always_503)
-            )
-        )
+        async with DaprHttpClient(
+            dapr_http_url="http://127.0.0.1:3500",
+            transport=httpx2.MockTransport(always_503),
+        ) as http_503:
+            with self.assertRaises(StorageUnavailableError):
+                await http_503.wait_for_healthz(
+                    timeout_seconds=0.001,
+                    poll_interval_seconds=0.0,
+                    sleep=lambda _: self._noop(),
+                )
+            self.assertFalse(await http_503.shutdown())
 
     async def test_config_open_resources_and_cli_exit_codes(self) -> None:
         # 1. Auto-detect postgres & mongo with runtime-safe auto_create_*=False
@@ -651,7 +592,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         async with open_gate_resources(pg_cfg) as (storage, publisher, worm_reader, _, _):
             self.assertEqual(type(storage).__name__, "PostgresLedgerStorage")
             self.assertIsNone(publisher)
-            self.assertIsInstance(worm_reader, ReceiverHttpWormReader)
+            self.assertIsInstance(worm_reader, CheckpointReceiverClient)
 
         # Fake pymongo for mongo config test without requiring pymongo wheel
         fake_pymongo = types.ModuleType("pymongo")
@@ -694,7 +635,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
 
         @contextlib.asynccontextmanager
         async def _fake_open(_cfg: ReconcileGateConfig):
-            reader = JsonlWormReader(cp_file)
+            reader = OfflineWormReader.from_jsonl(cp_file)
             yield self.prod_storage, self.pub, reader, self.resolver, self.policy
 
         with patch("dapr_ledger.reconcile.open_gate_resources", _fake_open):
@@ -785,23 +726,21 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(json.loads(out_buf.getvalue())["ok"])
 
     async def test_reconcile_gate_additional_branch_coverage(self) -> None:
+        from dapr_ledger._internal import close_resource
         from dapr_ledger.models import SecurityIncident
-        from dapr_ledger.reconcile import _extract_head
-        from dapr_ledger.reconcile_io import (
-            _close_obj,
-            _require_async_mongo_client,
-            _require_default_azure_credential,
-        )
+        from dapr_ledger.receiver_client import _require_default_azure_credential
+        from dapr_ledger.reconcile_io import _require_async_mongo_client
+        from dapr_ledger.storage import extract_stored_head
 
-        # 1. _close_obj & ImportError helpers
-        await _close_obj(None)
+        # 1. close_resource & ImportError helpers
+        await close_resource(None)
         closed_flag = {"a": False}
 
         class _AsyncCloseable:
             async def aclose(self) -> None:
                 closed_flag["a"] = True
 
-        await _close_obj(_AsyncCloseable())
+        await close_resource(_AsyncCloseable())
         self.assertTrue(closed_flag["a"])
 
         with patch.dict(sys.modules, {"azure.identity.aio": None}):
@@ -811,79 +750,64 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ImportError):
                 _require_async_mongo_client()
 
-        # 2. _extract_head, replay_ahead_entries anchor/tamper, _verify_stream_gate tampered/forked
-        self.assertIsNone(_extract_head(None))
+        # 2. extract_stored_head, replay_ahead anchor/tamper, _verify_stream_gate
+        self.assertIsNone(extract_stored_head(None))
         with self.assertRaises(ValueError):
-            _extract_head({"version": 0, "entry_hash": "x"})
+            extract_stored_head({"version": 0, "entry_hash": "x"})
         with self.assertRaises(ValueError):
-            _extract_head({"version": 1, "entry_hash": ""})
+            extract_stored_head({"version": 1, "entry_hash": ""})
 
         await self.orders.append({"v": 1}, actor="a", notes="v1", stream_key="br1")
         await self.orders.append({"v": 2}, actor="a", notes="v2", stream_key="br1")
         await self._flush_to_receiver()
 
+        cp1 = await self.cp_storage.get_checkpoint("app1", "orders", "br1", 1)
+        cp2 = await self.cp_storage.get_checkpoint("app1", "orders", "br1", 2)
+        assert cp1 is not None and cp2 is not None
+
         self.assertEqual(
-            await replay_ahead_entries(
-                app_id="app1",
-                ledger_id="orders",
-                stream_key="empty_stream",
-                producer_storage=self.prod_storage,
-                publisher=None,
-                key_resolver=self.resolver,
-                after_version=0,
-            ),
+            await (
+                await Reconciler(
+                    app_id="app1",
+                    producer_storage=self.prod_storage,
+                    key_resolver=self.resolver,
+                ).inspect("orders", "empty_stream", worm_checkpoints=[])
+            ).replay_ahead(),
             [],
         )
         with self.assertRaises(LedgerTamperedError):
-            await replay_ahead_entries(
-                app_id="app1",
-                ledger_id="orders",
-                stream_key="empty_stream",
-                producer_storage=self.prod_storage,
-                publisher=None,
-                key_resolver=self.resolver,
-                after_version=1,
-            )
-        with self.assertRaises(LedgerTamperedError):
-            await replay_ahead_entries(
-                app_id="app1",
-                ledger_id="orders",
-                stream_key="br1",
-                producer_storage=self.prod_storage,
-                publisher=None,
-                key_resolver=self.resolver,
-                after_version=1,
-                expected_anchor_hash="0" * 64,
-            )
+            await (
+                await Reconciler(
+                    app_id="app1",
+                    producer_storage=self.prod_storage,
+                    key_resolver=self.resolver,
+                ).inspect("orders", "empty_stream", worm_checkpoints=[cp1])
+            ).replay_ahead()
 
         # Tamper v2 in DB while WORM is at v2 -> verify reports fork_detected; at v1 -> tampered
         orig_docs = list(self.prod_storage.docs["orders"])
         bad_doc = dict(orig_docs[1], entry_hash="f" * 64)
         self.prod_storage.docs["orders"] = [orig_docs[0], bad_doc]
         transport, _ = self._make_receiver_transport()
-        reader = ReceiverHttpWormReader("http://receiver.local", transport=transport)
+        reader = CheckpointReceiverClient("http://receiver.local", transport=transport)
         try:
-            rep_fork = await reconcile_ledgers(
+            rep_fork = await Reconciler(
                 app_id="app1",
-                ledger_ids=["orders"],
                 producer_storage=self.prod_storage,
                 worm_reader=reader,
                 key_resolver=self.resolver,
-                stream_keys=["br1"],
-            )
+            ).run_gate(["orders"], stream_keys=["br1"])
             self.assertFalse(rep_fork.ok)
             self.assertEqual(rep_fork.ledgers[0].streams[0].status, "fork_detected")
 
             # Corrupt latest head version
             self.prod_storage.docs["orders"] = [{"stream_key": "br1", "version": 0}]
-            rep_corrupt = await reconcile_ledgers(
+            rep_corrupt = await Reconciler(
                 app_id="app1",
-                ledger_ids=["orders"],
                 producer_storage=self.prod_storage,
                 worm_reader=reader,
                 key_resolver=self.resolver,
-                stream_keys=["br1"],
-            )
+            ).run_gate(["orders"], stream_keys=["br1"])
             self.assertFalse(rep_corrupt.ok)
             self.assertEqual(rep_corrupt.ledgers[0].streams[0].status, "tampered")
         finally:
@@ -891,27 +815,21 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
 
         # 3. Restore mode edge cases: missing_worm_checkpoint and tampered
         self.prod_storage.docs["orders"] = orig_docs
-        cp1 = await self.cp_storage.get_checkpoint("app1", "orders", "br1", 1)
-        cp2 = await self.cp_storage.get_checkpoint("app1", "orders", "br1", 2)
-        assert cp1 is not None and cp2 is not None
         cp_gap_file = self.root / "gap.jsonl"
         cp_gap_file.write_text(cp2.model_dump_json() + "\n", encoding="utf-8")
-        gap_reader = JsonlWormReader(cp_gap_file)
-        rep_gap = await reconcile_ledgers(
+        gap_reader = OfflineWormReader.from_jsonl(cp_gap_file)
+        rep_gap = await Reconciler(
             app_id="app1",
-            ledger_ids=["orders"],
             producer_storage=self.prod_storage,
             worm_reader=gap_reader,
             key_resolver=self.resolver,
-            mode="restore",
-            stream_keys=["br1"],
-        )
+        ).run_gate(["orders"], mode="restore", stream_keys=["br1"])
         self.assertFalse(rep_gap.ok)
         self.assertEqual(rep_gap.ledgers[0].streams[0].status, "tampered")
 
         # 4. ReceiverHttpWormReader: get_latest_checkpoint, get_halt, invalid JSON
         t_ok, _ = self._make_receiver_transport()
-        r_ok = ReceiverHttpWormReader("http://receiver.local", transport=t_ok)
+        r_ok = CheckpointReceiverClient("http://receiver.local", transport=t_ok)
         self.assertIsNone(await r_ok.get_latest_checkpoint("app1", "orders", "br1"))
         self.assertIsNone(await r_ok.get_halt("app1", "orders", "br1"))
         await r_ok.close()
@@ -919,7 +837,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         async def bad_json_handler(_req: httpx2.Request) -> httpx2.Response:
             return httpx2.Response(200, content=b"not-json")
 
-        r_bad_json = ReceiverHttpWormReader(
+        r_bad_json = CheckpointReceiverClient(
             "http://receiver.local", transport=httpx2.MockTransport(bad_json_handler)
         )
         with self.assertRaises(StorageUnavailableError):
@@ -928,11 +846,13 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
 
         # 5. JsonlWormReader & AzureBlobWormReader: incidents, missing/corrupt files
         with self.assertRaises(FileNotFoundError):
-            await JsonlWormReader(self.root / "nope.jsonl").list_stream_cursors("app1", "orders")
+            await OfflineWormReader.from_jsonl(self.root / "nope.jsonl").list_stream_cursors(
+                "app1", "orders"
+            )
         bad_jsonl = self.root / "bad.jsonl"
         bad_jsonl.write_text("{bad\n", encoding="utf-8")
         with self.assertRaises(LedgerTamperedError):
-            await JsonlWormReader(bad_jsonl).list_stream_cursors("app1", "orders")
+            await OfflineWormReader.from_jsonl(bad_jsonl).list_stream_cursors("app1", "orders")
 
         inc_file = self.root / "incidents.jsonl"
         halt_inc = SecurityIncident(
@@ -949,12 +869,12 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         inc_file.write_text(halt_inc.model_dump_json() + "\n", encoding="utf-8")
         cp_ok_file = self.root / "checkpoints.jsonl"
         cp_ok_file.write_text(cp1.model_dump_json() + "\n", encoding="utf-8")
-        jr = JsonlWormReader(cp_ok_file, incidents_path=inc_file)
+        jr = OfflineWormReader.from_jsonl(cp_ok_file, incidents_path=inc_file)
         self.assertIsNotNone(await jr.get_latest_checkpoint("app1", "orders", "br1"))
         self.assertIsNotNone(await jr.get_halt("app1", "orders", "br1"))
         self.assertIsNotNone((await jr.get_cursor("app1", "orders", "br1"))[0])
 
-        az_halt = AzureBlobWormReader(
+        az_halt = OfflineWormReader.from_azure_blob(
             blob_service_client=_FakeBlobServiceClient(
                 {
                     "checkpoints": {
@@ -973,16 +893,17 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone((await az_halt.get_cursor("app1", "orders", "br1"))[0])
 
         # 6. Dapr sidecar wait timeout <= 0 and shutdown transport error
-        await wait_for_dapr_sidecar("http://127.0.0.1:3500", timeout_seconds=0.0)
+        async with DaprHttpClient(dapr_http_url="http://127.0.0.1:3500") as http_zero:
+            await http_zero.wait_for_healthz(timeout_seconds=0.0)
 
         async def boom(_req: httpx2.Request) -> httpx2.Response:
             raise httpx2.ConnectError("down", request=_req)
 
-        self.assertFalse(
-            await shutdown_dapr_sidecar(
-                "http://127.0.0.1:3500", transport=httpx2.MockTransport(boom)
-            )
-        )
+        async with DaprHttpClient(
+            dapr_http_url="http://127.0.0.1:3500",
+            transport=httpx2.MockTransport(boom),
+        ) as http_boom:
+            self.assertFalse(await http_boom.shutdown())
 
         # 7. Config validation errors, text main(), and open_gate_resources dapr/azure/shutdown
         for bad_env in (
@@ -1012,14 +933,17 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             },
         )
         with (
-            patch("dapr_ledger.reconcile_io.wait_for_dapr_sidecar", return_value=None),
-            patch("dapr_ledger.reconcile_io.shutdown_dapr_sidecar", return_value=True) as mock_sd,
-            patch("dapr_ledger.reconcile_io.AzureKeyVaultKeyResolver", return_value=self.resolver),
+            patch("dapr_ledger.dapr_http.DaprHttpClient.wait_for_healthz", return_value=None),
+            patch("dapr_ledger.dapr_http.DaprHttpClient.shutdown", return_value=True) as mock_sd,
+            patch("dapr_ledger.azure.AzureKeyVaultKeyResolver", return_value=self.resolver),
         ):
             async with open_gate_resources(dapr_cfg) as (st, pub, wr, _, pol):
                 self.assertEqual(type(st).__name__, "DaprStateLedgerStorage")
                 self.assertIsNotNone(pub)
-                self.assertIsInstance(wr, AzureBlobWormReader)
+                assert pub is not None
+                self.assertIs(st._http, pub._http)
+                self.assertIsNone(pub.close_nowait())
+                self.assertIsInstance(wr, OfflineWormReader)
                 self.assertIsNotNone(pol)
             mock_sd.assert_awaited_once()
 
@@ -1031,7 +955,13 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
 
         @contextlib.asynccontextmanager
         async def _fake_open_text(_cfg: ReconcileGateConfig):
-            yield self.prod_storage, self.pub, JsonlWormReader(cp_clean_file), self.resolver, None
+            yield (
+                self.prod_storage,
+                self.pub,
+                OfflineWormReader.from_jsonl(cp_clean_file),
+                self.resolver,
+                None,
+            )
 
         self.prod_storage.docs["orders"] = [orig_docs[0]]
         out_txt = io.StringIO()
@@ -1081,44 +1011,36 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         self.prod_storage.docs["orders"] = [*docs[:-1], tampered_v2]
 
         t_ok, _ = self._make_receiver_transport()
-        r_ok = ReceiverHttpWormReader("http://receiver.local", transport=t_ok)
+        r_ok = CheckpointReceiverClient("http://receiver.local", transport=t_ok)
         try:
-            rep_t = await reconcile_ledgers(
+            rep_t = await Reconciler(
                 app_id="app1",
-                ledger_ids=["orders"],
                 producer_storage=self.prod_storage,
                 worm_reader=r_ok,
                 key_resolver=self.resolver,
-                stream_keys=["t1"],
-            )
+            ).run_gate(["orders"], stream_keys=["t1"])
             self.assertFalse(rep_t.ok)
             self.assertEqual(rep_t.ledgers[0].streams[0].status, "tampered")
 
             # 2. _restore_stream_gate tampered + retry_unpublished + cutover_new_epoch
-            rep_res_t = await reconcile_ledgers(
+            rep_res_t = await Reconciler(
                 app_id="app1",
-                ledger_ids=["orders"],
                 producer_storage=self.prod_storage,
                 worm_reader=r_ok,
                 key_resolver=self.resolver,
-                mode="restore",
-                stream_keys=["t1"],
-            )
+            ).run_gate(["orders"], mode="restore", stream_keys=["t1"])
             self.assertFalse(rep_res_t.ok)
             self.assertEqual(rep_res_t.ledgers[0].streams[0].status, "tampered")
 
             # Fix v2 back -> restore mode replays producer_ahead via retry_unpublished
             self.prod_storage.docs["orders"] = docs
-            rep_res_ahead = await reconcile_ledgers(
+            rep_res_ahead = await Reconciler(
                 app_id="app1",
-                ledger_ids=["orders"],
                 producer_storage=self.prod_storage,
                 worm_reader=r_ok,
                 key_resolver=self.resolver,
-                mode="restore",
                 publisher=self.pub,
-                stream_keys=["t1"],
-            )
+            ).run_gate(["orders"], mode="restore", stream_keys=["t1"])
             self.assertTrue(rep_res_ahead.ok)
             self.assertEqual(rep_res_ahead.ledgers[0].streams[0].status, "producer_ahead")
             self.assertEqual(rep_res_ahead.ledgers[0].streams[0].replayed_versions, [2])
@@ -1159,7 +1081,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         fake_az_id.DefaultAzureCredential = lambda: fake_cred  # type: ignore[attr-defined]
         t_cred, seen_cred = self._make_receiver_transport()
         with patch.dict(sys.modules, {"azure.identity.aio": fake_az_id}):
-            r_lazy = ReceiverHttpWormReader(
+            r_lazy = CheckpointReceiverClient(
                 "http://receiver.local",
                 entra_scope="api://rx/.default",
                 transport=t_cred,
@@ -1175,11 +1097,11 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         bad_inc = self.root / "bad_incidents.jsonl"
         bad_inc.write_text("{corrupt\n", encoding="utf-8")
         with self.assertRaises(LedgerTamperedError):
-            await JsonlWormReader(cp_valid, incidents_path=bad_inc).list_stream_cursors(
-                "app1", "orders"
-            )
+            await OfflineWormReader.from_jsonl(
+                cp_valid, incidents_path=bad_inc
+            ).list_stream_cursors("app1", "orders")
 
-        bad_halt_blobs = AzureBlobWormReader(
+        bad_halt_blobs = OfflineWormReader.from_azure_blob(
             blob_service_client=_FakeBlobServiceClient(
                 {
                     "checkpoints": {},
@@ -1234,9 +1156,9 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
 
     async def test_reconcile_gate_final_coverage_edges(self) -> None:
         from dapr_ledger.models import SecurityIncident
-        from dapr_ledger.reconcile_io import _synthesize_cursor
+        from dapr_ledger.worm_state import synthesize_cursor
 
-        # 1. _synthesize_cursor with empty records + halt incident & empty records + None
+        # 1. synthesize_cursor with empty records + halt incident & empty records + None
         halt_only = SecurityIncident(
             incident_id="h-only",
             detected_at="2026-12-17T00:00:00Z",
@@ -1248,8 +1170,10 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             halted=True,
             raw_event={},
         )
-        self.assertIsNone(_synthesize_cursor("app1", "orders", "hs", {}, None))
-        cur_halt = _synthesize_cursor("app1", "orders", "hs", {}, halt_only)
+        self.assertIsNone(synthesize_cursor(app_id="app1", ledger_id="orders", stream_key="hs"))
+        cur_halt = synthesize_cursor(
+            app_id="app1", ledger_id="orders", stream_key="hs", halt=halt_only
+        )
         self.assertIsNotNone(cur_halt)
         self.assertEqual(cur_halt.status, "halted")  # type: ignore[union-attr]
 
@@ -1262,13 +1186,13 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         cp_blanks.write_text("\n" + cp1.model_dump_json() + "\n\n", encoding="utf-8")
         inc_blanks = self.root / "blanks_inc.jsonl"
         inc_blanks.write_text("\n" + halt_only.model_dump_json() + "\n", encoding="utf-8")
-        jr = JsonlWormReader(cp_blanks, incidents_path=inc_blanks)
+        jr = OfflineWormReader.from_jsonl(cp_blanks, incidents_path=inc_blanks)
         self.assertIsNotNone(await jr.get_checkpoint("app1", "orders", "jl", 1))
         self.assertIsNone(await jr.get_checkpoint("app1", "orders", "jl", 99))
         self.assertEqual(len(await jr.list_stream_cursors("app1", "orders")), 2)
 
         # 3. AzureBlobWormReader get_checkpoint & corrupted checkpoint blob
-        az_ok = AzureBlobWormReader(
+        az_ok = OfflineWormReader.from_azure_blob(
             blob_service_client=_FakeBlobServiceClient(
                 {
                     "checkpoints": {
@@ -1281,7 +1205,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             )
         )
         self.assertIsNotNone(await az_ok.get_checkpoint("app1", "orders", "jl", 1))
-        az_bad_cp = AzureBlobWormReader(
+        az_bad_cp = OfflineWormReader.from_azure_blob(
             blob_service_client=_FakeBlobServiceClient(
                 {
                     "checkpoints": {checkpoint_blob_name("app1", "orders", "jl", 1): b"{bad"},
@@ -1348,7 +1272,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         injected = httpx2.AsyncClient(
             base_url="http://receiver.local", transport=httpx2.MockTransport(custom_rx)
         )
-        rx = ReceiverHttpWormReader("http://receiver.local", client=injected)
+        rx = CheckpointReceiverClient("http://receiver.local", client=injected)
         self.assertEqual(await rx.get_cursor("app1", "orders", "missing"), (None, None))
         syn_halt = await rx.get_halt("app1", "orders", "hs")
         self.assertIsNotNone(syn_halt)
@@ -1367,13 +1291,15 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 raise httpx2.ConnectError("starting", request=request)
             return httpx2.Response(204)
 
-        await wait_for_dapr_sidecar(
-            "http://127.0.0.1:3500",
-            timeout_seconds=5.0,
-            poll_interval_seconds=0.0,
+        async with DaprHttpClient(
+            dapr_http_url="http://127.0.0.1:3500",
             transport=httpx2.MockTransport(flaky_sidecar),
-            sleep=lambda _: self._noop(),
-        )
+        ) as http_flaky:
+            await http_flaky.wait_for_healthz(
+                timeout_seconds=5.0,
+                poll_interval_seconds=0.0,
+                sleep=lambda _: self._noop(),
+            )
 
         # 6. Restore mode when cutover_new_epoch is required (missing pre-worm prefix)
         await self.orders.append({"v": 1}, actor="a", notes="v1", stream_key="cut")
@@ -1399,15 +1325,12 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         cut_file.write_text(cp_cut2_pinned.model_dump_json() + "\n", encoding="utf-8")
         # Empty DB + WORM starts at v2 -> missing prefix -> cutover_new_epoch_required
         self.prod_storage.docs["orders"] = []
-        rep_cut = await reconcile_ledgers(
+        rep_cut = await Reconciler(
             app_id="app1",
-            ledger_ids=["orders"],
             producer_storage=self.prod_storage,
-            worm_reader=JsonlWormReader(cut_file),
+            worm_reader=OfflineWormReader.from_jsonl(cut_file),
             key_resolver=self.resolver,
-            mode="restore",
-            stream_keys=["cut"],
-        )
+        ).run_gate(["orders"], mode="restore", stream_keys=["cut"])
         self.assertFalse(rep_cut.ok)
         self.assertIn("cutover_new_epoch_required", rep_cut.ledgers[0].streams[0].reasons)
 
@@ -1425,20 +1348,17 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         await fork_p_ledger.append(
             {"stream_key": "cut", "v": 1, "fork": True}, actor="a", notes="fork1"
         )
-        rep_pfork = await reconcile_ledgers(
+        rep_pfork = await Reconciler(
             app_id="app1",
-            ledger_ids=["orders"],
             producer_storage=fork_p_store,
-            worm_reader=JsonlWormReader(cut_file),
+            worm_reader=OfflineWormReader.from_jsonl(cut_file),
             key_resolver=self.resolver,
-            mode="restore",
-            stream_keys=["cut"],
-        )
+        ).run_gate(["orders"], mode="restore", stream_keys=["cut"])
         self.assertFalse(rep_pfork.ok)
         self.assertEqual(rep_pfork.ledgers[0].streams[0].status, "fork_detected")
         self.assertIn("fork_detected:v1", rep_pfork.ledgers[0].streams[0].reasons)
 
-        # 8. Restore mode dry_run=True on an in_sync stream + policy-filtered replay_ahead_entries
+        # 8. Restore mode dry_run=True on an in_sync stream + policy-filtered replay_ahead
         clean_store = InMemoryLedgerStorage()
         clean_pub = InMemoryEventPublisher()
         clean_ledger = Ledger(
@@ -1450,6 +1370,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             signer=self.signer,
         )
         await clean_ledger.append({"stream_key": "sync1", "v": 1}, actor="a", notes="v1")
+        await clean_ledger.flush()
         ev1 = clean_pub.events[0]
         await self.receiver.handle_event(ev1.model_dump(mode="json"))
         await clean_store.mark_published("orders", "sync1", 1)
@@ -1457,16 +1378,12 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         cp_s1 = await self.cp_storage.get_checkpoint("app1", "orders", "sync1", 1)
         assert cp_s1 is not None
         ok_worm.write_text(cp_s1.model_dump_json() + "\n", encoding="utf-8")
-        rep_dry = await reconcile_ledgers(
+        rep_dry = await Reconciler(
             app_id="app1",
-            ledger_ids=["orders"],
             producer_storage=clean_store,
-            worm_reader=JsonlWormReader(ok_worm),
+            worm_reader=OfflineWormReader.from_jsonl(ok_worm),
             key_resolver=self.resolver,
-            mode="restore",
-            dry_run=True,
-            stream_keys=["sync1"],
-        )
+        ).run_gate(["orders"], mode="restore", dry_run=True, stream_keys=["sync1"])
         self.assertTrue(rep_dry.ok)
         self.assertEqual(rep_dry.ledgers[0].streams[0].status, "in_sync")
 
@@ -1480,21 +1397,18 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 }
             )
         )
-        ahead_dry = await replay_ahead_entries(
-            app_id="app1",
-            ledger_id="orders",
-            stream_key="sync1",
-            producer_storage=clean_store,
-            publisher=None,
-            key_resolver=self.resolver,
-            after_version=0,
-            policy=allow_policy,
-            dry_run=True,
-        )
+        ahead_dry = await (
+            await Reconciler(
+                app_id="app1",
+                producer_storage=clean_store,
+                key_resolver=self.resolver,
+                policy=allow_policy,
+            ).inspect("orders", "sync1", worm_checkpoints=[])
+        ).replay_ahead(dry_run=True)
         self.assertEqual(ahead_dry, [1])
 
         # 9. JsonlWormReader missing latest + ReceiverHttpWormReader 503 exhaustion
-        j_empty = JsonlWormReader(ok_worm)
+        j_empty = OfflineWormReader.from_jsonl(ok_worm)
         self.assertIsNone(await j_empty.get_latest_checkpoint("app1", "orders", "absent"))
 
         async def always_503(_request: httpx2.Request) -> httpx2.Response:
@@ -1503,7 +1417,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         c503 = httpx2.AsyncClient(
             base_url="http://rx503.local", transport=httpx2.MockTransport(always_503)
         )
-        rx503 = ReceiverHttpWormReader(
+        rx503 = CheckpointReceiverClient(
             "http://rx503.local",
             client=c503,
             max_retries=2,
@@ -1530,9 +1444,9 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 "LOCAL_PUBLIC_KEY_PATH": str(self.pub_dir),
             },
         )
-        with patch("dapr_ledger.reconcile_io.wait_for_dapr_sidecar", _noop_wait):
+        with patch("dapr_ledger.dapr_http.DaprHttpClient.wait_for_healthz", _noop_wait):
             async with open_gate_resources(cfg_jsonl) as (_st, _pub, worm_reader, _kr, _pol):
-                self.assertIsInstance(worm_reader, JsonlWormReader)
+                self.assertIsInstance(worm_reader, OfflineWormReader)
 
             cfg_no_url = dataclasses.replace(
                 cfg_jsonl,
@@ -1542,6 +1456,390 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 async with open_gate_resources(cfg_no_url):
                     pass
+
+        # 11. CheckpointReceiverClient operator methods, validations, and O(log N) fast-forward
+        with self.assertRaises(ValueError):
+            CheckpointReceiverClient("http://receiver.local", incidents_limit=0)
+        with self.assertRaises(ValueError):
+            CheckpointReceiverClient("http://receiver.local", incidents_limit=True)
+
+        def _ops_handler(req: httpx2.Request) -> httpx2.Response:
+            if req.url.path == "/metrics":
+                return httpx2.Response(
+                    200,
+                    json={
+                        "total_streams": 1,
+                        "active_streams": 1,
+                        "halted_streams": 0,
+                        "checkpoints_written": 0,
+                        "duplicates_accepted": 0,
+                        "gaps_deferred": 0,
+                        "incidents_recorded": 0,
+                    },
+                )
+            if req.url.path == "/incidents":
+                return httpx2.Response(200, json=[halt_only.model_dump(mode="json")])
+            if req.url.path == "/checkpoints":
+                return httpx2.Response(
+                    200,
+                    json={"items": [], "total": 0, "limit": 100, "offset": 0, "has_more": False},
+                )
+            return httpx2.Response(404)
+
+        async with CheckpointReceiverClient(
+            "http://receiver.local", transport=httpx2.MockTransport(_ops_handler)
+        ) as cli:
+            self.assertEqual((await cli.get_metrics()).total_streams, 1)
+            self.assertEqual(await cli.list_incidents(limit=0), [])
+            self.assertEqual(len(await cli.list_incidents(limit=5)), 1)
+            with self.assertRaises(ValueError):
+                await cli.list_incidents(limit=-1)
+            with self.assertRaises(ValueError):
+                await cli.list_cursors(limit=0)
+            with self.assertRaises(ValueError):
+                await cli.list_cursors(offset=-1)
+            with self.assertRaises(ValueError):
+                await cli.list_cursors(status="bogus")  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                await cli.get_checkpoint("app1", "orders", "s1", 0)
+            with self.assertRaises(ValueError):
+                await cli.get_cursor("app1", "orders", "../../incidents")
+            page = await cli.list_cursors(app_id="app1", ledger_id="orders", status="active")
+            self.assertEqual(page.total, 0)
+
+        # Verify O(log N) fast-forward probe count over a 1000-version lagging stream
+        probe_count = 0
+        cp_base = await self.cp_storage.get_checkpoint("app1", "orders", "jl", 1)
+        assert cp_base is not None
+
+        def _lag_handler(req: httpx2.Request) -> httpx2.Response:
+            nonlocal probe_count
+            if req.url.path == "/checkpoints":
+                cur_lag = {
+                    "app_id": "app1",
+                    "ledger_id": "orders",
+                    "stream_key": "lag",
+                    "start_version": 1,
+                    "last_version": 1,
+                    "last_entry_hash": cp_base.entry_hash,
+                    "last_checkpoint_hash": cp_base.checkpoint_hash,
+                    "status": "active",
+                    "updated_at": cp_base.accepted_at,
+                }
+                return httpx2.Response(
+                    200,
+                    json={
+                        "items": [cur_lag],
+                        "total": 1,
+                        "limit": 1000,
+                        "offset": 0,
+                        "has_more": False,
+                    },
+                )
+            parts = [p for p in req.url.path.split("/") if p]
+            if len(parts) == 5 and parts[3] == "lag":
+                probe_count += 1
+                ver = int(parts[4])
+                if 1 <= ver <= 1000:
+                    rec = cp_base.model_copy(
+                        update={
+                            "entry": cp_base.entry.model_copy(
+                                update={"version": ver, "stream_key": "lag"}
+                            )
+                        }
+                    )
+                    return httpx2.Response(200, json=rec.model_dump(mode="json"))
+            return httpx2.Response(404)
+
+        async with CheckpointReceiverClient(
+            "http://receiver.local", transport=httpx2.MockTransport(_lag_handler)
+        ) as lag_cli:
+            ff = await lag_cli.list_stream_cursors("app1", "orders")
+        self.assertEqual(ff[0].last_version, 1000)
+        self.assertLess(probe_count, 40)
+
+    async def test_run_gate_policy_cache_ologn_recovery_and_ahead_anchor_fork(self) -> None:
+        from dapr_ledger.models import POLICY_STREAM_KEY
+
+        class _LedgerCpReader(InMemoryCheckpointStorage):
+            async def list_stream_cursors(self, app_id: str, ledger_id: str):
+                return [
+                    c
+                    for c in await self.list_cursors()
+                    if c.app_id == app_id and c.ledger_id == ledger_id
+                ]
+
+        # 1. Per-Ledger policy snapshot caching across multiple Streams
+        class _PolicyCountStorage(InMemoryLedgerStorage):
+            def __init__(self) -> None:
+                super().__init__()
+                self.policy_reads = 0
+
+            async def get_latest_snapshot(self, ledger_id: str, stream_key: str):
+                if stream_key == POLICY_STREAM_KEY:
+                    self.policy_reads += 1
+                return await super().get_latest_snapshot(ledger_id, stream_key)
+
+        pc_store = _PolicyCountStorage()
+        pc_cp = _LedgerCpReader()
+        pc_rx = CheckpointReceiver(storage=pc_cp, key_resolver=self.resolver, policy=self.policy)
+        pc_ledger = Ledger(
+            app_id="app1",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=pc_store,
+            signer=self.signer,
+            publisher=self.pub,
+            key_resolver=self.resolver,
+        )
+        for sk in ("c1", "c2", "c3"):
+            await pc_ledger.append({"v": 1}, actor="a", notes="v1", stream_key=sk)
+        await pc_ledger.flush()
+        for ev in self.pub.events:
+            await pc_rx.handle_event(ev.model_dump(mode="json"))
+
+        pc_store.policy_reads = 0
+        rep_cached = await Reconciler(
+            app_id="app1",
+            producer_storage=pc_store,
+            worm_reader=pc_cp,
+            key_resolver=self.resolver,
+        ).run_gate(["orders"], mode="verify", replay_ahead=False)
+        self.assertTrue(rep_cached.ok)
+        self.assertEqual(pc_store.policy_reads, 1)
+
+        # 2. Deleted cursor recovers deep WORM Stream (64 versions) in O(log N) probes
+        deep_cp = _LedgerCpReader()
+        deep_store = InMemoryLedgerStorage()
+        deep_pub = InMemoryEventPublisher()
+        deep_ledger = Ledger(
+            app_id="app1",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=deep_store,
+            signer=self.signer,
+            publisher=deep_pub,
+            key_resolver=self.resolver,
+        )
+        deep_rx = CheckpointReceiver(
+            storage=deep_cp, key_resolver=self.resolver, policy=self.policy
+        )
+        for i in range(1, 65):
+            await deep_ledger.append({"i": i}, actor="a", notes=f"v{i}", stream_key="deep")
+        await deep_ledger.flush()
+        for ev in deep_pub.events:
+            await deep_rx.handle_event(ev.model_dump(mode="json"))
+        deep_cp.cursors.clear()
+
+        probes = 0
+        orig_get_cp = deep_cp.get_checkpoint
+
+        async def _counted_cp(a: str, lid: str, sk: str, v: int):
+            nonlocal probes
+            probes += 1
+            return await orig_get_cp(a, lid, sk, v)
+
+        deep_cp.get_checkpoint = _counted_cp  # type: ignore[method-assign]
+        deep_rep = await Reconciler(
+            app_id="app1",
+            producer_storage=deep_store,
+            worm_reader=deep_cp,
+            key_resolver=self.resolver,
+        ).run_gate(["orders"], mode="verify", stream_keys=["deep"], replay_ahead=False)
+        self.assertTrue(deep_rep.ok)
+        self.assertEqual(deep_rep.ledgers[0].streams[0].worm_head_version, 64)
+        self.assertLess(probes, 20)
+
+        # 3. Anchor fork detection when prod_ver > worm_ver
+        af_store = InMemoryLedgerStorage()
+        af_pub = InMemoryEventPublisher()
+        af_ledger = Ledger(
+            app_id="app1",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=af_store,
+            signer=self.signer,
+            publisher=af_pub,
+            key_resolver=self.resolver,
+        )
+        await af_ledger.append({"v": 1}, actor="a", notes="v1", stream_key="af")
+        await af_ledger.flush()
+        af_cp = _LedgerCpReader()
+        af_rx = CheckpointReceiver(storage=af_cp, key_resolver=self.resolver, policy=self.policy)
+        await af_rx.handle_event(af_pub.events[0].model_dump(mode="json"))
+        # Replace producer v1 with conflicting validly-signed v1, then append v2
+        alt_store = InMemoryLedgerStorage()
+        alt_ledger = Ledger(
+            app_id="app1",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=alt_store,
+            signer=self.signer,
+            publisher=InMemoryEventPublisher(),
+            key_resolver=self.resolver,
+        )
+        await alt_ledger.append({"v": 999}, actor="m", notes="alt1", stream_key="af")
+        await alt_ledger.append({"v": 2}, actor="m", notes="alt2", stream_key="af")
+        af_rep = await Reconciler(
+            app_id="app1",
+            producer_storage=alt_store,
+            worm_reader=af_cp,
+            key_resolver=self.resolver,
+        ).run_gate(["orders"], mode="verify", stream_keys=["af"], replay_ahead=False)
+        self.assertFalse(af_rep.ok)
+        self.assertEqual(af_rep.ledgers[0].streams[0].status, "fork_detected")
+        self.assertIn("fork_detected:v1", af_rep.ledgers[0].streams[0].reasons)
+
+        # 4. _verify_producer_slice: empty docs, reset_at_next=True, ahead reset skip
+        empty_hist_store = InMemoryLedgerStorage()
+        eh_ledger = Ledger(
+            app_id="app1",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=empty_hist_store,
+            signer=self.signer,
+            publisher=InMemoryEventPublisher(),
+            key_resolver=self.resolver,
+        )
+        await eh_ledger.append({"v": 1}, actor="a", notes="v1", stream_key="eh")
+        orig_gh = empty_hist_store.get_history
+
+        async def _empty_gh(lid: str, sk: str, **kw: Any):
+            return [] if sk == "eh" else await orig_gh(lid, sk, **kw)
+
+        empty_hist_store.get_history = _empty_gh  # type: ignore[method-assign]
+        eh_rep = await Reconciler(
+            app_id="app1",
+            producer_storage=empty_hist_store,
+            worm_reader=af_cp,
+            key_resolver=self.resolver,
+        ).run_gate(["orders"], mode="verify", stream_keys=["eh"], replay_ahead=False)
+        self.assertFalse(eh_rep.ok)
+        self.assertEqual(eh_rep.ledgers[0].streams[0].status, "tampered")
+        self.assertEqual(eh_rep.ledgers[0].streams[0].reasons, ["missing_version:v1"])
+
+        # reset_at_next=True in run_gate(mode="verify")
+        rn_store = InMemoryLedgerStorage()
+        rn_pub = InMemoryEventPublisher()
+        rn_cp = _LedgerCpReader()
+        rn_rx = CheckpointReceiver(storage=rn_cp, key_resolver=self.resolver, policy=self.policy)
+        rn_ledger = Ledger(
+            app_id="app1",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=rn_store,
+            signer=self.signer,
+            publisher=rn_pub,
+            key_resolver=self.resolver,
+            on_tamper="continue",
+        )
+        await rn_ledger.append({"stream_key": "rn", "v": 1}, actor="a", notes="v1")
+        await rn_ledger.flush(stream_keys=["rn"])
+        await rn_rx.handle_event(rn_pub.events[-1].model_dump(mode="json"))
+        rn_store.docs["orders"][0]["payload"] = {"stream_key": "rn", "v": 999}
+        await rn_ledger.append({"stream_key": "rn", "v": 2}, actor="a", notes="v2-reset")
+        opt_in_policy = AllowlistPolicy(
+            AllowlistConfig(
+                apps={
+                    "app1": AppAllowlistEntry(
+                        ledgers=["orders"],
+                        key_ids=[self.signer.key_id],
+                        chain_reset_ledgers=["orders"],
+                    )
+                }
+            )
+        )
+        rn_rep = await Reconciler(
+            app_id="app1",
+            producer_storage=rn_store,
+            worm_reader=rn_cp,
+            key_resolver=self.resolver,
+            policy=opt_in_policy,
+        ).run_gate(["orders"], mode="verify", stream_keys=["rn"], replay_ahead=False)
+        self.assertTrue(rn_rep.ok)
+        self.assertEqual(rn_rep.ledgers[0].streams[0].status, "producer_ahead")
+
+        # 5. Ahead chain reset candidate beyond worm_ver skipped when can_reset_ahead=False
+        skip_store = InMemoryLedgerStorage()
+        skip_pub = InMemoryEventPublisher()
+        skip_cp = _LedgerCpReader()
+        skip_rx = CheckpointReceiver(
+            storage=skip_cp, key_resolver=self.resolver, policy=self.policy
+        )
+        skip_ledger = Ledger(
+            app_id="app1",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=skip_store,
+            signer=self.signer,
+            publisher=skip_pub,
+            key_resolver=self.resolver,
+            on_tamper="continue",
+        )
+        await skip_ledger.append({"stream_key": "sk", "v": 1}, actor="a", notes="v1")
+        await skip_ledger.flush(stream_keys=["sk"])
+        await skip_rx.handle_event(skip_pub.events[-1].model_dump(mode="json"))
+        skip_store.docs["orders"][0]["payload"] = {"stream_key": "sk", "v": 999}
+        await skip_ledger.append({"stream_key": "sk", "v": 2}, actor="a", notes="v2-reset")
+        # Override policy to deny ahead reset while v2 has prev_hash=None
+        deny_policy = AllowlistPolicy(
+            AllowlistConfig(
+                apps={"app1": AppAllowlistEntry(ledgers=["orders"], key_ids=[self.signer.key_id])}
+            )
+        )
+        skip_rep = await Reconciler(
+            app_id="app1",
+            producer_storage=skip_store,
+            worm_reader=skip_cp,
+            key_resolver=self.resolver,
+            policy=deny_policy,
+        ).run_gate(["orders"], mode="verify", stream_keys=["sk"], replay_ahead=False)
+        self.assertFalse(skip_rep.ok)
+        self.assertEqual(skip_rep.ledgers[0].streams[0].status, "tampered")
+
+        # 6. worm_ver == 0 pin violation in run_gate(mode="verify")
+        pin_store = InMemoryLedgerStorage()
+        pin_ledger = Ledger(
+            app_id="app1",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=pin_store,
+            signer=self.signer,
+            publisher=InMemoryEventPublisher(),
+            key_resolver=self.resolver,
+        )
+        await pin_ledger.append({"v": 1}, actor="a", notes="v1", stream_key="pin0")
+        pin_pol = AllowlistPolicy(
+            AllowlistConfig(
+                apps={"app1": AppAllowlistEntry(ledgers=["orders"], key_ids=[self.signer.key_id])},
+                expected_start_versions={"app1/orders/pin0": 5},
+            )
+        )
+        pin_rep = await Reconciler(
+            app_id="app1",
+            producer_storage=pin_store,
+            worm_reader=_LedgerCpReader(),
+            key_resolver=self.resolver,
+            policy=pin_pol,
+        ).run_gate(["orders"], mode="verify", stream_keys=["pin0"], replay_ahead=False)
+        self.assertFalse(pin_rep.ok)
+        self.assertIn("start_version_below_pin:1<5", pin_rep.ledgers[0].streams[0].reasons)
+
+        # pin satisfied (expected_start_version == 1)
+        pin_ok_pol = AllowlistPolicy(
+            AllowlistConfig(
+                apps={"app1": AppAllowlistEntry(ledgers=["orders"], key_ids=[self.signer.key_id])},
+                expected_start_versions={"app1/orders/pin0": 1},
+            )
+        )
+        pin_ok_rep = await Reconciler(
+            app_id="app1",
+            producer_storage=pin_store,
+            worm_reader=_LedgerCpReader(),
+            key_resolver=self.resolver,
+            policy=pin_ok_pol,
+        ).run_gate(["orders"], mode="verify", stream_keys=["pin0"], replay_ahead=False)
+        self.assertTrue(pin_ok_rep.ok)
 
 
 if __name__ == "__main__":

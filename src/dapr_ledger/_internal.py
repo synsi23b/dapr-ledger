@@ -1,16 +1,19 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import math
 import os
 import threading
 import time
-from collections.abc import AsyncIterator, Callable, Hashable
+from collections.abc import AsyncIterator, Callable, Hashable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Generic, TypeVar, cast
+
+from dapr_ledger.models import validate_identifier
 
 K = TypeVar("K", bound=Hashable)
 T = TypeVar("T")
@@ -79,6 +82,39 @@ def parse_reload_interval(
     if not math.isfinite(val) or val < 0:
         raise ValueError(f"{name} must be >= 0 or 'none', got {raw!r}")
     return val
+
+
+def parse_env_bool(raw: str | None, *, default: bool = False) -> bool:
+    """Parse an environment boolean string ('1', 'true', 'yes', 'on')."""
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def split_env_csv(raw: str | None) -> tuple[str, ...]:
+    """Split a comma-separated environment string into trimmed non-empty items."""
+    if not raw or not raw.strip():
+        return ()
+    return tuple(item.strip() for item in raw.split(",") if item.strip())
+
+
+def resolve_app_id(
+    app_id: str | None = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+    default: str | None = None,
+    missing_message: str = "app_id is required (pass app_id=... or set DAPR_APP_ID / APP_ID)",
+) -> str:
+    """Resolve and validate app_id from an explicit value, DAPR_APP_ID, APP_ID, or default."""
+    if app_id and app_id.strip():
+        return validate_identifier(app_id.strip(), field_name="app_id")
+    env = os.environ if environ is None else environ
+    env_val = env.get("DAPR_APP_ID", "").strip() or env.get("APP_ID", "").strip()
+    if env_val:
+        return validate_identifier(env_val, field_name="app_id")
+    if default is not None and default.strip():
+        return validate_identifier(default.strip(), field_name="app_id")
+    raise ValueError(missing_message)
 
 
 class FailClosedReloader(Generic[T]):
@@ -199,3 +235,29 @@ def parse_utc_timestamp(ts: datetime | str) -> tuple[str, datetime]:
     """Normalize a timestamp to canonical UTC '...Z' and return both ISO string and datetime."""
     iso_z = normalize_timestamp(ts)
     return iso_z, datetime.fromisoformat(iso_z.replace("Z", "+00:00"))
+
+
+async def close_resource(obj: Any) -> None:
+    """Close an optional sync or async resource supporting close() or aclose()."""
+    if obj is None:
+        return
+    for attr in ("close", "aclose"):
+        fn = getattr(obj, attr, None)
+        if callable(fn):
+            res = fn()
+            if inspect.isawaitable(res):
+                await res
+            return
+
+
+async def close_resources(*objs: Any) -> None:
+    """Close all resources in order, re-raising the first exception after closing the rest."""
+    first_exc: BaseException | None = None
+    for obj in objs:
+        try:
+            await close_resource(obj)
+        except BaseException as exc:
+            if first_exc is None:
+                first_exc = exc
+    if first_exc is not None:
+        raise first_exc

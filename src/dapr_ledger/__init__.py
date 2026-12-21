@@ -18,24 +18,20 @@ from dapr_ledger.file_storage import FileCheckpointStorage
 from dapr_ledger.jcs import canonicalize
 from dapr_ledger.ledger import Ledger
 from dapr_ledger.models import (
-    MAX_SCHEMA_VERSION,
     LedgerEntry,
     LedgerEntryAppendedEvent,
-    SchemaSpec,
     StreamSnapshot,
     StreamSnapshotData,
 )
+from dapr_ledger.outbox import Outbox
 from dapr_ledger.publisher import DaprEventPublisher, NullPublisher
 from dapr_ledger.reconcile import (
     EpochCutoverResult,
-    LoadedWormStream,
+    Reconciler,
     ReconcileReport,
     RestoreResult,
+    StreamReconciliation,
     VersionDiff,
-    cutover_stream_epoch,
-    load_worm_checkpoints_for_stream,
-    reconcile_stream,
-    restore_stream_from_worm,
 )
 from dapr_ledger.registry import (
     BackgroundWorker,
@@ -43,11 +39,18 @@ from dapr_ledger.registry import (
     LedgerRuntime,
     close,
     configure,
+    flush,
     get_background_worker,
     get_ledger,
     reset,
     start_background_worker,
     stop_background_worker,
+)
+from dapr_ledger.schema import (
+    MAX_SCHEMA_VERSION,
+    LedgerSchema,
+    SchemaSpec,
+    UnregisteredSchemaVersionError,
 )
 from dapr_ledger.signing import LocalPemKeyResolver, LocalSigner
 from dapr_ledger.subscriber import DeliveryResult, DroppedEvent, DropReason, LedgerSubscriber
@@ -88,20 +91,24 @@ __all__ = [
     "LedgerPolicyError",
     "LedgerRollbackError",
     "LedgerRuntime",
+    "LedgerSchema",
     "LedgerSubscriber",
     "LedgerTamperedError",
-    "LoadedWormStream",
     "LocalPemKeyResolver",
     "LocalSigner",
     "MAX_SCHEMA_VERSION",
     "NullPublisher",
+    "Outbox",
     "ProcessResult",
     "ReconcileReport",
+    "Reconciler",
     "RestoreResult",
     "SchemaSpec",
+    "StreamReconciliation",
     "StreamSnapshot",
     "StreamSnapshotData",
     "StreamVerificationResult",
+    "UnregisteredSchemaVersionError",
     "VersionDiff",
     "WormRecordIssue",
     "WormStreamReport",
@@ -109,13 +116,10 @@ __all__ = [
     "canonicalize",
     "close",
     "configure",
-    "cutover_stream_epoch",
+    "flush",
     "get_background_worker",
     "get_ledger",
-    "load_worm_checkpoints_for_stream",
-    "reconcile_stream",
     "reset",
-    "restore_stream_from_worm",
     "start_background_worker",
     "stop_background_worker",
     "verify_checkpoint_chain",

@@ -19,12 +19,12 @@ import httpx2
 from pydantic import BaseModel, ValidationError
 
 from dapr_ledger.allowlist import AllowlistPolicy
-from dapr_ledger.checkpoint import CheckpointReceiver, _cap_raw_event
+from dapr_ledger.checkpoint import CheckpointReceiver
 from dapr_ledger.errors import LedgerTamperedError
+from dapr_ledger.incidents import cap_raw_event
 from dapr_ledger.jcs import canonicalize
 from dapr_ledger.ledger import Ledger
 from dapr_ledger.models import (
-    MAX_SCHEMA_VERSION,
     AllowlistConfig,
     AppAllowlistEntry,
     CheckpointRecord,
@@ -36,17 +36,14 @@ from dapr_ledger.models import (
     StreamCursor,
     StreamHead,
     StreamSnapshotData,
-    compile_schema_table,
-    resolve_schema_for_version,
 )
-from dapr_ledger.reconcile import cutover_stream_epoch, reconcile_ledgers
+from dapr_ledger.receiver_client import CheckpointReceiverClient
+from dapr_ledger.reconcile import Reconciler
 from dapr_ledger.reconcile_io import (
-    AzureBlobWormReader,
-    JsonlWormReader,
-    ReceiverHttpWormReader,
     ReconcileGateConfig,
     open_gate_resources,
 )
+from dapr_ledger.schema import MAX_SCHEMA_VERSION, LedgerSchema
 from dapr_ledger.signing import LocalSigner, SignerKeyResolver
 from dapr_ledger.storage import checkpoint_blob_name
 from dapr_ledger.testing import (
@@ -55,6 +52,7 @@ from dapr_ledger.testing import (
     InMemoryLedgerStorage,
 )
 from dapr_ledger.verification import compute_checkpoint_hash
+from dapr_ledger.worm import OfflineWormReader
 
 
 def _make_checkpoints(
@@ -142,16 +140,12 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
                 if d["stream_key"] == "s1" and d["version"] == 2:
                     d["payload"] = {"a": 999}
 
-            report = await reconcile_ledgers(
+            report = await Reconciler(
                 app_id="app1",
-                ledger_ids=["led1"],
-                worm_reader=JsonlWormReader(jsonl),
+                worm_reader=OfflineWormReader.from_jsonl(jsonl),
                 producer_storage=storage,
-                publisher=None,
                 key_resolver=resolver,
-                mode="verify",
-                replay_ahead=False,
-            )
+            ).run_gate(["led1"], mode="verify", replay_ahead=False)
             self.assertFalse(report.ok)
             self.assertEqual(report.ledgers[0].streams[0].status, "tampered")
 
@@ -166,16 +160,12 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
                 if not (d["stream_key"] == "s1" and d["version"] == 1)
             ]
 
-            report2 = await reconcile_ledgers(
+            report2 = await Reconciler(
                 app_id="app1",
-                ledger_ids=["led1"],
-                worm_reader=JsonlWormReader(jsonl),
+                worm_reader=OfflineWormReader.from_jsonl(jsonl),
                 producer_storage=storage,
-                publisher=None,
                 key_resolver=resolver,
-                mode="verify",
-                replay_ahead=False,
-            )
+            ).run_gate(["led1"], mode="verify", replay_ahead=False)
             self.assertFalse(report2.ok)
             self.assertEqual(report2.ledgers[0].streams[0].status, "tampered")
 
@@ -295,7 +285,7 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
                     )
                 return httpx2.Response(404)
 
-            reader = ReceiverHttpWormReader(
+            reader = CheckpointReceiverClient(
                 "http://127.0.0.1:8080",
                 transport=httpx2.MockTransport(handler),
             )
@@ -305,16 +295,12 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(by_sk["s-spoof"].last_version, 2)
             self.assertEqual(by_sk["s-spoof"].last_entry_hash, cps_spoof[1].entry_hash)
 
-            report = await reconcile_ledgers(
+            report = await Reconciler(
                 app_id="app1",
-                ledger_ids=["led1"],
                 worm_reader=reader,
                 producer_storage=storage,
-                publisher=None,
                 key_resolver=resolver,
-                mode="verify",
-                replay_ahead=False,
-            )
+            ).run_gate(["led1"], mode="verify", replay_ahead=False)
             self.assertFalse(report.ok)
             outcomes = {s.stream_key: s for s in report.ledgers[0].streams}
             self.assertEqual(outcomes["s-spoof"].status, "in_sync")
@@ -322,7 +308,7 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(outcomes["s-del-sync"].status, "in_sync")
             self.assertEqual(outcomes["s-halted"].status, "halted")
 
-            # Ledger-scoped chain reset exercises _verify_producer_gate_prefix reset scan
+            # Ledger-scoped chain reset exercises _verify_producer_slice reset scan
             rst_ledger: Ledger[dict[str, Any]] = Ledger(
                 storage=storage,
                 publisher=InMemoryEventPublisher(),
@@ -349,17 +335,12 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
             cp_map[("s-rst", 1)] = cps_rst[0]
             cp_map[("s-rst", 2)] = cps_rst[1]
             cp_map[("s-rst", 3)] = cps_rst[2]
-            report_reset = await reconcile_ledgers(
+            report_reset = await Reconciler(
                 app_id="app1",
-                ledger_ids=["led-rst"],
                 worm_reader=reader,
                 producer_storage=storage,
-                publisher=None,
                 key_resolver=resolver,
-                stream_keys=["s-rst"],
-                mode="verify",
-                replay_ahead=False,
-            )
+            ).run_gate(["led-rst"], stream_keys=["s-rst"], mode="verify", replay_ahead=False)
             self.assertTrue(report_reset.ok)
 
     async def test_f1_jsonl_duplicate_fork_and_azure_misplaced_halt_blob_rejected(self) -> None:
@@ -380,13 +361,17 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
             dup_jsonl = Path(td) / "dup.jsonl"
             _write_jsonl(dup_jsonl, [cp1, cp1])
             with self.assertRaisesRegex(LedgerTamperedError, "duplicate_version:v1"):
-                await JsonlWormReader(dup_jsonl).get_checkpoint("app1", "led1", "s1", 1)
+                await OfflineWormReader.from_jsonl(dup_jsonl).get_checkpoint(
+                    "app1", "led1", "s1", 1
+                )
 
             fork_jsonl = Path(td) / "fork.jsonl"
             cp_fork = cp1.model_copy(update={"entry_hash": "0" * 64})
             _write_jsonl(fork_jsonl, [cp1, cp_fork])
             with self.assertRaisesRegex(LedgerTamperedError, "fork_detected:v1"):
-                await JsonlWormReader(fork_jsonl).get_checkpoint("app1", "led1", "s1", 1)
+                await OfflineWormReader.from_jsonl(fork_jsonl).get_checkpoint(
+                    "app1", "led1", "s1", 1
+                )
 
             bad_halt = SecurityIncident(
                 incident_id="inc-bad",
@@ -409,9 +394,11 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
                     ]
                 return [(cp_blob, cp1.model_dump_json().encode("utf-8"))]
 
-            az_reader = AzureBlobWormReader(connection_string="UseDevelopmentStorage=true")
+            az_reader = OfflineWormReader.from_azure_blob(
+                connection_string="UseDevelopmentStorage=true"
+            )
             with patch(
-                "dapr_ledger.reconcile_io.download_blobs_with_prefix",
+                "dapr_ledger.worm.download_blobs_with_prefix",
                 new=AsyncMock(side_effect=fake_download),
             ):
                 with self.assertRaisesRegex(LedgerTamperedError, "invalid_halt_blob:"):
@@ -421,9 +408,11 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
                 raw_cp = cp1.model_dump_json().encode("utf-8")
                 return [(cp_blob, raw_cp), (cp_blob, raw_cp)]
 
-            az_dup = AzureBlobWormReader(connection_string="UseDevelopmentStorage=true")
+            az_dup = OfflineWormReader.from_azure_blob(
+                connection_string="UseDevelopmentStorage=true"
+            )
             with patch(
-                "dapr_ledger.reconcile_io.download_blobs_with_prefix",
+                "dapr_ledger.worm.download_blobs_with_prefix",
                 new=AsyncMock(side_effect=fake_dup_cp),
             ):
                 with self.assertRaisesRegex(LedgerTamperedError, "duplicate_version:v1"):
@@ -775,21 +764,25 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
                 for rec in worm_all
             ]
             with self.assertRaises(LedgerTamperedError):
-                await cutover_stream_epoch(
-                    ledger=strict_ledger,
-                    old_stream_key="s-hist",
-                    new_stream_key="s-hist-e2-fail",
-                    worm_checkpoints=bad_worm,
+                bad_rec = await Reconciler(
+                    app_id="app1",
+                    producer_storage=storage,
                     key_resolver=resolver,
+                ).inspect("led1", "s-hist", worm_checkpoints=bad_worm)
+                await bad_rec.cutover(
+                    ledger=strict_ledger,
+                    new_stream_key="s-hist-e2-fail",
                     actor="u",
                     notes="cutover",
                 )
-            cut_res = await cutover_stream_epoch(
-                ledger=strict_ledger,
-                old_stream_key="s-hist",
-                new_stream_key="s-hist-e2",
-                worm_checkpoints=worm_all,
+            good_rec = await Reconciler(
+                app_id="app1",
+                producer_storage=storage,
                 key_resolver=resolver,
+            ).inspect("led1", "s-hist", worm_checkpoints=worm_all)
+            cut_res = await good_rec.cutover(
+                ledger=strict_ledger,
+                new_stream_key="s-hist-e2",
                 actor="u",
                 notes="cutover",
             )
@@ -800,10 +793,10 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
         class _V0(BaseModel):
             x: int
 
-        table, _, _ = compile_schema_table([(0, _V0)])
+        schemas = LedgerSchema.compile([(0, _V0)])
         for bad_sv in (-1, True, MAX_SCHEMA_VERSION + 1):
             with self.assertRaises((TypeError, ValueError)):
-                resolve_schema_for_version(table, bad_sv)
+                schemas.resolve(bad_sv)
 
         big = 1 << 53
         with self.assertRaises(ValidationError):
@@ -852,7 +845,7 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValidationError):
             AllowlistConfig(expected_start_versions={"app1/led1/s1": big})
 
-        capped = _cap_raw_event({"nested": [10**400]})
+        capped = cap_raw_event({"nested": [10**400]})
         self.assertTrue(capped["truncated"])
         self.assertIsInstance(capped["prefix"], str)
 
@@ -921,8 +914,8 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(cfg_omitted.dapr_api_token)
 
                 with (
-                    patch("dapr_ledger.reconcile_io.wait_for_dapr_sidecar", new=AsyncMock()),
-                    patch("dapr_ledger.reconcile_io.shutdown_dapr_sidecar", new=AsyncMock()),
+                    patch("dapr_ledger.dapr_http.DaprHttpClient.wait_for_healthz", new=AsyncMock()),
+                    patch("dapr_ledger.dapr_http.DaprHttpClient.shutdown", new=AsyncMock()),
                 ):
                     async with open_gate_resources(cfg_cleared) as (
                         storage,
@@ -962,7 +955,7 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
                 {"bearer_token": "tok\r\nEvil: 1"},
             ):
                 with self.assertRaises(ValueError):
-                    ReceiverHttpWormReader("http://127.0.0.1:8080", **bad_kwargs)
+                    CheckpointReceiverClient("http://127.0.0.1:8080", **bad_kwargs)
 
             if importlib.util.find_spec("fastapi") is not None:
                 from dapr_ledger.reference.config import ReferenceConfig
@@ -986,7 +979,7 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
                 return httpx2.Response(404)
 
             cred = _SlowCredential()
-            reader = ReceiverHttpWormReader(
+            reader = CheckpointReceiverClient(
                 "http://127.0.0.1:8080",
                 entra_scope="api://rx/.default",
                 credential=cred,
@@ -1009,7 +1002,8 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
             )
             (td_path / "src" / "dapr_ledger").mkdir(parents=True)
             (td_path / "tools" / "ledger-cli" / "ledger_cli").mkdir(parents=True)
-            (td_path / "playground").mkdir()
+            (td_path / "playground" / "benchmark").mkdir(parents=True)
+            (td_path / "docs").mkdir()
             (td_path / "tests").mkdir()
             (td_path / "sec_reviews").mkdir()
 
@@ -1025,6 +1019,12 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
             )
             (td_path / "README.md").write_text("0.3.0/0.3.0 10.3.0 0.3.01\n", encoding="utf-8")
             (td_path / "playground" / "README.md").write_text("0.3.0\n", encoding="utf-8")
+            (td_path / "playground" / "benchmark" / "bare_append.py").write_text(
+                'V = "0.3.0"\n', encoding="utf-8"
+            )
+            (td_path / "docs" / "benchmark-results.md").write_text(
+                "Recorded on 0.3.0\n", encoding="utf-8"
+            )
             (td_path / "tests" / "sample.py").write_text('v = "0.3.0"\n', encoding="utf-8")
             (td_path / "sec_reviews" / "security_review_7.md").write_text(
                 "v = 0.3.0\n", encoding="utf-8"
@@ -1052,6 +1052,16 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 (td_path / "README.md").read_text(encoding="utf-8"),
                 "0.4.0/0.4.0 10.3.0 0.3.01\n",
+            )
+            self.assertEqual(
+                (td_path / "playground" / "benchmark" / "bare_append.py").read_text(
+                    encoding="utf-8"
+                ),
+                'V = "0.4.0"\n',
+            )
+            self.assertEqual(
+                (td_path / "docs" / "benchmark-results.md").read_text(encoding="utf-8"),
+                "Recorded on 0.3.0\n",
             )
             self.assertEqual(
                 (td_path / "tests" / "sample.py").read_text(encoding="utf-8"),
