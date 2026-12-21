@@ -18,6 +18,7 @@ CHAOS_TARGETS="rabbitmq-outage"
 CHAOS_ROUNDS=1
 CHAOS_INTERVAL=5
 DO_CHAOS=1
+DO_BUILD=1
 DO_CLEAN=1
 DO_CHECK=1
 DO_DOWN=0
@@ -35,6 +36,7 @@ Options:
   --targets CSV       Chaos targets passed to chaos.sh (default: rabbitmq-outage)
   --rounds N          Chaos rounds passed to chaos.sh (default: 1)
   --interval SEC      Interval passed to chaos.sh (default: 5)
+  --no-build          Skip rebuilding images (`compose up -d`)
   --no-chaos          Skip chaos injection (clean ramp only)
   --no-clean          Skip initial `compose down -v --remove-orphans`
   --no-check          Skip final `compose run --rm check`
@@ -50,6 +52,7 @@ while [ "$#" -gt 0 ]; do
     --targets) CHAOS_TARGETS="$2"; shift 2 ;;
     --rounds) CHAOS_ROUNDS="$2"; shift 2 ;;
     --interval) CHAOS_INTERVAL="$2"; shift 2 ;;
+    --no-build) DO_BUILD=0; shift ;;
     --no-chaos) DO_CHAOS=0; shift ;;
     --no-clean) DO_CLEAN=0; shift ;;
     --no-check) DO_CHECK=0; shift ;;
@@ -114,7 +117,11 @@ if [ "${DO_CLEAN}" -eq 1 ]; then
 fi
 
 echo "==> Starting stack (runtime=${RUNTIME})..."
-compose up --build -d
+if [ "${DO_BUILD}" -eq 1 ]; then
+  compose up --build -d
+else
+  compose up -d
+fi
 
 echo "==> Waiting for coordinator and producers to start running (http://127.0.0.1:${CONTROL_PORT}/health)..."
 deadline=$((SECONDS + 120))

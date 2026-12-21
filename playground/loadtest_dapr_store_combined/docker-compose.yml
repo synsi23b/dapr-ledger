@@ -97,10 +97,11 @@ services:
     volumes:
       - loadtest-combined-rabbitmq:/var/lib/rabbitmq
     healthcheck:
-      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_running"]
+      test: ["CMD", "nc", "-z", "127.0.0.1", "5672"]
       interval: 3s
-      timeout: 3s
+      timeout: 5s
       retries: 20
+      start_period: 5s
 
   azurite:
     image: mcr.microsoft.com/azure-storage/azurite:latest
@@ -128,7 +129,7 @@ services:
           "require('net').connect(10000,'127.0.0.1').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))",
         ]
       interval: 3s
-      timeout: 2s
+      timeout: 5s
       retries: 20
 
   init-certs:
@@ -222,7 +223,7 @@ services:
           "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)",
         ]
       interval: 3s
-      timeout: 2s
+      timeout: 5s
       retries: 20
       start_period: 3s
     depends_on:
@@ -326,7 +327,7 @@ services:
           "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8093/health', timeout=2)",
         ]
       interval: 2s
-      timeout: 2s
+      timeout: 5s
       retries: 15
     depends_on:
       reconcile-gate:
