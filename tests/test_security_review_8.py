@@ -14,6 +14,7 @@ from dapr_ledger import (  # noqa: E402
     Ledger,
     LocalPemKeyResolver,
     LocalSigner,
+    Reconciler,
 )
 from dapr_ledger.errors import PreconditionFailedError  # noqa: E402
 from dapr_ledger.models import (  # noqa: E402
@@ -27,6 +28,7 @@ from dapr_ledger.testing import (  # noqa: E402
     InMemoryEventPublisher,
     InMemoryLedgerStorage,
 )
+from dapr_ledger.worm import OfflineWormReader  # noqa: E402
 from dapr_ledger.worm_state import heal_worm_stream  # noqa: E402
 
 
@@ -207,6 +209,127 @@ class TestSecurityReview8(unittest.IsolatedAsyncioTestCase):
         st3 = await heal_worm_stream(cp_store3, "app1", "orders", "s1", probe_versions=(1,))
         self.assertEqual(st3.status, "halted")
         self.assertIsNotNone(st3.halt_incident)
+
+    async def test_f2_reconcile_gate_producer_ahead_prefix_and_missing_head(self) -> None:
+        # 1. Opted-in chain-reset ledger: normal v4 ahead with tampered v2 or deleted v1 must fail
+        opt_policy = AllowlistPolicy(
+            AllowlistConfig(
+                apps={
+                    "app1": AppAllowlistEntry(
+                        ledgers=["orders"],
+                        chain_reset_ledgers=["orders"],
+                        key_ids=[self.signer.key_id],
+                    )
+                }
+            )
+        )
+        prod = InMemoryLedgerStorage()
+        pub = InMemoryEventPublisher()
+        ledger = Ledger(
+            app_id="app1",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=prod,
+            signer=self.signer,
+            publisher=pub,
+            key_resolver=self.resolver,
+            on_tamper="continue",
+        )
+        for i in range(1, 5):
+            await ledger.append({"seq": i}, actor="alice", notes=f"n{i}", stream_key="s1")
+        await ledger.flush()
+
+        cp_store = InMemoryCheckpointStorage()
+        rx = CheckpointReceiver(storage=cp_store, key_resolver=self.resolver, policy=opt_policy)
+        for ev in pub.events[:3]:
+            self.assertEqual((await rx.handle_event(ev.model_dump(mode="json"))).action, "SUCCESS")
+        cp_file = self.root / "f2.jsonl"
+        cp_file.write_text("\n".join(cp_store.checkpoints.values()) + "\n", encoding="utf-8")
+
+        # Tamper v2 in producer storage (v4 is a normal entry, NOT a chain reset)
+        saved_docs = [dict(d) for d in prod.docs["orders"]]
+        prod.docs["orders"][1]["notes"] = "tampered"
+        replay_pub = InMemoryEventPublisher()
+        rep_tamper = await Reconciler(
+            app_id="app1",
+            producer_storage=prod,
+            worm_reader=OfflineWormReader.from_jsonl(cp_file),
+            key_resolver=self.resolver,
+            publisher=replay_pub,
+            policy=opt_policy,
+        ).run_gate(["orders"], mode="verify")
+        self.assertFalse(rep_tamper.ok)
+        self.assertEqual(rep_tamper.ledgers[0].streams[0].status, "tampered")
+        self.assertEqual(replay_pub.events, [])
+
+        # Delete v1 in producer storage
+        prod.docs["orders"] = [dict(d) for d in saved_docs if d["version"] != 1]
+        rep_del = await Reconciler(
+            app_id="app1",
+            producer_storage=prod,
+            worm_reader=OfflineWormReader.from_jsonl(cp_file),
+            key_resolver=self.resolver,
+            publisher=replay_pub,
+            policy=opt_policy,
+        ).run_gate(["orders"], mode="verify")
+        self.assertFalse(rep_del.ok)
+        self.assertEqual(rep_del.ledgers[0].streams[0].status, "tampered")
+        self.assertEqual(replay_pub.events, [])
+
+        # Valid Chain Reset at v4 after tampering v2 and v3 still passes and replays v4
+        prod.docs["orders"] = [dict(d) for d in saved_docs[:3]]
+        prod.docs["orders"][1]["notes"] = "tampered"
+        prod.docs["orders"][2]["notes"] = "tampered"
+        reset_ledger = Ledger(
+            app_id="app1",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=prod,
+            signer=self.signer,
+            publisher=pub,
+            key_resolver=self.resolver,
+            on_tamper="continue",
+        )
+        await reset_ledger.append({"seq": 4}, actor="alice", notes="reset", stream_key="s1")
+        rep_reset = await Reconciler(
+            app_id="app1",
+            producer_storage=prod,
+            worm_reader=OfflineWormReader.from_jsonl(cp_file),
+            key_resolver=self.resolver,
+            publisher=replay_pub,
+            policy=opt_policy,
+        ).run_gate(["orders"], mode="verify")
+        self.assertTrue(rep_reset.ok)
+        self.assertEqual(rep_reset.ledgers[0].streams[0].status, "producer_ahead")
+        self.assertEqual(rep_reset.ledgers[0].streams[0].replayed_versions, [4])
+
+        # 2. Reported head entry vanishes between get_latest and get_history -> fail closed
+        class _VanishingHistoryStorage(InMemoryLedgerStorage):
+            async def get_history(self, *args: Any, **kwargs: Any) -> list[Any]:
+                return []
+
+        vanishing = _VanishingHistoryStorage()
+        v_ledger = Ledger(
+            app_id="app1",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=vanishing,
+            signer=self.signer,
+            publisher=InMemoryEventPublisher(),
+            key_resolver=self.resolver,
+        )
+        await v_ledger.append({"seq": 1}, actor="alice", notes="n1", stream_key="s2")
+        empty_file = self.root / "f2_empty.jsonl"
+        empty_file.write_text("", encoding="utf-8")
+        rep_missing = await Reconciler(
+            app_id="app1",
+            producer_storage=vanishing,
+            worm_reader=OfflineWormReader.from_jsonl(empty_file),
+            key_resolver=self.resolver,
+        ).run_gate(["orders"], mode="verify")
+        self.assertFalse(rep_missing.ok)
+        self.assertEqual(rep_missing.ledgers[0].streams[0].status, "tampered")
+        self.assertEqual(rep_missing.ledgers[0].streams[0].reasons, ["missing_version:v1"])
 
 
 if __name__ == "__main__":

@@ -950,7 +950,7 @@ class Reconciler:
                 )
             return _outcome(stream_key, "in_sync", True, prod=prod_ver, worm=worm_ver)
 
-        slice_start = cur_start if (worm_ver > 1 and not can_reset_ahead) else max(1, worm_ver)
+        slice_start = cur_start if worm_ver > 1 else 1
         prod_by_ver, reasons, reset_at_next = await self._verify_producer_slice(
             ledger_id,
             stream_key,
@@ -960,9 +960,14 @@ class Reconciler:
             start_version=slice_start,
             allow_reset_at_next=True,
         )
-        if reasons:
+        if reasons or (prod_ver is not None and prod_ver not in prod_by_ver):
             return _outcome(
-                stream_key, "tampered", False, prod=prod_ver, worm=worm_ver or None, reasons=reasons
+                stream_key,
+                "tampered",
+                False,
+                prod=prod_ver,
+                worm=worm_ver or None,
+                reasons=reasons or [f"missing_version:v{prod_ver}"],
             )
         if worm_ver >= 1 and not reset_at_next:
             anchor = prod_by_ver.get(worm_ver)
