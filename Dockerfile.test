@@ -13,6 +13,10 @@ WORKDIR /app
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
 
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY pyproject.toml README.md LICENSE ./
 COPY tools/ledger-cli/pyproject.toml ./tools/ledger-cli/pyproject.toml
 COPY tools/ledger-cli/README.md ./tools/ledger-cli/README.md
@@ -25,6 +29,8 @@ COPY tests ./tests
 COPY tools/ledger-cli ./tools/ledger-cli
 COPY playground ./playground
 COPY scripts ./scripts
+COPY .dockerignore ./.dockerignore
+COPY .github ./.github
 
 RUN useradd --system --uid 10001 --no-create-home app
 USER 10001
