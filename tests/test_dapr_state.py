@@ -18,6 +18,7 @@ from dapr_ledger import (  # noqa: E402
     ConcurrentWriteError,
     DaprStateCheckpointStorage,
     DaprStateLedgerStorage,
+    Ledger,
     LedgerRuntime,
     LedgerTamperedError,
     LocalPemKeyResolver,
@@ -101,16 +102,11 @@ class TestDaprStateBackends(unittest.IsolatedAsyncioTestCase):
 
                 # Cross-stream index ETag contention retries cleanly without losing entries
                 streams_key = storage._streams_key("orders")
-                unpub_key = storage._unpublished_key("orders")
+                cursor_key = storage._pub_cursor_key("orders", "ord-other")
 
                 def _race_other_stream_indexes(_body: object) -> None:
                     s_cur, s_ver = store.items[streams_key]
                     store.items[streams_key] = (sorted([*s_cur, "ord-other"]), s_ver + 1)
-                    u_cur, u_ver = store.items[unpub_key]
-                    store.items[unpub_key] = (
-                        [*u_cur, {"stream_key": "ord-other", "version": 1}],
-                        u_ver + 1,
-                    )
 
                 store.on_before_transaction = _race_other_stream_indexes
                 v_new = await ledger.append(
@@ -122,19 +118,30 @@ class TestDaprStateBackends(unittest.IsolatedAsyncioTestCase):
                     ["ord-1", "ord-2", "ord-other"],
                 )
 
-                # ETag CAS retry on mark_published unpublished index update
-                def _race_unpub_on_save(items: list[dict[str, object]]) -> None:
-                    if items and items[0]["key"] == unpub_key:
-                        u_cur, u_ver = store.items[unpub_key]
-                        store.items[unpub_key] = (
-                            [*u_cur, {"stream_key": "ord-extra", "version": 1}],
-                            u_ver + 1,
-                        )
+                # Entry docs are immutable (no "published" key, version == 1)
+                for k, (val, ver) in store.items.items():
+                    if ":entry:" in k:
+                        self.assertNotIn("published", val)
+                        self.assertEqual(ver, 1)
 
-                store.on_before_save = _race_unpub_on_save
+                # ETag CAS retry on mark_published pub-cursor update
+                store.items[cursor_key] = ({"published_through": 0}, 1)
+                store.partitions[cursor_key] = "orders"
+                raced_cursor = False
+
+                def _race_cursor_on_save(items: list[dict[str, object]]) -> None:
+                    nonlocal raced_cursor
+                    if not raced_cursor and items and items[0]["key"] == cursor_key:
+                        raced_cursor = True
+                        store.items[cursor_key] = ({"published_through": 0, "extra": [3]}, 2)
+
+                store.on_before_save = _race_cursor_on_save
                 await storage.mark_published("orders", "ord-other", 1)
-                final_unpub, _ = store.items[unpub_key]
-                self.assertIn({"stream_key": "ord-extra", "version": 1}, final_unpub)
+                final_cursor, _ = store.items[cursor_key]
+                self.assertEqual(final_cursor, {"published_through": 1, "extra": [3]})
+                # Out-of-order folding: marking v2 collapses [3] into published_through=3
+                await storage.mark_published("orders", "ord-other", 2)
+                self.assertEqual(store.items[cursor_key][0], {"published_through": 3})
 
                 # Out-of-band tampering: v1 caught by get_history(), v2 by warm get_latest()
                 v1_key = storage._entry_key("orders", "ord-1", 1)
@@ -316,15 +323,12 @@ class TestDaprStateEdgeCases(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 await storage.get_history("orders", "s1", min_version=5, max_version=2), []
             )
-            ukey = storage._unpublished_key("orders")
-            sidecar.items[ukey] = (
-                ["ignore-non-dict", {"stream_key": "s1", "version": 1}],
-                10,
-            )
-            sidecar.partitions[ukey] = "orders"
+            ckey = storage._pub_cursor_key("orders", "s1")
+            sidecar.items[ckey] = ({"published_through": "bad", "extra": [True, 0, "x"]}, 10)
+            sidecar.partitions[ckey] = "orders"
             self.assertEqual(len(await storage.list_unpublished("orders", limit=1)), 1)
 
-            # mark_published exhausting 5 PreconditionFailedError retries
+            # mark_published exhausting 10 PreconditionFailedError retries
             with patch.object(
                 storage._http,
                 "state_save",
@@ -493,6 +497,125 @@ class TestDaprStateEdgeCases(unittest.IsolatedAsyncioTestCase):
             sidecar.items[idx_key] = ([*existing_idx, "bad-inc-key"], idx_etag + 1)
             listed_inc = await cp_storage.list_incidents(limit=10)
             self.assertTrue(all(i.incident_id != "bad-inc-key" for i in listed_inc))
+
+    async def test_pub_cursor_round_robin_batch_and_stream_leases(self) -> None:
+        sidecar = FakeDaprSidecar()
+        async with sidecar.client() as client:
+            st_a = DaprStateLedgerStorage("statestore", client=client)
+            st_b = DaprStateLedgerStorage("statestore", client=client)
+            with tempfile.TemporaryDirectory() as tmp:
+                signer = LocalSigner(Path(tmp) / "k.pem")
+                led = Ledger(
+                    app_id="app",
+                    ledger_id="rr",
+                    stream_key="stream_key",
+                    storage=st_a,
+                    signer=signer,
+                    publisher=InMemoryEventPublisher(),
+                    publish_mode="outbox",
+                )
+                for sk in ("a", "b", "c"):
+                    for n in (1, 2, 3):
+                        await led.append({"n": n}, actor="alice", notes=f"{sk}-{n}", stream_key=sk)
+
+                # Zero pub-cursor keys written during append_entry
+                self.assertFalse(any(":pub-cursor:" in k for k in sidecar.items))
+
+                # Round-robin limit picks v1 from each stream first
+                first = await st_a.list_unpublished("rr", limit=3)
+                self.assertEqual(
+                    [(e.stream_key, e.version) for e in first],  # type: ignore[union-attr]
+                    [("a", 1), ("b", 1), ("c", 1)],
+                )
+
+                # stream_keys + exclude_streams filters
+                filtered = await st_a.list_unpublished(
+                    "rr", stream_keys=["a", "b", "c"], exclude_streams={"b"}
+                )
+                self.assertEqual(
+                    sorted({e.stream_key for e in filtered}),  # type: ignore[union-attr]
+                    ["a", "c"],
+                )
+
+                # Empty / idempotent mark_published_batch + out-of-order extra skipping
+                await st_a.mark_published_batch("rr", "a", [])
+                await st_a.mark_published_batch("rr", "a", [1, 3])
+                self.assertEqual(
+                    [
+                        (e.stream_key, e.version)
+                        for e in await st_a.list_unpublished("rr", stream_keys=["a"])
+                    ],  # type: ignore[union-attr]
+                    [("a", 2)],
+                )
+                self.assertEqual(
+                    [
+                        (e.stream_key, e.version)
+                        for e in await st_a.list_unpublished("rr", stream_keys=["a"], limit=1)
+                    ],  # type: ignore[union-attr]
+                    [("a", 2)],
+                )
+                await st_a.mark_published_batch("rr", "a", [2])
+                await st_a.mark_published_batch("rr", "a", [1, 2, 3])  # idempotent no-op
+                self.assertEqual(await st_a.list_unpublished("rr", stream_keys=["a"]), [])
+
+                # Missing entry doc + corrupted head skipped cleanly in list_unpublished
+                del sidecar.items[st_a._entry_key("rr", "b", 2)]
+                sidecar.items[st_a._head_key("rr", "ghost")] = ({"version": "bad"}, 1)
+                sidecar.partitions[st_a._head_key("rr", "ghost")] = "rr"
+                rem_ghost = await st_a.list_unpublished("rr", stream_keys=["ghost"])
+                self.assertEqual(rem_ghost, [])
+                rem_b = await st_a.list_unpublished("rr", stream_keys=["b"])
+                self.assertEqual(
+                    [(e.stream_key, e.version) for e in rem_b],  # type: ignore[union-attr]
+                    [("b", 1), ("b", 3)],
+                )
+                # All versions already marked via extra while pt < head -> returns []
+                b_ckey = st_a._pub_cursor_key("rr", "b")
+                sidecar.items[b_ckey] = (
+                    {"published_through": 0, "extra": [1, 2, 3]},
+                    5,
+                )
+                sidecar.partitions[b_ckey] = "rr"
+                self.assertEqual(await st_a.list_unpublished("rr", stream_keys=["b"]), [])
+                self.assertEqual(await st_a.list_unpublished("rr", stream_keys=["b"], limit=2), [])
+
+                # Stream lease validation, cache hit, conflict, expiry takeover, PreconditionFailed
+                with self.assertRaisesRegex(ValueError, "ttl_seconds"):
+                    await st_a.try_acquire_stream_lease("rr", "c", "w1", ttl_seconds=0)
+                with self.assertRaisesRegex(ValueError, "owner"):
+                    await st_a.try_acquire_stream_lease("rr", "c", "   ", ttl_seconds=5.0)
+                self.assertTrue(
+                    await st_a.try_acquire_stream_lease("rr", "c", "w1", ttl_seconds=5.0)
+                )
+                save_calls = len(
+                    [r for r in sidecar.requests if r[0] == "POST" and "/bulk" not in r[1]]
+                )
+                # Cache hit skips state_save
+                self.assertTrue(
+                    await st_a.try_acquire_stream_lease("rr", "c", "w1", ttl_seconds=5.0)
+                )
+                self.assertEqual(
+                    len([r for r in sidecar.requests if r[0] == "POST" and "/bulk" not in r[1]]),
+                    save_calls,
+                )
+                # Competing owner blocked while lease active
+                self.assertFalse(
+                    await st_b.try_acquire_stream_lease("rr", "c", "w2", ttl_seconds=5.0)
+                )
+                # Expired lease taken over cleanly
+                lkey = st_a._lease_key("rr", "c")
+                sidecar.items[lkey] = ({"owner": "w1", "expires_at": 1.0}, 99)
+                self.assertTrue(
+                    await st_b.try_acquire_stream_lease("rr", "c", "w2", ttl_seconds=5.0)
+                )
+                # PreconditionFailedError returns False and clears cache
+                st_b._lease_cache.clear()
+                with patch.object(
+                    st_b._http, "state_save", side_effect=PreconditionFailedError("race")
+                ):
+                    self.assertFalse(
+                        await st_b.try_acquire_stream_lease("rr", "c", "w2", ttl_seconds=5.0)
+                    )
 
 
 if __name__ == "__main__":

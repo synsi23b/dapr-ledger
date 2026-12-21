@@ -15,10 +15,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from combined_storage import CombinedDaprStateLedgerStorage
-
 from dapr_ledger import (
     AllowlistPolicy,
+    DaprStateLedgerStorage,
     LedgerRuntime,
     LedgerTamperedError,
     NullPublisher,
@@ -155,7 +154,7 @@ class GapChecker:
                 "AZURE_STORAGE_CONNECTION_STRING (or --azure-connection-string) is required"
             )
 
-        self.storage = CombinedDaprStateLedgerStorage(
+        self.storage = DaprStateLedgerStorage(
             store_name=args.statestore,
             dapr_http_url=args.dapr_http_url,
             timeout_seconds=10.0,

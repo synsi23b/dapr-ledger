@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+import math
+import time
+from collections.abc import Callable, Collection, Iterable, Sequence
 from typing import Any, TypeVar
 
 import httpx2
@@ -72,13 +74,48 @@ async def _chunked_bulk_get(
     return fetched
 
 
+def _is_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
 def _parse_head_version(head: Any) -> int | None:
     if not isinstance(head, dict):
         return None
     ver = head.get("version")
-    if isinstance(ver, int) and not isinstance(ver, bool) and ver >= 1:
+    if _is_int(ver) and ver >= 1:
         return ver
     return None
+
+
+def _parse_pub_cursor(raw: Any) -> tuple[int, set[int]]:
+    if not isinstance(raw, dict):
+        return 0, set()
+    pt_raw = raw.get("published_through")
+    pt = pt_raw if _is_int(pt_raw) and pt_raw >= 0 else 0
+    extra_raw = raw.get("extra")
+    extra = (
+        {v for v in extra_raw if _is_int(v) and v > pt} if isinstance(extra_raw, list) else set()
+    )
+    return pt, extra
+
+
+def _advance_pub_cursor(
+    pt: int, extra: set[int], versions: Iterable[int]
+) -> tuple[int, set[int], bool]:
+    new_pt, new_extra = pt, set(extra)
+    for v in versions:
+        if _is_int(v) and v > new_pt:
+            new_extra.add(v)
+    while (new_pt + 1) in new_extra:
+        new_extra.remove(new_pt + 1)
+        new_pt += 1
+    return new_pt, new_extra, (new_pt != pt or new_extra != extra)
+
+
+def _serialize_pub_cursor(pt: int, extra: set[int]) -> dict[str, Any]:
+    if extra:
+        return {"published_through": pt, "extra": sorted(extra)}
+    return {"published_through": pt}
 
 
 def _first_write_item(key: str, value: Any, etag: str | None) -> dict[str, Any]:
@@ -123,6 +160,9 @@ async def _update_index_list(
 class DaprStateLedgerStorage(_DaprClientMixin):
     """Transactional LedgerStorage backed by Dapr State Management (/transaction + ETag)."""
 
+    prefers_outbox_publish: bool = True
+    supports_stream_filter: bool = True
+
     def __init__(
         self,
         store_name: str = "statestore",
@@ -136,6 +176,8 @@ class DaprStateLedgerStorage(_DaprClientMixin):
     ) -> None:
         self.store_name = store_name
         self.key_prefix = key_prefix
+        self._known_streams: set[tuple[str, str]] = set()
+        self._lease_cache: dict[tuple[str, str], tuple[str, float]] = {}
         self._http = DaprHttpClient(
             dapr_http_url=dapr_http_url,
             api_token=api_token,
@@ -156,8 +198,11 @@ class DaprStateLedgerStorage(_DaprClientMixin):
     def _streams_key(self, ledger_id: str) -> str:
         return f"{self.key_prefix}:streams:{_encode_seg(ledger_id)}"
 
-    def _unpublished_key(self, ledger_id: str) -> str:
-        return f"{self.key_prefix}:unpublished:{_encode_seg(ledger_id)}"
+    def _pub_cursor_key(self, ledger_id: str, stream_key: str) -> str:
+        return f"{self.key_prefix}:pub-cursor:{_encode_seg(ledger_id)}:{_encode_seg(stream_key)}"
+
+    def _lease_key(self, ledger_id: str, stream_key: str) -> str:
+        return f"{self.key_prefix}:pub-lease:{_encode_seg(ledger_id)}:{_encode_seg(stream_key)}"
 
     def _snapshot_key(self, ledger_id: str, stream_key: str) -> str:
         return f"{self.key_prefix}:snapshot:{_encode_seg(ledger_id)}:{_encode_seg(stream_key)}"
@@ -178,12 +223,11 @@ class DaprStateLedgerStorage(_DaprClientMixin):
 
     async def append_entry(self, ledger_id: str, record: StoredLedgerEntry) -> StoredLedgerEntry:
         max_retries = 5
-        doc = {**record.model_dump(mode="json"), "published": False}
+        doc = record.model_dump(mode="json")
         meta = _ledger_meta(ledger_id)
         ekey = self._entry_key(ledger_id, record.stream_key, record.version)
         hkey = self._head_key(ledger_id, record.stream_key)
         skey = self._streams_key(ledger_id)
-        ukey = self._unpublished_key(ledger_id)
 
         for attempt in range(max_retries):
             head, head_etag = await self._http.state_get(self.store_name, hkey, metadata=meta)
@@ -195,30 +239,23 @@ class DaprStateLedgerStorage(_DaprClientMixin):
                         f"Concurrent update detected for stream {record.stream_key!r}; retry."
                     )
 
-            streams_raw, streams_etag = await self._http.state_get(
-                self.store_name, skey, metadata=meta
-            )
-            streams: list[str] = list(streams_raw) if isinstance(streams_raw, list) else []
-            include_streams = record.stream_key not in streams
-            if include_streams:
-                streams.append(record.stream_key)
-                streams.sort()
-
-            unpub_raw, unpub_etag = await self._http.state_get(self.store_name, ukey, metadata=meta)
-            unpub: list[Any] = list(unpub_raw) if isinstance(unpub_raw, list) else []
-            if not any(
-                isinstance(item, dict)
-                and item.get("stream_key") == record.stream_key
-                and item.get("version") == record.version
-                for item in unpub
-            ):
-                unpub.append({"stream_key": record.stream_key, "version": record.version})
+            include_streams = False
+            streams: list[str] = []
+            streams_etag: str | None = None
+            if head is None or (ledger_id, record.stream_key) not in self._known_streams:
+                streams_raw, streams_etag = await self._http.state_get(
+                    self.store_name, skey, metadata=meta
+                )
+                streams = list(streams_raw) if isinstance(streams_raw, list) else []
+                include_streams = record.stream_key not in streams
+                if include_streams:
+                    streams.append(record.stream_key)
+                    streams.sort()
 
             head_val = {"version": record.version, "entry_hash": record.entry_hash}
             ops: list[dict[str, Any]] = [
                 {"operation": "upsert", "request": _first_write_item(ekey, doc, None)},
                 {"operation": "upsert", "request": _first_write_item(hkey, head_val, head_etag)},
-                {"operation": "upsert", "request": _first_write_item(ukey, unpub, unpub_etag)},
             ]
             if include_streams:
                 ops.append(
@@ -236,8 +273,10 @@ class DaprStateLedgerStorage(_DaprClientMixin):
                         raise ConcurrentWriteError(
                             f"Concurrent genesis write for stream {record.stream_key!r}; retry."
                         )
+                self._known_streams.add((ledger_id, record.stream_key))
                 return record
             except PreconditionFailedError as exc:
+                self._known_streams.discard((ledger_id, record.stream_key))
                 current_head, _ = await self._http.state_get(self.store_name, hkey, metadata=meta)
                 if current_head != head or attempt == max_retries - 1:
                     raise ConcurrentWriteError(
@@ -248,62 +287,139 @@ class DaprStateLedgerStorage(_DaprClientMixin):
             f"Concurrent update detected for stream {record.stream_key!r}; retry."
         )
 
-    async def mark_published(self, ledger_id: str, stream_key: str, version: int) -> None:
+    async def _advance_cursor_cas(
+        self, ledger_id: str, stream_key: str, versions: Iterable[int]
+    ) -> None:
         meta = _ledger_meta(ledger_id)
-        ekey = self._entry_key(ledger_id, stream_key, version)
-        for attempt in range(5):
-            doc, etag = await self._http.state_get(self.store_name, ekey, metadata=meta)
-            if not isinstance(doc, dict) or doc.get("published") is True:
-                break
-            doc["published"] = True
+        ckey = self._pub_cursor_key(ledger_id, stream_key)
+        vers_tuple = tuple(versions)
+        for attempt in range(10):
+            raw, etag = await self._http.state_get(self.store_name, ckey, metadata=meta)
+            pt, extra = _parse_pub_cursor(raw)
+            new_pt, new_extra, changed = _advance_pub_cursor(pt, extra, vers_tuple)
+            if not changed:
+                return
+            payload = _serialize_pub_cursor(new_pt, new_extra)
             try:
                 await self._http.state_save(
-                    self.store_name, [_first_write_item(ekey, doc, etag)], metadata=meta
+                    self.store_name, [_first_write_item(ckey, payload, etag)], metadata=meta
                 )
-                break
+                return
             except PreconditionFailedError:
-                if attempt == 4:
+                if attempt == 9:
                     raise
 
-        def _remove_published(unpub: list[Any]) -> list[Any] | None:
-            filtered = [
-                x
-                for x in unpub
-                if not (
-                    isinstance(x, dict)
-                    and x.get("stream_key") == stream_key
-                    and x.get("version") == version
-                )
-            ]
-            return filtered if len(filtered) != len(unpub) else None
+    async def mark_published(self, ledger_id: str, stream_key: str, version: int) -> None:
+        await self._advance_cursor_cas(ledger_id, stream_key, (version,))
 
-        await _update_index_list(
-            self._http,
-            self.store_name,
-            self._unpublished_key(ledger_id),
-            _remove_published,
-            metadata=meta,
-        )
+    async def mark_published_batch(
+        self, ledger_id: str, stream_key: str, versions: Sequence[int]
+    ) -> None:
+        done_vers = sorted({v for v in versions if _is_int(v) and v >= 1})
+        if not done_vers:
+            return
+        await self._advance_cursor_cas(ledger_id, stream_key, done_vers)
+
+    async def try_acquire_stream_lease(
+        self,
+        ledger_id: str,
+        stream_key: str,
+        owner: str,
+        *,
+        ttl_seconds: float = 15.0,
+    ) -> bool:
+        if not math.isfinite(ttl_seconds) or ttl_seconds <= 0:
+            raise ValueError("ttl_seconds must be finite and > 0")
+        if not isinstance(owner, str) or not owner.strip():
+            raise ValueError("owner is required")
+        cache_key = (ledger_id, stream_key)
+        cached = self._lease_cache.get(cache_key)
+        if cached is not None and cached[0] == owner and time.monotonic() < cached[1]:
+            return True
+        meta = _ledger_meta(ledger_id)
+        lkey = self._lease_key(ledger_id, stream_key)
+        now = time.time()
+        raw, etag = await self._http.state_get(self.store_name, lkey, metadata=meta)
+        if isinstance(raw, dict):
+            cur_owner = raw.get("owner")
+            expires_at = raw.get("expires_at")
+            if (
+                cur_owner != owner
+                and isinstance(expires_at, (int, float))
+                and not isinstance(expires_at, bool)
+                and expires_at > now
+            ):
+                self._lease_cache.pop(cache_key, None)
+                return False
+        payload = {"owner": owner, "expires_at": now + ttl_seconds}
+        try:
+            await self._http.state_save(
+                self.store_name, [_first_write_item(lkey, payload, etag)], metadata=meta
+            )
+            self._lease_cache[cache_key] = (owner, time.monotonic() + ttl_seconds * (2.0 / 3.0))
+            return True
+        except PreconditionFailedError:
+            self._lease_cache.pop(cache_key, None)
+            return False
 
     async def list_unpublished(
-        self, ledger_id: str, *, limit: int | None = None
+        self,
+        ledger_id: str,
+        *,
+        limit: int | None = None,
+        stream_keys: Sequence[str] | None = None,
+        exclude_streams: Collection[str] | None = None,
     ) -> list[StoredEntry]:
         if limit is not None and limit < 1:
             raise ValueError("limit must be >= 1")
-        meta = _ledger_meta(ledger_id)
-        unpub_raw, _ = await self._http.state_get(
-            self.store_name, self._unpublished_key(ledger_id), metadata=meta
+        streams = (
+            sorted(set(stream_keys))
+            if stream_keys is not None
+            else await self.list_stream_keys(ledger_id)
         )
-        if not isinstance(unpub_raw, list) or not unpub_raw:
+        if exclude_streams:
+            streams = [s for s in streams if s not in exclude_streams]
+        if not streams:
             return []
-        pairs: set[tuple[str, int]] = set()
-        for item in unpub_raw:
-            if not isinstance(item, dict):
+        meta = _ledger_meta(ledger_id)
+        head_keys = [self._head_key(ledger_id, sk) for sk in streams]
+        cursor_keys = [self._pub_cursor_key(ledger_id, sk) for sk in streams]
+        fetched_meta = await _chunked_bulk_get(
+            self._http, self.store_name, head_keys + cursor_keys, metadata=meta
+        )
+        behind: list[tuple[str, int, int, set[int]]] = []
+        for sk, hkey, ckey in zip(streams, head_keys, cursor_keys, strict=True):
+            head_ver = _parse_head_version(fetched_meta.get(hkey))
+            if head_ver is None:
                 continue
-            sk, ver = item.get("stream_key"), item.get("version")
-            if isinstance(sk, str) and isinstance(ver, int) and not isinstance(ver, bool):
-                pairs.add((sk, ver))
-        keys = [self._entry_key(ledger_id, sk, ver) for sk, ver in sorted(pairs)]
+            pt, extra = _parse_pub_cursor(fetched_meta.get(ckey))
+            if pt < head_ver:
+                behind.append((sk, pt, head_ver, extra))
+        if not behind:
+            return []
+        pairs: list[tuple[str, int]] = []
+        if limit is None:
+            for sk, pt, head_ver, extra in behind:
+                pairs.extend((sk, v) for v in range(pt + 1, head_ver + 1) if v not in extra)
+        else:
+            active = [[sk, pt + 1, head_ver, extra] for sk, pt, head_ver, extra in behind]
+            while active and len(pairs) < limit:
+                next_active: list[list[Any]] = []
+                for state in active:
+                    sk, cur_v, head_ver, extra = state
+                    while cur_v <= head_ver and cur_v in extra:
+                        cur_v += 1
+                    if cur_v <= head_ver:
+                        pairs.append((sk, cur_v))
+                        state[1] = cur_v + 1
+                        if state[1] <= head_ver:
+                            next_active.append(state)
+                        if len(pairs) >= limit:
+                            break
+                active = next_active
+        if not pairs:
+            return []
+        keys = [self._entry_key(ledger_id, sk, ver) for sk, ver in pairs]
         chunk_size = (
             min(_BULK_GET_CHUNK_SIZE, max(limit, 64)) if limit is not None else _BULK_GET_CHUNK_SIZE
         )
@@ -315,7 +431,7 @@ class DaprStateLedgerStorage(_DaprClientMixin):
             )
             for k in batch_keys:
                 doc = fetched.get(k)
-                if isinstance(doc, dict) and doc.get("published") is False:
+                if isinstance(doc, dict):
                     entries.append(deserialize_stored_entry(doc))
                     if limit is not None and len(entries) >= limit:
                         return entries

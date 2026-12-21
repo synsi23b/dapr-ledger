@@ -4,8 +4,11 @@ import asyncio
 import base64
 import inspect
 import logging
+import math
+import socket
 import uuid
-from collections.abc import AsyncIterator, Callable, Iterable
+from collections import defaultdict
+from collections.abc import AsyncIterator, Callable, Iterable, Sequence
 from datetime import datetime
 from typing import Any, Generic, Literal, TypeVar
 
@@ -107,7 +110,11 @@ class Ledger(Generic[TPayload]):
         allowed_key_ids: Iterable[str] | None = None,
         snapshot_interval: int | None = None,
         on_tamper: Literal["halt", "continue"] = "halt",
+        publish_mode: Literal["inline", "outbox"] = "inline",
+        outbox_lease_ttl: float | None = 15.0,
+        worker_id: str | None = None,
         _on_async_activity: Callable[[], Any] | None = None,
+        _on_outbox_pending: Callable[[], Any] | None = None,
     ) -> None:
         schema_table, schema_pairs, active_sv = compile_schema_table(
             schema, schema_version=schema_version
@@ -130,8 +137,20 @@ class Ledger(Generic[TPayload]):
             raise ValueError("snapshot_interval must be >= 1 or None")
         if on_tamper not in ("halt", "continue"):
             raise ValueError("on_tamper must be 'halt' or 'continue'")
+        if publish_mode not in ("inline", "outbox"):
+            raise ValueError("publish_mode must be 'inline' or 'outbox'")
+        if outbox_lease_ttl is not None and (
+            not math.isfinite(outbox_lease_ttl) or outbox_lease_ttl <= 0
+        ):
+            raise ValueError("outbox_lease_ttl must be finite and > 0 (or None)")
         self._snapshot_interval = snapshot_interval
         self._on_tamper: Literal["halt", "continue"] = on_tamper
+        self._publish_mode: Literal["inline", "outbox"] = publish_mode
+        self._outbox_lease_ttl = outbox_lease_ttl
+        self._worker_id = worker_id or f"{socket.gethostname()}-{uuid.uuid4().hex[:8]}"
+        self._on_outbox_pending = _on_outbox_pending
+        self._pending_outbox_streams: set[str] = set()
+        self._last_retry_had_failures = False
         self._publisher = publisher
         self._schema_table = schema_table
         self._schema_pairs = schema_pairs
@@ -183,6 +202,17 @@ class Ledger(Generic[TPayload]):
     def on_tamper(self) -> Literal["halt", "continue"]:
         """Policy applied when append detects tampering or rollback ('halt' or 'continue')."""
         return self._on_tamper
+
+    @property
+    def publish_mode(self) -> Literal["inline", "outbox"]:
+        """Whether append publishes inline or defers to background outbox draining."""
+        return self._publish_mode
+
+    def pop_pending_outbox_streams(self) -> list[str]:
+        """Return and clear streams appended in outbox mode since the last pop."""
+        pending = sorted(self._pending_outbox_streams)
+        self._pending_outbox_streams.clear()
+        return pending
 
     def reconcile_registration(
         self,
@@ -687,12 +717,19 @@ class Ledger(Generic[TPayload]):
                             stored.version,
                             exc,
                         )
-            event = self._build_event(stored)
-            try:
-                await self._publisher.publish(self.topic_name, event)
-                await self._storage.mark_published(self.ledger_id, stream_clean, stored.version)
-            except Exception as exc:
-                logger.warning("Deferred publish for %s v%s: %s", stream_clean, stored.version, exc)
+            if self._publish_mode == "outbox":
+                self._pending_outbox_streams.add(stream_clean)
+                if self._on_outbox_pending is not None:
+                    self._on_outbox_pending()
+            else:
+                event = self._build_event(stored)
+                try:
+                    await self._publisher.publish(self.topic_name, event)
+                    await self._storage.mark_published(self.ledger_id, stream_clean, stored.version)
+                except Exception as exc:
+                    logger.warning(
+                        "Deferred publish for %s v%s: %s", stream_clean, stored.version, exc
+                    )
 
             return self._doc_to_entry(stored, validated_payload=validated_payload)
 
@@ -898,47 +935,185 @@ class Ledger(Generic[TPayload]):
         await self._storage.put_snapshot(self.ledger_id, snap)
         return snap
 
-    async def retry_unpublished(self, *, batch_size: int = 200) -> int:
+    async def retry_unpublished(
+        self,
+        *,
+        batch_size: int = 200,
+        stream_keys: Sequence[str] | None = None,
+        stream_batch_size: int = 50,
+        publish_concurrency: int = 16,
+        lease_ttl: float | None = None,
+        use_lease: bool = True,
+    ) -> int:
         self._notify_async_activity()
         await self._ensure_ledger_policy()
         if batch_size < 1:
             raise ValueError("batch_size must be >= 1")
+        if stream_batch_size < 1:
+            raise ValueError("stream_batch_size must be >= 1")
+        if publish_concurrency < 1:
+            raise ValueError("publish_concurrency must be >= 1")
+        if lease_ttl is not None and (not math.isfinite(lease_ttl) or lease_ttl <= 0):
+            raise ValueError("lease_ttl must be finite and > 0 (or None)")
+        effective_ttl = (
+            (self._outbox_lease_ttl if lease_ttl is None else lease_ttl) if use_lease else None
+        )
+        supports_filter = bool(getattr(self._storage, "supports_stream_filter", False))
+        mark_batch_fn = getattr(self._storage, "mark_published_batch", None)
+        lease_fn = (
+            getattr(self._storage, "try_acquire_stream_lease", None)
+            if effective_ttl is not None
+            else None
+        )
+        allowed_streams = (
+            set(stream_keys) if stream_keys is not None and not supports_filter else None
+        )
+        self._last_retry_had_failures = False
         retried = 0
-        failed: set[tuple[str, Any]] = set()
+        failed_streams: set[str] = set()
+        unleased_streams: set[str] = set()
+        unusable: set[tuple[str, Any]] = set()
+        sem = asyncio.Semaphore(publish_concurrency)
+
+        async def _flush_marks(sk: str, vers: list[int]) -> int:
+            try:
+                if callable(mark_batch_fn):
+                    await mark_batch_fn(self.ledger_id, sk, vers)
+                else:
+                    for v in vers:
+                        await self._storage.mark_published(self.ledger_id, sk, v)
+                return len(vers)
+            except Exception as exc:
+                self._last_retry_had_failures = True
+                failed_streams.add(sk)
+                logger.warning("Failed marking published for %s %s: %s", sk, vers, exc)
+                return 0
+
+        async def _publish_one(sk: str, ver: int, raw_entry: Any) -> tuple[str, int, bool]:
+            async with sem:
+                try:
+                    event = self._build_event(raw_entry)
+                    await self._publisher.publish(self.topic_name, event)
+                    return sk, ver, True
+                except Exception as exc:
+                    logger.warning("Retry publish failed for %s v%s: %s", sk, ver, exc)
+                    return sk, ver, False
+
         while True:
-            query_limit = batch_size + len(failed)
-            docs = await self._storage.list_unpublished(self.ledger_id, limit=query_limit)
+            prev_unusable = len(unusable)
+            excluded = failed_streams | unleased_streams
+            prev_excluded = len(excluded)
+            if supports_filter:
+                q_streams = (
+                    [s for s in sorted(set(stream_keys)) if s not in excluded]
+                    if stream_keys is not None
+                    else None
+                )
+                if stream_keys is not None and not q_streams:
+                    break
+                query_limit = batch_size
+                docs = await self._storage.list_unpublished(
+                    self.ledger_id,
+                    limit=query_limit,
+                    stream_keys=q_streams,
+                    exclude_streams=excluded or None,
+                )
+            else:
+                query_limit = batch_size + len(unusable)
+                docs = await self._storage.list_unpublished(self.ledger_id, limit=query_limit)
             if not docs:
                 break
-            attempted = 0
+
+            by_stream: dict[str, list[tuple[int, Any]]] = defaultdict(list)
             for raw in docs:
                 doc = raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else raw
+                sk = str(doc.get("stream_key", ""))
                 raw_ver = doc.get("version")
                 ver_key: Any = (
                     raw_ver
                     if isinstance(raw_ver, int) and not isinstance(raw_ver, bool)
                     else f"corrupt:{raw_ver!r}"
                 )
-                key = (str(doc.get("stream_key", "")), ver_key)
-                if key in failed:
+                key = (sk, ver_key)
+                if allowed_streams is not None and sk not in allowed_streams:
+                    unusable.add(key)
                     continue
-                attempted += 1
-                try:
-                    if not isinstance(ver_key, int) or ver_key < 1:
-                        raise ValueError(f"Invalid unpublished entry version: {raw_ver!r}")
-                    event = self._build_event(raw)
-                    await self._publisher.publish(self.topic_name, event)
-                    await self._storage.mark_published(self.ledger_id, doc["stream_key"], ver_key)
-                    retried += 1
-                except Exception as exc:
-                    failed.add(key)
-                    logger.warning(
-                        "Retry publish failed for %s v%s: %s",
-                        doc.get("stream_key"),
-                        raw_ver,
-                        exc,
+                if sk in excluded or key in unusable:
+                    unusable.add(key)
+                    continue
+                if not isinstance(ver_key, int) or ver_key < 1:
+                    self._last_retry_had_failures = True
+                    failed_streams.add(sk)
+                    unusable.add(key)
+                    logger.warning("Retry publish failed for %s v%s: invalid version", sk, raw_ver)
+                    continue
+                by_stream[sk].append((ver_key, raw))
+
+            active_queues: dict[str, list[tuple[int, Any]]] = {}
+            if callable(lease_fn):
+
+                async def _acquire(
+                    sk: str, items: list[tuple[int, Any]]
+                ) -> tuple[str, list[tuple[int, Any]], bool]:
+                    ok = await lease_fn(
+                        self.ledger_id, sk, self._worker_id, ttl_seconds=effective_ttl
                     )
-            if len(docs) < query_limit or attempted == 0:
+                    return sk, items, bool(ok)
+
+                for sk, items, ok in await asyncio.gather(
+                    *(_acquire(sk, items) for sk, items in by_stream.items())
+                ):
+                    if ok:
+                        active_queues[sk] = sorted(items, key=lambda x: x[0])
+                    else:
+                        unleased_streams.add(sk)
+                        unusable.update((sk, v) for v, _ in items)
+            else:
+                for sk, items in by_stream.items():
+                    active_queues[sk] = sorted(items, key=lambda x: x[0])
+
+            pending_marks: dict[str, list[int]] = defaultdict(list)
+            batch_published = 0
+            while active_queues:
+                wave = [(sk, q.pop(0)) for sk, q in active_queues.items()]
+                wave_results = await asyncio.gather(
+                    *(_publish_one(sk, ver, raw_entry) for sk, (ver, raw_entry) in wave)
+                )
+                flush_tasks: list[Any] = []
+                for sk, ver, ok in wave_results:
+                    if not ok:
+                        self._last_retry_had_failures = True
+                        failed_streams.add(sk)
+                        unusable.add((sk, ver))
+                        rem_q = active_queues.pop(sk)
+                        unusable.update((sk, v) for v, _ in rem_q)
+                        if pending_marks[sk]:
+                            flush_tasks.append(_flush_marks(sk, pending_marks.pop(sk)))
+                        continue
+                    pending_marks[sk].append(ver)
+                    if len(pending_marks[sk]) >= stream_batch_size:
+                        flush_tasks.append(_flush_marks(sk, pending_marks.pop(sk)))
+                    if not active_queues[sk]:
+                        active_queues.pop(sk)
+                if flush_tasks:
+                    batch_published += sum(await asyncio.gather(*flush_tasks))
+
+            remaining_flushes = [(sk, vers) for sk, vers in pending_marks.items() if vers]
+            if remaining_flushes:
+                batch_published += sum(
+                    await asyncio.gather(
+                        *(_flush_marks(sk, vers) for sk, vers in remaining_flushes)
+                    )
+                )
+            retried += batch_published
+
+            if len(docs) < query_limit:
+                break
+            if batch_published == 0 and (
+                (len(failed_streams) + len(unleased_streams) == prev_excluded)
+                if supports_filter
+                else (len(unusable) == prev_unusable)
+            ):
                 break
         return retried
 

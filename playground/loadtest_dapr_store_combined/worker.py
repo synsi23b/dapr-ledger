@@ -1,4 +1,4 @@
-"""Worker replica for the combined Dapr State load test (per-stream outbox + bg batch)."""
+"""Worker replica for the Dapr State (mainline pub-cursor + outbox wave) load test."""
 
 from __future__ import annotations
 
@@ -19,16 +19,18 @@ from datetime import UTC, datetime
 from typing import Any
 
 import httpx2
-from combined_storage import (
-    VALID_DRAIN_SCOPES,
-    BackgroundOnlyInlinePublisher,
-    CombinedDaprStateLedgerStorage,
-    retry_unpublished_per_stream_batched,
-)
 
-from dapr_ledger import ConcurrentWriteError, DaprEventPublisher, Ledger, LedgerRuntime
+from dapr_ledger import (
+    ConcurrentWriteError,
+    DaprEventPublisher,
+    DaprStateLedgerStorage,
+    Ledger,
+    LedgerRuntime,
+)
 from dapr_ledger.azure import AzureKeyVaultSigner
 from dapr_ledger.models import StoredLedgerEntry
+
+VALID_DRAIN_SCOPES = ("owned", "lease", "all")
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -212,7 +214,7 @@ class Worker:
         self.dapr_port = env_int("DAPR_HTTP_PORT", 3500)
         self.dapr_timeout = env_float("LOADTEST_DAPR_TIMEOUT_SECONDS", 10.0)
         self.publish_timeout = env_float("LOADTEST_PUBLISH_TIMEOUT_SECONDS", 3.0)
-        self.drain_scope = os.getenv("LOADTEST_OUTBOX_DRAIN_SCOPE", "owned").strip().lower()
+        self.drain_scope = os.getenv("LOADTEST_OUTBOX_DRAIN_SCOPE", "lease").strip().lower()
         if self.drain_scope not in VALID_DRAIN_SCOPES:
             raise ValueError(f"LOADTEST_OUTBOX_DRAIN_SCOPE must be one of {VALID_DRAIN_SCOPES}")
         self.outbox_interval = env_float("LOADTEST_OUTBOX_INTERVAL_SECONDS", 1.0)
@@ -253,9 +255,7 @@ class Worker:
                 await asyncio.sleep(1.0)
         raise RuntimeError("Worker stopped before registering")
 
-    async def _sync_seq(
-        self, storage: CombinedDaprStateLedgerStorage, state: ProducerState
-    ) -> None:
+    async def _sync_seq(self, storage: DaprStateLedgerStorage, state: ProducerState) -> None:
         latest = await storage.get_latest(self.ledger_id, state.stream)
         if latest is None:
             state.last_seq = 0
@@ -274,7 +274,7 @@ class Worker:
 
     async def _producer_loop(
         self,
-        storage: CombinedDaprStateLedgerStorage,
+        storage: DaprStateLedgerStorage,
         ledger: Ledger[Any],
         state: ProducerState,
     ) -> None:
@@ -296,7 +296,7 @@ class Worker:
 
     async def _append_once(
         self,
-        storage: CombinedDaprStateLedgerStorage,
+        storage: DaprStateLedgerStorage,
         ledger: Ledger[Any],
         state: ProducerState,
     ) -> None:
@@ -353,33 +353,6 @@ class Worker:
             state.first_version = entry.version
         state.last_version = entry.version
 
-    async def _outbox_loop(
-        self,
-        ledger: Ledger[Any],
-        storage: CombinedDaprStateLedgerStorage,
-        publisher: DaprEventPublisher,
-        owned_streams: list[str],
-    ) -> None:
-        while self.rate.phase not in ("stopping", "finished") and not self._stop_signal.is_set():
-            await asyncio.sleep(self.outbox_interval)
-            if self.rate.phase in ("stopping", "finished") or self._stop_signal.is_set():
-                break
-            try:
-                await retry_unpublished_per_stream_batched(
-                    ledger,
-                    storage,
-                    publisher,
-                    stream_keys=owned_streams,
-                    drain_scope=self.drain_scope,
-                    worker_id=self.worker_id,
-                    lease_ttl_seconds=self.lease_ttl_seconds,
-                    batch_size=self.outbox_batch_size,
-                    stream_batch_size=self.outbox_stream_batch_size,
-                    publish_concurrency=self.outbox_concurrency,
-                )
-            except Exception as exc:
-                logger.warning("Combined outbox tick failed: %s", exc)
-
     async def _poll_directives(self, client: httpx2.AsyncClient) -> None:
         while self.rate.phase not in ("stopping", "finished") and not self._stop_signal.is_set():
             try:
@@ -434,28 +407,25 @@ class Worker:
 
     async def _drain_outbox(
         self,
-        storage: CombinedDaprStateLedgerStorage,
+        storage: DaprStateLedgerStorage,
         ledger: Ledger[Any],
-        real_publisher: DaprEventPublisher,
+        runtime: LedgerRuntime,
         owned_streams: list[str],
     ) -> dict[str, Any]:
         deadline = time.monotonic() + self.drain_timeout
         published = 0
         remaining = -1
         target_streams = owned_streams if self.drain_scope == "owned" else None
+        use_lease = self.drain_scope != "all"
         while True:
             try:
-                published += await retry_unpublished_per_stream_batched(
-                    ledger,
-                    storage,
-                    real_publisher,
-                    stream_keys=owned_streams,
-                    drain_scope=self.drain_scope,
-                    worker_id=self.worker_id,
-                    lease_ttl_seconds=self.lease_ttl_seconds,
+                published += await ledger.retry_unpublished(
                     batch_size=self.outbox_batch_size,
+                    stream_keys=target_streams,
                     stream_batch_size=self.outbox_stream_batch_size,
                     publish_concurrency=self.outbox_concurrency,
+                    lease_ttl=self.lease_ttl_seconds if use_lease else None,
+                    use_lease=use_lease,
                 )
                 remaining = len(
                     await storage.list_unpublished(self.ledger_id, stream_keys=target_streams)
@@ -465,11 +435,18 @@ class Worker:
             if remaining == 0 or time.monotonic() >= deadline:
                 break
             await asyncio.sleep(1.0)
+        bg_stats = runtime.background_worker.stats if runtime.background_worker else None
         return {
             "drain_scope": self.drain_scope,
             "published_by_drain": published,
             "remaining_unpublished": remaining,
-            "storage_stats": storage.stats.to_json(),
+            "background_worker": {
+                "outbox_ticks": bg_stats.outbox_ticks if bg_stats else 0,
+                "retried_published": bg_stats.retried_published if bg_stats else 0,
+                "attest_ticks": bg_stats.attest_ticks if bg_stats else 0,
+                "attestations_published": bg_stats.attestations_published if bg_stats else 0,
+                "errors": bg_stats.errors if bg_stats else 0,
+            },
         }
 
     async def run(self) -> int:
@@ -488,30 +465,18 @@ class Worker:
             await daprd.start()
 
         dapr_http_url = f"http://127.0.0.1:{self.dapr_port}"
-        storage = CombinedDaprStateLedgerStorage(
+        storage = DaprStateLedgerStorage(
             store_name=self.statestore,
             dapr_http_url=dapr_http_url,
             timeout_seconds=self.dapr_timeout,
-            ignore_inline_mark_published=True,
         )
-        real_publisher = DaprEventPublisher(
+        publisher = DaprEventPublisher(
             dapr_http_url=dapr_http_url,
             pubsub_name=self.pubsub,
             timeout_seconds=self.publish_timeout,
         )
         signer = AzureKeyVaultSigner(vault_url=self.vault_url, key_name=self.vault_key_name)
-        runtime = LedgerRuntime.create(
-            app_id=self.app_id,
-            storage=storage,
-            signer=signer,
-            publisher=BackgroundOnlyInlinePublisher(real_publisher),
-            topic=self.topic,
-            dapr_http_url=dapr_http_url,
-            outbox_interval=None,
-            attest_interval=self.attest_interval if self.attest_interval > 0 else None,
-            background_worker=self.attest_interval > 0,
-        )
-        ledger = runtime.get_ledger(self.ledger_id, stream_key="stream")
+        runtime: LedgerRuntime | None = None
 
         try:
             async with httpx2.AsyncClient(timeout=10.0) as client:
@@ -530,11 +495,29 @@ class Worker:
                     for i in range(start, start + count)
                 ]
                 owned_streams = [p.stream for p in self.producers]
+                outbox_stream_keys = owned_streams if self.drain_scope == "owned" else None
+                outbox_lease_ttl = None if self.drain_scope == "all" else self.lease_ttl_seconds
+                runtime = LedgerRuntime.create(
+                    app_id=self.app_id,
+                    storage=storage,
+                    signer=signer,
+                    publisher=publisher,
+                    topic=self.topic,
+                    dapr_http_url=dapr_http_url,
+                    outbox_interval=self.outbox_interval if self.outbox_interval > 0 else None,
+                    attest_interval=self.attest_interval if self.attest_interval > 0 else None,
+                    publish_mode="auto",
+                    outbox_lease_ttl=outbox_lease_ttl,
+                    outbox_stream_keys=outbox_stream_keys,
+                    background_worker=self.outbox_interval > 0 or self.attest_interval > 0,
+                )
+                ledger = runtime.get_ledger(self.ledger_id, stream_key="stream")
                 logger.info(
-                    "Worker %s (boot=%s drain_scope=%s) owning %s%d..%s%d for run %s",
+                    "Worker %s (boot=%s drain_scope=%s publish_mode=%s) owning %s%d..%s%d for %s",
                     self.worker_id,
                     self.boot_id,
                     self.drain_scope,
+                    ledger.publish_mode,
                     prefix,
                     start,
                     prefix,
@@ -544,13 +527,6 @@ class Worker:
 
                 poller = asyncio.create_task(self._poll_directives(client))
                 reporter = asyncio.create_task(self._report_loop(client))
-                outbox_task = (
-                    asyncio.create_task(
-                        self._outbox_loop(ledger, storage, real_publisher, owned_streams)
-                    )
-                    if self.outbox_interval > 0
-                    else None
-                )
                 prod_tasks = [
                     asyncio.create_task(self._producer_loop(storage, ledger, p), name=p.stream)
                     for p in self.producers
@@ -558,9 +534,7 @@ class Worker:
                 await asyncio.gather(*prod_tasks, return_exceptions=True)
                 poller.cancel()
                 reporter.cancel()
-                if outbox_task is not None:
-                    outbox_task.cancel()
-                drain = await self._drain_outbox(storage, ledger, real_publisher, owned_streams)
+                drain = await self._drain_outbox(storage, ledger, runtime, owned_streams)
                 await self._send_report(client, final=True, drain=drain)
                 logger.info(
                     "Worker %s finished: appended=%d errors=%d drain=%s",
@@ -571,10 +545,11 @@ class Worker:
                 )
             return 0
         finally:
+            if runtime is not None:
+                with contextlib.suppress(Exception):
+                    await runtime.close()
             with contextlib.suppress(Exception):
-                await runtime.close()
-            with contextlib.suppress(Exception):
-                await real_publisher.close()
+                await publisher.close()
             with contextlib.suppress(Exception):
                 await storage.close()
             with contextlib.suppress(Exception):

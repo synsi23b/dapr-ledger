@@ -11,9 +11,14 @@ from typing import Any
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from _fake_dapr import FakeDaprSidecar  # noqa: E402
 
 import dapr_ledger  # noqa: E402
 from dapr_ledger import (  # noqa: E402
+    DaprStateLedgerStorage,
+    Ledger,
     LedgerNotConfiguredError,
     LedgerRollbackError,
     LedgerRuntime,
@@ -534,6 +539,330 @@ class TestProducerBackgroundWorker(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(sorted(closed), ["close", "sync-in-loop", "task-nowait"])
 
         asyncio.run(_async_checks())
+
+    async def test_publish_mode_auto_outbox_wake_backoff_and_leases(self) -> None:
+        sidecar = FakeDaprSidecar()
+        dapr_st = DaprStateLedgerStorage("statestore", transport=sidecar.transport())
+        try:
+            # Validation errors on Ledger and LedgerRuntime
+            with self.assertRaisesRegex(ValueError, "publish_mode"):
+                Ledger(
+                    app_id="a",
+                    ledger_id="l",
+                    stream_key="sk",
+                    storage=InMemoryLedgerStorage(),
+                    signer=self.signer,
+                    publisher=InMemoryEventPublisher(),
+                    publish_mode="bad",  # type: ignore[arg-type]
+                )
+            with self.assertRaisesRegex(ValueError, "outbox_lease_ttl"):
+                Ledger(
+                    app_id="a",
+                    ledger_id="l",
+                    stream_key="sk",
+                    storage=InMemoryLedgerStorage(),
+                    signer=self.signer,
+                    publisher=InMemoryEventPublisher(),
+                    outbox_lease_ttl=0,
+                )
+            with self.assertRaisesRegex(ValueError, "publish_mode"):
+                LedgerRuntime.create(
+                    app_id="a",
+                    storage=dapr_st,
+                    signer=self.signer,
+                    publisher=InMemoryEventPublisher(),
+                    publish_mode="invalid",  # type: ignore[arg-type]
+                )
+            with self.assertRaisesRegex(ValueError, "outbox_lease_ttl"):
+                LedgerRuntime.create(
+                    app_id="a",
+                    storage=dapr_st,
+                    signer=self.signer,
+                    publisher=InMemoryEventPublisher(),
+                    outbox_lease_ttl=-1.0,
+                )
+
+            # Auto mode resolution matrix
+            rt_inline_bg_off = LedgerRuntime.create(
+                app_id="m1",
+                storage=dapr_st,
+                signer=self.signer,
+                publisher=InMemoryEventPublisher(),
+                background_worker=False,
+            )
+            self.assertEqual(
+                rt_inline_bg_off.get_ledger("l1", stream_key="sk").publish_mode, "inline"
+            )
+            await rt_inline_bg_off.close()
+
+            rt_inline_no_outbox = LedgerRuntime.create(
+                app_id="m2",
+                storage=dapr_st,
+                signer=self.signer,
+                publisher=InMemoryEventPublisher(),
+                outbox_interval=None,
+                attest_interval=60.0,
+            )
+            self.assertEqual(
+                rt_inline_no_outbox.get_ledger("l2", stream_key="sk").publish_mode, "inline"
+            )
+            await rt_inline_no_outbox.close()
+
+            rt_inline_override = LedgerRuntime.create(
+                app_id="m3",
+                storage=dapr_st,
+                signer=self.signer,
+                publisher=InMemoryEventPublisher(),
+                publish_mode="inline",
+                outbox_interval=60.0,
+                attest_interval=None,
+            )
+            self.assertEqual(
+                rt_inline_override.get_ledger("l3", stream_key="sk").publish_mode, "inline"
+            )
+            await rt_inline_override.close()
+
+            rt_mem_auto = LedgerRuntime.create(
+                app_id="m4",
+                storage=InMemoryLedgerStorage(),
+                signer=self.signer,
+                publisher=InMemoryEventPublisher(),
+                outbox_interval=60.0,
+                attest_interval=None,
+            )
+            self.assertEqual(rt_mem_auto.get_ledger("l4", stream_key="sk").publish_mode, "inline")
+            await rt_mem_auto.close()
+
+            # Auto -> outbox for DaprStateLedgerStorage with background worker & wake-on-append
+            pub = _FlakyPublisher()
+            rt_wake = LedgerRuntime.create(
+                app_id="wake-app",
+                storage=dapr_st,
+                signer=self.signer,
+                publisher=pub,
+                outbox_interval=5.0,
+                attest_interval=None,
+                run_on_start=False,
+            )
+            led = rt_wake.get_ledger("wake_ldg", stream_key="sk")
+            rt_wake.get_ledger("idle_ldg", stream_key="sk")
+            self.assertEqual(led.publish_mode, "outbox")
+            await led.append({"sk": "s1", "n": 1}, actor="a", notes="w1")
+            await led.append({"sk": "s1", "n": 2}, actor="a", notes="w2")
+            # Immediate return without inline publish
+            self.assertEqual(len(pub.events), 0)
+            # Wakes promptly (< 1s despite 5s outbox_interval) and coalesces both entries
+            for _ in range(50):
+                if len(pub.events) >= 2:
+                    break
+                await asyncio.sleep(0.02)
+            self.assertEqual(len(pub.events), 2)
+            self.assertEqual(await dapr_st.list_unpublished("wake_ldg"), [])
+            # Stopping during coalesce & _run_outbox_tick with stop_event set
+            w_wake = rt_wake.background_worker
+            assert w_wake is not None
+            led._pending_outbox_streams.add("s1")
+            w_wake.notify_outbox()
+            await asyncio.sleep(0)
+            await rt_wake.stop_background_worker()
+            await w_wake._run_outbox_tick(local_only=True)
+            await rt_wake.close()
+
+            # Outage backoff: does not spin on wake while broker is failing; recovers after timeout
+            pub_bo = _FlakyPublisher()
+            pub_bo.fail_entries = True
+            rt_bo = LedgerRuntime.create(
+                app_id="bo-app",
+                storage=dapr_st,
+                signer=self.signer,
+                publisher=pub_bo,
+                outbox_interval=0.08,
+                attest_interval=None,
+                run_on_start=False,
+            )
+            led_bo = rt_bo.get_ledger("bo_ldg", stream_key="sk")
+            await led_bo.append({"sk": "b1", "n": 1}, actor="a", notes="fail")
+            for _ in range(25):
+                assert rt_bo.background_worker is not None
+                if rt_bo.background_worker.stats.outbox_ticks >= 1:
+                    break
+                await asyncio.sleep(0.02)
+            assert rt_bo.background_worker is not None
+            ticks_before = rt_bo.background_worker.stats.outbox_ticks
+            # Wake during backoff must not trigger an immediate extra tick
+            await led_bo.append({"sk": "b1", "n": 2}, actor="a", notes="still-fail")
+            await asyncio.sleep(0.03)
+            self.assertLessEqual(rt_bo.background_worker.stats.outbox_ticks, ticks_before + 1)
+            pub_bo.fail_entries = False
+            for _ in range(40):
+                if len(pub_bo.events) >= 2:
+                    break
+                await asyncio.sleep(0.02)
+            self.assertEqual(len(pub_bo.events), 2)
+            # Timeout (local_only=False) tick recording failure
+            pub_bo.fail_entries = True
+            await led_bo.append({"sk": "b1", "n": 3}, actor="a", notes="timeout-fail")
+            assert rt_bo.background_worker is not None
+            self.assertTrue(await rt_bo.background_worker._run_outbox_tick(local_only=False))
+            await rt_bo.close()
+
+            # Multi-runtime lease coordination -> 0 duplicate publishes + takeover after TTL
+            st1 = DaprStateLedgerStorage("statestore", transport=sidecar.transport())
+            st2 = DaprStateLedgerStorage("statestore", transport=sidecar.transport())
+            shared_pub = InMemoryEventPublisher()
+            rt1 = LedgerRuntime.create(
+                app_id="mw",
+                storage=st1,
+                signer=self.signer,
+                publisher=shared_pub,
+                publish_mode="outbox",
+                background_worker=False,
+            )
+            rt2 = LedgerRuntime.create(
+                app_id="mw",
+                storage=st2,
+                signer=self.signer,
+                publisher=shared_pub,
+                publish_mode="outbox",
+                background_worker=False,
+            )
+            l1 = rt1.get_ledger("mw_ldg", stream_key="sk")
+            l2 = rt2.get_ledger("mw_ldg", stream_key="sk")
+            for sk in ("x1", "x2", "x3", "x4"):
+                await l1.append({"sk": sk, "n": 1}, actor="a", notes="seed")
+            counts = await asyncio.gather(
+                l1.retry_unpublished(lease_ttl=5.0),
+                l2.retry_unpublished(lease_ttl=5.0),
+            )
+            self.assertEqual(sum(counts), 4)
+            self.assertEqual(len(shared_pub.events), 4)
+            # outbox_stream_keys filters which streams each worker drains
+            await l1.append({"sk": "x1", "n": 2}, actor="a", notes="only-x1")
+            await l1.append({"sk": "x2", "n": 2}, actor="a", notes="only-x2")
+            w_scoped = rt1.start_background_worker(
+                outbox_interval=0.04,
+                attest_interval=None,
+                outbox_stream_keys=["x1"],
+                run_on_start=True,
+            )
+            for _ in range(30):
+                if w_scoped.stats.retried_published >= 1:
+                    break
+                await asyncio.sleep(0.02)
+            rem = await st1.list_unpublished("mw_ldg")
+            self.assertEqual([e.stream_key for e in rem], ["x2"])  # type: ignore[union-attr]
+            await rt1.close()
+            await rt2.close()
+        finally:
+            await dapr_st.close()
+
+    async def test_retry_unpublished_validation_batch_flush_and_mark_failure(self) -> None:
+        sidecar = FakeDaprSidecar()
+        dapr_st = DaprStateLedgerStorage("statestore", transport=sidecar.transport())
+        pub = InMemoryEventPublisher()
+        led = Ledger(
+            app_id="rv",
+            ledger_id="rv_ldg",
+            stream_key="sk",
+            storage=dapr_st,
+            signer=self.signer,
+            publisher=pub,
+            publish_mode="outbox",
+        )
+        with self.assertRaisesRegex(ValueError, "batch_size"):
+            await led.retry_unpublished(batch_size=0)
+        with self.assertRaisesRegex(ValueError, "stream_batch_size"):
+            await led.retry_unpublished(stream_batch_size=0)
+        with self.assertRaisesRegex(ValueError, "publish_concurrency"):
+            await led.retry_unpublished(publish_concurrency=0)
+        with self.assertRaisesRegex(ValueError, "lease_ttl"):
+            await led.retry_unpublished(lease_ttl=0)
+
+        for n in range(1, 5):
+            await led.append({"sk": "s1", "n": n}, actor="a", notes=f"n{n}")
+        # Mid-loop flush with stream_batch_size=2 and use_lease=False
+        self.assertEqual(await led.retry_unpublished(stream_batch_size=2, use_lease=False), 4)
+        self.assertEqual(await dapr_st.list_unpublished("rv_ldg"), [])
+
+        # stream_keys with empty remaining returns 0 early
+        self.assertEqual(await led.retry_unpublished(stream_keys=["s1"]), 0)
+
+        # Mark failure adds stream to failed_streams and sets _last_retry_had_failures
+        await led.append({"sk": "s1", "n": 5}, actor="a", notes="n5")
+        await led.append({"sk": "s1", "n": 6}, actor="a", notes="n6")
+        with patch.object(dapr_st, "mark_published_batch", side_effect=RuntimeError("mark boom")):
+            self.assertEqual(await led.retry_unpublished(batch_size=1, stream_keys=["s1"]), 0)
+        self.assertTrue(led._last_retry_had_failures)
+
+        # Stuck storage returning same failed stream hits loop guard break cleanly
+        dup_doc = (await dapr_st.list_unpublished("rv_ldg", limit=1))[0]
+        with (
+            patch.object(dapr_st, "list_unpublished", return_value=[dup_doc]),
+            patch.object(dapr_st, "mark_published_batch", side_effect=RuntimeError("stuck")),
+        ):
+            self.assertEqual(await led.retry_unpublished(batch_size=1), 0)
+
+        # _wait_outbox_trigger returns "stop" immediately when stop_event is already set
+        rt_stop = LedgerRuntime.create(
+            app_id="st",
+            storage=dapr_st,
+            signer=self.signer,
+            publisher=pub,
+            background_worker=False,
+        )
+        w_stop = rt_stop.start_background_worker(
+            outbox_interval=10.0, attest_interval=None, run_on_start=False
+        )
+        w_stop._stop_event.set()
+        self.assertEqual(await w_stop._wait_outbox_trigger(1.0, allow_wake=False), "stop")
+        self.assertEqual(await w_stop._wait_outbox_trigger(1.0, allow_wake=True), "stop")
+        await rt_stop.close()
+
+        # stream_keys filter on non-filter storage (InMemoryLedgerStorage)
+        mem = InMemoryLedgerStorage()
+        mem_pub = _FlakyPublisher()
+        mem_pub.fail_entries = True
+        mem_led = Ledger(
+            app_id="rv",
+            ledger_id="mem_ldg",
+            stream_key="sk",
+            storage=mem,
+            signer=self.signer,
+            publisher=mem_pub,
+        )
+        await mem_led.append({"sk": "m1", "n": 1}, actor="a", notes="1")
+        await mem_led.append({"sk": "m2", "n": 1}, actor="a", notes="2")
+        mem_pub.fail_entries = False
+        self.assertEqual(await mem_led.retry_unpublished(stream_keys=["m2"]), 1)
+        self.assertEqual(
+            [e.stream_key for e in await mem.list_unpublished("mem_ldg")],  # type: ignore[union-attr]
+            ["m1"],
+        )
+
+        # Flush pending marks before breaking on a failed version in same stream
+        mem_led_2 = Ledger(
+            app_id="rv",
+            ledger_id="mem_ldg_2",
+            stream_key="sk",
+            storage=mem,
+            signer=self.signer,
+            publisher=mem_pub,
+        )
+        mem_pub.fail_entries = True
+        for n in (1, 2):
+            await mem_led_2.append({"sk": "f1", "n": n}, actor="a", notes=f"f{n}")
+        mem_pub.fail_entries = False
+        orig_pub = mem_pub.publish
+
+        async def _fail_v2(topic: str, event: Any) -> None:
+            if getattr(getattr(event, "entry", None), "version", None) == 2:
+                raise RuntimeError("v2 down")
+            await orig_pub(topic, event)
+
+        mem_pub.publish = _fail_v2  # type: ignore[method-assign]
+        self.assertEqual(await mem_led_2.retry_unpublished(stream_batch_size=10), 1)
+        self.assertTrue(mem_led_2._last_retry_had_failures)
+        await dapr_st.close()
 
 
 if __name__ == "__main__":

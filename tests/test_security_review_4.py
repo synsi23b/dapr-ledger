@@ -639,11 +639,8 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
                 await dl.append({"v": 1}, actor="a", notes="a1", stream_key="s-a")
                 await dl.append({"v": 1}, actor="a", notes="c1", stream_key="s-c")
 
-                # Simulate stale published item still lingering at head of unpublished index
-                b_ekey = dapr_st._entry_key("orders", "s-b", 1)
-                doc, ver = sidecar.items[b_ekey]
-                doc["published"] = True
-                sidecar.items[b_ekey] = (doc, ver + 1)
+                # Mark s-b published via pub-cursor; list_unpublished sorts & filters before limit
+                await dapr_st.mark_published("orders", "s-b", 1)
 
                 got = await dapr_st.list_unpublished("orders", limit=2)
                 self.assertEqual([e.stream_key for e in got], ["s-a", "s-c"])  # type: ignore[union-attr]

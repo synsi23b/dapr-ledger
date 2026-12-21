@@ -1,10 +1,11 @@
 name: dapr-ledger-loadtest-dapr-combined
 
-# Ramped scale-out load test combining:
+# Ramped scale-out load test exercising mainline DaprStateLedgerStorage + LedgerRuntime:
 #   - Immutable entry docs (write-once, never rewritten to flip a published flag)
 #   - Per-stream published watermark cursor ({prefix}:pub-cursor:{ledger_id}:{stream_key})
-#   - Background-only batched FIFO wave publishing per stream (mark_published_stream_batch)
-#   - Stream-scoped draining (owned | lease | all) to prevent multi-replica duplicate storms
+#   - Per-stream ETag lease ({prefix}:pub-lease:{ledger_id}:{stream_key}) enabled by default
+#   - publish_mode="auto" -> outbox-only wake-on-append + FIFO wave draining + outage backoff
+#   - Stream drain scope mapping (lease | owned | all) onto mainline LedgerRuntime options
 #   - PostgreSQL (postgres:17-alpine) behind Dapr state.postgresql v2
 #   - RabbitMQ (rabbitmq:4-alpine) via Dapr pubsub.rabbitmq
 #   - Azurite (azurite-blob) via AzureBlobCheckpointStorage
@@ -351,7 +352,7 @@ services:
     environment:
       <<: [*azure-env, *ledger-env]
       COORDINATOR_URL: http://coordinator:8093
-      LOADTEST_OUTBOX_DRAIN_SCOPE: ${LOADTEST_OUTBOX_DRAIN_SCOPE:-owned}
+      LOADTEST_OUTBOX_DRAIN_SCOPE: ${LOADTEST_OUTBOX_DRAIN_SCOPE:-lease}
       LOADTEST_OUTBOX_INTERVAL_SECONDS: ${LOADTEST_OUTBOX_INTERVAL_SECONDS:-1}
       LOADTEST_OUTBOX_BATCH_SIZE: ${LOADTEST_OUTBOX_BATCH_SIZE:-200}
       LOADTEST_OUTBOX_STREAM_BATCH_SIZE: ${LOADTEST_OUTBOX_STREAM_BATCH_SIZE:-50}

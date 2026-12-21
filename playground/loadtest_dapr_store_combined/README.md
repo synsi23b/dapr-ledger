@@ -1,15 +1,13 @@
-# Dapr State Load Test — Combined (Immutable Entries + `pub-cursor` + Background-Only Batched Publish)
+# Dapr State Load Test — Mainline (`pub-cursor` + Outbox Mode + Leases)
 
-This playground combines the best of both prototypes on **PostgreSQL (`state.postgresql` v2)**:
+This playground benchmarks the **mainline** `DaprStateLedgerStorage` and `LedgerRuntime` on **PostgreSQL (`state.postgresql` v2)**:
 
 1. **Immutable entries + per-stream published watermark cursor (`{prefix}:pub-cursor:{ledger_id}:{stream_key}`):** `append_entry()` writes only `entry` + `head` (no outbox list read/write, no `"published"` mutation on entry docs), eliminating append-vs-drainer CAS contention and keeping cursor state O(1) (~30 bytes) regardless of backlog size.
-2. **Background-only batched FIFO wave publishing:** `Ledger.append()` never blocks on Dapr Pub/Sub (no 5s outage stall) and never publishes ahead of the outbox (eliminating `version_gap_timeout` incidents). `retry_unpublished_per_stream_batched()` publishes round-robin waves across streams (strictly `v1 -> v2 -> ...` per stream) and advances `pub-cursor` in a single per-stream ETag CAS.
+2. **Automatic outbox mode (`publish_mode="auto"`):** With `BackgroundWorker` enabled, `Ledger.append()` returns immediately and wakes the background loop with coalescing (and backs off to `outbox_interval` during broker outages). `retry_unpublished()` publishes round-robin FIFO waves across streams and advances `pub-cursor` in a single per-stream ETag CAS.
 3. **Stream-scoped draining (`LOADTEST_OUTBOX_DRAIN_SCOPE`):**
-   - `owned` (default): Each worker drains only its owned streams -> zero multi-replica duplicate storms.
-   - `lease`: Any worker can drain any stream after acquiring a short ETag lease (`{prefix}:unpub-lease:...`) -> supports failover across replicas.
-   - `all`: All workers drain all streams (reproduces multi-replica duplicate behavior for comparison).
-
-All experimental code lives in `combined_storage.py` inside this folder; `src/dapr_ledger/` is untouched.
+   - `lease` (default): All workers drain any stream via mainline per-stream ETag leases (`{prefix}:pub-lease:...`, 15s TTL) -> zero duplicate storms + failover across replicas.
+   - `owned`: Passes `outbox_stream_keys=owned_streams` to `LedgerRuntime`.
+   - `all`: Disables leases (`outbox_lease_ttl=None`) for comparison.
 
 ## Quickstart (single command)
 
@@ -30,11 +28,11 @@ Default ports: receiver `127.0.0.1:8130`, coordinator `127.0.0.1:8093`.
 ## Options & Drain Scope Experiments
 
 ```bash
-# Default: owned streams only (zero cross-worker duplicates)
+# Default: mainline lease-based draining across workers
 ./playground/loadtest_dapr_store_combined/run.sh
 
-# Lease-based draining across workers
-LOADTEST_OUTBOX_DRAIN_SCOPE=lease ./playground/loadtest_dapr_store_combined/run.sh
+# Owned streams only (outbox_stream_keys)
+LOADTEST_OUTBOX_DRAIN_SCOPE=owned ./playground/loadtest_dapr_store_combined/run.sh
 
 # Clean 1-minute ramp without chaos injection
 ./playground/loadtest_dapr_store_combined/run.sh --no-chaos

@@ -692,34 +692,23 @@ class Coordinator:
             )
         drains = list((summary.get("workers_drain") or {}).values())
         if drains:
-            cas_writes = sum(
-                (d.get("storage_stats") or {}).get("outbox_cas_writes", 0) for d in drains
+            bg_ticks = sum(
+                (d.get("background_worker") or {}).get("outbox_ticks", 0) for d in drains
             )
-            cas_retries = sum(
-                (d.get("storage_stats") or {}).get("outbox_cas_retries", 0) for d in drains
+            bg_retried = sum(
+                (d.get("background_worker") or {}).get("retried_published", 0) for d in drains
             )
-            max_items = max(
-                ((d.get("storage_stats") or {}).get("outbox_max_items", 0) for d in drains),
-                default=0,
-            )
-            bytes_written = sum(
-                (d.get("storage_stats") or {}).get("outbox_bytes_written", 0) for d in drains
-            )
-            batch_marks = sum((d.get("storage_stats") or {}).get("batch_marks", 0) for d in drains)
-            items_marked = sum(
-                (d.get("storage_stats") or {}).get("items_marked", 0) for d in drains
-            )
+            bg_errors = sum((d.get("background_worker") or {}).get("errors", 0) for d in drains)
             drained = sum(d.get("published_by_drain", 0) for d in drains)
+            remaining = max((d.get("remaining_unpublished", 0) for d in drains), default=0)
             logger.info(
-                "Outbox / Storage Stats: cas_writes=%d cas_retries=%d max_items=%d "
-                "bytes_written=%d batch_marks=%d items_marked=%d published_by_drain=%d",
-                cas_writes,
-                cas_retries,
-                max_items,
-                bytes_written,
-                batch_marks,
-                items_marked,
+                "Outbox Stats: bg_ticks=%d bg_retried=%d bg_errors=%d "
+                "published_by_drain=%d max_remaining=%d",
+                bg_ticks,
+                bg_retried,
+                bg_errors,
                 drained,
+                remaining,
             )
         logger.info("Run the gap check: docker compose run --rm check")
 

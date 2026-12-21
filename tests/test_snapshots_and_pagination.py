@@ -287,12 +287,32 @@ class TestSnapshotsAndPagination(unittest.IsolatedAsyncioTestCase):
         )
         for i in range(1, 6):
             await ledger.append({"idx": i}, actor="alice", notes=f"m{i}", stream_key="s1")
+        await ledger.append({"idx": 1}, actor="alice", notes="s2-1", stream_key="s2")
 
-        # Bounded retry_unpublished: v1 permanently fails, v2..v5 recover across batches of 2
+        # Strict per-stream FIFO: when s1 v1 fails, s1 v2..v5 stay queued while sibling s2 drains
         pub.fail_versions = {1}
         drained = await ledger.retry_unpublished(batch_size=2)
-        self.assertEqual(drained, 4)
-        self.assertEqual(len(await storage.list_unpublished("events")), 1)
+        self.assertEqual(drained, 0)
+        pub.fail_versions = set()
+        # Fail only s1 v1 by failing the first event on s1 while letting s2 succeed
+        orig_pub = pub.publish
+
+        async def _fail_s1_v1(topic: str, event: Any) -> None:
+            e = getattr(event, "entry", None)
+            if e is not None and e.stream_key == "s1" and e.version == 1:
+                raise RuntimeError("s1 v1 blocked")
+            await orig_pub(topic, event)
+
+        pub.publish = _fail_s1_v1  # type: ignore[method-assign]
+        drained_sibling = await ledger.retry_unpublished(batch_size=2)
+        self.assertEqual(drained_sibling, 1)
+        self.assertEqual(len(await storage.list_unpublished("events")), 5)
+
+        # Recover s1 v1: all 5 entries drain strictly in ascending order
+        pub.publish = orig_pub  # type: ignore[method-assign]
+        drained_rest = await ledger.retry_unpublished(batch_size=2)
+        self.assertEqual(drained_rest, 5)
+        self.assertEqual(await storage.list_unpublished("events"), [])
 
         # iter_history with page_size=2 verifies all 5 entries across 3 bounded pages
         storage.history_calls.clear()

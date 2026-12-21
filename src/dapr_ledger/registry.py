@@ -5,6 +5,8 @@ import inspect
 import logging
 import math
 import os
+import socket
+import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType, TracebackType
@@ -26,6 +28,7 @@ from dapr_ledger.version import __version__
 logger = logging.getLogger(__name__)
 
 TModel = TypeVar("TModel", bound=BaseModel)
+PublishMode = Literal["auto", "inline", "outbox"]
 
 
 @dataclass
@@ -51,6 +54,7 @@ class BackgroundWorker:
         ledger_ids: tuple[str, ...] | None,
         on_error: Callable[[str, str, Exception], Any] | None,
         run_on_start: bool = True,
+        outbox_stream_keys: tuple[str, ...] | None = None,
     ) -> None:
         self._runtime = runtime
         self._outbox_interval = outbox_interval
@@ -58,20 +62,39 @@ class BackgroundWorker:
         self._ledger_ids = ledger_ids
         self._on_error = on_error
         self._run_on_start = run_on_start
+        self._outbox_stream_keys = outbox_stream_keys
         self._stop_event = asyncio.Event()
+        self._outbox_wake = asyncio.Event()
         self._stats = BackgroundWorkerStats()
         self._tasks: list[asyncio.Task[None]] = []
         self._bootstrapped_ledgers: set[str] = set()
         self._bootstrap_tasks: set[asyncio.Task[None]] = set()
 
-    async def _run_op(self, op: str, ledger: Ledger[Any]) -> None:
+    def notify_outbox(self) -> None:
+        """Wake the background outbox loop promptly after an outbox-mode append."""
+        self._outbox_wake.set()
+
+    async def _run_op(
+        self,
+        op: str,
+        ledger: Ledger[Any],
+        *,
+        stream_keys: Sequence[str] | None = None,
+    ) -> bool:
         try:
             if op == "retry_unpublished":
-                self._stats.retried_published += await ledger.retry_unpublished()
-            else:
-                self._stats.attestations_published += await ledger.publish_head_attestation()
+                target_streams = (
+                    stream_keys if stream_keys is not None else self._outbox_stream_keys
+                )
+                count = await ledger.retry_unpublished(stream_keys=target_streams)
+                self._stats.retried_published += count
+                return ledger._last_retry_had_failures
+            count = await ledger.publish_head_attestation()
+            self._stats.attestations_published += count
+            return False
         except Exception as exc:
             await self._handle_error(op, ledger.ledger_id, exc)
+            return True
 
     def _bump_tick(self, op: str) -> None:
         if op == "retry_unpublished":
@@ -109,7 +132,7 @@ class BackgroundWorker:
         if self._outbox_interval is not None:
             self._tasks.append(
                 asyncio.create_task(
-                    self._loop("retry_unpublished", self._outbox_interval),
+                    self._outbox_loop(self._outbox_interval),
                     name="dapr-ledger-outbox-worker",
                 )
             )
@@ -158,6 +181,61 @@ class BackgroundWorker:
                 return
             await self._run_op(op, ledger)
         self._bump_tick(op)
+
+    async def _run_outbox_tick(self, *, local_only: bool) -> bool:
+        had_failure = False
+        for ledger in self._target_ledgers():
+            if self._stop_event.is_set():
+                return had_failure
+            pending = ledger.pop_pending_outbox_streams()
+            if local_only and self._outbox_stream_keys is None:
+                if not pending:
+                    continue
+                if await self._run_op("retry_unpublished", ledger, stream_keys=pending):
+                    had_failure = True
+            elif await self._run_op("retry_unpublished", ledger):
+                had_failure = True
+        self._bump_tick("retry_unpublished")
+        return had_failure
+
+    async def _wait_outbox_trigger(self, timeout: float, *, allow_wake: bool) -> str:
+        if not allow_wake:
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=timeout)
+                return "stop"
+            except TimeoutError:
+                return "timeout"
+        stop_t = asyncio.create_task(self._stop_event.wait())
+        wake_t = asyncio.create_task(self._outbox_wake.wait())
+        try:
+            done, _ = await asyncio.wait(
+                (stop_t, wake_t), timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+            )
+            if stop_t in done:
+                return "stop"
+            if wake_t in done:
+                return "wake"
+            return "timeout"
+        finally:
+            for t in (stop_t, wake_t):
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(stop_t, wake_t, return_exceptions=True)
+
+    async def _outbox_loop(self, interval: float) -> None:
+        backoff = False
+        coalesce = min(0.1, interval)
+        while not self._stop_event.is_set():
+            trigger = await self._wait_outbox_trigger(interval, allow_wake=not backoff)
+            if trigger == "stop" or self._stop_event.is_set():
+                break
+            if trigger == "wake":
+                self._outbox_wake.clear()
+                if await self._wait_outbox_trigger(coalesce, allow_wake=False) == "stop":
+                    break
+                backoff = await self._run_outbox_tick(local_only=True)
+            else:
+                backoff = await self._run_outbox_tick(local_only=False)
 
     async def _loop(self, op: str, interval: float) -> None:
         while not self._stop_event.is_set():
@@ -210,6 +288,9 @@ class _ConfigureOptions(TypedDict, total=False):
     background_worker: bool
     outbox_interval: float | None
     attest_interval: float | None
+    publish_mode: PublishMode
+    outbox_lease_ttl: float | None
+    outbox_stream_keys: Iterable[str] | None
     run_on_start: bool
     worker_on_error: Callable[[str, str, Exception], Any] | None
 
@@ -222,6 +303,7 @@ class _RuntimeConfig:
     publisher: EventPublisher
     topic: str
     ledger_module_version: str
+    worker_id: str
     key_resolver: KeyResolver | None = None
     allowed_key_ids: frozenset[str] | None = None
     snapshot_interval: int | None = None
@@ -230,6 +312,9 @@ class _RuntimeConfig:
     background_worker: bool = True
     outbox_interval: float | None = 5.0
     attest_interval: float | None = 300.0
+    resolved_publish_mode: Literal["inline", "outbox"] = "inline"
+    outbox_lease_ttl: float | None = 15.0
+    outbox_stream_keys: tuple[str, ...] | None = None
     run_on_start: bool = True
     worker_on_error: Callable[[str, str, Exception], Any] | None = None
 
@@ -237,6 +322,35 @@ class _RuntimeConfig:
 def _validate_interval(name: str, interval: float | None) -> None:
     if interval is not None and (not math.isfinite(interval) or interval <= 0):
         raise ValueError(f"{name} must be finite and > 0 (or None)")
+
+
+def _validate_stream_keys(stream_keys: Iterable[str] | None) -> tuple[str, ...] | None:
+    if stream_keys is None:
+        return None
+    return tuple(
+        validate_identifier(sk.strip(), field_name="stream_key", disallow_system=True)
+        for sk in stream_keys
+    )
+
+
+def _resolve_publish_mode(
+    publish_mode: PublishMode,
+    *,
+    storage: LedgerStorage,
+    background_worker: bool,
+    outbox_interval: float | None,
+) -> Literal["inline", "outbox"]:
+    if publish_mode not in ("auto", "inline", "outbox"):
+        raise ValueError("publish_mode must be 'auto', 'inline', or 'outbox'")
+    if publish_mode != "auto":
+        return publish_mode
+    if (
+        background_worker
+        and outbox_interval is not None
+        and getattr(storage, "prefers_outbox_publish", False)
+    ):
+        return "outbox"
+    return "inline"
 
 
 def _resolve_app_id(app_id: str | None) -> str:
@@ -328,6 +442,9 @@ class LedgerRuntime:
         background_worker: bool = True,
         outbox_interval: float | None = 5.0,
         attest_interval: float | None = 300.0,
+        publish_mode: PublishMode = "auto",
+        outbox_lease_ttl: float | None = 15.0,
+        outbox_stream_keys: Iterable[str] | None = None,
         run_on_start: bool = True,
         worker_on_error: Callable[[str, str, Exception], Any] | None = None,
     ) -> None:
@@ -338,6 +455,14 @@ class LedgerRuntime:
             raise ValueError("on_tamper must be 'halt' or 'continue'")
         _validate_interval("outbox_interval", outbox_interval)
         _validate_interval("attest_interval", attest_interval)
+        _validate_interval("outbox_lease_ttl", outbox_lease_ttl)
+        resolved_mode = _resolve_publish_mode(
+            publish_mode,
+            storage=storage,
+            background_worker=background_worker,
+            outbox_interval=outbox_interval,
+        )
+        resolved_stream_keys = _validate_stream_keys(outbox_stream_keys)
         resolved_app_id = _resolve_app_id(app_id)
         allowed_set = frozenset(allowed_key_ids) if allowed_key_ids is not None else None
         owns_publisher = publisher is None
@@ -356,6 +481,7 @@ class LedgerRuntime:
             publisher=resolved_publisher,
             topic=topic,
             ledger_module_version=ledger_module_version,
+            worker_id=f"{socket.gethostname()}-{uuid.uuid4().hex[:8]}",
             key_resolver=key_resolver,
             allowed_key_ids=allowed_set,
             snapshot_interval=snapshot_interval,
@@ -364,6 +490,9 @@ class LedgerRuntime:
             background_worker=background_worker,
             outbox_interval=outbox_interval,
             attest_interval=attest_interval,
+            resolved_publish_mode=resolved_mode,
+            outbox_lease_ttl=outbox_lease_ttl,
+            outbox_stream_keys=resolved_stream_keys,
             run_on_start=run_on_start,
             worker_on_error=worker_on_error,
         )
@@ -393,10 +522,15 @@ class LedgerRuntime:
             ledger_ids=None,
             on_error=self._config.worker_on_error,
             run_on_start=self._config.run_on_start,
+            outbox_stream_keys=self._config.outbox_stream_keys,
         )
         self._worker = worker
         worker.start()
         return worker
+
+    def _notify_outbox(self) -> None:
+        if worker := self._ensure_background_worker():
+            worker.notify_outbox()
 
     @property
     def background_worker(self) -> BackgroundWorker | None:
@@ -483,7 +617,11 @@ class LedgerRuntime:
             allowed_key_ids=self._config.allowed_key_ids,
             snapshot_interval=self._config.snapshot_interval,
             on_tamper=on_tamper or self._config.on_tamper,
+            publish_mode=self._config.resolved_publish_mode,
+            outbox_lease_ttl=self._config.outbox_lease_ttl,
+            worker_id=self._config.worker_id,
             _on_async_activity=self._ensure_background_worker,
+            _on_outbox_pending=self._notify_outbox,
         )
         self._ledgers[clean_id] = ledger
         if worker := self._ensure_background_worker():
@@ -498,6 +636,7 @@ class LedgerRuntime:
         ledger_ids: Iterable[str] | None = None,
         on_error: Callable[[str, str, Exception], Any] | None = None,
         run_on_start: bool = True,
+        outbox_stream_keys: Iterable[str] | None = None,
     ) -> BackgroundWorker:
         """Start background outbox-retry and head-attestation loops on this runtime."""
         if self._config is None:
@@ -514,6 +653,11 @@ class LedgerRuntime:
                 validate_identifier(lid.strip(), field_name="ledger_id", is_ledger_id=True)
                 for lid in ledger_ids
             )
+        resolved_stream_keys = (
+            _validate_stream_keys(outbox_stream_keys)
+            if outbox_stream_keys is not None
+            else self._config.outbox_stream_keys
+        )
         worker = BackgroundWorker(
             runtime=self,
             outbox_interval=outbox_interval,
@@ -521,6 +665,7 @@ class LedgerRuntime:
             ledger_ids=resolved_ids,
             on_error=on_error,
             run_on_start=run_on_start,
+            outbox_stream_keys=resolved_stream_keys,
         )
         self._worker_stopped_by_user = False
         self._worker = worker
