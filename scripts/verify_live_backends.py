@@ -331,10 +331,14 @@ async def _verify_mongo_ledger(
         await storage.mark_published("mongo_outbox", "mo-1", 1)
         _expect(len(await storage.list_unpublished("mongo_outbox")) == 0, "expected 0 unpub")
 
-        # Direct DB tampering detected on cold read
-        await db["mongo_orders"].update_one(
-            {"stream_key": "m-1", "version": 2},
-            {"$set": {"payload.v": 999}},
+        # Direct DB tampering detected on cold read (MongoLedgerStorage uses compact BSON keys)
+        tamper_res = await db["mongo_orders"].update_one(
+            {"sk": "m-1", "v": 2},
+            {"$set": {"p.v": 999}},
+        )
+        _expect(
+            tamper_res.modified_count == 1,
+            f"expected 1 modified MongoDB doc on direct tamper, got {tamper_res.modified_count}",
         )
         cold_ledger = Ledger(
             app_id="it-mongo-app",

@@ -12,10 +12,11 @@ except ImportError:  # pragma: no cover
 
 
 class UpdateResult:
-    """Minimal Mongo update result exposing matched_count."""
+    """Minimal Mongo update result exposing matched_count and modified_count."""
 
-    def __init__(self, matched_count: int) -> None:
+    def __init__(self, matched_count: int, *, modified_count: int | None = None) -> None:
         self.matched_count = matched_count
+        self.modified_count = matched_count if modified_count is None else modified_count
 
 
 class FakeAsyncCursor:
@@ -84,6 +85,18 @@ class FakeAsyncCollection:
                 return None
             cur = cur.get(part)
         return cur
+
+    @staticmethod
+    def _set_field(doc: dict[str, Any], key: str, value: Any) -> None:
+        parts = key.split(".")
+        cur: dict[str, Any] = doc
+        for part in parts[:-1]:
+            nxt = cur.get(part)
+            if not isinstance(nxt, dict):
+                nxt = {}
+                cur[part] = nxt
+            cur = nxt
+        cur[parts[-1]] = copy.deepcopy(value)
 
     def _matches(self, doc: dict[str, Any], filt: dict[str, Any]) -> bool:
         for k, v in filt.items():
@@ -179,7 +192,7 @@ class FakeAsyncCollection:
         for doc in self.docs:
             if self._matches(doc, filt):
                 for k, v in (update.get("$set") or {}).items():
-                    doc[k] = copy.deepcopy(v)
+                    self._set_field(doc, k, v)
                 for k, v in (update.get("$max") or {}).items():
                     if k not in doc or v > doc[k]:
                         doc[k] = copy.deepcopy(v)
@@ -188,7 +201,7 @@ class FakeAsyncCollection:
             return UpdateResult(0)
         new_doc = {k: copy.deepcopy(v) for k, v in filt.items() if k != "$or"}
         for k, v in (update.get("$set") or {}).items():
-            new_doc[k] = copy.deepcopy(v)
+            self._set_field(new_doc, k, v)
         for k, v in (update.get("$max") or {}).items():
             new_doc[k] = copy.deepcopy(v)
         new_doc["_id"] = f"oid-{len(self.docs) + 1}"

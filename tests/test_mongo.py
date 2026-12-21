@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import contextlib
+import importlib.util
+import io
 import json
 import sys
 import tempfile
@@ -480,6 +483,40 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
             snap_col.docs[-1]["snapshot"]["ledger_id"] = "wrong"
             with self.assertRaisesRegex(LedgerTamperedError, "corrupted_snapshot"):
                 await auto_idx_storage.get_latest_snapshot("orders", "s1")
+
+    async def test_verify_live_backends_mongo_tamper_detection(self) -> None:
+        script_path = Path(__file__).resolve().parents[1] / "scripts" / "verify_live_backends.py"
+        spec = importlib.util.spec_from_file_location("verify_live_backends", script_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        class _FakeMongoClient:
+            def __init__(self, _url: str) -> None:
+                self._dbs: dict[str, _FakeAsyncDatabase] = {}
+
+            def __getitem__(self, name: str) -> _FakeAsyncDatabase:
+                return self._dbs.setdefault(name, _FakeAsyncDatabase())
+
+            async def drop_database(self, name: str) -> None:
+                self._dbs.pop(name, None)
+
+            async def close(self) -> None:
+                return None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            pub_path = p / "it.pub.pem"
+            signer = LocalSigner(p / "it.pem", public_key_export_path=pub_path)
+            with (
+                patch.object(mod, "AsyncMongoClient", _FakeMongoClient),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                await mod._verify_mongo_ledger(
+                    mongo_url="mongodb://fake",
+                    signer=signer,
+                    pub_path=pub_path,
+                )
 
 
 class TestCompactEntryStorageCodec(unittest.IsolatedAsyncioTestCase):
