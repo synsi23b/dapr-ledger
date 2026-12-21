@@ -253,30 +253,50 @@ async def _resolve_stream_impl(
     cursor_advanced = False
     tip: CheckpointRecord | None = None
 
-    async def _recover(probes: Iterable[int]) -> tuple[StreamCursor | None, str | None]:
+    async def _check_cas_halted(
+        updated: StreamCursor | None, new_etag: str | None, adv: bool
+    ) -> WormStreamState | None:
+        if not adv and updated is not None and updated.status == "halted":
+            halt_now = await reader.get_halt(app_id, ledger_id, stream_key)
+            if halt_now is not None and halt_now.halted:
+                return WormStreamState(
+                    "halted", cursor=updated, etag=new_etag, halt_incident=halt_now
+                )
+            raise PreconditionFailedError("Concurrent cursor conflict during WORM heal")
+        return None
+
+    async def _recover(
+        probes: Iterable[int],
+    ) -> tuple[StreamCursor | None, str | None, WormStreamState | None]:
         nonlocal cursor_advanced, tip
         found = await _recover_tip(reader, app_id, ledger_id, stream_key, probes)
         if found is None:
             tip = None
-            return None, etag
+            return None, etag, None
         if heal_storage is not None:
             updated, new_etag, adv = await advance_cursor_to_checkpoint(heal_storage, found, etag)
+            if (halted_state := await _check_cas_halted(updated, new_etag, adv)) is not None:
+                return updated, new_etag, halted_state
             cursor_advanced |= adv
             tip = (
                 found
                 if updated is not None and updated.last_version == found.entry.version
                 else None
             )
-            return updated, new_etag
+            return updated, new_etag, None
         tip = found
-        return _active_cursor(found), etag
+        return _active_cursor(found), etag, None
 
     if cursor is not None and cursor.status == "halted":
-        cursor, etag = await _recover(
+        cursor, etag, halted_state = await _recover(
             (*probe_versions, 1, cursor.start_version, cursor.last_version)
         )
+        if halted_state is not None:
+            return halted_state
     elif cursor is None and probe_versions:
-        cursor, etag = await _recover(probe_versions)
+        cursor, etag, halted_state = await _recover(probe_versions)
+        if halted_state is not None:
+            return halted_state
     if cursor is None:
         return WormStreamState("empty", etag=etag)
 
@@ -287,7 +307,9 @@ async def _resolve_stream_impl(
         cursor.last_entry_hash,
         cursor.last_checkpoint_hash,
     ):
-        cursor, etag = await _recover((1, cursor.start_version, cursor.last_version))
+        cursor, etag, halted_state = await _recover((1, cursor.start_version, cursor.last_version))
+        if halted_state is not None:
+            return halted_state
         if cursor is None:
             return WormStreamState("empty", etag=etag)
         if tip is None:
@@ -305,6 +327,8 @@ async def _resolve_stream_impl(
                 updated, new_etag, adv = await advance_cursor_to_checkpoint(
                     heal_storage, scanned, etag
                 )
+                if (halted_state := await _check_cas_halted(updated, new_etag, adv)) is not None:
+                    return halted_state
                 cursor_advanced |= adv
                 if updated is not None:
                     cursor, etag = updated, new_etag
