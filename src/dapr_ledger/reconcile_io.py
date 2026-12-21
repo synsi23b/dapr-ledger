@@ -534,9 +534,10 @@ async def open_gate_resources(
                 api_token=cfg.dapr_api_token,
             )
             stack.push_async_callback(dapr_http.close)
-            await dapr_http.wait_for_healthz(timeout_seconds=cfg.dapr_wait_timeout)
 
         try:
+            if dapr_http is not None:
+                await dapr_http.wait_for_healthz(timeout_seconds=cfg.dapr_wait_timeout)
             storage: LedgerStorage
             if cfg.storage_backend == "postgres":
                 if not cfg.postgres_dsn:

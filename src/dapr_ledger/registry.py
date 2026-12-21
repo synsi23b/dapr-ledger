@@ -651,13 +651,13 @@ class LedgerRuntime:
 
     def reset(self) -> None:
         """Clear runtime configuration and cached Ledger instances."""
-        if self._worker is not None:
-            self._worker.cancel_nowait()
-            self._worker = None
+        prev_cfg, prev_worker = self._config, self._worker
+        self._worker = None
         self._worker_stopped_by_user = False
         self._config = None
         self._outbox = None
         self._ledgers.clear()
+        self._retire_prev_state(prev_cfg, prev_worker)
 
     async def close(self, *, drain: bool = False) -> None:
         """Stop background worker, optionally drain outbox, close owned resources, and reset."""
@@ -666,13 +666,16 @@ class LedgerRuntime:
             await self.stop_background_worker()
             if drain:
                 await self.flush()
-            if cfg is not None and cfg.owns_publisher:
-                await close_resource(cfg.publisher)
-            if self._closing_tasks:
-                await asyncio.gather(*list(self._closing_tasks), return_exceptions=True)
-                self._closing_tasks.clear()
         finally:
-            self.reset()
+            try:
+                if cfg is not None and cfg.owns_publisher:
+                    await close_resource(cfg.publisher)
+                if self._closing_tasks:
+                    await asyncio.gather(*list(self._closing_tasks), return_exceptions=True)
+                    self._closing_tasks.clear()
+            finally:
+                self._config = None
+                self.reset()
 
     async def __aenter__(self) -> Self:
         self._ensure_background_worker()

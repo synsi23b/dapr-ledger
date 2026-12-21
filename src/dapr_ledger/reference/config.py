@@ -193,7 +193,8 @@ class ReferenceConfig:
             dapr_api_token=resolve_dapr_api_token(environ=env),
             key_resolver_backend=key_resolver_backend,
             local_public_key_path=Path(
-                env.get("LOCAL_PUBLIC_KEY_PATH", "/data/public-keys/local-es256.pub.pem")
+                env.get("LOCAL_PUBLIC_KEY_PATH", "").strip()
+                or "/data/public-keys/local-es256.pub.pem"
             ),
             pubsub_name=validate_path_segment(
                 env.get("DAPR_PUBSUB_NAME", "pubsub").strip() or "pubsub",

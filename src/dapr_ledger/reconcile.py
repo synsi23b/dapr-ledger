@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
@@ -1245,7 +1246,10 @@ async def async_main(
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Console entrypoint for `dapr-ledger-reconcile` and `python -m dapr_ledger.reconcile`."""
-    json_mode = "--json" in (argv if argv is not None else sys.argv[1:])
+    json_mode = (
+        "--json" in (argv if argv is not None else sys.argv[1:])
+        or os.environ.get("LOG_FORMAT", "").strip().lower() == "json"
+    )
     try:
         code, payload = asyncio.run(async_main(argv))
     except SystemExit as exc:

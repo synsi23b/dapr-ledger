@@ -220,8 +220,10 @@ class MongoLedgerStorage:
                     continue
             cas_filter = {
                 **key_filter,
-                "published_through": cur.get("published_through", 0),
-                "extra": cur.get("extra", []),
+                "published_through": (
+                    cur["published_through"] if "published_through" in cur else {"$exists": False}
+                ),
+                "extra": cur["extra"] if "extra" in cur else {"$exists": False},
             }
             res = await cursors.update_one(cas_filter, {"$set": updated.to_dict()})
             if res.matched_count == 1:

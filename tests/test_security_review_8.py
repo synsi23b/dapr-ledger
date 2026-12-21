@@ -966,6 +966,138 @@ class TestSecurityReview8(unittest.IsolatedAsyncioTestCase):
             await OfflineWormReader.from_jsonl(cp_file).get_halt("app1", "orders", "s1")
         )
 
+    async def test_f8_outbox_lease_cache_pre_gather_and_bounded_pruning(self) -> None:
+        from dapr_ledger.outbox import _MAX_PENDING_STREAMS, Outbox
+
+        now = [100.0]
+        store = InMemoryLedgerStorage()
+        orig_try = store.try_acquire_stream_lease
+
+        async def _slow_try(lid: str, sk: str, owner: str, *, ttl_seconds: float = 15.0) -> bool:
+            now[0] += 5.0
+            return await orig_try(lid, sk, owner, ttl_seconds=ttl_seconds)
+
+        store.try_acquire_stream_lease = _slow_try  # type: ignore[method-assign]
+        outbox = Outbox(store, InMemoryEventPublisher(), app_id="app1", clock=lambda: now[0])
+        for i in range(_MAX_PENDING_STREAMS + 3):
+            outbox._lease_cache[("orders", f"old{i}")] = (50.0 if i < 2 else 102.0, 15.0)
+        start = now[0]
+        await outbox._acquire_leases("orders", {"s1": []}, ttl_seconds=15.0)
+        self.assertEqual(outbox._lease_cache[("orders", "s1")][0], start + 10.0)
+        self.assertLessEqual(len(outbox._lease_cache), _MAX_PENDING_STREAMS)
+        # Pruning expired entries alone brings cache back within cap
+        outbox._lease_cache[("orders", "expired1")] = (50.0, 15.0)
+        await outbox._acquire_leases("orders", {"s2": []}, ttl_seconds=15.0)
+        self.assertNotIn(("orders", "expired1"), outbox._lease_cache)
+
+    @unittest.skipIf(importlib.util.find_spec("pymongo") is None, "pymongo not installed")
+    async def test_f8_mongo_mark_published_missing_cursor_fields(self) -> None:
+        from dapr_ledger.mongo import MongoLedgerStorage
+        from tests._fake_mongo import FakeAsyncDatabase
+
+        db = FakeAsyncDatabase()
+        store = MongoLedgerStorage(db)
+        await db[store.cursors_collection].insert_one(
+            {"ledger_id": "orders", "stream_key": "s1", "lease_owner": "w1"}
+        )
+        await store.mark_published("orders", "s1", [1, 2])
+        doc = await db[store.cursors_collection].find_one(
+            {"ledger_id": "orders", "stream_key": "s1"}
+        )
+        assert doc is not None
+        self.assertEqual(doc["published_through"], 2)
+
+    async def test_f8_runtime_reset_retires_and_close_closes_on_flush_error(self) -> None:
+        from unittest.mock import patch
+
+        from dapr_ledger.registry import LedgerRuntime
+
+        closed: list[str] = []
+
+        class _OwnedPub:
+            async def publish(self, _topic: str, _event: Any) -> None:
+                pass
+
+            async def close(self) -> None:
+                closed.append("pub")
+
+        rt = LedgerRuntime()
+        with patch("dapr_ledger.registry.DaprEventPublisher", return_value=_OwnedPub()):
+            rt.configure(
+                storage=InMemoryLedgerStorage(),
+                signer=self.signer,
+                app_id="app1",
+                background_worker=False,
+            )
+            rt.reset()
+        if rt._closing_tasks:
+            import asyncio
+
+            await asyncio.gather(*list(rt._closing_tasks), return_exceptions=True)
+        self.assertEqual(closed, ["pub"])
+
+        closed.clear()
+        with patch("dapr_ledger.registry.DaprEventPublisher", return_value=_OwnedPub()):
+            rt.configure(
+                storage=InMemoryLedgerStorage(),
+                signer=self.signer,
+                app_id="app1",
+                background_worker=False,
+            )
+
+            async def _boom(**_kw: Any) -> bool:
+                raise RuntimeError("flush boom")
+
+            rt.flush = _boom  # type: ignore[method-assign]
+            with self.assertRaisesRegex(RuntimeError, "flush boom"):
+                await rt.close(drain=True)
+        self.assertEqual(closed, ["pub"])
+
+    async def test_f8_open_gate_resources_shuts_down_on_healthz_failure_and_json_log(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        from unittest.mock import AsyncMock, patch
+
+        from dapr_ledger.reconcile import main as reconcile_main
+        from dapr_ledger.reconcile_io import ReconcileGateConfig, open_gate_resources
+
+        cfg = ReconcileGateConfig.from_env_and_args(
+            ["--ledger", "orders", "--shutdown-dapr-sidecar"],
+            environ={
+                "APP_ID": "app1",
+                "STORAGE_BACKEND": "dapr",
+                "DAPR_HTTP_URL": "http://localhost:3500",
+            },
+        )
+        fake_http = AsyncMock()
+        fake_http.wait_for_healthz.side_effect = RuntimeError("healthz down")
+        with (
+            patch("dapr_ledger.reconcile_io.DaprHttpClient", return_value=fake_http),
+            self.assertRaisesRegex(RuntimeError, "healthz down"),
+        ):
+            async with open_gate_resources(cfg):
+                pass
+        fake_http.shutdown.assert_awaited_once()
+
+        buf = io.StringIO()
+        with (
+            patch.dict("os.environ", {"LOG_FORMAT": "json"}),
+            patch("dapr_ledger.reconcile.async_main", return_value=object()),
+            patch("dapr_ledger.reconcile.asyncio.run", return_value=(0, {"ok": True})),
+            redirect_stdout(buf),
+        ):
+            rc = reconcile_main([])
+        self.assertEqual(rc, 0)
+        self.assertIn('"ok": true', buf.getvalue())
+
+    def test_f8_reference_config_whitespace_local_public_key_path(self) -> None:
+        from dapr_ledger.reference.config import ReferenceConfig
+
+        cfg = ReferenceConfig.from_env(
+            {"LOCAL_PUBLIC_KEY_PATH": "   ", "DAPR_LEDGER_INSECURE_DEV": "true"}
+        )
+        self.assertEqual(cfg.local_public_key_path, Path("/data/public-keys/local-es256.pub.pem"))
+
 
 if __name__ == "__main__":
     unittest.main()
