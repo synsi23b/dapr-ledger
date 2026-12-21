@@ -7,32 +7,33 @@ This playground tests **Implementation 1** for `DaprStateLedgerStorage` backed b
 
 All experimental code lives in `bg_batch_storage.py` inside this folder; `src/dapr_ledger/` is untouched.
 
-## Run a ramped load test
+## Quickstart (single command)
+
+From anywhere in the repo (or inside this folder):
 
 ```bash
-cd playground/loadtest_dapr_store_bg_batch
-docker compose up --build -d
-docker compose logs -f coordinator
+./playground/loadtest_dapr_store_bg_batch/run.sh
 ```
+
+By default, `run.sh`:
+1. Cleans persistent volumes (`docker compose down -v --remove-orphans`).
+2. Builds and starts the stack with a **1-minute ramp** (`40:20,80:20,120:20`).
+3. Waits until producers are running + **20s**, then injects a **20s RabbitMQ outage** via `chaos.sh`.
+4. Waits for the coordinator to finish and runs the gap checker (`check_gaps.py`).
 
 Default ports: receiver `127.0.0.1:8110`, coordinator `127.0.0.1:8091`.
-
-## Simulate a publisher outage
-
-In a second terminal while a run is active, stop RabbitMQ for 20 seconds to build an outbox backlog and observe recovery:
-
-```bash
-./chaos.sh --targets rabbitmq-outage --outage 20 --rounds 1 --interval 15 --run-check
-```
 
 ## Compare `background` vs `inline`
 
 ```bash
 # 1. Background-only + batched mark_published (default)
-LOADTEST_PUBLISH_MODE=background docker compose up --build -d
+LOADTEST_PUBLISH_MODE=background ./playground/loadtest_dapr_store_bg_batch/run.sh
 
 # 2. Inline publish + per-entry mark_published (baseline)
-LOADTEST_PUBLISH_MODE=inline docker compose up -d --force-recreate --no-deps coordinator worker
+LOADTEST_PUBLISH_MODE=inline ./playground/loadtest_dapr_store_bg_batch/run.sh
+
+# 3. Clean 1-minute ramp without chaos injection
+./playground/loadtest_dapr_store_bg_batch/run.sh --no-chaos
 ```
 
 Look at the `Outbox / Storage Stats` line printed by `coordinator` (and saved in `summary.json` under `workers_drain`):
@@ -40,9 +41,8 @@ Look at the `Outbox / Storage Stats` line printed by `coordinator` (and saved in
 - `outbox_max_items` and `outbox_bytes_written`
 - `batch_marks` and `items_marked`
 
-## Gap check & cleanup
+## Cleanup
 
 ```bash
-docker compose run --rm check
-docker compose down -v
+cd playground/loadtest_dapr_store_bg_batch && docker compose down -v
 ```

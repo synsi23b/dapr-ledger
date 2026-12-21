@@ -8,42 +8,42 @@ This playground tests **Implementation 2** for `DaprStateLedgerStorage` backed b
 
 All experimental code lives in `sharded_storage.py` inside this folder; `src/dapr_ledger/` is untouched.
 
-## Run a ramped load test
+## Quickstart (single command)
+
+From anywhere in the repo (or inside this folder):
 
 ```bash
-cd playground/loadtest_dapr_store_sharded
-docker compose up --build -d
-docker compose logs -f coordinator
+./playground/loadtest_dapr_store_sharded/run.sh
 ```
+
+By default, `run.sh`:
+1. Cleans persistent volumes (`docker compose down -v --remove-orphans`).
+2. Builds and starts the stack with a **1-minute ramp** (`40:20,80:20,120:20`).
+3. Waits until producers are running + **20s**, then injects a **20s RabbitMQ outage** via `chaos.sh`.
+4. Waits for the coordinator to finish and runs the gap checker (`check_gaps.py`).
 
 Default ports: receiver `127.0.0.1:8120`, coordinator `127.0.0.1:8092`.
-
-## Simulate a publisher outage
-
-In a second terminal while a run is active, stop RabbitMQ for 20 seconds to build an outbox backlog and observe recovery:
-
-```bash
-./chaos.sh --targets rabbitmq-outage --outage 20 --rounds 1 --interval 15 --run-check
-```
 
 ## Compare strategies (`per_stream` vs `buckets` vs `baseline`)
 
 ```bash
 # 1. Per-stream outbox (default)
-LOADTEST_OUTBOX_STRATEGY=per_stream docker compose up --build -d
+LOADTEST_OUTBOX_STRATEGY=per_stream ./playground/loadtest_dapr_store_sharded/run.sh
 
 # 2. Fixed hash buckets (K=16)
-LOADTEST_OUTBOX_STRATEGY=buckets LOADTEST_OUTBOX_BUCKETS=16 docker compose up -d --force-recreate --no-deps coordinator worker
+LOADTEST_OUTBOX_STRATEGY=buckets LOADTEST_OUTBOX_BUCKETS=16 ./playground/loadtest_dapr_store_sharded/run.sh
 
 # 3. Stock single-key baseline
-LOADTEST_OUTBOX_STRATEGY=baseline docker compose up -d --force-recreate --no-deps coordinator worker
+LOADTEST_OUTBOX_STRATEGY=baseline ./playground/loadtest_dapr_store_sharded/run.sh
+
+# 4. Clean 1-minute ramp without chaos injection
+./playground/loadtest_dapr_store_sharded/run.sh --no-chaos
 ```
 
 Look at the `Outbox / Storage Stats` line printed by `coordinator` (and saved in `summary.json` under `workers_drain`) to compare `outbox_cas_writes`, `outbox_cas_retries`, `outbox_max_items`, and `outbox_bytes_written` against `playground/loadtest_dapr_store_bg_batch`.
 
-## Gap check & cleanup
+## Cleanup
 
 ```bash
-LOADTEST_OUTBOX_STRATEGY=per_stream docker compose run --rm check
-docker compose down -v
+cd playground/loadtest_dapr_store_sharded && docker compose down -v
 ```

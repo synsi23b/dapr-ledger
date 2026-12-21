@@ -29,7 +29,7 @@ MAX_PRODUCER_RPS = 100_000.0
 MAX_TARGET_RPS = 100_000.0
 VALID_PACING = ("poisson", "constant")
 MAX_REQUEST_BYTES = 2 * 1024 * 1024
-DEFAULT_RAMP = "20:60,40:60,80:60,120:60,160:60"
+DEFAULT_RAMP = "40:20,80:20,120:20"
 
 
 def utc_iso() -> str:
@@ -138,7 +138,7 @@ class CoordinatorConfig:
             raise ValueError("LOADTEST_PRODUCERS_PER_REPLICA must be >= 1")
         raw_ramp = os.getenv("LOADTEST_RAMP", DEFAULT_RAMP)
         fixed_producer_rps = env_float("LOADTEST_PRODUCER_RPS", 1.0)
-        fixed_duration = env_float("LOADTEST_DURATION_SECONDS", 300.0)
+        fixed_duration = env_float("LOADTEST_DURATION_SECONDS", 60.0)
         steps = parse_ramp(
             raw_ramp, fixed_producer_rps=fixed_producer_rps, fixed_duration=fixed_duration
         )
@@ -155,7 +155,7 @@ class CoordinatorConfig:
             stop_on_breach=os.getenv("LOADTEST_STOP_ON_BREACH", "0").strip() in ("1", "true"),
             register_wait_seconds=env_float("LOADTEST_REGISTER_WAIT_SECONDS", 30.0),
             drain_timeout_seconds=env_float("LOADTEST_DRAIN_TIMEOUT_SECONDS", 60.0),
-            report_every_seconds=env_float("LOADTEST_REPORT_EVERY_SECONDS", 10.0),
+            report_every_seconds=env_float("LOADTEST_REPORT_EVERY_SECONDS", 5.0),
             control_host=os.getenv("LOADTEST_CONTROL_HOST", "0.0.0.0"),  # noqa: S104
             control_port=env_int("LOADTEST_CONTROL_PORT", 8091),
             results_dir=Path(os.getenv("LOADTEST_RESULTS_DIR", "/data/results")),
