@@ -32,6 +32,7 @@ from dapr_ledger.models import (
     LedgerEntryData,
     validate_identifier,
 )
+from dapr_ledger.storage import stored_entry_to_dict
 from dapr_ledger.verification import canonical_entry_digest
 
 
@@ -414,7 +415,12 @@ async def fm6_diff(
     finally:
         await storage.close()
 
-    prod_by_ver = {int(doc["version"]): doc for doc in prod_docs if "version" in doc}
+    prod_by_ver: dict[int, dict[str, Any]] = {}
+    for raw in prod_docs:
+        doc = stored_entry_to_dict(raw)
+        ver = doc.get("version")
+        if isinstance(ver, int) and not isinstance(ver, bool):
+            prod_by_ver[ver] = doc
     worm_by_ver: dict[int, dict[str, Any]] = {}
     base = (
         f"/checkpoints/{quote(app_id, safe='')}/"

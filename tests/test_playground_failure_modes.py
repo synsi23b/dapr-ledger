@@ -7,18 +7,24 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+import httpx2
 
 ROOT = Path(__file__).resolve().parents[1]
 FM_ROOT = ROOT / "playground" / "failure-modes"
 
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(FM_ROOT / "common"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import lab_helper  # noqa: E402
 import producer_fm7  # noqa: E402
+from _fake_dapr import FakeDaprSidecar  # noqa: E402
 
 from dapr_ledger import (  # noqa: E402
     AllowlistPolicy,
+    DaprStateLedgerStorage,
     LedgerRuntime,
     LedgerTamperedError,
     LocalPemKeyResolver,
@@ -296,6 +302,97 @@ class TestFailureModesHelpers(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(hist[1].payload.currency, "EUR")
             finally:
                 await rt_ok.close()
+
+    async def test_fm6_diff_detects_tampered_dapr_state_entry(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            signer = LocalSigner(p / "k1.pem")
+            sidecar = FakeDaprSidecar("statestore")
+            storage = DaprStateLedgerStorage(
+                store_name="statestore",
+                dapr_http_url="http://dapr:3500",
+                transport=sidecar.transport(),
+            )
+            rt = LedgerRuntime.create(
+                app_id="playground-producer",
+                storage=storage,
+                signer=signer,
+                background_worker=False,
+            )
+            try:
+                ledger = rt.get_ledger("demo_ledger", stream_key="stream")
+                e1 = await ledger.append(
+                    {"stream": "orders-fm6", "order": "fm6", "amount": 100},
+                    actor="a",
+                    notes="v1",
+                )
+                e2 = await ledger.append(
+                    {"stream": "orders-fm6", "order": "fm6", "amount": 250},
+                    actor="a",
+                    notes="v2",
+                )
+            finally:
+                await rt.close()
+
+            v2_key = storage._entry_key("demo_ledger", "orders-fm6", 2)
+            raw_v2, ver_v2 = sidecar.items[v2_key]
+            raw_v2["p"]["amount"] = 999999
+            sidecar.items[v2_key] = (raw_v2, ver_v2 + 1)
+
+            worm_records = {
+                1: {
+                    "entry": {"payload": dict(e1.payload)},
+                    "entry_hash": e1.entry_hash,
+                },
+                2: {
+                    "entry": {"payload": dict(e2.payload)},
+                    "entry_hash": e2.entry_hash,
+                },
+            }
+
+            def _worm_handler(request: httpx2.Request) -> httpx2.Response:
+                prefix = "/checkpoints/playground-producer/demo_ledger/orders-fm6/"
+                if request.method == "GET" and request.url.path.startswith(prefix):
+                    ver = int(request.url.path.rsplit("/", 1)[-1])
+                    if ver in worm_records:
+                        return httpx2.Response(200, json=worm_records[ver])
+                return httpx2.Response(404)
+
+            worm_transport = httpx2.MockTransport(_worm_handler)
+            orig_async_client = httpx2.AsyncClient
+
+            def _make_storage(
+                *, store_name: str = "statestore", dapr_http_url: str | None = None
+            ) -> DaprStateLedgerStorage:
+                return DaprStateLedgerStorage(
+                    store_name=store_name,
+                    dapr_http_url=dapr_http_url,
+                    transport=sidecar.transport(),
+                )
+
+            def _make_client(*args: object, **kwargs: object) -> httpx2.AsyncClient:
+                kwargs.setdefault("transport", worm_transport)
+                return orig_async_client(*args, **kwargs)  # type: ignore[arg-type]
+
+            with (
+                patch.object(lab_helper, "DaprStateLedgerStorage", _make_storage),
+                patch.object(lab_helper.httpx2, "AsyncClient", _make_client),
+            ):
+                diff = await lab_helper.fm6_diff(
+                    dapr_url="http://dapr:3500",
+                    receiver_url="http://receiver:8000",
+                    app_id="playground-producer",
+                    ledger_id="demo_ledger",
+                    stream="orders-fm6",
+                )
+
+            self.assertEqual(len(diff["versions"]), 2)
+            self.assertEqual(diff["versions"][0]["version"], 1)
+            self.assertTrue(diff["versions"][0]["payload_matches_worm"])
+            self.assertEqual(diff["versions"][1]["version"], 2)
+            self.assertFalse(diff["versions"][1]["payload_matches_worm"])
+            self.assertEqual(diff["versions"][1]["producer_payload"]["amount"], 999999)
+            self.assertEqual(diff["versions"][1]["worm_payload"]["amount"], 250)
 
 
 if __name__ == "__main__":

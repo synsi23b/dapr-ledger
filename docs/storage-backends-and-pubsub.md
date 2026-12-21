@@ -156,7 +156,7 @@ async def append_entry(ledger_id, record):
         head, head_etag = state_get(head_key)
         validate_append_continuity(record.stream_key, record, head)
         ops = [
-            upsert(entry_key, record.model_dump(), etag=None),  # immutable, no "published"
+            upsert(entry_key, serialize_stored_entry(record), etag=None),  # immutable, compact keys
             upsert(head_key, {"version": record.version, "entry_hash": record.entry_hash}, etag=head_etag),
         ]
         if head is None or (ledger_id, record.stream_key) not in known_streams:
@@ -260,7 +260,7 @@ flowchart LR
 
 **How it works:**
 - Requires no multi-document transactions (works on standalone MongoDB) and preserves `find, insert`-only permissions on `{ledger_id}` and `{ledger_id}__snapshots` (`grant_append_only_role_js()`).
-- Because MongoDB writes span two collections without transactions, `append_entry()` does a write-ahead atomic `$max` bump on `heads_collection.head_version` before `col.insert_one(record)`. If a process crashes or loses a race after bumping `head_version`, `list_unpublished()` self-heals the phantom head back to the actual max version in `{ledger_id}` after `orphan_grace_seconds = 60.0`.
+- Because MongoDB writes span two collections without transactions, `append_entry()` does a write-ahead atomic `$max` bump on `heads_collection.head_version` before `col.insert_one(serialize_stored_entry(record))`. If a process crashes or loses a race after bumping `head_version`, `list_unpublished()` self-heals the phantom head back to the actual max version in `{ledger_id}` after `orphan_grace_seconds = 60.0`.
 - `list_unpublished()` fetches needed versions per stream with a single range query (`$gte: min_v, $lte: max_v`) instead of N+1 `find_one` calls.
 
 ```python
