@@ -215,7 +215,7 @@ class TestDeliverySemantics(unittest.IsolatedAsyncioTestCase):
         # Late v2 and v3 recover cleanly and clear gap state
         self.assertEqual((await rcv.handle_event(ev2)).action, "SUCCESS")
         self.assertEqual((await rcv.handle_event(ev3)).action, "SUCCESS")
-        self.assertEqual(rcv._gap_states, {})
+        self.assertEqual(rcv._incidents.pending_gaps, {})
 
     async def test_missing_genesis_gap_timeout_and_recovery(self) -> None:
         await self.ledger.append({"n": 1}, actor="a", notes="v1", stream_key=STREAM)
@@ -296,7 +296,7 @@ class TestDeliverySemantics(unittest.IsolatedAsyncioTestCase):
         # Late events recover cleanly
         self.assertEqual((await rcv.handle_event(tail_v2)).action, "SUCCESS")
         self.assertEqual((await rcv.handle_event(gen_v1)).action, "SUCCESS")
-        self.assertEqual(rcv._gap_states, {})
+        self.assertEqual(rcv._incidents.pending_gaps, {})
 
     async def test_publisher_ordering_metadata(self) -> None:
         sidecar = FakeDaprSidecar()

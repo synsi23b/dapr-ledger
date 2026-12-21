@@ -19,8 +19,9 @@ import httpx2
 from pydantic import BaseModel, ValidationError
 
 from dapr_ledger.allowlist import AllowlistPolicy
-from dapr_ledger.checkpoint import CheckpointReceiver, _cap_raw_event
+from dapr_ledger.checkpoint import CheckpointReceiver
 from dapr_ledger.errors import LedgerTamperedError
+from dapr_ledger.incidents import cap_raw_event
 from dapr_ledger.jcs import canonicalize
 from dapr_ledger.ledger import Ledger
 from dapr_ledger.models import (
@@ -844,7 +845,7 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValidationError):
             AllowlistConfig(expected_start_versions={"app1/led1/s1": big})
 
-        capped = _cap_raw_event({"nested": [10**400]})
+        capped = cap_raw_event({"nested": [10**400]})
         self.assertTrue(capped["truncated"])
         self.assertIsInstance(capped["prefix"], str)
 

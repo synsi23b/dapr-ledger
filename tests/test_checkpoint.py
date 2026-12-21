@@ -23,19 +23,19 @@ from dapr_ledger import (  # noqa: E402
     LocalPemKeyResolver,
     LocalSigner,
 )
-from dapr_ledger._internal import parse_reload_interval  # noqa: E402
-from dapr_ledger.checkpoint import (  # noqa: E402
-    _MAX_INFLIGHT_ATTESTATION_CHUNKS,
+from dapr_ledger._internal import (  # noqa: E402
     _cap_str,
-    _parse_utc,
-    _resolve_otel_meter,
+    parse_reload_interval,
+    parse_utc_timestamp,
 )
+from dapr_ledger.attestation import MAX_INFLIGHT_ATTESTATION_CHUNKS  # noqa: E402
 from dapr_ledger.errors import (  # noqa: E402
     BlobAlreadyExistsError,
     KeyResolutionTransientError,
     PreconditionFailedError,
     StorageUnavailableError,
 )
+from dapr_ledger.incidents import resolve_otel_meter  # noqa: E402
 from dapr_ledger.jcs import canonicalize  # noqa: E402
 from dapr_ledger.models import (  # noqa: E402
     AllowlistConfig,
@@ -440,7 +440,7 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
             AllowlistPolicy(AllowlistConfig(allow_all_local=True), reload_interval_seconds=-1.0)
         self.assertIsNone(_cap_str(None))
         with self.assertRaises(ValueError):
-            _parse_utc("not-a-date")
+            parse_utc_timestamp("not-a-date")
 
         pol_no_src = AllowlistPolicy(
             AllowlistConfig(apps={"a": AppAllowlistEntry(ledgers=["l1"], key_ids=["k1"])})
@@ -459,7 +459,7 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
         assert env_json is not None and env_json.allow_all_local
 
         with patch.dict(sys.modules, {"opentelemetry": object()}):
-            self.assertIsNone(_resolve_otel_meter(None))
+            self.assertIsNone(resolve_otel_meter(None))
 
         with tempfile.TemporaryDirectory() as tmp:
             priv_pem = Path(tmp) / "priv.pem"
@@ -494,7 +494,7 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
                 attestation_clock_skew_seconds=0.0,
                 meter=None,
             )
-            receiver._emit_counter("dapr_ledger.test")
+            receiver._incidents.emit_counter("dapr_ledger.test")
 
             # Transient storage error when dropping invalid non-dict payload -> RETRY
             cp_storage.put_incident_errors = [StorageUnavailableError("inc disk full")]
@@ -737,9 +737,17 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
             res_unauth = await receiver.handle_event(await _make_attest_ev(app_id="rogue-app"))
             self.assertIn("unauthorized_app_id:rogue-app", res_unauth.detail or "")
 
-            # Eviction in _attestation_chunks when exceeding _MAX_INFLIGHT_ATTESTATION_CHUNKS
-            for i in range(_MAX_INFLIGHT_ATTESTATION_CHUNKS):
-                receiver._attestation_chunks[("app1", "orders", f"old-{i}", "t", 2)] = {0: set()}
+            # Eviction in AttestationEvaluator when exceeding MAX_INFLIGHT_ATTESTATION_CHUNKS
+            for i in range(MAX_INFLIGHT_ATTESTATION_CHUNKS):
+                receiver._attestations.record_chunk(
+                    app_id="app1",
+                    ledger_id="orders",
+                    batch_id=f"old-{i}",
+                    attested_at_iso="t",
+                    chunk_index=0,
+                    total_chunks=2,
+                    stream_keys=set(),
+                )
             await receiver.handle_event(
                 await _make_attest_ev(
                     heads=[StreamHead(stream_key="s-halted", version=1, entry_hash="a" * 64)],
@@ -749,17 +757,17 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
                 )
             )
             self.assertLessEqual(
-                len(receiver._attestation_chunks), _MAX_INFLIGHT_ATTESTATION_CHUNKS
+                receiver._attestations.inflight_batch_count, MAX_INFLIGHT_ATTESTATION_CHUNKS
             )
 
-            # _check_attested_head skip branches: halted, below pinned, missing checkpoint
+            # check_head skip branches: halted, below pinned, missing checkpoint
             pinned_pol = AllowlistPolicy(
                 AllowlistConfig(
                     apps={"app1": AppAllowlistEntry(ledgers=["orders"], key_ids=[signer.key_id])},
                     expected_start_versions={"app1/orders/s-pinned": 5},
                 )
             )
-            receiver._policy = pinned_pol
+            policy.config = pinned_pol.config
             att_skip = await _make_attest_ev(
                 heads=[
                     StreamHead(stream_key="s-halted", version=1, entry_hash="a" * 64),
@@ -773,13 +781,13 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
             att_obj = HeadAttestationEvent.model_validate(att_skip)
             now_dt = datetime.now(tz=UTC)
             self.assertEqual(
-                await receiver._check_missing_attested_stream(
+                await receiver._attestations.check_missing_stream(
                     att_skip, att_obj, "never-seen", attested_at=now_dt
                 ),
                 "skipped",
             )
             self.assertEqual(
-                await receiver._check_missing_attested_stream(
+                await receiver._attestations.check_missing_stream(
                     att_skip, att_obj, "s-halted", attested_at=now_dt
                 ),
                 "skipped",
@@ -790,7 +798,7 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
             )
             await cp_storage.put_cursor(ghost_cur, None)
             self.assertEqual(
-                await receiver._check_missing_attested_stream(
+                await receiver._attestations.check_missing_stream(
                     att_skip, att_obj, "s-ghost", attested_at=now_dt
                 ),
                 "skipped",

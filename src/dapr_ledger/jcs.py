@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
-_MAX_SAFE_INT = (1 << 53) - 1
+MAX_SAFE_INT = (1 << 53) - 1
 _MAX_JCS_DEPTH = 64
 
 
@@ -89,9 +89,9 @@ def _encode(value: Any, *, depth: int = 0) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, int):
-        if abs(value) > _MAX_SAFE_INT:
+        if abs(value) > MAX_SAFE_INT:
             raise ValueError(
-                f"Integer {value} exceeds RFC 8785 safe IEEE-754 range (+-{_MAX_SAFE_INT})"
+                f"Integer {value} exceeds RFC 8785 safe IEEE-754 range (+-{MAX_SAFE_INT})"
             )
         return str(value)
     if isinstance(value, float):

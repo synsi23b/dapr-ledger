@@ -17,7 +17,7 @@ from dapr_ledger.allowlist import AllowlistPolicy
 from dapr_ledger.checkpoint import CheckpointReceiver
 from dapr_ledger.errors import StorageUnavailableError
 from dapr_ledger.fastapi import DaprPubSubRoute, mount_dapr_pubsub
-from dapr_ledger.jcs import _MAX_SAFE_INT
+from dapr_ledger.jcs import MAX_SAFE_INT
 from dapr_ledger.models import (
     CheckpointRecord,
     MetricsSummary,
@@ -356,7 +356,7 @@ def create_app(
         ledger_id: str | None = Query(default=None),
         cursor_status: Literal["active", "halted"] | None = Query(default=None, alias="status"),
         limit: int = Query(100, ge=1, le=1000),
-        offset: int = Query(0, ge=0, le=_MAX_SAFE_INT),
+        offset: int = Query(0, ge=0, le=MAX_SAFE_INT),
         _actor: AuthenticatedActor = Depends(get_current_actor),
     ):
         try:
@@ -404,7 +404,7 @@ def create_app(
         ledger_id: str,
         stream_key: str,
         request: Request,
-        version: int = PathParam(..., ge=1, le=_MAX_SAFE_INT),
+        version: int = PathParam(..., ge=1, le=MAX_SAFE_INT),
         _actor: AuthenticatedActor = Depends(get_current_actor),
     ):
         _validate_path_ids(app_id, ledger_id, stream_key)

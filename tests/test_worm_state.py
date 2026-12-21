@@ -3,12 +3,14 @@ from __future__ import annotations
 import sys
 import tempfile
 import unittest
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from dapr_ledger.allowlist import AllowlistPolicy  # noqa: E402
+from dapr_ledger.attestation import evaluate_rollback_skew  # noqa: E402
 from dapr_ledger.checkpoint import CheckpointReceiver  # noqa: E402
 from dapr_ledger.errors import PreconditionFailedError, StorageUnavailableError  # noqa: E402
 from dapr_ledger.ledger import Ledger  # noqa: E402
@@ -580,9 +582,9 @@ class TestWormState(unittest.IsolatedAsyncioTestCase):
                 cursor=cur_v2.model_copy(update={"start_version": 2}),
                 tip=saved_cp2,
             )
-            with patch("dapr_ledger.checkpoint.heal_worm_stream", return_value=st_sv2):
+            with patch("dapr_ledger.attestation.heal_worm_stream", return_value=st_sv2):
                 self.assertEqual(
-                    await rx._check_attested_head(
+                    await rx._attestations.check_head(
                         {},
                         _att([StreamHead(stream_key="s1", version=1, entry_hash=e1.entry_hash)]),
                         StreamHead(stream_key="s1", version=1, entry_hash=e1.entry_hash),
@@ -593,9 +595,9 @@ class TestWormState(unittest.IsolatedAsyncioTestCase):
 
             # head.version == cursor.last_version with vanished cp -> skipped
             st_v2 = WormStreamState("active", cursor=cur_v2, tip=saved_cp2)
-            with patch("dapr_ledger.checkpoint.heal_worm_stream", return_value=st_v2):
+            with patch("dapr_ledger.attestation.heal_worm_stream", return_value=st_v2):
                 self.assertEqual(
-                    await rx._check_attested_head(
+                    await rx._attestations.check_head(
                         {},
                         _att([StreamHead(stream_key="s1", version=2, entry_hash=e2.entry_hash)]),
                         StreamHead(stream_key="s1", version=2, entry_hash=e2.entry_hash),
@@ -611,9 +613,9 @@ class TestWormState(unittest.IsolatedAsyncioTestCase):
                 return await orig_get_rx(cp_s, app, lid, sk, v) if v == 1 else None
 
             cp_s.on_get_checkpoint = _only_v1
-            with patch("dapr_ledger.checkpoint.heal_worm_stream", return_value=st_v2):
+            with patch("dapr_ledger.attestation.heal_worm_stream", return_value=st_v2):
                 self.assertEqual(
-                    await rx._check_attested_head(
+                    await rx._attestations.check_head(
                         {},
                         _att([StreamHead(stream_key="s1", version=1, entry_hash=e1.entry_hash)]),
                         StreamHead(stream_key="s1", version=1, entry_hash=e1.entry_hash),
@@ -622,35 +624,31 @@ class TestWormState(unittest.IsolatedAsyncioTestCase):
                     "skipped",
                 )
 
-            # _check_rollback_skew invalid timestamp -> skipped
+            # evaluate_rollback_skew invalid timestamp -> skipped
             cp_s.on_get_checkpoint = None
-            bad_ts_cp = saved_cp1.model_copy(
-                update={"entry": saved_cp1.entry.model_copy(update={"timestamp": "not-a-date"})}
-            )
             self.assertEqual(
-                await rx._check_rollback_skew(
-                    raw_event={},
-                    event=_att([]),
-                    cursor=cur_v2,
-                    lost_cp=bad_ts_cp,
-                    attested_at=att_dt,
-                    reason="rb",
+                evaluate_rollback_skew(
+                    "not-a-date", attested_at=att_dt, clock_skew=timedelta(seconds=60)
                 ),
                 "skipped",
             )
 
-            # _check_missing_attested_stream halted / missing first_cp -> skipped
+            # check_missing_stream halted / missing first_cp -> skipped
             with patch(
-                "dapr_ledger.checkpoint.heal_worm_stream",
+                "dapr_ledger.attestation.heal_worm_stream",
                 return_value=WormStreamState("halted"),
             ):
                 self.assertEqual(
-                    await rx._check_missing_attested_stream({}, _att([]), "s1", attested_at=att_dt),
+                    await rx._attestations.check_missing_stream(
+                        {}, _att([]), "s1", attested_at=att_dt
+                    ),
                     "skipped",
                 )
             cp_s.on_get_checkpoint = _none_cp
-            with patch("dapr_ledger.checkpoint.heal_worm_stream", return_value=st_v2):
+            with patch("dapr_ledger.attestation.heal_worm_stream", return_value=st_v2):
                 self.assertEqual(
-                    await rx._check_missing_attested_stream({}, _att([]), "s1", attested_at=att_dt),
+                    await rx._attestations.check_missing_stream(
+                        {}, _att([]), "s1", attested_at=att_dt
+                    ),
                     "skipped",
                 )

@@ -1,35 +1,27 @@
 from __future__ import annotations
 
-import hashlib
-import json
-import logging
-import sys
 import time
-import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta
 from typing import Any, Literal, cast
 
-from dapr_ledger._internal import KeyedAsyncLock, _cap_str, parse_utc_timestamp, utc_now_iso
+from dapr_ledger._internal import KeyedAsyncLock, _cap_str, utc_now_iso
 from dapr_ledger.allowlist import AllowlistPolicy
+from dapr_ledger.attestation import AttestationEvaluator
 from dapr_ledger.errors import (
     BlobAlreadyExistsError,
     KeyResolutionTransientError,
     PreconditionFailedError,
     StorageUnavailableError,
 )
-from dapr_ledger.jcs import _MAX_SAFE_INT
+from dapr_ledger.incidents import IncidentTracker, StreamId
 from dapr_ledger.models import (
     CheckpointRecord,
-    HeadAttestationEvent,
     LedgerEntryAppendedEvent,
-    LedgerEntryData,
     MetricsSummary,
     SecurityIncident,
     StreamCursor,
     StreamCursorPage,
-    StreamHead,
     validate_identifier,
 )
 from dapr_ledger.policy import ReceiverChainResetSeal
@@ -46,17 +38,13 @@ from dapr_ledger.verification import (
     verify_incoming_attestation,
     verify_incoming_entry,
 )
-from dapr_ledger.version import __version__
 from dapr_ledger.worm_state import (
     advance_cursor_to_checkpoint,
     heal_worm_stream,
-    persist_halted_cursor,
     resolve_authoritative_cursors,
     resolve_worm_stream,
     scan_worm_tip,
 )
-
-logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -68,70 +56,7 @@ class ProcessResult:
     incident: SecurityIncident | None = None
 
 
-def _parse_utc(ts: str) -> datetime:
-    return parse_utc_timestamp(ts)[1]
-
-
 _TRANSIENT_ERRORS = (StorageUnavailableError, PreconditionFailedError, KeyResolutionTransientError)
-_MAX_UNTRUSTED_RAW_BYTES = 4096
-_MAX_INFLIGHT_ATTESTATION_CHUNKS = 64
-_MAX_RAW_EVENT_DEPTH = 64
-
-
-def _needs_raw_summary(obj: Any, max_depth: int = _MAX_RAW_EVENT_DEPTH) -> bool:
-    stack: list[tuple[Any, int]] = [(obj, 0)]
-    while stack:
-        cur, depth = stack.pop()
-        if isinstance(cur, (dict, list, tuple)):
-            if depth >= max_depth:
-                return True
-            vals = cur.values() if isinstance(cur, dict) else cur
-            for v in vals:
-                if isinstance(v, (dict, list, tuple)):
-                    stack.append((v, depth + 1))
-                elif isinstance(v, int) and not isinstance(v, bool) and abs(v) > _MAX_SAFE_INT:
-                    return True
-    return False
-
-
-def _cap_raw_event(raw_event: dict[str, Any]) -> dict[str, Any]:
-    """Bound what an unauthenticated sender can make us persist per incident."""
-    try:
-        encoded = json.dumps(raw_event, separators=(",", ":"), allow_nan=False).encode("utf-8")
-    except (RecursionError, ValueError, TypeError):
-        return {"truncated": True, "unserializable": True}
-    if len(encoded) <= _MAX_UNTRUSTED_RAW_BYTES and not _needs_raw_summary(raw_event):
-        return raw_event
-    return {
-        "truncated": True,
-        "size_bytes": len(encoded),
-        "sha256": hashlib.sha256(encoded).hexdigest(),
-        "prefix": encoded[:_MAX_UNTRUSTED_RAW_BYTES].decode("utf-8", errors="replace"),
-    }
-
-
-@dataclass
-class _GapState:
-    expected_version: int
-    first_seen: float
-    incident_recorded: bool = False
-
-
-def _incident_metric_reason(reason: str) -> str:
-    return reason.split(":", 1)[0] or "unknown"
-
-
-def _resolve_otel_meter(meter: Any) -> Any:
-    if meter is not None:
-        return meter
-    if "opentelemetry" not in sys.modules:
-        return None
-    try:
-        from opentelemetry import metrics
-
-        return metrics.get_meter("dapr_ledger.checkpoint", __version__)
-    except Exception:
-        return None
 
 
 class CheckpointReceiver:
@@ -150,159 +75,25 @@ class CheckpointReceiver:
     ) -> None:
         """`attestation_clock_skew_seconds` must exceed producer clock skew plus the time
         between taking an entry timestamp and committing the entry (includes signing)."""
-        if attestation_clock_skew_seconds < 0:
-            raise ValueError("attestation_clock_skew_seconds must be >= 0")
-        if gap_timeout_seconds is not None and gap_timeout_seconds <= 0:
-            raise ValueError("gap_timeout_seconds must be > 0 or None")
         self._storage = storage
         self._key_resolver = key_resolver
         self._policy = policy
-        self._attestation_skew = timedelta(seconds=attestation_clock_skew_seconds)
-        self._gap_timeout_seconds = gap_timeout_seconds
-        self._clock = clock
-        self._meter = meter
-        self._otel_counters: dict[str, Any] = {}
-        self._stream_locks: KeyedAsyncLock[tuple[str, str, str]] = KeyedAsyncLock()
+        self._stream_locks: KeyedAsyncLock[StreamId] = KeyedAsyncLock()
         self._policy_seal = ReceiverChainResetSeal(storage, policy)
-        self._gap_states: dict[tuple[str, str, str], _GapState] = {}
-        self._attestation_chunks: dict[tuple[str, str, str, str, int], dict[int, set[str]]] = {}
-        self._checkpoints_written = 0
-        self._duplicates_accepted = 0
-        self._gaps_deferred = 0
-        self._gap_timeouts = 0
-        self._incidents_recorded = 0
-        self._last_accepted_at: str | None = None
-        self._attestations_verified = 0
-        self._last_attestation_at: str | None = None
-
-    def _emit_counter(
-        self, name: str, amount: int = 1, attributes: dict[str, Any] | None = None
-    ) -> None:
-        meter = _resolve_otel_meter(self._meter)
-        if meter is None:
-            return
-        try:
-            counter = self._otel_counters.get(name)
-            if counter is None:
-                counter = meter.create_counter(name)
-                self._otel_counters[name] = counter
-            if attributes:
-                counter.add(amount, attributes=attributes)
-            else:
-                counter.add(amount)
-        except Exception:
-            return
-
-    async def _record_incident(
-        self,
-        *,
-        reason: str,
-        raw_event: dict[str, Any],
-        entry: LedgerEntryData | None = None,
-        app_id: str | None = None,
-        ledger_id: str | None = None,
-        stream_key: str | None = None,
-        version: int | None = None,
-        key_id: str | None = None,
-        event_id: str | None = None,
-        halt_stream: bool = True,
-    ) -> SecurityIncident:
-        """Record an incident. Only callers holding a validly signed event may halt a stream;
-        non-halting incidents store a size-capped summary of the (untrusted) raw event."""
-        now = utc_now_iso()
-        safe_reason = _cap_str(reason, 490) or "unknown"
-        halted = bool(halt_stream and entry is not None)
-        incident = SecurityIncident(
-            incident_id=uuid.uuid4().hex,
-            detected_at=now,
-            reason=safe_reason,
-            app_id=entry.app_id if entry is not None else app_id,
-            ledger_id=entry.ledger_id if entry is not None else ledger_id,
-            stream_key=entry.stream_key if entry is not None else stream_key,
-            version=entry.version if entry is not None else version,
-            halted=halted,
-            key_id=_cap_str(key_id),
-            event_id=_cap_str(event_id),
-            raw_event=_cap_raw_event(raw_event),
+        self._incidents = IncidentTracker(
+            storage,
+            gap_timeout_seconds=gap_timeout_seconds,
+            clock=clock,
+            meter=meter,
         )
-        await self._storage.put_incident(incident)
-        self._incidents_recorded += 1
-        self._emit_counter(
-            "dapr_ledger.incidents_recorded",
-            attributes={"reason": _incident_metric_reason(safe_reason), "halted": halted},
+        self._attestations = AttestationEvaluator(
+            storage=storage,
+            policy=policy,
+            policy_seal=self._policy_seal,
+            incidents=self._incidents,
+            stream_locks=self._stream_locks,
+            clock_skew_seconds=attestation_clock_skew_seconds,
         )
-        logger.error(
-            "Security incident recorded (%s): %s",
-            incident.incident_id,
-            safe_reason,
-            extra={
-                "event": "security_incident",
-                "incident_id": incident.incident_id,
-                "detected_at": incident.detected_at,
-                "reason": safe_reason,
-                "halt_stream": halted,
-                "severity": "critical" if halted else "warning",
-                "app_id": incident.app_id,
-                "ledger_id": incident.ledger_id,
-                "stream_key": incident.stream_key,
-                "version": incident.version,
-                "key_id": incident.key_id,
-                "event_id": incident.event_id,
-            },
-        )
-
-        if halt_stream and entry is not None:
-            await persist_halted_cursor(
-                self._storage,
-                entry.app_id,
-                entry.ledger_id,
-                entry.stream_key,
-                start_version=entry.version,
-                reason=safe_reason,
-                halted_at=now,
-            )
-            self._gap_states.pop((entry.app_id, entry.ledger_id, entry.stream_key), None)
-        return incident
-
-    async def _maybe_record_gap_timeout(
-        self,
-        *,
-        stream_id: tuple[str, str, str],
-        expected_version: int,
-        reason: str,
-        raw_event: dict[str, Any],
-        entry: LedgerEntryData | None = None,
-        version: int | None = None,
-        key_id: str | None = None,
-        event_id: str | None = None,
-    ) -> SecurityIncident | None:
-        now = self._clock()
-        state = self._gap_states.get(stream_id)
-        if state is None or state.expected_version != expected_version:
-            state = _GapState(expected_version=expected_version, first_seen=now)
-            self._gap_states[stream_id] = state
-        if (
-            self._gap_timeout_seconds is None
-            or state.incident_recorded
-            or (now - state.first_seen) < self._gap_timeout_seconds
-        ):
-            return None
-        incident = await self._record_incident(
-            reason=reason,
-            raw_event=raw_event,
-            entry=entry,
-            app_id=stream_id[0],
-            ledger_id=stream_id[1],
-            stream_key=stream_id[2],
-            version=version,
-            key_id=key_id,
-            event_id=event_id,
-            halt_stream=False,
-        )
-        state.incident_recorded = True
-        self._gap_timeouts += 1
-        self._emit_counter("dapr_ledger.gap_timeouts")
-        return incident
 
     async def _defer_version_gap(
         self,
@@ -312,17 +103,10 @@ class CheckpointReceiver:
         expected_version: int,
         detail: str,
     ) -> ProcessResult:
-        self._gaps_deferred += 1
-        self._emit_counter("dapr_ledger.gaps_deferred")
-        entry = event.entry
-        incident = await self._maybe_record_gap_timeout(
-            stream_id=(entry.app_id, entry.ledger_id, entry.stream_key),
-            expected_version=expected_version,
-            reason=f"version_gap_timeout:expected_{expected_version}_got_{entry.version}",
+        incident = await self._incidents.defer_entry_gap(
             raw_event=raw_event,
-            entry=entry,
-            key_id=event.key_id,
-            event_id=event.event_id,
+            event=event,
+            expected_version=expected_version,
         )
         return ProcessResult(action="RETRY", detail=detail, incident=incident)
 
@@ -332,17 +116,14 @@ class CheckpointReceiver:
         reason: str,
         raw_event: dict[str, Any],
         event: LedgerEntryAppendedEvent | None = None,
-        entry: LedgerEntryData | None = None,
         key_id: str | None = None,
         event_id: str | None = None,
         halt_stream: bool = True,
     ) -> ProcessResult:
-        if event is not None:
-            entry, key_id, event_id = event.entry, event.key_id, event.event_id
-        incident = await self._record_incident(
+        incident = await self._incidents.record_incident(
             reason=reason,
             raw_event=raw_event,
-            entry=entry,
+            event=event,
             key_id=key_id,
             event_id=event_id,
             halt_stream=halt_stream,
@@ -359,7 +140,14 @@ class CheckpointReceiver:
                 ):
                     return await self._apply_state_machine(outcome.raw_event, outcome.event)
             if isinstance(outcome, VerifiedHeadAttestation):
-                return await self._apply_verified_attestation(outcome)
+                att = await self._attestations.apply(outcome)
+                if att.incidents:
+                    return ProcessResult(
+                        action="DROP",
+                        detail=f"attestation_incidents:{len(att.incidents)}:{att.summary}",
+                        incident=att.incidents[0],
+                    )
+                return ProcessResult(action="SUCCESS", detail=f"attestation_checked:{att.summary}")
             rejected = cast(RejectedEvent, outcome)
             entry_ev = (
                 rejected.event if isinstance(rejected.event, LedgerEntryAppendedEvent) else None
@@ -404,6 +192,7 @@ class CheckpointReceiver:
         self, raw_event: dict[str, Any], event: LedgerEntryAppendedEvent
     ) -> ProcessResult:
         entry = event.entry
+        stream_id = (entry.app_id, entry.ledger_id, entry.stream_key)
         pinned = self._policy.expected_start_version(
             entry.app_id, entry.ledger_id, entry.stream_key
         )
@@ -421,8 +210,7 @@ class CheckpointReceiver:
             probe_versions=probes,
             fast_forward_if_above=entry.version,
         )
-        if state.cursor_advanced:
-            self._gap_states.pop((entry.app_id, entry.ledger_id, entry.stream_key), None)
+        self._incidents.observe_worm_state(stream_id, state)
         if state.status == "halted":
             healed_inc = state.halt_incident if state.healed_halt else None
             if healed_inc is not None and healed_inc.event_id == _cap_str(event.event_id):
@@ -452,8 +240,7 @@ class CheckpointReceiver:
                 entry.app_id, entry.ledger_id, entry.stream_key, entry.version
             )
             if existing is not None and checkpoint_matches_event(existing, event):
-                self._duplicates_accepted += 1
-                self._emit_counter("dapr_ledger.duplicates_accepted")
+                self._incidents.record_duplicate_accepted()
                 return ProcessResult(action="SUCCESS", detail="duplicate_accepted")
             return await self._drop_with_incident(
                 reason=(
@@ -477,12 +264,10 @@ class CheckpointReceiver:
         if entry.prev_hash != prev_cp.entry_hash:
             if can_reset and entry.allow_chain_reset and entry.prev_hash is None:
                 is_chain_reset = True
-                await self._record_incident(
+                await self._incidents.record_incident(
                     reason=f"chain_reset_detected:v{entry.version}_after_v{cursor.last_version}",
                     raw_event=raw_event,
-                    entry=entry,
-                    key_id=event.key_id,
-                    event_id=event.event_id,
+                    event=event,
                     halt_stream=False,
                 )
             else:
@@ -560,6 +345,7 @@ class CheckpointReceiver:
         etag: str | None,
     ) -> ProcessResult:
         entry = event.entry
+        stream_id = (entry.app_id, entry.ledger_id, entry.stream_key)
         now = utc_now_iso()
         checkpoint_hash = compute_checkpoint_hash(
             entry_hash=event.entry_hash,
@@ -603,9 +389,7 @@ class CheckpointReceiver:
                 if etag is None or tip.entry.version > entry.version:
                     _, _, adv = await advance_cursor_to_checkpoint(self._storage, tip, etag)
                     if adv:
-                        self._gap_states.pop(
-                            (entry.app_id, entry.ledger_id, entry.stream_key), None
-                        )
+                        self._incidents.clear_gap(stream_id)
                 return await self._drop_with_incident(
                     reason=f"fork_detected:v{entry.version}",
                     raw_event=raw_event,
@@ -625,16 +409,12 @@ class CheckpointReceiver:
             updated_at=now,
         )
         await self._storage.put_cursor(new_cursor, etag)
-        self._gap_states.pop((entry.app_id, entry.ledger_id, entry.stream_key), None)
 
         if created_blob:
-            self._checkpoints_written += 1
-            self._emit_counter("dapr_ledger.checkpoints_written")
-            self._last_accepted_at = now
+            self._incidents.record_checkpoint_written(stream_id, accepted_at=now)
             return ProcessResult(action="SUCCESS", detail="checkpoint_created")
 
-        self._duplicates_accepted += 1
-        self._emit_counter("dapr_ledger.duplicates_accepted")
+        self._incidents.record_checkpoint_recovered(stream_id)
         return ProcessResult(action="SUCCESS", detail="recovered_existing_checkpoint")
 
     async def process_head_attestation(self, raw_event: dict[str, Any]) -> ProcessResult:
@@ -649,265 +429,6 @@ class CheckpointReceiver:
             verify_incoming_attestation(
                 raw_event, key_resolver=self._key_resolver, policy=self._policy
             )
-        )
-
-    async def _apply_verified_attestation(self, verified: VerifiedHeadAttestation) -> ProcessResult:
-        await self._policy_seal.sync_seals()
-        event = verified.event
-        raw_event = verified.raw_event
-        data = event.attestation
-        attested_at_iso = verified.attested_at_iso
-        attested_at_dt = verified.attested_at
-
-        self._attestations_verified += 1
-        self._emit_counter("dapr_ledger.attestations_verified")
-        self._last_attestation_at = utc_now_iso()
-        counts: dict[str, int] = {}
-        incidents: list[SecurityIncident] = []
-        for head in data.heads:
-            async with self._stream_locks.acquire((data.app_id, data.ledger_id, head.stream_key)):
-                outcome = await self._check_attested_head(
-                    raw_event, event, head, attested_at=attested_at_dt
-                )
-            if isinstance(outcome, SecurityIncident):
-                incidents.append(outcome)
-                outcome = "incident"
-            counts[outcome] = counts.get(outcome, 0) + 1
-
-        eff_index = data.chunk_index if data.chunk_index is not None else 0
-        eff_total = data.total_chunks if data.total_chunks is not None else 1
-        chunk_keys = {h.stream_key for h in data.heads}
-        batch_key: tuple[str, str, str, str, int] | None = None
-        complete_keys: set[str] | None
-        if eff_total == 1:
-            complete_keys = chunk_keys
-        else:
-            batch_key = (
-                data.app_id,
-                data.ledger_id,
-                data.batch_id or "",
-                attested_at_iso,
-                eff_total,
-            )
-            if (
-                batch_key not in self._attestation_chunks
-                and len(self._attestation_chunks) >= _MAX_INFLIGHT_ATTESTATION_CHUNKS
-            ):
-                self._attestation_chunks.pop(next(iter(self._attestation_chunks)), None)
-            chunk_map = self._attestation_chunks.setdefault(batch_key, {})
-            chunk_map[eff_index] = chunk_keys
-            complete_keys = (
-                set().union(*chunk_map.values()) if len(chunk_map) == eff_total else None
-            )
-
-        if complete_keys is not None:
-            cursors = await resolve_authoritative_cursors(self._storage)
-            for cur in cursors:
-                if (
-                    cur.app_id == data.app_id
-                    and cur.ledger_id == data.ledger_id
-                    and cur.status == "active"
-                    and cur.stream_key not in complete_keys
-                ):
-                    async with self._stream_locks.acquire(
-                        (data.app_id, data.ledger_id, cur.stream_key)
-                    ):
-                        outcome = await self._check_missing_attested_stream(
-                            raw_event, event, cur.stream_key, attested_at=attested_at_dt
-                        )
-                    if isinstance(outcome, SecurityIncident):
-                        incidents.append(outcome)
-                        outcome = "incident"
-                    counts[outcome] = counts.get(outcome, 0) + 1
-            if batch_key is not None:
-                self._attestation_chunks.pop(batch_key, None)
-
-        summary = ",".join(f"{k}={v}" for k, v in sorted(counts.items())) or "empty"
-        if incidents:
-            return ProcessResult(
-                action="DROP",
-                detail=f"attestation_incidents:{len(incidents)}:{summary}",
-                incident=incidents[0],
-            )
-        return ProcessResult(action="SUCCESS", detail=f"attestation_checked:{summary}")
-
-    async def _check_attested_head(
-        self,
-        raw_event: dict[str, Any],
-        event: HeadAttestationEvent,
-        head: StreamHead,
-        *,
-        attested_at: datetime,
-    ) -> str | SecurityIncident:
-        data = event.attestation
-        stream_id = (data.app_id, data.ledger_id, head.stream_key)
-        pinned = self._policy.expected_start_version(data.app_id, data.ledger_id, head.stream_key)
-        probes = [1, head.version]
-        if pinned is not None and pinned > 1:
-            probes.append(pinned)
-
-        state = await heal_worm_stream(
-            self._storage,
-            data.app_id,
-            data.ledger_id,
-            head.stream_key,
-            probe_versions=probes,
-            fast_forward=True,
-        )
-        if state.cursor_advanced:
-            self._gap_states.pop(stream_id, None)
-        if state.status == "halted":
-            self._gap_states.pop(stream_id, None)
-            return "skipped"
-        if state.status == "empty" or state.cursor is None:
-            if pinned is not None and head.version < pinned:
-                return "skipped"
-            expected_v = pinned if pinned is not None else 0
-            exp_label = str(expected_v) if expected_v >= 1 else "start"
-            incident = await self._maybe_record_gap_timeout(
-                stream_id=stream_id,
-                expected_version=expected_v,
-                reason=f"version_gap_timeout:expected_{exp_label}_attested_{head.version}",
-                raw_event=raw_event,
-                version=head.version,
-                key_id=event.key_id,
-                event_id=event.event_id,
-            )
-            return incident if incident is not None else "unknown_stream"
-
-        cursor = state.cursor
-        if head.version < cursor.start_version:
-            first_cp = await self._storage.get_checkpoint(
-                data.app_id, data.ledger_id, head.stream_key, cursor.start_version
-            )
-            if first_cp is None:
-                return "skipped"
-            return await self._check_rollback_skew(
-                raw_event=raw_event,
-                event=event,
-                cursor=cursor,
-                lost_cp=first_cp,
-                attested_at=attested_at,
-                reason=f"rollback_detected:attested_v{head.version}_checkpointed_v{cursor.last_version}",
-            )
-        if head.version > cursor.last_version:
-            expected_v = cursor.last_version + 1
-            incident = await self._maybe_record_gap_timeout(
-                stream_id=stream_id,
-                expected_version=expected_v,
-                reason=f"version_gap_timeout:expected_{expected_v}_attested_{head.version}",
-                raw_event=raw_event,
-                version=head.version,
-                key_id=event.key_id,
-                event_id=event.event_id,
-            )
-            return incident if incident is not None else "producer_ahead"
-
-        checkpoint = await self._storage.get_checkpoint(
-            data.app_id, data.ledger_id, head.stream_key, head.version
-        )
-        if checkpoint is None:
-            return "skipped"
-        if checkpoint.entry_hash != head.entry_hash:
-            can_reset = await self._policy_seal.allows_chain_reset(data.app_id, data.ledger_id)
-            return await self._record_incident(
-                reason=f"fork_detected:attested_v{head.version}_hash_differs",
-                raw_event=raw_event,
-                entry=checkpoint.entry,
-                key_id=event.key_id,
-                event_id=event.event_id,
-                halt_stream=not can_reset,
-            )
-        if head.version == cursor.last_version:
-            self._gap_states.pop(stream_id, None)
-            return "in_sync"
-
-        next_cp = await self._storage.get_checkpoint(
-            data.app_id, data.ledger_id, head.stream_key, head.version + 1
-        )
-        if next_cp is None:
-            return "skipped"
-        return await self._check_rollback_skew(
-            raw_event=raw_event,
-            event=event,
-            cursor=cursor,
-            lost_cp=next_cp,
-            attested_at=attested_at,
-            reason=f"rollback_detected:attested_v{head.version}_checkpointed_v{cursor.last_version}",
-            ref_entry=checkpoint.entry,
-        )
-
-    async def _check_rollback_skew(
-        self,
-        *,
-        raw_event: dict[str, Any],
-        event: HeadAttestationEvent,
-        cursor: StreamCursor,
-        lost_cp: CheckpointRecord,
-        attested_at: datetime,
-        reason: str,
-        ref_entry: LedgerEntryData | None = None,
-    ) -> str | SecurityIncident:
-        try:
-            lost_at = _parse_utc(lost_cp.entry.timestamp)
-        except (TypeError, ValueError):
-            return "skipped"
-        if lost_at + self._attestation_skew > attested_at:
-            return "stale"
-        if ref_entry is None:
-            data = event.attestation
-            latest_cp = (
-                await self._storage.get_checkpoint(
-                    data.app_id, data.ledger_id, cursor.stream_key, cursor.last_version
-                )
-                if cursor.last_version != lost_cp.entry.version
-                else lost_cp
-            )
-            ref_entry = (latest_cp or lost_cp).entry
-        can_reset = await self._policy_seal.allows_chain_reset(
-            event.attestation.app_id, event.attestation.ledger_id
-        )
-        return await self._record_incident(
-            reason=reason,
-            raw_event=raw_event,
-            entry=ref_entry,
-            key_id=event.key_id,
-            event_id=event.event_id,
-            halt_stream=not can_reset,
-        )
-
-    async def _check_missing_attested_stream(
-        self,
-        raw_event: dict[str, Any],
-        event: HeadAttestationEvent,
-        stream_key: str,
-        *,
-        attested_at: datetime,
-    ) -> str | SecurityIncident:
-        data = event.attestation
-        stream_id = (data.app_id, data.ledger_id, stream_key)
-        state = await heal_worm_stream(
-            self._storage, data.app_id, data.ledger_id, stream_key, fast_forward=True
-        )
-        if state.cursor_advanced:
-            self._gap_states.pop(stream_id, None)
-        if state.status != "active" or state.cursor is None:
-            if state.status == "halted":
-                self._gap_states.pop(stream_id, None)
-            return "skipped"
-        cursor = state.cursor
-        first_cp = await self._storage.get_checkpoint(
-            data.app_id, data.ledger_id, stream_key, cursor.start_version
-        )
-        if first_cp is None:
-            return "skipped"
-        return await self._check_rollback_skew(
-            raw_event=raw_event,
-            event=event,
-            cursor=cursor,
-            lost_cp=first_cp,
-            attested_at=attested_at,
-            reason=f"rollback_detected:attested_missing_checkpointed_v{cursor.last_version}",
         )
 
     async def get_cursor(self, app_id: str, ledger_id: str, stream_key: str) -> StreamCursor | None:
@@ -969,17 +490,4 @@ class CheckpointReceiver:
     async def get_metrics(self) -> MetricsSummary:
         await self._policy_seal.sync_seals()
         cursors = await resolve_authoritative_cursors(self._storage)
-        halted = sum(1 for c in cursors if c.status == "halted")
-        return MetricsSummary(
-            total_streams=len(cursors),
-            active_streams=len(cursors) - halted,
-            halted_streams=halted,
-            checkpoints_written=self._checkpoints_written,
-            duplicates_accepted=self._duplicates_accepted,
-            gaps_deferred=self._gaps_deferred,
-            gap_timeouts=self._gap_timeouts,
-            incidents_recorded=self._incidents_recorded,
-            last_accepted_at=self._last_accepted_at,
-            attestations_verified=self._attestations_verified,
-            last_attestation_at=self._last_attestation_at,
-        )
+        return self._incidents.build_metrics_summary(cursors)

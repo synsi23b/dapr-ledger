@@ -518,7 +518,7 @@ class TestReferenceFastApiApp(unittest.TestCase):
             ),
         )
         with TestClient(skew_app):
-            self.assertEqual(skew_app.state.receiver._attestation_skew, timedelta(seconds=5))
+            self.assertEqual(skew_app.state.receiver._attestations.clock_skew, timedelta(seconds=5))
 
         # AllowlistPolicy.from_env is strict; permissive variant is explicit
         with self.assertRaises(ValueError):

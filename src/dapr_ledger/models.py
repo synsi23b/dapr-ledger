@@ -6,11 +6,11 @@ from typing import Annotated, Any, Generic, Literal, TypeVar
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
+from dapr_ledger.jcs import MAX_SAFE_INT
 from dapr_ledger.schema import MAX_SCHEMA_VERSION
 
 TPayload = TypeVar("TPayload")
 
-_MAX_SAFE_INT = (1 << 53) - 1
 _IDENTIFIER_RE = re.compile(r"\A[A-Za-z0-9._-]{1,128}\Z")
 POLICY_STREAM_KEY = "system.policy"
 POLICY_OPT_IN_HASH = "policy:chain_reset_opt_in"
@@ -55,7 +55,7 @@ class LedgerEntryData(BaseModel):
     ledger_id: SafeLedgerId
     ledger_module_version: str = Field(..., min_length=1, max_length=128)
     stream_key: SafeEntryStreamKey
-    version: int = Field(..., strict=True, ge=1, le=_MAX_SAFE_INT)
+    version: int = Field(..., strict=True, ge=1, le=MAX_SAFE_INT)
     schema_version: int = Field(default=0, strict=True, ge=0, le=MAX_SCHEMA_VERSION)
     allow_chain_reset: bool = Field(default=False, strict=True)
     actor: str = Field(..., min_length=1, max_length=512)
@@ -88,7 +88,7 @@ class StreamSnapshotData(BaseModel):
     ledger_id: SafeLedgerId
     ledger_module_version: str = Field(..., min_length=1, max_length=128)
     stream_key: SafeStreamKey
-    version: int = Field(..., strict=True, ge=1, le=_MAX_SAFE_INT)
+    version: int = Field(..., strict=True, ge=1, le=MAX_SAFE_INT)
     entry_hash: str = Field(..., min_length=1, max_length=128)
     created_at: str = Field(..., min_length=1, max_length=64)
 
@@ -109,7 +109,7 @@ class StreamHead(BaseModel):
     """Latest (version, entry_hash) of one Ledger Stream as seen in producer storage."""
 
     stream_key: SafeEntryStreamKey
-    version: int = Field(..., strict=True, ge=1, le=_MAX_SAFE_INT)
+    version: int = Field(..., strict=True, ge=1, le=MAX_SAFE_INT)
     entry_hash: str = Field(..., min_length=1, max_length=128)
 
 
@@ -123,8 +123,8 @@ class HeadAttestationData(BaseModel):
     attested_at: str = Field(..., min_length=1, max_length=64)
     heads: list[StreamHead]
     batch_id: str | None = Field(default=None, min_length=1, max_length=128)
-    chunk_index: int | None = Field(default=None, strict=True, ge=0, le=_MAX_SAFE_INT)
-    total_chunks: int | None = Field(default=None, strict=True, ge=1, le=_MAX_SAFE_INT)
+    chunk_index: int | None = Field(default=None, strict=True, ge=0, le=MAX_SAFE_INT)
+    total_chunks: int | None = Field(default=None, strict=True, ge=1, le=MAX_SAFE_INT)
 
 
 class HeadAttestationEvent(BaseModel):
@@ -149,7 +149,7 @@ class StoredLedgerEntry(BaseModel):
     ledger_id: str
     ledger_module_version: str
     stream_key: str
-    version: int = Field(..., strict=True, ge=1, le=_MAX_SAFE_INT)
+    version: int = Field(..., strict=True, ge=1, le=MAX_SAFE_INT)
     schema_version: int = Field(default=0, strict=True, ge=0, le=MAX_SCHEMA_VERSION)
     allow_chain_reset: bool = Field(default=False, strict=True)
     actor: str
@@ -168,7 +168,7 @@ class LedgerEntry(BaseModel, Generic[TPayload]):
     ledger_id: str
     ledger_module_version: str
     stream_key: str
-    version: int = Field(..., strict=True, ge=1, le=_MAX_SAFE_INT)
+    version: int = Field(..., strict=True, ge=1, le=MAX_SAFE_INT)
     schema_version: int = Field(default=0, strict=True, ge=0, le=MAX_SCHEMA_VERSION)
     allow_chain_reset: bool = Field(default=False, strict=True)
     payload: TPayload
@@ -207,7 +207,7 @@ class CheckpointRecord(BaseModel):
     entry_hash: str
     checkpoint_hash: str
     prev_checkpoint_hash: str | None
-    start_version: int = Field(..., strict=True, ge=1, le=_MAX_SAFE_INT)
+    start_version: int = Field(..., strict=True, ge=1, le=MAX_SAFE_INT)
     chain_reset: bool = Field(default=False, strict=True)
     key_id: str
     algorithm: str
@@ -219,8 +219,8 @@ class StreamCursor(BaseModel):
     app_id: str
     ledger_id: str
     stream_key: str
-    start_version: int = Field(..., strict=True, ge=1, le=_MAX_SAFE_INT)
-    last_version: int = Field(..., strict=True, ge=0, le=_MAX_SAFE_INT)
+    start_version: int = Field(..., strict=True, ge=1, le=MAX_SAFE_INT)
+    last_version: int = Field(..., strict=True, ge=0, le=MAX_SAFE_INT)
     last_entry_hash: str
     last_checkpoint_hash: str
     status: Literal["active", "halted"] = "active"
@@ -244,7 +244,7 @@ class SecurityIncident(BaseModel):
     app_id: str | None = None
     ledger_id: str | None = None
     stream_key: str | None = None
-    version: int | None = Field(default=None, strict=True, ge=0, le=_MAX_SAFE_INT)
+    version: int | None = Field(default=None, strict=True, ge=0, le=MAX_SAFE_INT)
     halted: bool = False
     key_id: str | None = Field(default=None, max_length=512)
     event_id: str | None = Field(default=None, max_length=512)
@@ -266,7 +266,7 @@ class AppAllowlistEntry(BaseModel):
     key_ids: list[str] = Field(default_factory=list)
 
 
-StartVersionPin = Annotated[int, Field(strict=True, ge=1, le=_MAX_SAFE_INT)] | Literal["any"]
+StartVersionPin = Annotated[int, Field(strict=True, ge=1, le=MAX_SAFE_INT)] | Literal["any"]
 
 
 class AllowlistConfig(BaseModel):

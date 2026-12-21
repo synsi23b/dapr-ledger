@@ -20,8 +20,8 @@ from dapr_ledger import (  # noqa: E402
     LocalPemKeyResolver,
     LocalSigner,
 )
-from dapr_ledger.checkpoint import _resolve_otel_meter  # noqa: E402
 from dapr_ledger.errors import StorageUnavailableError  # noqa: E402
+from dapr_ledger.incidents import resolve_otel_meter  # noqa: E402
 from dapr_ledger.models import AllowlistConfig, AppAllowlistEntry, MetricsSummary  # noqa: E402
 from dapr_ledger.reference.app import create_app, format_prometheus_metrics  # noqa: E402
 from dapr_ledger.reference.auth import Authenticator  # noqa: E402
@@ -73,7 +73,7 @@ class TestObservabilityAndReadiness(unittest.IsolatedAsyncioTestCase):
             if k != "opentelemetry" and not k.startswith("opentelemetry.")
         }
         with patch.dict(sys.modules, clean_modules, clear=True):
-            self.assertIsNone(_resolve_otel_meter(None))
+            self.assertIsNone(resolve_otel_meter(None))
             self.assertNotIn("opentelemetry", sys.modules)
 
         with tempfile.TemporaryDirectory() as tmp:
