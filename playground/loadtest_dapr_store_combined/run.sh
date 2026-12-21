@@ -118,8 +118,17 @@ compose up --build -d
 
 echo "==> Waiting for coordinator and producers to start running (http://127.0.0.1:${CONTROL_PORT}/health)..."
 deadline=$((SECONDS + 120))
+WARMUP_SHOWN=0
 while true; do
   health="$(fetch_health)"
+  if [ "${WARMUP_SHOWN}" -eq 0 ] && printf '%s' "${health}" | grep -Eq '"phase"[[:space:]]*:[[:space:]]*"warmup"'; then
+    echo "==> Warming up producers..."
+    WARMUP_SHOWN=1
+    if [ -z "${LOG_PID}" ]; then
+      compose logs -f --no-log-prefix coordinator &
+      LOG_PID=$!
+    fi
+  fi
   if printf '%s' "${health}" | grep -Eq '"phase"[[:space:]]*:[[:space:]]*"(running|stopping|finished)"'; then
     echo "==> Producers are running!"
     break
@@ -140,8 +149,10 @@ while true; do
   sleep 1
 done
 
-compose logs -f --no-log-prefix coordinator &
-LOG_PID=$!
+if [ -z "${LOG_PID}" ]; then
+  compose logs -f --no-log-prefix coordinator &
+  LOG_PID=$!
+fi
 
 if [ "${DO_CHAOS}" -eq 1 ]; then
   echo "==> Waiting ${CHAOS_DELAY}s before injecting chaos (${CHAOS_TARGETS}, outage=${OUTAGE_SECONDS}s)..."

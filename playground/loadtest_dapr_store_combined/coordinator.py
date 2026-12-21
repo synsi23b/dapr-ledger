@@ -116,6 +116,8 @@ class CoordinatorConfig:
     stream_prefix: str
     expected_replicas: int
     producers_per_replica: int
+    warmup_seconds: float
+    warmup_rps: float
     steps: list[RampStepSpec]
     pacing: str
     p95_budget_ms: float
@@ -136,6 +138,11 @@ class CoordinatorConfig:
             raise ValueError("LOADTEST_EXPECTED_REPLICAS must be >= 1")
         if producers_per_replica < 1:
             raise ValueError("LOADTEST_PRODUCERS_PER_REPLICA must be >= 1")
+        warmup_seconds = env_float("LOADTEST_WARMUP_SECONDS", 10.0)
+        if not math.isfinite(warmup_seconds) or warmup_seconds < 0:
+            raise ValueError("LOADTEST_WARMUP_SECONDS must be >= 0")
+        warmup_rps_raw = env_float("LOADTEST_WARMUP_RPS", 20.0)
+        warmup_rps = validate_target_rps(warmup_rps_raw) if warmup_seconds > 0 else warmup_rps_raw
         raw_ramp = os.getenv("LOADTEST_RAMP", DEFAULT_RAMP)
         fixed_producer_rps = env_float("LOADTEST_PRODUCER_RPS", 1.0)
         fixed_duration = env_float("LOADTEST_DURATION_SECONDS", 60.0)
@@ -148,6 +155,8 @@ class CoordinatorConfig:
             stream_prefix=os.getenv("LOADTEST_STREAM_PREFIX", "prod-"),
             expected_replicas=expected_replicas,
             producers_per_replica=producers_per_replica,
+            warmup_seconds=warmup_seconds,
+            warmup_rps=warmup_rps,
             steps=steps,
             pacing=validate_pacing(os.getenv("LOADTEST_PACING", "poisson")),
             p95_budget_ms=env_float("LOADTEST_P95_BUDGET_MS", 500.0),
@@ -351,6 +360,8 @@ class Coordinator:
 
         for delta in body.get("step_deltas") or ():
             idx = int(delta["step_index"])
+            if idx < 0:
+                continue
             bucket = self._step_buckets.get(idx)
             if bucket is None:
                 bucket = StepBucket(
@@ -444,9 +455,28 @@ class Coordinator:
                 logger.error("No workers registered within %.0fs", self.cfg.register_wait_seconds)
                 return 1
 
+            total_producers = self.total_producers()
+            if self.cfg.warmup_seconds > 0 and not self._stop_requested.is_set():
+                self.phase = "warmup"
+                self.step_index = -1
+                self.target_rps = self.cfg.warmup_rps
+                self.producer_rps = validate_producer_rps(self.cfg.warmup_rps / total_producers)
+                self._wake_workers()
+                logger.info(
+                    "Warmup: target=%.1f/s (producer=%.2f/s pacing=%s) for %.0fs "
+                    "(excluded from ramp metrics)",
+                    self.target_rps,
+                    self.producer_rps,
+                    self.pacing,
+                    self.cfg.warmup_seconds,
+                )
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(
+                        self._stop_requested.wait(), timeout=self.cfg.warmup_seconds
+                    )
+
             self._t0 = time.monotonic()
             self.phase = "running"
-            total_producers = self.total_producers()
             for spec in self.cfg.steps:
                 if self._stop_requested.is_set():
                     break

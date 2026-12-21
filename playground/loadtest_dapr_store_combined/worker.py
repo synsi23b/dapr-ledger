@@ -71,7 +71,8 @@ class RateState:
             return
         self.rev = new_rev
         self.phase = str(directive.get("phase") or self.phase)
-        self.step_index = int(directive.get("step_index") or 0)
+        raw_step = directive.get("step_index")
+        self.step_index = int(raw_step) if raw_step is not None else 0
         raw_rps = directive.get("producer_rps")
         if raw_rps is not None:
             rps = float(raw_rps)
@@ -492,7 +493,6 @@ class Worker:
             dapr_http_url=dapr_http_url,
             timeout_seconds=self.dapr_timeout,
             ignore_inline_mark_published=True,
-            mark_concurrency=self.outbox_concurrency,
         )
         real_publisher = DaprEventPublisher(
             dapr_http_url=dapr_http_url,

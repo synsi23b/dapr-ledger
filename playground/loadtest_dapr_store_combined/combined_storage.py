@@ -1,4 +1,4 @@
-"""Combined DaprStateLedgerStorage: per-stream outbox + background-only batched publishing."""
+"""Combined DaprStateLedgerStorage: immutable entries + per-stream pub-cursor + bg batch."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import json
 import logging
 import time
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -17,6 +17,7 @@ from dapr_ledger.dapr_state import (
     _chunked_bulk_get,
     _first_write_item,
     _ledger_meta,
+    _parse_head_version,
 )
 from dapr_ledger.errors import ConcurrentWriteError, PreconditionFailedError
 from dapr_ledger.models import HeadAttestationEvent, StoredLedgerEntry
@@ -28,6 +29,45 @@ logger = logging.getLogger("playground.loadtest_dapr_store_combined.storage")
 VALID_DRAIN_SCOPES = ("owned", "lease", "all")
 
 
+def _is_valid_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _parse_pub_cursor(raw: Any) -> tuple[int, set[int]]:
+    if not isinstance(raw, dict):
+        return 0, set()
+    pt_raw = raw.get("published_through")
+    pt = pt_raw if _is_valid_int(pt_raw) and pt_raw >= 0 else 0
+    extra_raw = raw.get("extra")
+    extra: set[int] = set()
+    if isinstance(extra_raw, list):
+        for v in extra_raw:
+            if _is_valid_int(v) and v > pt:
+                extra.add(v)
+    return pt, extra
+
+
+def _advance_pub_cursor(
+    published_through: int, extra: set[int], versions: Iterable[int]
+) -> tuple[int, set[int], bool]:
+    new_pt = published_through
+    new_extra = set(extra)
+    for v in versions:
+        if _is_valid_int(v) and v > new_pt:
+            new_extra.add(v)
+    while (new_pt + 1) in new_extra:
+        new_extra.remove(new_pt + 1)
+        new_pt += 1
+    changed = (new_pt != published_through) or (new_extra != extra)
+    return new_pt, new_extra, changed
+
+
+def _serialize_pub_cursor(published_through: int, extra: set[int]) -> dict[str, Any]:
+    if extra:
+        return {"published_through": published_through, "extra": sorted(extra)}
+    return {"published_through": published_through}
+
+
 @dataclass
 class OutboxStats:
     outbox_cas_writes: int = 0
@@ -37,10 +77,10 @@ class OutboxStats:
     batch_marks: int = 0
     items_marked: int = 0
 
-    def record_outbox_write(self, items: list[Any]) -> None:
+    def record_cursor_write(self, payload: dict[str, Any], extra_len: int) -> None:
         self.outbox_cas_writes += 1
-        self.outbox_max_items = max(self.outbox_max_items, len(items))
-        self.outbox_bytes_written += len(json.dumps(items, separators=(",", ":")).encode("utf-8"))
+        self.outbox_max_items = max(self.outbox_max_items, extra_len)
+        self.outbox_bytes_written += len(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
 
     def to_json(self) -> dict[str, int]:
         return {
@@ -54,36 +94,33 @@ class OutboxStats:
 
 
 class CombinedDaprStateLedgerStorage(DaprStateLedgerStorage):
-    """Per-stream outbox + optional inline mark bypass + batched per-stream outbox clearing."""
+    """Immutable entries + per-stream published watermark cursor (pub-cursor)."""
 
     def __init__(
         self,
         store_name: str = "statestore",
         *,
         ignore_inline_mark_published: bool = True,
-        mark_concurrency: int = 16,
         **kwargs: Any,
     ) -> None:
         super().__init__(store_name, **kwargs)
         self.ignore_inline_mark_published = ignore_inline_mark_published
-        self.mark_concurrency = max(1, mark_concurrency)
         self._known_streams: set[tuple[str, str]] = set()
         self.stats = OutboxStats()
 
-    def _unpub_stream_key(self, ledger_id: str, stream_key: str) -> str:
-        return f"{self.key_prefix}:unpub-stream:{_encode_seg(ledger_id)}:{_encode_seg(stream_key)}"
+    def _pub_cursor_key(self, ledger_id: str, stream_key: str) -> str:
+        return f"{self.key_prefix}:pub-cursor:{_encode_seg(ledger_id)}:{_encode_seg(stream_key)}"
 
     def _lease_key(self, ledger_id: str, stream_key: str) -> str:
         return f"{self.key_prefix}:unpub-lease:{_encode_seg(ledger_id)}:{_encode_seg(stream_key)}"
 
     async def append_entry(self, ledger_id: str, record: StoredLedgerEntry) -> StoredLedgerEntry:
         max_retries = 5
-        doc = {**record.model_dump(mode="json"), "published": False}
+        doc = record.model_dump(mode="json")
         meta = _ledger_meta(ledger_id)
         ekey = self._entry_key(ledger_id, record.stream_key, record.version)
         hkey = self._head_key(ledger_id, record.stream_key)
         skey = self._streams_key(ledger_id)
-        uskey = self._unpub_stream_key(ledger_id, record.stream_key)
 
         for attempt in range(max_retries):
             head, head_etag = await self._http.state_get(self.store_name, hkey, metadata=meta)
@@ -108,18 +145,10 @@ class CombinedDaprStateLedgerStorage(DaprStateLedgerStorage):
                     streams.append(record.stream_key)
                     streams.sort()
 
-            unpub_raw, us_etag = await self._http.state_get(self.store_name, uskey, metadata=meta)
-            unpub_vers: list[int] = [
-                v for v in (unpub_raw if isinstance(unpub_raw, list) else []) if isinstance(v, int)
-            ]
-            if record.version not in unpub_vers:
-                unpub_vers.append(record.version)
-
             head_val = {"version": record.version, "entry_hash": record.entry_hash}
             ops: list[dict[str, Any]] = [
                 {"operation": "upsert", "request": _first_write_item(ekey, doc, None)},
                 {"operation": "upsert", "request": _first_write_item(hkey, head_val, head_etag)},
-                {"operation": "upsert", "request": _first_write_item(uskey, unpub_vers, us_etag)},
             ]
             if include_streams:
                 ops.append(
@@ -130,7 +159,6 @@ class CombinedDaprStateLedgerStorage(DaprStateLedgerStorage):
                 )
 
             try:
-                self.stats.record_outbox_write(unpub_vers)
                 await self._http.state_transaction(self.store_name, ops, metadata=meta)
                 if head_etag is None:
                     committed, _ = await self._http.state_get(self.store_name, hkey, metadata=meta)
@@ -141,7 +169,6 @@ class CombinedDaprStateLedgerStorage(DaprStateLedgerStorage):
                 self._known_streams.add((ledger_id, record.stream_key))
                 return record
             except PreconditionFailedError as exc:
-                self.stats.outbox_cas_retries += 1
                 self._known_streams.discard((ledger_id, record.stream_key))
                 current_head, _ = await self._http.state_get(self.store_name, hkey, metadata=meta)
                 if current_head != head or attempt == max_retries - 1:
@@ -153,98 +180,56 @@ class CombinedDaprStateLedgerStorage(DaprStateLedgerStorage):
             f"Concurrent update detected for stream {record.stream_key!r}; retry."
         )
 
-    async def _mark_entry_published(
-        self, ledger_id: str, stream_key: str, version: int, meta: dict[str, str]
-    ) -> None:
-        ekey = self._entry_key(ledger_id, stream_key, version)
-        for attempt in range(5):
-            doc, etag = await self._http.state_get(self.store_name, ekey, metadata=meta)
-            if not isinstance(doc, dict) or doc.get("published") is True:
-                return
-            doc["published"] = True
-            try:
-                await self._http.state_save(
-                    self.store_name, [_first_write_item(ekey, doc, etag)], metadata=meta
-                )
-                return
-            except PreconditionFailedError:
-                if attempt == 4:
-                    raise
-
-    async def mark_published(self, ledger_id: str, stream_key: str, version: int) -> None:
-        if self.ignore_inline_mark_published:
-            return
+    async def _advance_cursor_cas(
+        self,
+        ledger_id: str,
+        stream_key: str,
+        versions: Iterable[int],
+        *,
+        count_batch: bool,
+    ) -> int:
         meta = _ledger_meta(ledger_id)
-        ekey = self._entry_key(ledger_id, stream_key, version)
-        uskey = self._unpub_stream_key(ledger_id, stream_key)
-        for attempt in range(5):
-            doc, e_etag = await self._http.state_get(self.store_name, ekey, metadata=meta)
-            unpub_raw, us_etag = await self._http.state_get(self.store_name, uskey, metadata=meta)
-
-            ops: list[dict[str, Any]] = []
-            if isinstance(doc, dict) and doc.get("published") is not True:
-                doc["published"] = True
-                ops.append({"operation": "upsert", "request": _first_write_item(ekey, doc, e_etag)})
-
-            current: list[Any] = list(unpub_raw) if isinstance(unpub_raw, list) else []
-            filtered = [v for v in current if v != version]
-            removing_outbox = len(filtered) != len(current)
-            if removing_outbox:
-                ops.append(
-                    {"operation": "upsert", "request": _first_write_item(uskey, filtered, us_etag)}
-                )
-
-            if not ops:
-                return
-            try:
-                if removing_outbox:
-                    self.stats.record_outbox_write(filtered)
-                await self._http.state_transaction(self.store_name, ops, metadata=meta)
-                if removing_outbox:
-                    self.stats.items_marked += 1
-                return
-            except PreconditionFailedError:
-                if removing_outbox:
-                    self.stats.outbox_cas_retries += 1
-                if attempt == 4:
-                    raise
-
-    async def mark_published_stream_batch(
-        self, ledger_id: str, stream_key: str, versions: list[int]
-    ) -> None:
-        done_vers = set(versions)
-        if not done_vers:
-            return
-        meta = _ledger_meta(ledger_id)
-        sem = asyncio.Semaphore(self.mark_concurrency)
-
-        async def _mark_one(ver: int) -> None:
-            async with sem:
-                await self._mark_entry_published(ledger_id, stream_key, ver, meta)
-
-        await asyncio.gather(*(_mark_one(ver) for ver in sorted(done_vers)))
-
-        uskey = self._unpub_stream_key(ledger_id, stream_key)
+        ckey = self._pub_cursor_key(ledger_id, stream_key)
+        vers_tuple = tuple(versions)
         max_retries = 10
+        marked = 0
         for attempt in range(max_retries):
-            raw, etag = await self._http.state_get(self.store_name, uskey, metadata=meta)
-            current: list[Any] = list(raw) if isinstance(raw, list) else []
-            filtered = [v for v in current if v not in done_vers]
-            if len(filtered) == len(current):
+            raw, etag = await self._http.state_get(self.store_name, ckey, metadata=meta)
+            pt, extra = _parse_pub_cursor(raw)
+            new_pt, new_extra, changed = _advance_pub_cursor(pt, extra, vers_tuple)
+            if not changed:
                 break
+            payload = _serialize_pub_cursor(new_pt, new_extra)
             try:
-                self.stats.record_outbox_write(filtered)
+                self.stats.record_cursor_write(payload, len(new_extra))
                 await self._http.state_save(
-                    self.store_name, [_first_write_item(uskey, filtered, etag)], metadata=meta
+                    self.store_name, [_first_write_item(ckey, payload, etag)], metadata=meta
                 )
+                marked = len(vers_tuple)
                 break
             except PreconditionFailedError:
                 self.stats.outbox_cas_retries += 1
                 if attempt == max_retries - 1:
                     raise
+        if count_batch:
+            self.stats.batch_marks += 1
+            self.stats.items_marked += len(vers_tuple)
+        elif marked:
+            self.stats.items_marked += 1
+        return marked
 
-        self.stats.batch_marks += 1
-        self.stats.items_marked += len(done_vers)
+    async def mark_published(self, ledger_id: str, stream_key: str, version: int) -> None:
+        if self.ignore_inline_mark_published:
+            return
+        await self._advance_cursor_cas(ledger_id, stream_key, [version], count_batch=False)
+
+    async def mark_published_stream_batch(
+        self, ledger_id: str, stream_key: str, versions: list[int]
+    ) -> None:
+        done_vers = sorted({v for v in versions if _is_valid_int(v) and v >= 1})
+        if not done_vers:
+            return
+        await self._advance_cursor_cas(ledger_id, stream_key, done_vers, count_batch=True)
 
     async def try_acquire_stream_lease(
         self,
@@ -294,21 +279,50 @@ class CombinedDaprStateLedgerStorage(DaprStateLedgerStorage):
         if not streams:
             return []
         meta = _ledger_meta(ledger_id)
-        us_keys = [self._unpub_stream_key(ledger_id, sk) for sk in streams]
-        fetched_unpub = await _chunked_bulk_get(self._http, self.store_name, us_keys, metadata=meta)
+        head_keys = [self._head_key(ledger_id, sk) for sk in streams]
+        cursor_keys = [self._pub_cursor_key(ledger_id, sk) for sk in streams]
+        fetched_meta = await _chunked_bulk_get(
+            self._http, self.store_name, head_keys + cursor_keys, metadata=meta
+        )
 
-        pairs: set[tuple[str, int]] = set()
-        for sk, uskey in zip(streams, us_keys, strict=True):
-            raw_vers = fetched_unpub.get(uskey)
-            if not isinstance(raw_vers, list):
+        behind: list[tuple[str, int, int, set[int]]] = []
+        for sk, hkey, ckey in zip(streams, head_keys, cursor_keys, strict=True):
+            head_ver = _parse_head_version(fetched_meta.get(hkey))
+            if head_ver is None:
                 continue
-            for ver in raw_vers:
-                if isinstance(ver, int) and not isinstance(ver, bool):
-                    pairs.add((sk, ver))
+            pt, extra = _parse_pub_cursor(fetched_meta.get(ckey))
+            if pt < head_ver:
+                behind.append((sk, pt, head_ver, extra))
+        if not behind:
+            return []
+
+        pairs: list[tuple[str, int]] = []
+        if limit is None:
+            for sk, pt, head_ver, extra in behind:
+                for ver in range(pt + 1, head_ver + 1):
+                    if ver not in extra:
+                        pairs.append((sk, ver))
+        else:
+            active = [[sk, pt + 1, head_ver, extra] for sk, pt, head_ver, extra in behind]
+            while active and len(pairs) < limit:
+                next_active: list[list[Any]] = []
+                for state in active:
+                    sk, cur_v, head_ver, extra = state
+                    while cur_v <= head_ver and cur_v in extra:
+                        cur_v += 1
+                    if cur_v <= head_ver:
+                        pairs.append((sk, cur_v))
+                        state[1] = cur_v + 1
+                        if state[1] <= head_ver:
+                            next_active.append(state)
+                        if len(pairs) >= limit:
+                            break
+                active = next_active
+
         if not pairs:
             return []
 
-        keys = [self._entry_key(ledger_id, sk, ver) for sk, ver in sorted(pairs)]
+        keys = [self._entry_key(ledger_id, sk, ver) for sk, ver in pairs]
         chunk_size = (
             min(_BULK_GET_CHUNK_SIZE, max(limit, 64)) if limit is not None else _BULK_GET_CHUNK_SIZE
         )
@@ -320,7 +334,7 @@ class CombinedDaprStateLedgerStorage(DaprStateLedgerStorage):
             )
             for k in batch_keys:
                 doc = fetched.get(k)
-                if isinstance(doc, dict) and doc.get("published") is False:
+                if isinstance(doc, dict):
                     entries.append(deserialize_stored_entry(doc))
                     if limit is not None and len(entries) >= limit:
                         return entries
@@ -353,7 +367,7 @@ async def retry_unpublished_per_stream_batched(
     stream_batch_size: int = 50,
     publish_concurrency: int = 16,
 ) -> int:
-    """Publish unpublished entries strictly FIFO per stream and clear each stream in a batch CAS."""
+    """Publish unpublished entries strictly FIFO per stream and clear each stream via pub-cursor."""
     if drain_scope not in VALID_DRAIN_SCOPES:
         raise ValueError(f"drain_scope must be one of {VALID_DRAIN_SCOPES}")
     if batch_size < 1:
@@ -361,17 +375,27 @@ async def retry_unpublished_per_stream_batched(
     if stream_batch_size < 1:
         raise ValueError("stream_batch_size must be >= 1")
 
-    target_streams = stream_keys if drain_scope == "owned" else None
+    target_streams = (
+        list(stream_keys) if drain_scope == "owned" and stream_keys is not None else None
+    )
     retried = 0
     failed: set[tuple[str, Any]] = set()
+    failed_streams: set[str] = set()
     sem = asyncio.Semaphore(max(1, publish_concurrency))
 
     while True:
+        query_streams = (
+            [s for s in target_streams if s not in failed_streams]
+            if target_streams is not None
+            else None
+        )
+        if target_streams is not None and not query_streams:
+            break
         query_limit = batch_size + len(failed)
         docs = await storage.list_unpublished(
             ledger.ledger_id,
             limit=query_limit,
-            stream_keys=target_streams,
+            stream_keys=query_streams,
         )
         if not docs:
             break
@@ -382,17 +406,14 @@ async def retry_unpublished_per_stream_batched(
             doc = raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else raw
             sk = str(doc.get("stream_key", ""))
             raw_ver = doc.get("version")
-            ver_key: Any = (
-                raw_ver
-                if isinstance(raw_ver, int) and not isinstance(raw_ver, bool)
-                else f"corrupt:{raw_ver!r}"
-            )
+            ver_key: Any = raw_ver if _is_valid_int(raw_ver) else f"corrupt:{raw_ver!r}"
             key = (sk, ver_key)
-            if key in failed:
+            if sk in failed_streams or key in failed:
                 continue
             attempted += 1
             if not isinstance(ver_key, int) or ver_key < 1:
                 failed.add(key)
+                failed_streams.add(sk)
                 logger.warning("Skipping invalid unpublished entry %s v%r", sk, raw_ver)
                 continue
             by_stream[sk].append((ver_key, raw))
@@ -449,6 +470,7 @@ async def retry_unpublished_per_stream_batched(
             for sk, ver, ok in wave_results:
                 if not ok:
                     failed.add((sk, ver))
+                    failed_streams.add(sk)
                     active_queues.pop(sk, None)
                     if pending_marks[sk]:
                         vers = pending_marks.pop(sk)

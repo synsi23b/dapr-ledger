@@ -1,8 +1,9 @@
 name: dapr-ledger-loadtest-dapr-combined
 
 # Ramped scale-out load test combining:
-#   - Per-stream outbox ({prefix}:unpub-stream:{ledger_id}:{stream_key})
-#   - Background-only batched FIFO publishing per stream (mark_published_stream_batch)
+#   - Immutable entry docs (write-once, never rewritten to flip a published flag)
+#   - Per-stream published watermark cursor ({prefix}:pub-cursor:{ledger_id}:{stream_key})
+#   - Background-only batched FIFO wave publishing per stream (mark_published_stream_batch)
 #   - Stream-scoped draining (owned | lease | all) to prevent multi-replica duplicate storms
 #   - PostgreSQL (postgres:17-alpine) behind Dapr state.postgresql v2
 #   - RabbitMQ (rabbitmq:4-alpine) via Dapr pubsub.rabbitmq
@@ -301,6 +302,8 @@ services:
       LOADTEST_STREAM_PREFIX: prod-
       LOADTEST_EXPECTED_REPLICAS: ${LOADTEST_REPLICAS:-4}
       LOADTEST_PRODUCERS_PER_REPLICA: ${LOADTEST_PRODUCERS_PER_REPLICA:-5}
+      LOADTEST_WARMUP_SECONDS: ${LOADTEST_WARMUP_SECONDS:-10}
+      LOADTEST_WARMUP_RPS: ${LOADTEST_WARMUP_RPS:-20}
       LOADTEST_RAMP: ${LOADTEST_RAMP:-40:20,80:20,120:20}
       LOADTEST_PRODUCER_RPS: ${LOADTEST_PRODUCER_RPS:-1.0}
       LOADTEST_DURATION_SECONDS: ${LOADTEST_DURATION_SECONDS:-60}
