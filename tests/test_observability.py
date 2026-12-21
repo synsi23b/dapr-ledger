@@ -85,11 +85,13 @@ class TestObservabilityAndReadiness(unittest.IsolatedAsyncioTestCase):
                 storage=InMemoryLedgerStorage(),
                 signer=signer,
                 publisher=pub,
+                background_worker=False,
             )
             ledger = rt.get_ledger("orders", stream_key="stream_key")
             await ledger.append({"step": 1}, actor="a", notes="v1", stream_key="s1")
             await ledger.append({"step": 2}, actor="a", notes="v2", stream_key="s1")
             await ledger.append({"step": 3}, actor="a", notes="v3", stream_key="s1")
+            await ledger.flush()
             await ledger.publish_head_attestation()
 
             resolver = LocalPemKeyResolver(key_path=pub_path)
@@ -202,12 +204,14 @@ class TestObservabilityAndReadiness(unittest.IsolatedAsyncioTestCase):
                 storage=InMemoryLedgerStorage(),
                 signer=signer,
                 publisher=pub,
+                background_worker=False,
             )
             asyncio.run(
                 rt.get_ledger("orders", stream_key="stream_key").append(
                     {"v": 1}, actor="a", notes="v1", stream_key="s1"
                 )
             )
+            asyncio.run(rt.flush())
 
             fork_pub = InMemoryEventPublisher()
             fork_rt = LedgerRuntime.create(
@@ -215,12 +219,14 @@ class TestObservabilityAndReadiness(unittest.IsolatedAsyncioTestCase):
                 storage=InMemoryLedgerStorage(),
                 signer=signer,
                 publisher=fork_pub,
+                background_worker=False,
             )
             asyncio.run(
                 fork_rt.get_ledger("orders", stream_key="stream_key").append(
                     {"v": 999}, actor="m", notes="fork", stream_key="s1"
                 )
             )
+            asyncio.run(fork_rt.flush())
 
             class _FlakyStorage(InMemoryCheckpointStorage):
                 fail_list = False

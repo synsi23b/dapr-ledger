@@ -56,6 +56,7 @@ class TestDaprHttpFeatures(unittest.IsolatedAsyncioTestCase):
         )
         ledger = runtime.get_ledger("orders", stream_key="stream_key")
         await ledger.append({"total": 12}, actor="alice", notes="init", stream_key="ord-1")
+        await ledger.flush()
         return pub.events[0], pub_path
 
     async def test_publisher_token_precedence_and_errors(self) -> None:
@@ -248,6 +249,7 @@ class TestDaprHttpFeatures(unittest.IsolatedAsyncioTestCase):
             ledger = dapr_ledger.get_ledger("cfg", stream_key="stream_key")
             entry = await ledger.append({"k": 1}, actor="alice", notes="v1", stream_key="s1")
             self.assertEqual(entry.version, 1)
+            self.assertEqual(await ledger.flush(), 1)
             self.assertEqual(len(sidecar.published), 1)
             self.assertEqual(sidecar.requests[0][2]["dapr-api-token"], "reg-token")
             self.assertEqual(sidecar.aclose_count, 0)

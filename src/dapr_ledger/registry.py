@@ -28,7 +28,6 @@ from dapr_ledger.version import __version__
 logger = logging.getLogger(__name__)
 
 TModel = TypeVar("TModel", bound=BaseModel)
-PublishMode = Literal["auto", "inline", "outbox"]
 
 
 @dataclass
@@ -288,7 +287,6 @@ class _ConfigureOptions(TypedDict, total=False):
     background_worker: bool
     outbox_interval: float | None
     attest_interval: float | None
-    publish_mode: PublishMode
     outbox_lease_ttl: float | None
     outbox_stream_keys: Iterable[str] | None
     run_on_start: bool
@@ -312,7 +310,6 @@ class _RuntimeConfig:
     background_worker: bool = True
     outbox_interval: float | None = 5.0
     attest_interval: float | None = 300.0
-    resolved_publish_mode: Literal["inline", "outbox"] = "inline"
     outbox_lease_ttl: float | None = 15.0
     outbox_stream_keys: tuple[str, ...] | None = None
     run_on_start: bool = True
@@ -331,26 +328,6 @@ def _validate_stream_keys(stream_keys: Iterable[str] | None) -> tuple[str, ...] 
         validate_identifier(sk.strip(), field_name="stream_key", disallow_system=True)
         for sk in stream_keys
     )
-
-
-def _resolve_publish_mode(
-    publish_mode: PublishMode,
-    *,
-    storage: LedgerStorage,
-    background_worker: bool,
-    outbox_interval: float | None,
-) -> Literal["inline", "outbox"]:
-    if publish_mode not in ("auto", "inline", "outbox"):
-        raise ValueError("publish_mode must be 'auto', 'inline', or 'outbox'")
-    if publish_mode != "auto":
-        return publish_mode
-    if (
-        background_worker
-        and outbox_interval is not None
-        and getattr(storage, "prefers_outbox_publish", False)
-    ):
-        return "outbox"
-    return "inline"
 
 
 def _resolve_app_id(app_id: str | None) -> str:
@@ -442,7 +419,6 @@ class LedgerRuntime:
         background_worker: bool = True,
         outbox_interval: float | None = 5.0,
         attest_interval: float | None = 300.0,
-        publish_mode: PublishMode = "auto",
         outbox_lease_ttl: float | None = 15.0,
         outbox_stream_keys: Iterable[str] | None = None,
         run_on_start: bool = True,
@@ -456,12 +432,6 @@ class LedgerRuntime:
         _validate_interval("outbox_interval", outbox_interval)
         _validate_interval("attest_interval", attest_interval)
         _validate_interval("outbox_lease_ttl", outbox_lease_ttl)
-        resolved_mode = _resolve_publish_mode(
-            publish_mode,
-            storage=storage,
-            background_worker=background_worker,
-            outbox_interval=outbox_interval,
-        )
         resolved_stream_keys = _validate_stream_keys(outbox_stream_keys)
         resolved_app_id = _resolve_app_id(app_id)
         allowed_set = frozenset(allowed_key_ids) if allowed_key_ids is not None else None
@@ -490,7 +460,6 @@ class LedgerRuntime:
             background_worker=background_worker,
             outbox_interval=outbox_interval,
             attest_interval=attest_interval,
-            resolved_publish_mode=resolved_mode,
             outbox_lease_ttl=outbox_lease_ttl,
             outbox_stream_keys=resolved_stream_keys,
             run_on_start=run_on_start,
@@ -617,7 +586,6 @@ class LedgerRuntime:
             allowed_key_ids=self._config.allowed_key_ids,
             snapshot_interval=self._config.snapshot_interval,
             on_tamper=on_tamper or self._config.on_tamper,
-            publish_mode=self._config.resolved_publish_mode,
             outbox_lease_ttl=self._config.outbox_lease_ttl,
             worker_id=self._config.worker_id,
             _on_async_activity=self._ensure_background_worker,
@@ -680,6 +648,29 @@ class LedgerRuntime:
         if worker is not None:
             await worker.stop()
 
+    async def flush(
+        self,
+        *,
+        ledger_ids: Iterable[str] | None = None,
+        stream_keys: Sequence[str] | None = None,
+        use_lease: bool = False,
+    ) -> int:
+        """Drain unpublished outbox entries for specified (or all) registered ledgers."""
+        if ledger_ids is None:
+            targets = list(self._ledgers.values())
+        else:
+            targets = []
+            for lid in ledger_ids:
+                clean_id = validate_identifier(
+                    lid.strip(), field_name="ledger_id", is_ledger_id=True
+                )
+                if clean_id in self._ledgers:
+                    targets.append(self._ledgers[clean_id])
+        total = 0
+        for ledger in targets:
+            total += await ledger.flush(stream_keys=stream_keys, use_lease=use_lease)
+        return total
+
     def reset(self) -> None:
         """Clear runtime configuration and cached Ledger instances."""
         if self._worker is not None:
@@ -689,11 +680,13 @@ class LedgerRuntime:
         self._config = None
         self._ledgers.clear()
 
-    async def close(self) -> None:
-        """Stop background worker, close runtime-owned resources, and reset."""
+    async def close(self, *, drain: bool = False) -> None:
+        """Stop background worker, optionally drain outbox, close owned resources, and reset."""
         cfg = self._config
         try:
             await self.stop_background_worker()
+            if drain:
+                await self.flush()
             if cfg is not None and cfg.owns_publisher:
                 close_fn = getattr(cfg.publisher, "close", None)
                 if callable(close_fn):
@@ -721,6 +714,7 @@ class LedgerRuntime:
 
 _default_runtime = LedgerRuntime()
 configure = _default_runtime.configure
+flush = _default_runtime.flush
 get_ledger = _default_runtime.get_ledger
 reset = _default_runtime.reset
 close = _default_runtime.close

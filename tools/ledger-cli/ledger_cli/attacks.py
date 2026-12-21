@@ -28,6 +28,10 @@ def _head_key(ledger_id: str, stream_key: str, *, key_prefix: str = "dapr-ledger
     return f"{key_prefix}:head:{_encode_seg(ledger_id)}:{_encode_seg(stream_key)}"
 
 
+def _pub_cursor_key(ledger_id: str, stream_key: str, *, key_prefix: str = "dapr-ledger") -> str:
+    return f"{key_prefix}:pub-cursor:{_encode_seg(ledger_id)}:{_encode_seg(stream_key)}"
+
+
 def _entry_key(
     ledger_id: str, stream_key: str, version: int, *, key_prefix: str = "dapr-ledger"
 ) -> str:
@@ -571,6 +575,9 @@ async def attack_rollback_storage(
                 cfg.statestore, _entry_key(cfg.ledger_id, stream, ver), metadata=meta
             )
             deleted_versions.append(ver)
+        await raw.state_delete(
+            cfg.statestore, _pub_cursor_key(cfg.ledger_id, stream), metadata=meta
+        )
 
     attest_chunks = 0
     post_append: dict[str, Any] | None = None

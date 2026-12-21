@@ -70,6 +70,7 @@ class TestReconcileAndHaltRecovery(unittest.IsolatedAsyncioTestCase):
         self._tmp.cleanup()
 
     async def _flush_to_receiver(self, start_idx: int = 0) -> None:
+        await self.ledger.flush()
         for ev in self.pub.events[start_idx:]:
             res = await self.receiver.handle_event(ev.model_dump(mode="json"))
             self.assertEqual(res.action, "SUCCESS")
@@ -238,6 +239,7 @@ class TestReconcileAndHaltRecovery(unittest.IsolatedAsyncioTestCase):
             key_resolver=self.resolver,
         )
         await fork_ledger.append({"v": 999}, actor="mallory", notes="forked", stream_key="fk")
+        await fork_ledger.flush()
         fork_ev = self.pub.events[-1].model_dump(mode="json")
         halt_res = await self.receiver.handle_event(fork_ev)
         self.assertEqual(halt_res.action, "DROP")
@@ -656,6 +658,7 @@ class TestReconcileAndHaltRecovery(unittest.IsolatedAsyncioTestCase):
         )
         pe1 = await p_led.append({"v": 1}, actor="a", notes="v1", stream_key="p1")
         await p_led.append({"v": 2}, actor="a", notes="v2", stream_key="p1")
+        await p_led.flush()
         pinned_cp_store = InMemoryCheckpointStorage()
         pinned_rcv = CheckpointReceiver(
             storage=pinned_cp_store,

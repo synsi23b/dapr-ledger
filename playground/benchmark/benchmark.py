@@ -300,6 +300,7 @@ def run_benchmark(
                         actor=ACTOR,
                         notes=NOTES,
                     )
+                    await ledger.flush(stream_keys=[stream_key], use_lease=False)
 
                 async def _e2e_bare() -> None:
                     nonlocal e2e_bare_seq

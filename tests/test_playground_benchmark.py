@@ -69,8 +69,27 @@ class _FakeAsyncCollection:
             cur = cur.get(part)
         return cur
 
+    @staticmethod
+    def _matches_field(doc_val: Any, cond: Any) -> bool:
+        if isinstance(cond, dict) and ("$gte" in cond or "$lte" in cond):
+            if not isinstance(doc_val, (int, float)) or isinstance(doc_val, bool):
+                return False
+            if "$gte" in cond and doc_val < cond["$gte"]:
+                return False
+            if "$lte" in cond and doc_val > cond["$lte"]:
+                return False
+            return True
+        return doc_val == cond
+
     def _matches(self, doc: dict[str, Any], filt: dict[str, Any]) -> bool:
-        return all(self._get_field(doc, k) == v for k, v in filt.items())
+        for k, v in filt.items():
+            if k == "$or":
+                if not any(self._matches(doc, sub) for sub in v):
+                    return False
+                continue
+            if not self._matches_field(self._get_field(doc, k), v):
+                return False
+        return True
 
     async def find_one(
         self,
@@ -117,6 +136,34 @@ class _FakeAsyncCollection:
         doc["_id"] = stored["_id"]
         self.docs.append(stored)
         return stored["_id"]
+
+    async def update_one(
+        self,
+        filt: dict[str, Any],
+        update: dict[str, Any],
+        *,
+        upsert: bool = False,
+    ) -> Any:
+        from types import SimpleNamespace
+
+        for doc in self.docs:
+            if self._matches(doc, filt):
+                for k, v in (update.get("$set") or {}).items():
+                    doc[k] = copy.deepcopy(v)
+                for k, v in (update.get("$max") or {}).items():
+                    if k not in doc or v > doc[k]:
+                        doc[k] = copy.deepcopy(v)
+                return SimpleNamespace(matched_count=1)
+        if not upsert:
+            return SimpleNamespace(matched_count=0)
+        new_doc = {k: copy.deepcopy(v) for k, v in filt.items() if k != "$or"}
+        for k, v in (update.get("$set") or {}).items():
+            new_doc[k] = copy.deepcopy(v)
+        for k, v in (update.get("$max") or {}).items():
+            new_doc[k] = copy.deepcopy(v)
+        new_doc["_id"] = f"id-{len(self.docs) + 1}"
+        self.docs.append(new_doc)
+        return SimpleNamespace(matched_count=0)
 
     async def delete_one(self, filt: dict[str, Any]) -> None:
         for idx, doc in enumerate(self.docs):

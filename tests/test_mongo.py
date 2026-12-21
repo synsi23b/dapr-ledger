@@ -35,6 +35,11 @@ class _FailingPublisher(InMemoryEventPublisher):
         raise RuntimeError("pubsub unavailable")
 
 
+class _UpdateResult:
+    def __init__(self, matched_count: int) -> None:
+        self.matched_count = matched_count
+
+
 class _FakeAsyncCursor:
     def __init__(self, docs: list[dict[str, Any]]) -> None:
         self._docs = docs
@@ -63,6 +68,7 @@ class _FakeAsyncCollection:
         self.indexes: list[tuple[list[tuple[str, int]], bool]] = []
         self.create_index_calls = 0
         self.inject_duplicate_on_next_insert = False
+        self.inject_duplicate_on_next_update = False
         self.read_preferences_used: list[Any] = []
         self.find_filters: list[dict[str, Any]] = []
 
@@ -78,7 +84,7 @@ class _FakeAsyncCollection:
     @staticmethod
     def _matches_field(doc_val: Any, cond: Any) -> bool:
         if isinstance(cond, dict) and ("$gte" in cond or "$lte" in cond):
-            if not isinstance(doc_val, int) or isinstance(doc_val, bool):
+            if not isinstance(doc_val, (int, float)) or isinstance(doc_val, bool):
                 return False
             if "$gte" in cond and doc_val < cond["$gte"]:
                 return False
@@ -97,7 +103,14 @@ class _FakeAsyncCollection:
         return cur
 
     def _matches(self, doc: dict[str, Any], filt: dict[str, Any]) -> bool:
-        return all(self._matches_field(self._get_field(doc, k), v) for k, v in filt.items())
+        for k, v in filt.items():
+            if k == "$or":
+                if not any(self._matches(doc, sub) for sub in v):
+                    return False
+                continue
+            if not self._matches_field(self._get_field(doc, k), v):
+                return False
+        return True
 
     async def find_one(
         self,
@@ -136,13 +149,7 @@ class _FakeAsyncCollection:
             s = doc["snapshot"]
             return ("snap", s.get("stream_key"), s.get("version"))
         if "ledger_id" in doc and "payload" not in doc:
-            return (
-                "outbox",
-                doc.get("ledger_id"),
-                doc.get("stream_key"),
-                doc.get("version"),
-                doc.get("entry_hash"),
-            )
+            return ("meta", doc.get("ledger_id"), doc.get("stream_key"))
         return ("entry", doc.get("stream_key"), doc.get("version"))
 
     async def insert_one(self, doc: dict[str, Any]) -> None:
@@ -159,14 +166,35 @@ class _FakeAsyncCollection:
         stored["_id"] = f"oid-{len(self.docs) + 1}"
         self.docs.append(stored)
 
-    async def delete_one(self, filt: dict[str, Any]) -> None:
-        for idx, doc in enumerate(self.docs):
+    async def update_one(
+        self,
+        filt: dict[str, Any],
+        update: dict[str, Any],
+        *,
+        upsert: bool = False,
+    ) -> _UpdateResult:
+        if self.inject_duplicate_on_next_update:
+            self.inject_duplicate_on_next_update = False
+            assert DuplicateKeyError is not None
+            raise DuplicateKeyError("E11000 duplicate key error")
+        for doc in self.docs:
             if self._matches(doc, filt):
-                self.docs.pop(idx)
-                return
-
-    async def delete_many(self, filt: dict[str, Any]) -> None:
-        self.docs = [doc for doc in self.docs if not self._matches(doc, filt)]
+                for k, v in (update.get("$set") or {}).items():
+                    doc[k] = copy.deepcopy(v)
+                for k, v in (update.get("$max") or {}).items():
+                    if k not in doc or v > doc[k]:
+                        doc[k] = copy.deepcopy(v)
+                return _UpdateResult(1)
+        if not upsert:
+            return _UpdateResult(0)
+        new_doc = {k: copy.deepcopy(v) for k, v in filt.items() if k != "$or"}
+        for k, v in (update.get("$set") or {}).items():
+            new_doc[k] = copy.deepcopy(v)
+        for k, v in (update.get("$max") or {}).items():
+            new_doc[k] = copy.deepcopy(v)
+        new_doc["_id"] = f"oid-{len(self.docs) + 1}"
+        self.docs.append(new_doc)
+        return _UpdateResult(0)
 
     async def distinct(self, field: str) -> list[Any]:
         return list({d[field] for d in self.docs if field in d})
@@ -181,24 +209,29 @@ class _FakeAsyncDatabase:
 
 
 class _RestrictedCollection:
-    """Enforces append-only MongoDB RBAC permissions in unit tests."""
+    """Enforces append-only audit collection permissions in unit tests."""
 
-    def __init__(self, inner: _FakeAsyncCollection, *, allow_remove: bool) -> None:
+    def __init__(self, inner: _FakeAsyncCollection, *, allow_update: bool) -> None:
         self._inner = inner
-        self._allow_remove = allow_remove
+        self._allow_update = allow_update
 
     def with_options(self, *, read_preference: Any = None) -> _RestrictedCollection:
         self._inner.with_options(read_preference=read_preference)
         return self
 
     async def create_index(self, *_args: Any, **_kwargs: Any) -> str:
-        raise PermissionError("create_index denied for append-only runtime role")
+        raise PermissionError("create_index denied for runtime role")
 
-    async def update_one(self, *_args: Any, **_kwargs: Any) -> None:
-        raise PermissionError("update_one denied for append-only runtime role")
+    async def delete_one(self, *_args: Any, **_kwargs: Any) -> None:
+        raise PermissionError("delete_one denied for runtime role")
 
-    async def update_many(self, *_args: Any, **_kwargs: Any) -> None:
-        raise PermissionError("update_many denied for append-only runtime role")
+    async def delete_many(self, *_args: Any, **_kwargs: Any) -> None:
+        raise PermissionError("delete_many denied for runtime role")
+
+    async def update_one(self, *args: Any, **kwargs: Any) -> _UpdateResult:
+        if not self._allow_update:
+            raise PermissionError("update_one denied for immutable ledger collection")
+        return await self._inner.update_one(*args, **kwargs)
 
     async def find_one(self, *args: Any, **kwargs: Any) -> dict[str, Any] | None:
         return await self._inner.find_one(*args, **kwargs)
@@ -209,29 +242,23 @@ class _RestrictedCollection:
     async def insert_one(self, doc: dict[str, Any]) -> None:
         await self._inner.insert_one(doc)
 
-    async def delete_one(self, filt: dict[str, Any]) -> None:
-        if not self._allow_remove:
-            raise PermissionError("delete_one denied for append-only ledger collection")
-        await self._inner.delete_one(filt)
-
-    async def delete_many(self, filt: dict[str, Any]) -> None:
-        if not self._allow_remove:
-            raise PermissionError("delete_many denied for append-only ledger collection")
-        await self._inner.delete_many(filt)
-
     async def distinct(self, field: str) -> list[Any]:
         return await self._inner.distinct(field)
 
 
 class _RestrictedDatabase:
-    def __init__(self, inner: _FakeAsyncDatabase, *, outbox_collection: str) -> None:
+    def __init__(
+        self,
+        inner: _FakeAsyncDatabase,
+        *,
+        heads_collection: str,
+        cursors_collection: str,
+    ) -> None:
         self._inner = inner
-        self._outbox_collection = outbox_collection
+        self._mutable = {heads_collection, cursors_collection}
 
     def __getitem__(self, name: str) -> _RestrictedCollection:
-        return _RestrictedCollection(
-            self._inner[name], allow_remove=(name == self._outbox_collection)
-        )
+        return _RestrictedCollection(self._inner[name], allow_update=(name in self._mutable))
 
 
 @unittest.skipIf(DuplicateKeyError is None, "pymongo extra is not installed")
@@ -247,6 +274,7 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
                 storage=storage,
                 signer=signer,
                 publisher=NullPublisher(),
+                background_worker=False,
             )
             ledger = runtime.get_ledger("orders", stream_key="stream_key")
 
@@ -257,65 +285,70 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
                 {"total": 25}, actor="bob", notes="updated", stream_key="ord-1"
             )
             self.assertEqual((v1.version, v2.version), (1, 2))
+            self.assertEqual(len(await storage.list_unpublished("orders")), 2)
+            self.assertEqual(await ledger.flush(), 2)
+            self.assertEqual(await storage.list_unpublished("orders"), [])
 
-            # Indexes lazily created once per ledger_id + outbox (no session/transaction required)
             col = db["orders"]
-            outbox = db["dapr_ledger_outbox"]
+            heads = db["dapr_ledger_stream_heads"]
+            cursors = db["dapr_ledger_pub_cursors"]
             self.assertEqual(col.create_index_calls, 1)
             self.assertEqual(col.indexes, [([("stream_key", 1), ("version", 1)], True)])
-            self.assertEqual(outbox.create_index_calls, 2)
-            self.assertIn(
-                ([("ledger_id", 1), ("stream_key", 1), ("version", 1), ("entry_hash", 1)], True),
-                outbox.indexes,
-            )
-            self.assertEqual(outbox.docs, [])
+            self.assertEqual(heads.create_index_calls, 1)
+            self.assertEqual(cursors.create_index_calls, 1)
+            self.assertIn(([("ledger_id", 1), ("stream_key", 1)], True), heads.indexes)
+            self.assertIn(([("ledger_id", 1), ("stream_key", 1)], True), cursors.indexes)
             self.assertTrue(all("published" not in d for d in col.docs))
             self.assertTrue(col.read_preferences_used)
             self.assertTrue(all(rp == ReadPreference.PRIMARY for rp in col.read_preferences_used))
 
-            outbox.find_filters.clear()
+            heads.find_filters.clear()
+            cursors.find_filters.clear()
             latest = await ledger.get_latest("ord-1")
             assert latest is not None
             self.assertEqual(latest.version, 2)
-            # Incremental get_latest() queried only from verified anchor v2, not from v1
             self.assertIn({"stream_key": "ord-1", "version": {"$gte": 2}}, col.find_filters)
             self.assertEqual(len(await ledger.get_history("ord-1")), 2)
             self.assertEqual([s.stream_key for s in await ledger.list_streams()], ["ord-1"])
 
-            # Verify _id is stripped and StoredLedgerEntry returned with zero outbox reads
             raw_latest = await storage.get_latest("orders", "ord-1")
             self.assertIsInstance(raw_latest, StoredLedgerEntry)
-            self.assertEqual(outbox.find_filters, [])
+            self.assertEqual(heads.find_filters, [])
+            self.assertEqual(cursors.find_filters, [])
 
-            # DuplicateKeyError on insert_one -> ConcurrentWriteError and cleans up own outbox doc
+            # DuplicateKeyError on heads upsert retries cleanly once
+            heads.inject_duplicate_on_next_update = True
+            v3 = await ledger.append(
+                {"total": 30}, actor="bob", notes="head-race", stream_key="ord-1"
+            )
+            self.assertEqual(v3.version, 3)
+
+            # DuplicateKeyError on col.insert_one -> ConcurrentWriteError
             col.inject_duplicate_on_next_insert = True
             with self.assertRaises(ConcurrentWriteError):
-                await ledger.append({"total": 30}, actor="bob", notes="race", stream_key="ord-1")
-            self.assertEqual(outbox.docs, [])
+                await ledger.append({"total": 40}, actor="bob", notes="race", stream_key="ord-1")
 
             # Stale version passed directly -> ConcurrentWriteError
             assert isinstance(raw_latest, StoredLedgerEntry)
             with self.assertRaises(ConcurrentWriteError):
                 await storage.append_entry("orders", raw_latest)
-            self.assertEqual(outbox.docs, [])
 
-            # Corrupt v1 caught in full get_history(); corrupt head v2 caught in warm get_latest()
+            # Corrupt v1 caught in full get_history(); corrupt head v3 caught in warm get_latest()
             col.docs[0]["payload"] = "corrupted-non-dict"
             with self.assertRaises(LedgerTamperedError) as ctx:
                 await ledger.get_history("ord-1")
             self.assertIn("v1:schema_violation", ctx.exception.reasons)
 
-            col.docs[1]["payload"] = "corrupted-non-dict"
+            col.docs[2]["payload"] = "corrupted-non-dict"
             with self.assertRaises(LedgerTamperedError) as ctx2:
                 await ledger.get_latest("ord-1")
-            self.assertIn("v2:schema_violation", ctx2.exception.reasons)
+            self.assertIn("v3:schema_violation", ctx2.exception.reasons)
 
-            # Corrupted stored head raises LedgerTamperedError, not KeyError/ValueError
-            col.docs[1]["entry_hash"] = ""
+            col.docs[2]["entry_hash"] = ""
             with self.assertRaises(LedgerTamperedError):
                 await storage.append_entry("orders", raw_latest)
 
-    async def test_concurrent_race_preserves_winner_outbox_and_reaps_orphans(self) -> None:
+    async def test_phantom_head_healing_round_robin_and_leases(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             now = [1000.0]
             db = _FakeAsyncDatabase()
@@ -327,84 +360,134 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
                 storage=storage,
                 signer=signer,
                 publisher=_FailingPublisher(),
+                background_worker=False,
             )
             ledger = rt.get_ledger("orders", stream_key="stream_key")
-            winner = await ledger.append(
-                {"total": 10}, actor="alice", notes="v1", stream_key="ord-1"
-            )
-            self.assertEqual(len(await storage.list_unpublished("orders")), 1)
+            await ledger.append({"total": 10}, actor="alice", notes="v1", stream_key="ord-1")
+            await ledger.append({"total": 20}, actor="alice", notes="v2", stream_key="ord-1")
+            await ledger.append({"total": 30}, actor="bob", notes="b1", stream_key="ord-2")
 
-            # Simulate a losing writer racing on v1 (has a different entry_hash)
-            loser_record = StoredLedgerEntry(
-                app_id="orders-svc",
-                ledger_id="orders",
-                ledger_module_version=winner.ledger_module_version,
-                stream_key="ord-1",
-                version=1,
-                payload={"total": 99},
-                notes="loser",
-                actor="bob",
-                timestamp=winner.timestamp.isoformat().replace("+00:00", "Z"),
-                prev_hash=None,
-                entry_hash="0" * 64,
-                key_id=winner.key_id,
-                algorithm=winner.algorithm,
-                signature=winner.signature,
+            # Round-robin limit picks v1 from each stream
+            rr = await storage.list_unpublished("orders", limit=2)
+            self.assertEqual(
+                [(e.stream_key, e.version) for e in rr],  # type: ignore[union-attr]
+                [("ord-1", 1), ("ord-2", 1)],
             )
-            outbox = db["dapr_ledger_outbox"]
-            # Also seed an outbox-only crash orphan at v99 (no doc in orders collection)
-            await outbox.insert_one(
-                {
-                    "ledger_id": "orders",
-                    "stream_key": "ord-1",
-                    "version": 99,
-                    "entry_hash": "1" * 64,
-                    "created_at": 1000.0,
-                }
+            # Filters
+            self.assertEqual(
+                await storage.list_unpublished(
+                    "orders", stream_keys=["ord-1"], exclude_streams={"ord-1"}
+                ),
+                [],
             )
-            # And a stale loser pointer whose (stream_key, version) has winner's hash in orders
-            await outbox.insert_one(
-                {
-                    "ledger_id": "orders",
-                    "stream_key": "ord-1",
-                    "version": 1,
-                    "entry_hash": "2" * 64,
-                    "created_at": 1000.0,
-                }
+            excl = await storage.list_unpublished("orders", exclude_streams={"ord-1"})
+            self.assertEqual([e.stream_key for e in excl], ["ord-2"])  # type: ignore[union-attr]
+
+            # Seed a phantom head at v5 (simulates crash between heads $max and col insert)
+            heads = db["dapr_ledger_stream_heads"]
+            await heads.update_one(
+                {"ledger_id": "orders", "stream_key": "ord-1"},
+                {"$set": {"head_version": 5, "updated_at": 1000.0}},
             )
+            # Within grace window -> head stays 5
+            unpub = await storage.list_unpublished("orders", stream_keys=["ord-1"])
+            self.assertEqual([e.version for e in unpub], [1, 2])
+            hdoc = await heads.find_one({"ledger_id": "orders", "stream_key": "ord-1"})
+            assert hdoc is not None
+            self.assertEqual(hdoc["head_version"], 5)
 
-            # A racing append_entry failure must delete ONLY loser's outbox entry, keeping winner's
-            db["orders"].inject_duplicate_on_next_insert = True
-            with self.assertRaises(ConcurrentWriteError):
-                await storage.append_entry(
-                    "orders",
-                    loser_record.model_copy(update={"version": 2, "prev_hash": winner.entry_hash}),
-                )
-            hashes = {d["entry_hash"] for d in outbox.docs}
-            self.assertIn(winner.entry_hash, hashes)
-
-            # list_unpublished skips fresh orphan v99, reaps mismatched v1 loser, returns winner v1
-            unpub = await storage.list_unpublished("orders")
-            self.assertEqual([e.version for e in unpub], [1])
-            # Mismatched loser pointer was deleted immediately; fresh v99 kept within grace window
-            self.assertEqual({d["version"] for d in outbox.docs}, {1, 99})
-
-            # Advance clock past orphan_grace_seconds -> v99 crash orphan is reaped
+            # Advance past grace window -> phantom head heals back to 2
             now[0] = 1070.0
-            unpub_after = await storage.list_unpublished("orders")
-            self.assertEqual([e.version for e in unpub_after], [1])
-            self.assertEqual({d["version"] for d in outbox.docs}, {1})
+            unpub_healed = await storage.list_unpublished("orders", stream_keys=["ord-1"])
+            self.assertEqual([e.version for e in unpub_healed], [1, 2])
+            hdoc2 = await heads.find_one({"ledger_id": "orders", "stream_key": "ord-1"})
+            assert hdoc2 is not None
+            self.assertEqual(hdoc2["head_version"], 2)
 
-            # mark_published deletes winner's outbox entry; normal reads perform zero outbox queries
-            await storage.mark_published("orders", "ord-1", 1)
-            self.assertEqual(outbox.docs, [])
-            outbox.find_filters.clear()
-            latest = await storage.get_latest("orders", "ord-1")
-            assert latest is not None
-            self.assertEqual(latest.version, 1)
-            hist = await storage.get_history("orders", "ord-1")
-            self.assertEqual([h.version for h in hist], [1])
-            self.assertEqual(outbox.find_filters, [])
+            # Cursor batching + out-of-order extra + idempotency
+            await storage.mark_published_batch("orders", "ord-1", [])
+            await storage.mark_published_batch("orders", "ord-1", [2])
+            await storage.mark_published_batch("orders", "ord-1", [1])
+            await storage.mark_published_batch("orders", "ord-1", [1, 2])
+            await storage.mark_published("orders", "ord-2", 1)
+            self.assertEqual(await storage.list_unpublished("orders"), [])
+
+            # Cursor extra covering head_ver returns empty pairs cleanly
+            await heads.insert_one(
+                {
+                    "ledger_id": "orders",
+                    "stream_key": "ord-extra",
+                    "head_version": 1,
+                    "updated_at": 1000.0,
+                }
+            )
+            await db["dapr_ledger_pub_cursors"].insert_one(
+                {
+                    "ledger_id": "orders",
+                    "stream_key": "ord-extra",
+                    "published_through": 0,
+                    "extra": [1],
+                    "lease_owner": None,
+                    "lease_expires_at": None,
+                }
+            )
+            self.assertEqual(
+                await storage.list_unpublished("orders", stream_keys=["ord-extra"]), []
+            )
+
+            # Non-int doc version skipped and gap at v1 with v2 present leaves head_version=2
+            await db["orders"].insert_one({"stream_key": "ord-gap", "version": 2})
+            await heads.insert_one(
+                {
+                    "ledger_id": "orders",
+                    "stream_key": "ord-gap",
+                    "head_version": 2,
+                    "updated_at": 900.0,
+                }
+            )
+            orig_find = db["orders"].find
+
+            def _find_with_bad(filt: dict[str, Any], sort: Any = None) -> _FakeAsyncCursor:
+                if filt.get("stream_key") == "ord-gap":
+                    return _FakeAsyncCursor(
+                        [
+                            {"stream_key": "ord-gap", "version": 2},
+                            {"stream_key": "ord-gap", "version": "bad"},
+                        ]
+                    )
+                return orig_find(filt, sort=sort)
+
+            with patch.object(db["orders"], "find", _find_with_bad):
+                res_gap = await storage.list_unpublished("orders", stream_keys=["ord-gap"])
+                self.assertEqual(len(res_gap), 1)
+                self.assertEqual(res_gap[0]["version"], 2)  # type: ignore[index]
+            hgap = await heads.find_one({"ledger_id": "orders", "stream_key": "ord-gap"})
+            assert hgap is not None
+            self.assertEqual(hgap["head_version"], 2)
+
+            # Leases: validation, insert, cache hit, conflict, expiry takeover, dup race
+            with self.assertRaises(ValueError):
+                await storage.try_acquire_stream_lease("orders", "ord-1", "w1", ttl_seconds=0)
+            with self.assertRaises(ValueError):
+                await storage.try_acquire_stream_lease("orders", "ord-1", " ", ttl_seconds=10)
+            self.assertTrue(
+                await storage.try_acquire_stream_lease("orders", "ord-3", "w1", ttl_seconds=15.0)
+            )
+            self.assertTrue(
+                await storage.try_acquire_stream_lease("orders", "ord-3", "w1", ttl_seconds=15.0)
+            )
+            self.assertFalse(
+                await storage.try_acquire_stream_lease("orders", "ord-3", "w2", ttl_seconds=15.0)
+            )
+            now[0] = 1200.0
+            self.assertTrue(
+                await storage.try_acquire_stream_lease("orders", "ord-3", "w2", ttl_seconds=15.0)
+            )
+            cursors = db["dapr_ledger_pub_cursors"]
+            cursors.inject_duplicate_on_next_insert = True
+            self.assertFalse(
+                await storage.try_acquire_stream_lease("orders", "ord-4", "w1", ttl_seconds=15.0)
+            )
 
     async def test_append_only_rbac_and_role_script_generation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -412,7 +495,11 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
             admin_storage = MongoLedgerStorage(backing)
             await admin_storage.ensure_indexes("orders")
 
-            restricted_db = _RestrictedDatabase(backing, outbox_collection="dapr_ledger_outbox")
+            restricted_db = _RestrictedDatabase(
+                backing,
+                heads_collection="dapr_ledger_stream_heads",
+                cursors_collection="dapr_ledger_pub_cursors",
+            )
             runtime_storage = MongoLedgerStorage(restricted_db, auto_create_indexes=False)
             signer = LocalSigner(Path(tmp) / "k.pem")
 
@@ -421,6 +508,7 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
                 storage=runtime_storage,
                 signer=signer,
                 publisher=_FailingPublisher(),
+                background_worker=False,
             )
             fail_ledger = fail_rt.get_ledger("orders", stream_key="stream_key")
             await fail_ledger.append({"step": 1}, actor="alice", notes="one", stream_key="s1")
@@ -431,10 +519,12 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
                 storage=runtime_storage,
                 signer=signer,
                 publisher=NullPublisher(),
+                background_worker=False,
             )
             ok_ledger = ok_rt.get_ledger("orders", stream_key="stream_key")
-            self.assertEqual(await ok_ledger.retry_unpublished(), 1)
+            self.assertEqual(await ok_ledger.flush(), 1)
             await ok_ledger.append({"step": 2}, actor="alice", notes="two", stream_key="s1")
+            self.assertEqual(await ok_ledger.flush(), 1)
             self.assertEqual(await runtime_storage.list_unpublished("orders"), [])
             snap = await ok_ledger.create_snapshot("s1")
             self.assertIsNotNone(snap)
@@ -455,16 +545,27 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(by_col["orders__snapshots"], ["find", "insert"])
             self.assertEqual(by_col["audit"], ["find", "insert"])
             self.assertEqual(by_col["audit__snapshots"], ["find", "insert"])
-            self.assertEqual(by_col["dapr_ledger_outbox"], ["find", "insert", "remove"])
+            self.assertEqual(by_col["dapr_ledger_stream_heads"], ["find", "insert", "update"])
+            self.assertEqual(by_col["dapr_ledger_pub_cursors"], ["find", "insert", "update"])
 
             with self.assertRaises(ValueError):
                 MongoLedgerStorage.grant_append_only_role_js(
                     "ledger_app", database="app_db", ledger_ids=[]
                 )
             with self.assertRaises(ValueError):
-                MongoLedgerStorage(backing, outbox_collection="system.outbox")
+                MongoLedgerStorage.grant_append_only_role_js(
+                    "ledger_app",
+                    database="app_db",
+                    ledger_ids=["orders"],
+                    heads_collection="same",
+                    cursors_collection="same",
+                )
+            with self.assertRaises(ValueError):
+                MongoLedgerStorage(backing, heads_collection="same", cursors_collection="same")
+            with self.assertRaises(ValueError):
+                MongoLedgerStorage(backing, heads_collection="system.heads")
 
-    async def test_mongo_validation_snapshot_and_outbox_error_edge_cases(self) -> None:
+    async def test_mongo_validation_snapshot_and_cas_retry_edges(self) -> None:
         with patch.dict(sys.modules, {"pymongo": None, "pymongo.errors": None}):
             with self.assertRaisesRegex(ImportError, r"dapr-ledger\[mongo\]"):
                 from dapr_ledger.mongo import _require_duplicate_key_error
@@ -492,6 +593,7 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
                 storage=storage,
                 signer=signer,
                 publisher=_FailingPublisher(),
+                background_worker=False,
             )
             led = rt.get_ledger("orders", stream_key="stream_key")
             await led.append({"step": 1}, actor="alice", notes="v1", stream_key="s1")
@@ -501,42 +603,17 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
                 [1],
             )
 
-            # Duplicate outbox pointer insert is ignored cleanly
-            rec1, rec2 = await storage.get_history("orders", "s1")
-            assert isinstance(rec1, StoredLedgerEntry) and isinstance(rec2, StoredLedgerEntry)
-
-            # Losing outbox delete error is logged as warning and ConcurrentWriteError still raised
-            outbox_col = db["dapr_ledger_outbox"]
-            orig_delete_one = outbox_col.delete_one
-
-            async def _fail_delete(*_args: Any, **_kwargs: Any) -> None:
-                raise RuntimeError("delete denied")
-
-            loser_rec = rec2.model_copy(
-                update={"version": 3, "prev_hash": rec2.entry_hash, "entry_hash": "e" * 64}
-            )
-            db["orders"].inject_duplicate_on_next_insert = True
+            # CAS race on mark_published_batch insert retries cleanly
+            cursors = db["dapr_ledger_pub_cursors"]
+            cursors.inject_duplicate_on_next_insert = True
+            await storage.mark_published_batch("orders", "s1", [1])
+            # Exhausted CAS retries on update_one -> ConcurrentWriteError
             with (
-                patch.object(outbox_col, "delete_one", _fail_delete),
-                self.assertLogs("dapr_ledger.mongo", level="WARNING"),
+                patch.object(cursors, "update_one", return_value=_UpdateResult(0)),
                 self.assertRaises(ConcurrentWriteError),
             ):
-                await storage.append_entry("orders", loser_rec)
-            outbox_col.delete_one = orig_delete_one  # type: ignore[method-assign]
+                await storage.mark_published_batch("orders", "s1", [2])
 
-            # DuplicateKeyError on outbox insert_one is ignored
-            orig_outbox_insert = outbox_col.insert_one
-
-            async def _dup_outbox_insert(doc: dict[str, Any]) -> None:
-                assert DuplicateKeyError is not None
-                raise DuplicateKeyError("dup outbox")
-
-            with patch.object(outbox_col, "insert_one", _dup_outbox_insert):
-                v3 = await led.append({"step": 3}, actor="alice", notes="v3", stream_key="s1")
-                self.assertEqual(v3.version, 3)
-            outbox_col.insert_one = orig_outbox_insert  # type: ignore[method-assign]
-
-            # Snapshot checks: ledger mismatch, auto ensure_indexes, DuplicateKeyError, corrupt doc
             snap = await led.create_snapshot("s1")
             assert snap is not None
             with self.assertRaisesRegex(ValueError, "Snapshot ledger_id"):
@@ -544,12 +621,10 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
 
             auto_idx_storage = MongoLedgerStorage(db, auto_create_indexes=True)
             await auto_idx_storage.put_snapshot("orders", snap)
-            # DuplicateKeyError on snapshot insert is ignored
             snap_col = db["orders__snapshots"]
             snap_col.inject_duplicate_on_next_insert = True
             await auto_idx_storage.put_snapshot("orders", snap)
 
-            # Corrupted snapshot doc & mismatched stream_key -> LedgerTamperedError
             snap_col.docs.append(
                 {
                     "snapshot": {**snap.snapshot.model_dump(mode="json"), "version": 99},
@@ -562,21 +637,6 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
             snap_col.docs[-1]["snapshot"]["ledger_id"] = "wrong"
             with self.assertRaisesRegex(LedgerTamperedError, "corrupted_snapshot"):
                 await auto_idx_storage.get_latest_snapshot("orders", "s1")
-
-            # Duplicate outbox pointer for same (stream_key, version) is deduplicated
-            outbox_col.docs.append(
-                {
-                    "ledger_id": "orders",
-                    "stream_key": rec1.stream_key,
-                    "version": rec1.version,
-                    "entry_hash": rec1.entry_hash,
-                }
-            )
-            unpub = await storage.list_unpublished("orders")
-            self.assertEqual(
-                sum(1 for e in unpub if e.stream_key == "s1" and e.version == 1),
-                1,
-            )
 
 
 if __name__ == "__main__":

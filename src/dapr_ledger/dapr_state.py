@@ -28,9 +28,13 @@ from dapr_ledger.models import (
 from dapr_ledger.storage import (
     StoredEntry,
     _encode_seg,
+    advance_pub_cursor,
     deserialize_stored_entry,
     deserialize_stream_snapshot,
     parse_cursor_payload,
+    parse_pub_cursor,
+    select_unpublished_versions,
+    serialize_pub_cursor,
     validate_append_continuity,
 )
 
@@ -87,37 +91,6 @@ def _parse_head_version(head: Any) -> int | None:
     return None
 
 
-def _parse_pub_cursor(raw: Any) -> tuple[int, set[int]]:
-    if not isinstance(raw, dict):
-        return 0, set()
-    pt_raw = raw.get("published_through")
-    pt = pt_raw if _is_int(pt_raw) and pt_raw >= 0 else 0
-    extra_raw = raw.get("extra")
-    extra = (
-        {v for v in extra_raw if _is_int(v) and v > pt} if isinstance(extra_raw, list) else set()
-    )
-    return pt, extra
-
-
-def _advance_pub_cursor(
-    pt: int, extra: set[int], versions: Iterable[int]
-) -> tuple[int, set[int], bool]:
-    new_pt, new_extra = pt, set(extra)
-    for v in versions:
-        if _is_int(v) and v > new_pt:
-            new_extra.add(v)
-    while (new_pt + 1) in new_extra:
-        new_extra.remove(new_pt + 1)
-        new_pt += 1
-    return new_pt, new_extra, (new_pt != pt or new_extra != extra)
-
-
-def _serialize_pub_cursor(pt: int, extra: set[int]) -> dict[str, Any]:
-    if extra:
-        return {"published_through": pt, "extra": sorted(extra)}
-    return {"published_through": pt}
-
-
 def _first_write_item(key: str, value: Any, etag: str | None) -> dict[str, Any]:
     item: dict[str, Any] = {
         "key": key,
@@ -160,7 +133,6 @@ async def _update_index_list(
 class DaprStateLedgerStorage(_DaprClientMixin):
     """Transactional LedgerStorage backed by Dapr State Management (/transaction + ETag)."""
 
-    prefers_outbox_publish: bool = True
     supports_stream_filter: bool = True
 
     def __init__(
@@ -295,11 +267,11 @@ class DaprStateLedgerStorage(_DaprClientMixin):
         vers_tuple = tuple(versions)
         for attempt in range(10):
             raw, etag = await self._http.state_get(self.store_name, ckey, metadata=meta)
-            pt, extra = _parse_pub_cursor(raw)
-            new_pt, new_extra, changed = _advance_pub_cursor(pt, extra, vers_tuple)
+            pt, extra = parse_pub_cursor(raw)
+            new_pt, new_extra, changed = advance_pub_cursor(pt, extra, vers_tuple)
             if not changed:
                 return
-            payload = _serialize_pub_cursor(new_pt, new_extra)
+            payload = serialize_pub_cursor(new_pt, new_extra)
             try:
                 await self._http.state_save(
                     self.store_name, [_first_write_item(ckey, payload, etag)], metadata=meta
@@ -392,31 +364,12 @@ class DaprStateLedgerStorage(_DaprClientMixin):
             head_ver = _parse_head_version(fetched_meta.get(hkey))
             if head_ver is None:
                 continue
-            pt, extra = _parse_pub_cursor(fetched_meta.get(ckey))
+            pt, extra = parse_pub_cursor(fetched_meta.get(ckey))
             if pt < head_ver:
                 behind.append((sk, pt, head_ver, extra))
         if not behind:
             return []
-        pairs: list[tuple[str, int]] = []
-        if limit is None:
-            for sk, pt, head_ver, extra in behind:
-                pairs.extend((sk, v) for v in range(pt + 1, head_ver + 1) if v not in extra)
-        else:
-            active = [[sk, pt + 1, head_ver, extra] for sk, pt, head_ver, extra in behind]
-            while active and len(pairs) < limit:
-                next_active: list[list[Any]] = []
-                for state in active:
-                    sk, cur_v, head_ver, extra = state
-                    while cur_v <= head_ver and cur_v in extra:
-                        cur_v += 1
-                    if cur_v <= head_ver:
-                        pairs.append((sk, cur_v))
-                        state[1] = cur_v + 1
-                        if state[1] <= head_ver:
-                            next_active.append(state)
-                        if len(pairs) >= limit:
-                            break
-                active = next_active
+        pairs = select_unpublished_versions(behind, limit=limit)
         if not pairs:
             return []
         keys = [self._entry_key(ledger_id, sk, ver) for sk, ver in pairs]

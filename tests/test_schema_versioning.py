@@ -335,6 +335,7 @@ class TestSchemaVersioning(unittest.IsolatedAsyncioTestCase):
                 signer=signer,
                 publisher=_CapturePublisher(),
                 key_resolver=resolver,
+                background_worker=False,
             )
             l_v1 = rt.get_ledger("orders", _OrderV1, stream_key="order_id")
             await l_v1.append(
@@ -342,12 +343,14 @@ class TestSchemaVersioning(unittest.IsolatedAsyncioTestCase):
                 actor="alice",
                 notes="v1",
             )
+            await l_v1.flush()
             rt2 = LedgerRuntime.create(
                 app_id="shop",
                 storage=storage,
                 signer=signer,
                 publisher=_CapturePublisher(),
                 key_resolver=resolver,
+                background_worker=False,
             )
             l_v2 = rt2.get_ledger("orders", [(5, _OrderV2), (0, _OrderV1)], stream_key="order_id")
             await l_v2.append(
@@ -355,6 +358,7 @@ class TestSchemaVersioning(unittest.IsolatedAsyncioTestCase):
                 actor="alice",
                 notes="v2",
             )
+            await l_v2.flush()
 
             received: list[tuple[int, Any]] = []
             sub = LedgerSubscriber(

@@ -158,17 +158,15 @@ class Worker:
                         dapr_http_url=dapr_http_url,
                         outbox_interval=self.outbox_interval if self.outbox_interval > 0 else None,
                         attest_interval=self.attest_interval if self.attest_interval > 0 else None,
-                        publish_mode="auto",
                         background_worker=self.outbox_interval > 0 or self.attest_interval > 0,
                         **self.drain_cfg.runtime_kwargs(owned_streams),
                     )
                     ledger = runtime.get_ledger(self.ledger_id, stream_key="stream")
                     logger.info(
-                        "Worker %s (boot=%s drain_scope=%s publish_mode=%s) owning %s for %s",
+                        "Worker %s (boot=%s drain_scope=%s) owning %s for %s",
                         self.harness.worker_id,
                         self.harness.boot_id,
                         self.drain_cfg.scope,
-                        ledger.publish_mode,
                         self.harness.stream_range_label,
                         self.harness.run_id,
                     )

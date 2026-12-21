@@ -85,6 +85,7 @@ class _Base(unittest.IsolatedAsyncioTestCase):
         )
 
     async def deliver(self, rcv: CheckpointReceiver) -> list[str]:
+        await self.ledger().flush()
         out = []
         for event in self.pub.events:
             out.append((await rcv.handle_event(event.model_dump(mode="json"))).detail)
@@ -236,6 +237,30 @@ class TestHeadAttestation(_Base):
         self.assertEqual(ctx.exception.reasons, [f"{STREAM}:rollback:known_v2_got_v1"])
         self.assertEqual(len(self.pub.attestations), 1)  # receiver still gets told
 
+        # Corrupted head entry_hash and corrupted fresh_docs in _guard_head
+        with self.assertRaises(ValueError):
+            led._head_of({"version": 1, "entry_hash": ""})
+        from unittest.mock import AsyncMock, patch
+
+        with (
+            patch.object(
+                led, "_fetch_from_known", new=AsyncMock(return_value=[{"version": "bad"}])
+            ),
+            self.assertRaises(LedgerTamperedError),
+        ):
+            await led._guard_head(STREAM, (1, "h"))
+
+        # iter_history with min_version equal to known verified head skips prefix verification
+        fresh_led = self.ledger()
+        fresh_led._verified_heads[STREAM] = (
+            1,
+            (await fresh_led.get_latest_unverified(STREAM)).entry_hash,  # type: ignore[union-attr]
+        )
+        self.assertEqual(
+            [e.version async for e in fresh_led.iter_history(STREAM, min_version=1)],
+            [1],
+        )
+
     async def test_attestation_chunking(self) -> None:
         led = self.ledger()
         for i in range(5):
@@ -248,6 +273,7 @@ class TestForkVersusDuplicate(_Base):
     async def test_malleated_signature_is_a_duplicate_not_a_halt(self) -> None:
         rcv = self.receiver()
         await self.ledger().append({"n": 1}, actor="a", notes="v1", stream_key=STREAM)
+        await self.ledger().flush()
         event = self.pub.events[0].model_dump(mode="json")
         await self.deliver(rcv)
 

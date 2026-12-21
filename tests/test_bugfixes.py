@@ -122,6 +122,7 @@ class TestAuditedBugFixes(unittest.IsolatedAsyncioTestCase):
         for sk in ("s1", "s2", "s3"):
             await led.append({"n": 1}, actor="alice", notes="v1", stream_key=sk)
         await led.append({"n": 2}, actor="alice", notes="v2", stream_key="s1")
+        await led.flush()
         for ev in self.pub.events:
             res = await rcv.handle_event(ev.model_dump(mode="json"))
             self.assertEqual(res.action, "SUCCESS")
@@ -152,6 +153,7 @@ class TestAuditedBugFixes(unittest.IsolatedAsyncioTestCase):
         # s1 (halted) and s2 (deleted) absent; add s4, s5 so 3 active streams split across 2 chunks
         await fresh.append({"n": 1}, actor="alice", notes="v1", stream_key="s4")
         await fresh.append({"n": 1}, actor="alice", notes="v1", stream_key="s5")
+        await fresh.flush()
         for ev in self.pub.events[-2:]:
             await rcv.handle_event(ev.model_dump(mode="json"))
         self.pub.records.clear()
@@ -195,6 +197,7 @@ class TestAuditedBugFixes(unittest.IsolatedAsyncioTestCase):
         )
         rcv = self._receiver(skew=0.0)
         await led.append({"n": 1}, actor="alice", notes="v1", stream_key="s1")
+        await led.flush()
         await rcv.handle_event(self.pub.events[0].model_dump(mode="json"))
 
         data = HeadAttestationData(
@@ -331,6 +334,7 @@ class TestAuditedBugFixes(unittest.IsolatedAsyncioTestCase):
         )
         rcv = self._receiver(skew=0.0)
         await led.append({"n": 1}, actor="alice", notes="v1", stream_key="s1")
+        await led.flush()
         ev1 = self.pub.events[0].model_dump(mode="json")
         self.assertEqual((await rcv.handle_event(ev1)).action, "SUCCESS")
 

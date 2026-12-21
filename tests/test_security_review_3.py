@@ -152,6 +152,7 @@ class TestSecurityReview3(unittest.IsolatedAsyncioTestCase):
         )
         for i in range(1, count + 1):
             await led.append({"n": i}, actor="alice", notes=f"v{i}", stream_key=STREAM)
+        await led.flush()
         return [e.model_dump(mode="json") for e in self.pub.events]
 
     async def test_f1_worm_halt_persistence_and_mid_history_v1_recovery(self) -> None:
@@ -168,6 +169,7 @@ class TestSecurityReview3(unittest.IsolatedAsyncioTestCase):
             publisher=fork_pub,
         )
         await fork_led.append({"n": 99}, actor="alice", notes="evil-v1", stream_key=STREAM)
+        await fork_led.flush()
         fork_v1 = fork_pub.events[0].model_dump(mode="json")
 
         fake_svc = _FakeBlobSvc()

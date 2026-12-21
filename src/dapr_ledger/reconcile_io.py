@@ -847,7 +847,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--mongo-uri", help="MongoDB connection URI")
     parser.add_argument("--mongo-db", help="MongoDB database name")
-    parser.add_argument("--mongo-outbox-collection", help="MongoDB outbox collection name")
+    parser.add_argument("--mongo-heads-collection", help="MongoDB stream heads collection name")
+    parser.add_argument("--mongo-cursors-collection", help="MongoDB pub cursors collection name")
     parser.add_argument(
         "--mongo-auto-create-indexes",
         action="store_true",
@@ -920,7 +921,8 @@ class ReconcileGateConfig:
     postgres_auto_create_tables: bool
     mongo_uri: str | None
     mongo_db: str | None
-    mongo_outbox_collection: str
+    mongo_heads_collection: str
+    mongo_cursors_collection: str
     mongo_auto_create_indexes: bool
     worm_source: Literal["receiver", "azure", "jsonl"]
     receiver_url: str | None
@@ -1177,10 +1179,15 @@ class ReconcileGateConfig:
             ),
             mongo_uri=mongo_uri,
             mongo_db=mongo_db,
-            mongo_outbox_collection=(
-                args.mongo_outbox_collection
-                or env.get("MONGO_OUTBOX_COLLECTION", "").strip()
-                or "dapr_ledger_outbox"
+            mongo_heads_collection=(
+                args.mongo_heads_collection
+                or env.get("MONGO_HEADS_COLLECTION", "").strip()
+                or "dapr_ledger_stream_heads"
+            ),
+            mongo_cursors_collection=(
+                args.mongo_cursors_collection
+                or env.get("MONGO_CURSORS_COLLECTION", "").strip()
+                or "dapr_ledger_pub_cursors"
             ),
             mongo_auto_create_indexes=(
                 args.mongo_auto_create_indexes
@@ -1300,7 +1307,8 @@ async def open_gate_resources(
                 stack.push_async_callback(_close_obj, mongo_client)
                 storage = MongoLedgerStorage(
                     mongo_client[cfg.mongo_db],
-                    outbox_collection=cfg.mongo_outbox_collection,
+                    heads_collection=cfg.mongo_heads_collection,
+                    cursors_collection=cfg.mongo_cursors_collection,
                     auto_create_indexes=cfg.mongo_auto_create_indexes,
                 )
             else:

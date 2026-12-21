@@ -395,6 +395,7 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
         )
         for i in range(1, 5):
             await led.append({"n": i}, actor="a", notes=f"v{i}", stream_key=STREAM)
+        await led.flush()
         evs = [e.model_dump(mode="json") for e in self.pub.events]
 
         # Onboard stream mid-history at v3 (start_version=3, last_version=4)
@@ -518,6 +519,7 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
             publisher=self.pub,
         )
         await led.append({"n": 1}, actor="a", notes="v1", stream_key=STREAM)
+        await led.flush()
         ev = self.pub.events[0].model_dump(mode="json")
         ev["key_id"] = "k" * 500
         ev["event_id"] = "e" * 500
@@ -551,6 +553,7 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
         with patch("dapr_ledger.ledger.utc_now_iso", return_value="2026-12-12T12:00:00Z"):
             for sk in ("a", "b", "c"):
                 await led1.append({"n": 1}, actor="a", notes="v1", stream_key=sk)
+            await led1.flush()
             for ev in self.pub.events:
                 self.assertEqual(
                     (await rcv.handle_event(ev.model_dump(mode="json"))).action, "SUCCESS"
@@ -563,6 +566,7 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
             self.pub.records.clear()
 
             await led1.append({"n": 1}, actor="a", notes="v1", stream_key="d")
+            await led1.flush()
             self.assertEqual(
                 (await rcv.handle_event(self.pub.events[-1].model_dump(mode="json"))).action,
                 "SUCCESS",
@@ -638,6 +642,7 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
         )
         for i in range(1, 7):
             await led.append({"n": i}, actor="a", notes=f"v{i}", stream_key=STREAM)
+        await led.flush()
         evs = [e.model_dump(mode="json") for e in self.pub.events]
 
         backends: list[tuple[str, object]] = [
@@ -683,6 +688,7 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
             publisher=self.pub,
         )
         await led.append({"k": 1}, actor="a", notes="v1", stream_key=".config")
+        await led.flush()
         self.assertEqual(
             (await rcv.handle_event(self.pub.events[0].model_dump(mode="json"))).action, "SUCCESS"
         )

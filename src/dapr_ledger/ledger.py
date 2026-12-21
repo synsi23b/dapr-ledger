@@ -110,7 +110,6 @@ class Ledger(Generic[TPayload]):
         allowed_key_ids: Iterable[str] | None = None,
         snapshot_interval: int | None = None,
         on_tamper: Literal["halt", "continue"] = "halt",
-        publish_mode: Literal["inline", "outbox"] = "inline",
         outbox_lease_ttl: float | None = 15.0,
         worker_id: str | None = None,
         _on_async_activity: Callable[[], Any] | None = None,
@@ -137,15 +136,12 @@ class Ledger(Generic[TPayload]):
             raise ValueError("snapshot_interval must be >= 1 or None")
         if on_tamper not in ("halt", "continue"):
             raise ValueError("on_tamper must be 'halt' or 'continue'")
-        if publish_mode not in ("inline", "outbox"):
-            raise ValueError("publish_mode must be 'inline' or 'outbox'")
         if outbox_lease_ttl is not None and (
             not math.isfinite(outbox_lease_ttl) or outbox_lease_ttl <= 0
         ):
             raise ValueError("outbox_lease_ttl must be finite and > 0 (or None)")
         self._snapshot_interval = snapshot_interval
         self._on_tamper: Literal["halt", "continue"] = on_tamper
-        self._publish_mode: Literal["inline", "outbox"] = publish_mode
         self._outbox_lease_ttl = outbox_lease_ttl
         self._worker_id = worker_id or f"{socket.gethostname()}-{uuid.uuid4().hex[:8]}"
         self._on_outbox_pending = _on_outbox_pending
@@ -202,11 +198,6 @@ class Ledger(Generic[TPayload]):
     def on_tamper(self) -> Literal["halt", "continue"]:
         """Policy applied when append detects tampering or rollback ('halt' or 'continue')."""
         return self._on_tamper
-
-    @property
-    def publish_mode(self) -> Literal["inline", "outbox"]:
-        """Whether append publishes inline or defers to background outbox draining."""
-        return self._publish_mode
 
     def pop_pending_outbox_streams(self) -> list[str]:
         """Return and clear streams appended in outbox mode since the last pop."""
@@ -717,19 +708,9 @@ class Ledger(Generic[TPayload]):
                             stored.version,
                             exc,
                         )
-            if self._publish_mode == "outbox":
-                self._pending_outbox_streams.add(stream_clean)
-                if self._on_outbox_pending is not None:
-                    self._on_outbox_pending()
-            else:
-                event = self._build_event(stored)
-                try:
-                    await self._publisher.publish(self.topic_name, event)
-                    await self._storage.mark_published(self.ledger_id, stream_clean, stored.version)
-                except Exception as exc:
-                    logger.warning(
-                        "Deferred publish for %s v%s: %s", stream_clean, stored.version, exc
-                    )
+            self._pending_outbox_streams.add(stream_clean)
+            if self._on_outbox_pending is not None:
+                self._on_outbox_pending()
 
             return self._doc_to_entry(stored, validated_payload=validated_payload)
 
@@ -934,6 +915,26 @@ class Ledger(Generic[TPayload]):
         snap = await self._sign_snapshot(latest.stream_key, latest.version, latest.entry_hash)
         await self._storage.put_snapshot(self.ledger_id, snap)
         return snap
+
+    async def flush(
+        self,
+        *,
+        stream_keys: Sequence[str] | None = None,
+        batch_size: int = 200,
+        stream_batch_size: int = 50,
+        publish_concurrency: int = 16,
+        lease_ttl: float | None = None,
+        use_lease: bool = False,
+    ) -> int:
+        """Drain unpublished outbox entries immediately (alias for retry_unpublished)."""
+        return await self.retry_unpublished(
+            batch_size=batch_size,
+            stream_keys=stream_keys,
+            stream_batch_size=stream_batch_size,
+            publish_concurrency=publish_concurrency,
+            lease_ttl=lease_ttl,
+            use_lease=use_lease,
+        )
 
     async def retry_unpublished(
         self,

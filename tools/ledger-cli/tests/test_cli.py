@@ -1069,8 +1069,10 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
             on_tamper="continue",
         )
         await ldg.append({"stream_key": "cli-rst", "v": 1}, actor="a", notes="v1")
+        await ldg.flush()
         prod.docs[self.cfg.ledger_id][0]["notes"] = "tampered"
         await ldg.append({"stream_key": "cli-rst", "v": 2}, actor="a", notes="v2-reset")
+        await ldg.flush()
         for _, ev in pub.records:
             await rx.handle_event(ev.model_dump(mode="json"))
 

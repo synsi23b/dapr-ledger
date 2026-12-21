@@ -139,6 +139,7 @@ async def seed_orders(
             actor="fm7-seed@example.com",
             notes="FM7 seed v1 order 2",
         )
+        await ledger.flush()
         return {
             "stream": stream,
             "seeded_versions": [e1.version, e2.version],
@@ -248,6 +249,7 @@ async def append_v2_entry(
             actor="fm7-redeployed@example.com",
             notes="FM7 post-fix v2_compat append with rotated key",
         )
+        await ledger.flush()
         return {
             "stream": stream,
             "version": entry.version,

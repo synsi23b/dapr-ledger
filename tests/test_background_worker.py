@@ -540,21 +540,11 @@ class TestProducerBackgroundWorker(unittest.IsolatedAsyncioTestCase):
 
         asyncio.run(_async_checks())
 
-    async def test_publish_mode_auto_outbox_wake_backoff_and_leases(self) -> None:
+    async def test_outbox_wake_backoff_leases_flush_and_drain_on_close(self) -> None:
         sidecar = FakeDaprSidecar()
         dapr_st = DaprStateLedgerStorage("statestore", transport=sidecar.transport())
         try:
             # Validation errors on Ledger and LedgerRuntime
-            with self.assertRaisesRegex(ValueError, "publish_mode"):
-                Ledger(
-                    app_id="a",
-                    ledger_id="l",
-                    stream_key="sk",
-                    storage=InMemoryLedgerStorage(),
-                    signer=self.signer,
-                    publisher=InMemoryEventPublisher(),
-                    publish_mode="bad",  # type: ignore[arg-type]
-                )
             with self.assertRaisesRegex(ValueError, "outbox_lease_ttl"):
                 Ledger(
                     app_id="a",
@@ -565,14 +555,6 @@ class TestProducerBackgroundWorker(unittest.IsolatedAsyncioTestCase):
                     publisher=InMemoryEventPublisher(),
                     outbox_lease_ttl=0,
                 )
-            with self.assertRaisesRegex(ValueError, "publish_mode"):
-                LedgerRuntime.create(
-                    app_id="a",
-                    storage=dapr_st,
-                    signer=self.signer,
-                    publisher=InMemoryEventPublisher(),
-                    publish_mode="invalid",  # type: ignore[arg-type]
-                )
             with self.assertRaisesRegex(ValueError, "outbox_lease_ttl"):
                 LedgerRuntime.create(
                     app_id="a",
@@ -582,58 +564,39 @@ class TestProducerBackgroundWorker(unittest.IsolatedAsyncioTestCase):
                     outbox_lease_ttl=-1.0,
                 )
 
-            # Auto mode resolution matrix
-            rt_inline_bg_off = LedgerRuntime.create(
-                app_id="m1",
-                storage=dapr_st,
+            # Explicit flush() and close(drain=True) on LedgerRuntime & module-level API
+            mem_drain = InMemoryLedgerStorage()
+            pub_drain = InMemoryEventPublisher()
+            rt_drain = LedgerRuntime.create(
+                app_id="drain-app",
+                storage=mem_drain,
                 signer=self.signer,
-                publisher=InMemoryEventPublisher(),
+                publisher=pub_drain,
                 background_worker=False,
             )
-            self.assertEqual(
-                rt_inline_bg_off.get_ledger("l1", stream_key="sk").publish_mode, "inline"
-            )
-            await rt_inline_bg_off.close()
+            ld_drain = rt_drain.get_ledger("d_ldg", stream_key="sk")
+            await ld_drain.append({"sk": "s1", "n": 1}, actor="a", notes="1")
+            await ld_drain.append({"sk": "s1", "n": 2}, actor="a", notes="2")
+            self.assertEqual(len(pub_drain.events), 0)
+            self.assertEqual(await rt_drain.flush(ledger_ids=["d_ldg", "missing_ldg"]), 2)
+            self.assertEqual(len(pub_drain.events), 2)
+            await ld_drain.append({"sk": "s1", "n": 3}, actor="a", notes="3")
+            await rt_drain.close(drain=True)
+            self.assertEqual(len(pub_drain.events), 3)
 
-            rt_inline_no_outbox = LedgerRuntime.create(
-                app_id="m2",
-                storage=dapr_st,
+            dapr_ledger.configure(
+                app_id="mod-flush",
+                storage=mem_drain,
                 signer=self.signer,
-                publisher=InMemoryEventPublisher(),
-                outbox_interval=None,
-                attest_interval=60.0,
+                publisher=pub_drain,
+                background_worker=False,
             )
-            self.assertEqual(
-                rt_inline_no_outbox.get_ledger("l2", stream_key="sk").publish_mode, "inline"
-            )
-            await rt_inline_no_outbox.close()
+            m_ld = dapr_ledger.get_ledger("m_ldg", stream_key="sk")
+            await m_ld.append({"sk": "s2", "n": 1}, actor="a", notes="1")
+            self.assertEqual(await dapr_ledger.flush(), 1)
+            await dapr_ledger.close()
 
-            rt_inline_override = LedgerRuntime.create(
-                app_id="m3",
-                storage=dapr_st,
-                signer=self.signer,
-                publisher=InMemoryEventPublisher(),
-                publish_mode="inline",
-                outbox_interval=60.0,
-                attest_interval=None,
-            )
-            self.assertEqual(
-                rt_inline_override.get_ledger("l3", stream_key="sk").publish_mode, "inline"
-            )
-            await rt_inline_override.close()
-
-            rt_mem_auto = LedgerRuntime.create(
-                app_id="m4",
-                storage=InMemoryLedgerStorage(),
-                signer=self.signer,
-                publisher=InMemoryEventPublisher(),
-                outbox_interval=60.0,
-                attest_interval=None,
-            )
-            self.assertEqual(rt_mem_auto.get_ledger("l4", stream_key="sk").publish_mode, "inline")
-            await rt_mem_auto.close()
-
-            # Auto -> outbox for DaprStateLedgerStorage with background worker & wake-on-append
+            # Outbox wake-on-append with coalescing
             pub = _FlakyPublisher()
             rt_wake = LedgerRuntime.create(
                 app_id="wake-app",
@@ -646,14 +609,16 @@ class TestProducerBackgroundWorker(unittest.IsolatedAsyncioTestCase):
             )
             led = rt_wake.get_ledger("wake_ldg", stream_key="sk")
             rt_wake.get_ledger("idle_ldg", stream_key="sk")
-            self.assertEqual(led.publish_mode, "outbox")
             await led.append({"sk": "s1", "n": 1}, actor="a", notes="w1")
             await led.append({"sk": "s1", "n": 2}, actor="a", notes="w2")
             # Immediate return without inline publish
             self.assertEqual(len(pub.events), 0)
             # Wakes promptly (< 1s despite 5s outbox_interval) and coalesces both entries
             for _ in range(50):
-                if len(pub.events) >= 2:
+                if (
+                    rt_wake.background_worker is not None
+                    and rt_wake.background_worker.stats.retried_published >= 2
+                ):
                     break
                 await asyncio.sleep(0.02)
             self.assertEqual(len(pub.events), 2)
@@ -715,7 +680,6 @@ class TestProducerBackgroundWorker(unittest.IsolatedAsyncioTestCase):
                 storage=st1,
                 signer=self.signer,
                 publisher=shared_pub,
-                publish_mode="outbox",
                 background_worker=False,
             )
             rt2 = LedgerRuntime.create(
@@ -723,7 +687,6 @@ class TestProducerBackgroundWorker(unittest.IsolatedAsyncioTestCase):
                 storage=st2,
                 signer=self.signer,
                 publisher=shared_pub,
-                publish_mode="outbox",
                 background_worker=False,
             )
             l1 = rt1.get_ledger("mw_ldg", stream_key="sk")
@@ -767,7 +730,6 @@ class TestProducerBackgroundWorker(unittest.IsolatedAsyncioTestCase):
             storage=dapr_st,
             signer=self.signer,
             publisher=pub,
-            publish_mode="outbox",
         )
         with self.assertRaisesRegex(ValueError, "batch_size"):
             await led.retry_unpublished(batch_size=0)

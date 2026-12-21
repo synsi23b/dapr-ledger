@@ -287,6 +287,7 @@ async def fm1_rotated_append(
             actor="rotated-pod@example.com",
             notes="FM1 append with unallowlisted rotated key",
         )
+        await ledger.flush()
         return {
             "app_id": app_id,
             "ledger_id": ledger_id,
@@ -360,6 +361,7 @@ async def fm2_create_gap(
             actor="producer@example.com",
             notes="FM2 out-of-order future entry",
         )
+        await ledger_ahead.flush()
         await asyncio.sleep(gap_timeout + 1.5)
         entry_data = LedgerEntryData(
             app_id=future_entry.app_id,

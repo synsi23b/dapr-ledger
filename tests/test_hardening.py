@@ -49,6 +49,7 @@ class TestReceiverHaltsOnlyOnSignedConflicts(unittest.IsolatedAsyncioTestCase):
         )
         await ledger.append({"n": 1}, actor="a", notes="v1", stream_key=STREAM)
         await ledger.append({"n": 2}, actor="a", notes="v2", stream_key=STREAM)
+        await ledger.flush()
         self.ev1, self.ev2 = [e.model_dump(mode="json") for e in self.pub.events]
 
     def tearDown(self) -> None:
@@ -99,6 +100,7 @@ class TestReceiverHaltsOnlyOnSignedConflicts(unittest.IsolatedAsyncioTestCase):
             publisher=other_pub,
         )
         await other.append({"n": 99}, actor="x", notes="forked v1", stream_key=STREAM)
+        await other.flush()
         result = await rcv.handle_event(other_pub.events[0].model_dump(mode="json"))
         self.assertEqual(result.detail, "fork_detected:v1")
         self.assertEqual((await rcv.get_cursor(APP, LEDGER, STREAM)).status, "halted")
@@ -256,6 +258,7 @@ class TestWormCursorReconciliation(unittest.IsolatedAsyncioTestCase):
     async def test_deleted_cursor_rebuilt_from_worm_on_next_append(self) -> None:
         for i in range(1, 4):
             await self.ledger.append({"n": i}, actor="a", notes=f"v{i}", stream_key=STREAM)
+        await self.ledger.flush()
         ev1, ev2, ev3 = [e.model_dump(mode="json") for e in self.pub.events]
 
         rcv = self._receiver()
@@ -276,6 +279,7 @@ class TestWormCursorReconciliation(unittest.IsolatedAsyncioTestCase):
     async def test_deleted_cursor_with_any_pin_blocks_silent_regenesis_on_gap(self) -> None:
         for i in range(1, 6):
             await self.ledger.append({"n": i}, actor="a", notes=f"v{i}", stream_key=STREAM)
+        await self.ledger.flush()
         evs = [e.model_dump(mode="json") for e in self.pub.events]
 
         rcv = self._receiver(expected_start_versions={f"{APP}/*/*": "any"})
@@ -293,6 +297,7 @@ class TestWormCursorReconciliation(unittest.IsolatedAsyncioTestCase):
     async def test_deleted_cursor_replay_restores_tip_and_fork_halts_at_tip(self) -> None:
         for i in range(1, 4):
             await self.ledger.append({"n": i}, actor="a", notes=f"v{i}", stream_key=STREAM)
+        await self.ledger.flush()
         evs = [e.model_dump(mode="json") for e in self.pub.events]
 
         rcv = self._receiver()
@@ -321,6 +326,7 @@ class TestWormCursorReconciliation(unittest.IsolatedAsyncioTestCase):
             publisher=fork_pub,
         )
         await fork_led.append({"n": 999}, actor="x", notes="fork v1", stream_key=STREAM)
+        await fork_led.flush()
         res_fork = await rcv.handle_event(fork_pub.events[0].model_dump(mode="json"))
         self.assertEqual((res_fork.action, res_fork.detail), ("DROP", "fork_detected:v1"))
         halted = await rcv.get_cursor(APP, LEDGER, STREAM)
@@ -330,6 +336,7 @@ class TestWormCursorReconciliation(unittest.IsolatedAsyncioTestCase):
     async def test_deleted_cursor_still_catches_rollback_via_attestation(self) -> None:
         for i in range(1, 4):
             await self.ledger.append({"n": i}, actor="a", notes=f"v{i}", stream_key=STREAM)
+        await self.ledger.flush()
         evs = [e.model_dump(mode="json") for e in self.pub.events]
 
         rcv = self._receiver()
@@ -361,6 +368,7 @@ class TestWormCursorReconciliation(unittest.IsolatedAsyncioTestCase):
     async def test_stale_rewound_cursor_fast_forwarded_on_next_append_and_fork(self) -> None:
         for i in range(1, 5):
             await self.ledger.append({"n": i}, actor="a", notes=f"v{i}", stream_key=STREAM)
+        await self.ledger.flush()
         evs = [e.model_dump(mode="json") for e in self.pub.events]
 
         rcv = self._receiver()
@@ -408,6 +416,7 @@ class TestWormCursorReconciliation(unittest.IsolatedAsyncioTestCase):
         )
         await fork_led.append({"n": 1}, actor="a", notes="v1", stream_key=STREAM)
         await fork_led.append({"n": 222}, actor="x", notes="fork v2", stream_key=STREAM)
+        await fork_led.flush()
         res_fork = await rcv.handle_event(fork_pub.events[1].model_dump(mode="json"))
         self.assertEqual((res_fork.action, res_fork.detail), ("DROP", "fork_detected:v2"))
         halted = await rcv.get_cursor(APP, LEDGER, STREAM)
@@ -417,6 +426,7 @@ class TestWormCursorReconciliation(unittest.IsolatedAsyncioTestCase):
     async def test_rewound_cursor_plus_producer_rollback_still_caught_by_attestation(self) -> None:
         for i in range(1, 4):
             await self.ledger.append({"n": i}, actor="a", notes=f"v{i}", stream_key=STREAM)
+        await self.ledger.flush()
         evs = [e.model_dump(mode="json") for e in self.pub.events]
 
         rcv = self._receiver()
@@ -487,6 +497,7 @@ class TestJcsAndIdentifierAndKeyHardening(unittest.IsolatedAsyncioTestCase):
                 publisher=pub,
             )
             await led.append({"n": 1}, actor="a", notes="v1", stream_key=STREAM)
+            await led.flush()
             ev = copy.deepcopy(pub.events[0].model_dump(mode="json"))
             ev["entry"]["payload"] = {"big": 1 << 60}
 

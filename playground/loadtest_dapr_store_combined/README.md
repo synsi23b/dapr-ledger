@@ -3,7 +3,7 @@
 This playground benchmarks the **mainline** `DaprStateLedgerStorage` and `LedgerRuntime` on **PostgreSQL (`state.postgresql` v2)**:
 
 1. **Immutable entries + per-stream published watermark cursor (`{prefix}:pub-cursor:{ledger_id}:{stream_key}`):** `append_entry()` writes only `entry` + `head` (no outbox list read/write, no `"published"` mutation on entry docs), eliminating append-vs-drainer CAS contention and keeping cursor state O(1) (~30 bytes) regardless of backlog size.
-2. **Automatic outbox mode (`publish_mode="auto"`):** With `BackgroundWorker` enabled, `Ledger.append()` returns immediately and wakes the background loop with coalescing (and backs off to `outbox_interval` during broker outages). `retry_unpublished()` publishes round-robin FIFO waves across streams and advances `pub-cursor` in a single per-stream ETag CAS.
+2. **Outbox-only publishing:** `Ledger.append()` returns immediately and wakes the background loop with coalescing (backing off to `outbox_interval` during broker outages). `retry_unpublished()` publishes round-robin FIFO waves across streams and advances `pub-cursor` in a single per-stream ETag CAS.
 3. **Stream-scoped draining (`LOADTEST_OUTBOX_DRAIN_SCOPE`):**
    - `lease` (default): All workers drain any stream via mainline per-stream ETag leases (`{prefix}:pub-lease:...`, 15s TTL) -> zero duplicate storms + failover across replicas.
    - `owned`: Passes `outbox_stream_keys=owned_streams` to `LedgerRuntime`.

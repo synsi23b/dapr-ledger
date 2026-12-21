@@ -74,6 +74,7 @@ class TestDaprStateBackends(unittest.IsolatedAsyncioTestCase):
                     {"total": 25.5}, actor="svc", notes="updated", stream_key="ord-1"
                 )
                 self.assertEqual((v1.version, v2.version), (1, 2))
+                self.assertEqual(await ledger.flush(), 2)
                 self.assertEqual(await storage.list_unpublished("orders"), [])
                 self.assertEqual(len(pub.events), 2)
 
@@ -178,6 +179,7 @@ class TestDaprStateBackends(unittest.IsolatedAsyncioTestCase):
             ledger = runtime.get_ledger("app_config_ledger", stream_key="stream_key")
             await ledger.append({"rps": 100}, actor="alice", notes="v1", stream_key="s1")
             await ledger.append({"rps": 200}, actor="alice", notes="v2", stream_key="s1")
+            await ledger.flush()
 
             store = FakeDaprSidecar()
             async with store.client() as client:
@@ -512,7 +514,6 @@ class TestDaprStateEdgeCases(unittest.IsolatedAsyncioTestCase):
                     storage=st_a,
                     signer=signer,
                     publisher=InMemoryEventPublisher(),
-                    publish_mode="outbox",
                 )
                 for sk in ("a", "b", "c"):
                     for n in (1, 2, 3):

@@ -72,6 +72,7 @@ class TestSecurityReview5(unittest.IsolatedAsyncioTestCase):
 
             await prod_a.append({"sk": STREAM, "v": 1}, actor="a", notes="v1")
             await prod_a.append({"sk": STREAM, "v": 2}, actor="a", notes="v2")
+            await prod_a.flush()
             for ev in prod_a._publisher.events:  # type: ignore[attr-defined]
                 res = await replica_a.handle_event(ev.model_dump(mode="json"))
                 self.assertEqual(res.action, "SUCCESS")
@@ -79,6 +80,7 @@ class TestSecurityReview5(unittest.IsolatedAsyncioTestCase):
             # Replica B detects a fork at v2 -> persists immutable halt in WORM
             await prod_b.append({"sk": STREAM, "v": 1}, actor="b", notes="v1")
             await prod_b.append({"sk": STREAM, "v": 999}, actor="b", notes="fork")
+            await prod_b.flush()
             fork_res = await replica_b.handle_event(
                 prod_b._publisher.events[1].model_dump(mode="json")  # type: ignore[attr-defined]
             )
@@ -93,6 +95,7 @@ class TestSecurityReview5(unittest.IsolatedAsyncioTestCase):
 
             # Replica A already saw v1/v2 active previously, yet MUST enforce WORM halt on v3
             await prod_a.append({"sk": STREAM, "v": 3}, actor="a", notes="v3")
+            await prod_a.flush()
             v3_ev = prod_a._publisher.events[2].model_dump(mode="json")  # type: ignore[attr-defined]
             v3_res = await replica_a.handle_event(v3_ev)
             self.assertEqual(v3_res.action, "DROP")
@@ -127,6 +130,7 @@ class TestSecurityReview5(unittest.IsolatedAsyncioTestCase):
 
             await ledger.append({"sk": STREAM, "v": 1}, actor="a", notes="v1")
             await ledger.append({"sk": STREAM, "v": 2}, actor="a", notes="v2")
+            await ledger.flush()
             for ev in pub.events:
                 self.assertEqual(
                     (await receiver.handle_event(ev.model_dump(mode="json"))).action, "SUCCESS"
@@ -149,6 +153,7 @@ class TestSecurityReview5(unittest.IsolatedAsyncioTestCase):
 
             # Valid v3 heals mutable cursor from WORM v2 and chains prev_checkpoint_hash properly
             await ledger.append({"sk": STREAM, "v": 3}, actor="a", notes="v3")
+            await ledger.flush()
             v3_res = await receiver.handle_event(pub.events[2].model_dump(mode="json"))
             self.assertEqual(v3_res.action, "SUCCESS", v3_res.detail)
 
@@ -181,6 +186,7 @@ class TestSecurityReview5(unittest.IsolatedAsyncioTestCase):
             await ledger.append({"sk": STREAM, "v": 1}, actor="a", notes="v1")
             await ledger.append({"sk": STREAM, "v": 2}, actor="a", notes="v2")
             await ledger.append({"sk": "other", "v": 1}, actor="a", notes="other-v1")
+            await ledger.flush()
             for ev in pub.events:
                 self.assertEqual(
                     (await receiver.handle_event(ev.model_dump(mode="json"))).action, "SUCCESS"
@@ -310,6 +316,8 @@ class TestSecurityReview5(unittest.IsolatedAsyncioTestCase):
             )
             await l1.append({"sk": STREAM, "v": 1}, actor="a", notes="v1")
             await l2.append({"sk": STREAM, "v": 99}, actor="a", notes="fork")
+            await l1.flush()
+            await l2.flush()
             self.assertEqual(
                 (await receiver.handle_event(pub.events[0].model_dump(mode="json"))).action,
                 "SUCCESS",
@@ -442,6 +450,7 @@ class TestSecurityReview5ReconcileAndWorm(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
             )
             await strict_led.append(StrictPayload(sk="s-old", val=1), actor="a", notes="n1")
+            await strict_led.flush()
             await receiver.handle_event(pub.events[-1].model_dump(mode="json"))
 
             loaded = await load_worm_checkpoints_for_stream(
@@ -526,6 +535,7 @@ class TestSecurityReview5ReconcileAndWorm(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
             )
             await ledger.append({"sk": STREAM, "n": 1}, actor="a", notes="v1")
+            await ledger.flush()
             await receiver.handle_event(pub.events[-1].model_dump(mode="json"))
 
             # Inflate cursor.last_version to 10**9 -> loader must not loop 10**9 times
@@ -564,6 +574,7 @@ class TestSecurityReview5ReconcileAndWorm(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
             )
             await fork_led.append({"sk": STREAM, "n": 999}, actor="a", notes="forked")
+            await fork_led.flush()
             await receiver.handle_event(fork_pub.events[-1].model_dump(mode="json"))
             halt_cur, halt_etag = await cp_store.get_cursor(APP, LEDGER, STREAM)
             assert halt_cur is not None
@@ -634,6 +645,7 @@ class TestSecurityReview5ReconcileAndWorm(unittest.IsolatedAsyncioTestCase):
             )
             for idx in range(1, 5):
                 await led_mid.append({"sk": "mid", "i": idx}, actor="a", notes=f"n{idx}")
+            await led_mid.flush()
             for ev in pub_mid.events[2:]:
                 await mid_rec.handle_event(ev.model_dump(mode="json"))
             prod_mid.docs[LEDGER].clear()
@@ -690,6 +702,7 @@ class TestSecurityReview5ReconcileAndWorm(unittest.IsolatedAsyncioTestCase):
                 )
                 for idx in range(1, 4):
                     await ledger.append({"sk": STREAM, "n": idx}, actor="a", notes=f"v{idx}")
+                    await ledger.flush()
                     await receiver.handle_event(pub.events[-1].model_dump(mode="json"))
                     latest = await cp_storage.get_latest_checkpoint(APP, LEDGER, STREAM)
                     assert latest is not None
@@ -708,6 +721,7 @@ class TestSecurityReview5ReconcileAndWorm(unittest.IsolatedAsyncioTestCase):
                 )
                 for idx in range(1, 4):
                     await mid_led.append({"sk": "s-mono", "n": idx}, actor="a", notes=f"m{idx}")
+                await mid_led.flush()
                 cp2 = await cp_storage.get_checkpoint(APP, LEDGER, STREAM, 2)
                 cp3 = await cp_storage.get_checkpoint(APP, LEDGER, STREAM, 3)
                 assert cp2 is not None and cp3 is not None
@@ -756,70 +770,65 @@ class TestSecurityReview5Medium(unittest.IsolatedAsyncioTestCase):
             for raw in mem.docs[LEDGER]:
                 db[LEDGER].docs.append(dict(raw))
 
-            outbox = db["dapr_ledger_outbox"]
-            outbox.docs.extend(
+            heads = db["dapr_ledger_stream_heads"]
+            heads.docs.extend(
                 [
                     {
                         "_id": "oid-fresh-1",
                         "ledger_id": LEDGER,
                         "stream_key": "a0-fresh-1",
-                        "version": 1,
-                        "entry_hash": "h0",
-                        "created_at": 995.0,
+                        "head_version": 1,
+                        "updated_at": 995.0,
                     },
                     {
                         "_id": "oid-fresh-2",
                         "ledger_id": LEDGER,
                         "stream_key": "a1-fresh-2",
-                        "version": 1,
-                        "entry_hash": "h1",
-                        "created_at": 995.0,
+                        "head_version": 1,
+                        "updated_at": 995.0,
                     },
                     {
                         "_id": "oid-malformed-ver",
                         "ledger_id": LEDGER,
                         "stream_key": "a2-malformed",
-                        "version": True,
-                        "entry_hash": "h2",
-                        "created_at": 995.0,
+                        "head_version": True,
+                        "updated_at": 995.0,
                     },
                     {
                         "_id": "oid-nonnum-ts",
                         "ledger_id": LEDGER,
                         "stream_key": "a3-badts",
-                        "version": 1,
-                        "entry_hash": "h3",
-                        "created_at": True,
+                        "head_version": 1,
+                        "updated_at": True,
                     },
                     {
                         "_id": "oid-valid-1",
                         "ledger_id": LEDGER,
                         "stream_key": "z-valid-1",
-                        "version": 1,
-                        "entry_hash": e1.entry_hash,
-                        "created_at": 995.0,
+                        "head_version": 1,
+                        "updated_at": 995.0,
                     },
                     {
                         "_id": "oid-valid-2",
                         "ledger_id": LEDGER,
                         "stream_key": "z-valid-2",
-                        "version": 1,
-                        "entry_hash": e2.entry_hash,
-                        "created_at": 995.0,
+                        "head_version": 1,
+                        "updated_at": 995.0,
                     },
                 ]
             )
+            _ = (e1, e2)
 
             mongo = MongoLedgerStorage(
                 db, auto_create_indexes=False, orphan_grace_seconds=60.0, clock=lambda: 1000.0
             )
             page1 = await mongo.list_unpublished(LEDGER, limit=1)
             self.assertEqual([d.stream_key for d in page1], ["z-valid-1"])
-            # Malformed pointer and bool-timestamp orphan were reaped; fresh orphans stayed
-            remaining_ids = [d["_id"] for d in outbox.docs]
-            self.assertNotIn("oid-malformed-ver", remaining_ids)
-            self.assertNotIn("oid-nonnum-ts", remaining_ids)
-            self.assertIn("oid-fresh-1", remaining_ids)
+            # Bool-timestamp orphan head was healed to 0; malformed head skipped; fresh stayed
+            by_id = {d["_id"]: d for d in heads.docs}
+            self.assertEqual(by_id["oid-nonnum-ts"]["head_version"], 0)
+            self.assertEqual(by_id["oid-fresh-1"]["head_version"], 1)
+            self.assertEqual(by_id["oid-fresh-2"]["head_version"], 1)
 
             page2 = await mongo.list_unpublished(LEDGER, limit=2)
             self.assertEqual([d.stream_key for d in page2], ["z-valid-1", "z-valid-2"])
@@ -1078,6 +1087,7 @@ class TestSecurityReview5Medium(unittest.IsolatedAsyncioTestCase):
                 publisher=pub,
             )
             await led.append({"sk": STREAM, "n": 1}, actor="a", notes="v1")
+            await led.flush()
             ev_rec_cp = InMemoryCheckpointStorage()
             rcv = CheckpointReceiver(
                 storage=ev_rec_cp,

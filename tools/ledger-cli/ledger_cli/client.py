@@ -252,8 +252,10 @@ async def append_entry(
     actor: str,
     notes: str,
 ) -> LedgerEntry[Any]:
-    """Append an entry via transactional DaprStateLedgerStorage."""
-    return await ledger.append(payload, actor=actor, notes=notes, stream_key=stream)
+    """Append an entry via transactional DaprStateLedgerStorage and flush outbox."""
+    entry = await ledger.append(payload, actor=actor, notes=notes, stream_key=stream)
+    await ledger.flush(stream_keys=[stream])
+    return entry
 
 
 async def op_append(
@@ -459,7 +461,7 @@ async def op_retry_unpublished(
 ) -> dict[str, Any]:
     """Drain unpublished entries from producer outbox to Dapr Pub/Sub."""
     async with open_ledger_context(cfg, transport=transport) as ctx:
-        published = await ctx.ledger.retry_unpublished()
+        published = await ctx.ledger.flush()
         return {
             "app_id": cfg.app_id,
             "ledger_id": cfg.ledger_id,

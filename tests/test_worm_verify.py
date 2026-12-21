@@ -130,6 +130,7 @@ async def _make_checkpoints(
             await ledger.append(
                 {"seq": i}, actor="tester", notes=f"step {i}", stream_key=stream_key
             )
+    await ledger.flush()
 
     resolver = LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
     policy = AllowlistPolicy(
@@ -202,6 +203,7 @@ class TestOfflineWormVerifier(unittest.IsolatedAsyncioTestCase):
         )
         for i in range(1, 7):
             await ledger.append({"seq": i}, actor="tester", notes=f"n{i}", stream_key="pinned")
+        await ledger.flush()
         pinned_policy = AllowlistPolicy(
             AllowlistConfig(
                 apps={"app1": AppAllowlistEntry(ledgers=["orders"], key_ids=[self.signer.key_id])},
@@ -326,6 +328,7 @@ class TestOfflineWormVerifier(unittest.IsolatedAsyncioTestCase):
         )
         for i in range(1, 4):
             await ledger.append({"n": i}, actor="alice", notes=f"v{i}", stream_key="s1")
+        await ledger.flush()
         for ev in pub.events:
             self.assertEqual(
                 (await receiver.handle_event(ev.model_dump(mode="json"))).action, "SUCCESS"

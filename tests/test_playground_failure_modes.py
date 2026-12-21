@@ -194,7 +194,7 @@ class TestFailureModesHelpers(unittest.IsolatedAsyncioTestCase):
                 await ledger.append({"stream": "orders-fm9", "v": 1}, actor="a", notes="n1")
                 await ledger.append({"stream": "orders-fm9", "v": 2}, actor="a", notes="n2")
             finally:
-                await rt.close()
+                await rt.close(drain=True)
 
             self.assertEqual(len(captured), 2)
             for evt in captured:

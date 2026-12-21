@@ -133,6 +133,33 @@ class _MongoCollection:
     async def insert_one(self, doc: dict[str, Any]) -> None:
         self.docs.append(copy.deepcopy(doc))
 
+    async def update_one(
+        self,
+        filt: dict[str, Any],
+        update: dict[str, Any],
+        *,
+        upsert: bool = False,
+    ) -> Any:
+        from types import SimpleNamespace
+
+        for doc in self.docs:
+            if self._matches(doc, filt):
+                for k, v in (update.get("$set") or {}).items():
+                    doc[k] = copy.deepcopy(v)
+                for k, v in (update.get("$max") or {}).items():
+                    if k not in doc or v > doc[k]:
+                        doc[k] = copy.deepcopy(v)
+                return SimpleNamespace(matched_count=1)
+        if not upsert:
+            return SimpleNamespace(matched_count=0)
+        new_doc = {k: copy.deepcopy(v) for k, v in filt.items() if k != "$or"}
+        for k, v in (update.get("$set") or {}).items():
+            new_doc[k] = copy.deepcopy(v)
+        for k, v in (update.get("$max") or {}).items():
+            new_doc[k] = copy.deepcopy(v)
+        self.docs.append(new_doc)
+        return SimpleNamespace(matched_count=0)
+
     async def delete_one(self, filt: dict[str, Any]) -> None:
         for idx, doc in enumerate(self.docs):
             if self._matches(doc, filt):
@@ -409,7 +436,6 @@ class TestSnapshotsAndPagination(unittest.IsolatedAsyncioTestCase):
             self.assertIn(2, db["orders"].limits_seen)
             m_unpub = await mongo_st.list_unpublished("orders", limit=2)
             self.assertEqual(len(m_unpub), 2)
-            self.assertIn(2, db["dapr_ledger_outbox"].limits_seen)
 
             cold_mongo = Ledger(
                 app_id="m-app",

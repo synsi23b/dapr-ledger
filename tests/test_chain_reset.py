@@ -216,6 +216,7 @@ class TestLedgerScopedOneWayChainReset(unittest.IsolatedAsyncioTestCase):
             on_tamper="halt",
         )
         await billing_strict.append({"stream_key": "b1", "v": 1}, actor="a", notes="v1")
+        await billing_strict.flush()
 
         billing_continue = Ledger(
             app_id="app1",
@@ -251,6 +252,7 @@ class TestLedgerScopedOneWayChainReset(unittest.IsolatedAsyncioTestCase):
         )
         # Normal intact entry still checkpoints, while prev_hash=None reset is halted
         e2 = await billing_strict.append({"stream_key": "b1", "v": 2}, actor="a", notes="v2")
+        await billing_strict.flush()
         await self._flush(pub, prod, rx)
         cur_b = await rx.get_cursor("app1", "billing", "b1")
         assert cur_b is not None
@@ -349,6 +351,7 @@ class TestLedgerScopedOneWayChainReset(unittest.IsolatedAsyncioTestCase):
         )
         await ledger.append({"stream_key": "ooo", "v": 1}, actor="a", notes="v1")
         await ledger.append({"stream_key": "ooo", "v": 2}, actor="a", notes="v2")
+        await ledger.flush()
         ev1, ev2 = pub.events[0], pub.events[1]
 
         res_v2_first = await rx.handle_event(ev2.model_dump(mode="json"))
@@ -379,6 +382,7 @@ class TestLedgerScopedOneWayChainReset(unittest.IsolatedAsyncioTestCase):
 
         for v in range(1, 6):
             await ledger.append({"stream_key": "alice", "val": v}, actor="a", notes=f"v{v}")
+        await ledger.flush()
         await self._flush(pub, prod, rx)
         self.assertEqual(await cp_store.get_ledger_policy("app1", "orders"), frozenset({"opt_in"}))
 
@@ -391,6 +395,7 @@ class TestLedgerScopedOneWayChainReset(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(e6.allow_chain_reset)
         e7 = await ledger.append({"stream_key": "alice", "val": 7}, actor="a", notes="v7")
         self.assertEqual(e7.prev_hash, e6.entry_hash)
+        await ledger.flush()
 
         actions = await self._flush(pub, prod, rx)
         self.assertEqual(actions, ["SUCCESS:checkpoint_created", "SUCCESS:checkpoint_created"])
@@ -450,6 +455,7 @@ class TestLedgerScopedOneWayChainReset(unittest.IsolatedAsyncioTestCase):
             await re_enable.append({"stream_key": "alice", "val": 9}, actor="a", notes="v9")
 
         # Receiver receives allow_chain_reset=False entry e8 -> seals WORM policy irreversibly
+        await sealed_ledger.flush()
         await self._flush(pub, prod, rx)
         self.assertIn("sealed", await cp_store.get_ledger_policy("app1", "orders"))
 
@@ -1393,6 +1399,7 @@ class TestLedgerScopedOneWayChainReset(unittest.IsolatedAsyncioTestCase):
         n1 = await norm_ldg.append({"stream_key": "g1", "v": 1}, actor="a", notes="v1")
         await norm_ldg.append({"stream_key": "g1", "v": 2}, actor="a", notes="v2")
         await norm_ldg.append({"stream_key": "g1", "v": 3}, actor="a", notes="v3")
+        await norm_ldg.flush(stream_keys=["g1"])
         self.assertEqual(
             await replay_ahead_entries(
                 app_id="app1",

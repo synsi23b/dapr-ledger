@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
 from typing import Any, Protocol
 from urllib.parse import quote
@@ -222,3 +222,72 @@ def parse_cursor_payload(
         log.warning("Ignoring mismatched cursor %s", label)
         return None
     return cursor
+
+
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def parse_pub_cursor(raw: Any) -> tuple[int, set[int]]:
+    """Extract (published_through, extra_versions) from a persisted pub-cursor mapping."""
+    if not isinstance(raw, Mapping):
+        return 0, set()
+    pt_raw = raw.get("published_through")
+    pt = pt_raw if _is_strict_int(pt_raw) and pt_raw >= 0 else 0
+    extra_raw = raw.get("extra")
+    extra = (
+        {v for v in extra_raw if _is_strict_int(v) and v > pt}
+        if isinstance(extra_raw, list)
+        else set()
+    )
+    return pt, extra
+
+
+def advance_pub_cursor(
+    pt: int, extra: set[int], versions: Iterable[int]
+) -> tuple[int, set[int], bool]:
+    """Fold newly published versions into (published_through, extra) and report if changed."""
+    new_pt, new_extra = pt, set(extra)
+    for v in versions:
+        if _is_strict_int(v) and v > new_pt:
+            new_extra.add(v)
+    while (new_pt + 1) in new_extra:
+        new_extra.remove(new_pt + 1)
+        new_pt += 1
+    return new_pt, new_extra, (new_pt != pt or new_extra != extra)
+
+
+def serialize_pub_cursor(pt: int, extra: set[int]) -> dict[str, Any]:
+    """Serialize a pub-cursor watermark, omitting 'extra' when empty."""
+    if extra:
+        return {"published_through": pt, "extra": sorted(extra)}
+    return {"published_through": pt}
+
+
+def select_unpublished_versions(
+    behind: Sequence[tuple[str, int, int, set[int]]],
+    *,
+    limit: int | None,
+) -> list[tuple[str, int]]:
+    """Select unpublished (stream_key, version) pairs, round-robin when limit is set."""
+    pairs: list[tuple[str, int]] = []
+    if limit is None:
+        for sk, pt, head_ver, extra in behind:
+            pairs.extend((sk, v) for v in range(pt + 1, head_ver + 1) if v not in extra)
+        return pairs
+    active = [[sk, pt + 1, head_ver, extra] for sk, pt, head_ver, extra in behind]
+    while active and len(pairs) < limit:
+        next_active: list[list[Any]] = []
+        for state in active:
+            sk, cur_v, head_ver, extra = state
+            while cur_v <= head_ver and cur_v in extra:
+                cur_v += 1
+            if cur_v <= head_ver:
+                pairs.append((sk, cur_v))
+                state[1] = cur_v + 1
+                if state[1] <= head_ver:
+                    next_active.append(state)
+                if len(pairs) >= limit:
+                    break
+        active = next_active
+    return pairs

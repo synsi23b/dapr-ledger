@@ -11,36 +11,36 @@ SRC_DIR = Path(__file__).resolve().parents[1] / "src" / "dapr_ledger"
 # Core protocol, crypto, state-machine, and runtime kernel.
 # Neither any individual core file nor the total core SLOC may exceed these caps.
 CORE_SLOC_BUDGET: dict[str, int] = {
-    "__init__.py": 123,
+    "__init__.py": 125,
     "_internal.py": 161,
     "allowlist.py": 192,
     "dapr_http.py": 329,
     "checkpoint.py": 1300,
     "errors.py": 16,
     "jcs.py": 102,
-    "ledger.py": 1631,
+    "ledger.py": 1632,
     "models.py": 314,
     "publisher.py": 52,
-    "registry.py": 653,
+    "registry.py": 647,
     "signing.py": 240,
-    "storage.py": 177,
+    "storage.py": 232,
     "verification.py": 733,
     "version.py": 2,
 }
-MAX_CORE_SLOC = 6025
+MAX_CORE_SLOC = 6077
 
 # Backend/storage adapters, consumer/framework adapters, tools, and test doubles.
 # Capped per-file so existing adapters do not bloat; adding a new backend only
 # requires registering its own per-file entry here without raising MAX_CORE_SLOC.
 ADAPTER_SLOC_BUDGET: dict[str, int] = {
     "azure.py": 677,
-    "dapr_state.py": 732,
+    "dapr_state.py": 691,
     "fastapi.py": 128,
     "file_storage.py": 559,
-    "mongo.py": 288,
-    "postgres.py": 406,
-    "reconcile.py": 1424,
-    "reconcile_io.py": 1251,
+    "mongo.py": 429,
+    "postgres.py": 555,
+    "reconcile.py": 1425,
+    "reconcile_io.py": 1259,
     "subscriber.py": 197,
     "testing.py": 276,
     "worm.py": 443,

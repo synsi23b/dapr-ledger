@@ -89,11 +89,13 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
                 storage=InMemoryLedgerStorage(),
                 signer=signer,
                 publisher=pub,
+                background_worker=False,
             )
             ledger = runtime.get_ledger("app_config_ledger", stream_key="stream_key")
 
             await ledger.append({"rps": 100.0}, actor="alice", notes="v1", stream_key="rate-limits")
             await ledger.append({"rps": 250.0}, actor="bob", notes="v2", stream_key="rate-limits")
+            await ledger.flush()
 
             storage = InMemoryCheckpointStorage()
             receiver = CheckpointReceiver(
@@ -140,10 +142,13 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
             pub = InMemoryEventPublisher()
             storage = InMemoryLedgerStorage()
 
-            rt1 = LedgerRuntime.create(app_id="orders", storage=storage, signer=s1, publisher=pub)
+            rt1 = LedgerRuntime.create(
+                app_id="orders", storage=storage, signer=s1, publisher=pub, background_worker=False
+            )
             await rt1.get_ledger("orders_ledger", stream_key="stream_key").append(
                 {"total": 10}, actor="svc", notes="created", stream_key="ord-1"
             )
+            await rt1.flush()
             # Rotate key on producer (pass key_resolver so pre-rotation head verifies)
             resolver = LocalPemKeyResolver(
                 keys_by_id={
@@ -152,11 +157,17 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
                 }
             )
             rt2 = LedgerRuntime.create(
-                app_id="orders", storage=storage, signer=s2, publisher=pub, key_resolver=resolver
+                app_id="orders",
+                storage=storage,
+                signer=s2,
+                publisher=pub,
+                key_resolver=resolver,
+                background_worker=False,
             )
             await rt2.get_ledger("orders_ledger", stream_key="stream_key").append(
                 {"total": 20}, actor="svc", notes="updated", stream_key="ord-1"
             )
+            await rt2.flush()
 
             cp_storage = InMemoryCheckpointStorage()
             receiver = CheckpointReceiver(
@@ -198,11 +209,16 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
             s1 = LocalSigner(Path(tmp) / "k1.pem", public_key_export_path=Path(tmp) / "k1.pub.pem")
             pub = InMemoryEventPublisher()
             runtime = LedgerRuntime.create(
-                app_id="orders", storage=InMemoryLedgerStorage(), signer=s1, publisher=pub
+                app_id="orders",
+                storage=InMemoryLedgerStorage(),
+                signer=s1,
+                publisher=pub,
+                background_worker=False,
             )
             await runtime.get_ledger("orders_ledger", stream_key="stream_key").append(
                 {"ok": True}, actor="svc", notes="v1", stream_key="ord-1"
             )
+            await runtime.flush()
 
             cp_storage = _FaultyCheckpointStorage()
             receiver = CheckpointReceiver(
@@ -229,11 +245,16 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
             s1 = LocalSigner(Path(tmp) / "k1.pem", public_key_export_path=pub_path)
             pub = InMemoryEventPublisher()
             runtime = LedgerRuntime.create(
-                app_id="orders", storage=InMemoryLedgerStorage(), signer=s1, publisher=pub
+                app_id="orders",
+                storage=InMemoryLedgerStorage(),
+                signer=s1,
+                publisher=pub,
+                background_worker=False,
             )
             await runtime.get_ledger("orders_ledger", stream_key="stream_key").append(
                 {"ok": True}, actor="svc", notes="v1", stream_key="ord-1"
             )
+            await runtime.flush()
             ev = pub.events[0].model_dump(mode="json")
 
             cp_storage = _FaultyCheckpointStorage()
@@ -259,11 +280,16 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
             # (never leave a forked stream active)
             fork_pub = InMemoryEventPublisher()
             fork_rt = LedgerRuntime.create(
-                app_id="orders", storage=InMemoryLedgerStorage(), signer=s1, publisher=fork_pub
+                app_id="orders",
+                storage=InMemoryLedgerStorage(),
+                signer=s1,
+                publisher=fork_pub,
+                background_worker=False,
             )
             await fork_rt.get_ledger("orders_ledger", stream_key="stream_key").append(
                 {"ok": False}, actor="svc", notes="forked v1", stream_key="ord-1"
             )
+            await fork_rt.flush()
             fork = fork_pub.events[0].model_dump(mode="json")
             cp_storage.put_cursor_errors = [
                 PreconditionFailedError("c1"),
@@ -338,6 +364,7 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
                     publisher=pub,
                 )
                 await ledger.append({"ok": True}, actor="a", notes="v1", stream_key=stream_key)
+                await ledger.flush()
                 res = await receiver.handle_event(pub.events[0].model_dump(mode="json"))
                 self.assertEqual(res.action, "SUCCESS")
 
@@ -352,6 +379,7 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
                 publisher=fork_pub,
             )
             await fork_ledger.append({"ok": False}, actor="m", notes="fork", stream_key="s2")
+            await fork_ledger.flush()
             self.assertEqual(
                 (await receiver.handle_event(fork_pub.events[0].model_dump(mode="json"))).action,
                 "DROP",
@@ -526,6 +554,7 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
             await ledger.append({"v": 1}, actor="a", notes="v1", stream_key="s1")
             await ledger.append({"v": 2}, actor="a", notes="v2", stream_key="s1")
             await ledger.append({"v": 3}, actor="a", notes="v3", stream_key="s1")
+            await ledger.flush()
 
             # Transient KeyResolutionTransientError -> RETRY
             with patch.object(
@@ -828,6 +857,7 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
             )
             await ledger_race.append({"v": 1}, actor="a", notes="v1", stream_key="s-race")
             await ledger_race.append({"v": 2}, actor="a", notes="v2", stream_key="s-race")
+            await ledger_race.flush()
             self.assertEqual(
                 (
                     await race_receiver.handle_event(pub_race.events[0].model_dump(mode="json"))

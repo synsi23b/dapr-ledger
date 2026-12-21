@@ -182,6 +182,8 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         self._tmp.cleanup()
 
     async def _flush_to_receiver(self, start_idx: int = 0) -> int:
+        await self.orders.flush()
+        await self.payments.flush()
         for ev in self.pub.events[start_idx:]:
             res = await self.receiver.handle_event(ev.model_dump(mode="json"))
             self.assertEqual(res.action, "SUCCESS")
@@ -393,6 +395,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 key_resolver=self.resolver,
             )
             await fork_ledger.append({"v": 999}, actor="mallory", notes="fork", stream_key="a2")
+            await fork_ledger.flush()
             fork_res = await self.receiver.handle_event(
                 self.pub.events[idx].model_dump(mode="json")
             )
@@ -1450,6 +1453,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             signer=self.signer,
         )
         await clean_ledger.append({"stream_key": "sync1", "v": 1}, actor="a", notes="v1")
+        await clean_ledger.flush()
         ev1 = clean_pub.events[0]
         await self.receiver.handle_event(ev1.model_dump(mode="json"))
         await clean_store.mark_published("orders", "sync1", 1)

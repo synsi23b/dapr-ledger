@@ -802,6 +802,7 @@ async def cutover_stream_epoch(
         stream_key=new_clean,
         require_empty=True,
     )
+    await ledger.flush(stream_keys=[new_clean])
     return EpochCutoverResult(
         old_stream_key=old_clean,
         new_stream_key=new_clean,

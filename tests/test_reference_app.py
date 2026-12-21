@@ -66,12 +66,14 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 storage=InMemoryLedgerStorage(),
                 signer=signer,
                 publisher=pub,
+                background_worker=False,
             )
             asyncio.run(
                 runtime.get_ledger("app_config_ledger", stream_key="stream_key").append(
                     {"rps": 100}, actor="alice@example.com", notes="init", stream_key="rate-limits"
                 )
             )
+            asyncio.run(runtime.flush())
             ev1 = pub.events[0].model_dump(mode="json")
 
             class _TrackedCheckpointStorage(InMemoryCheckpointStorage):
@@ -146,12 +148,14 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 storage=InMemoryLedgerStorage(),
                 signer=signer,
                 publisher=pub,
+                background_worker=False,
             )
             asyncio.run(
                 runtime.get_ledger("app_config_ledger", stream_key="stream_key").append(
                     {"rps": 100}, actor="alice@example.com", notes="init", stream_key="rate-limits"
                 )
             )
+            asyncio.run(runtime.flush())
             ev1 = pub.events[0].model_dump(mode="json")
 
             dev_env = {"APP_API_TOKEN": "env-app-secret", "DAPR_LEDGER_INSECURE_DEV": "1"}
@@ -352,12 +356,14 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 storage=InMemoryLedgerStorage(),
                 signer=signer,
                 publisher=pub,
+                background_worker=False,
             )
             asyncio.run(
                 runtime.get_ledger("app_config_ledger", stream_key="stream_key").append(
                     {"rps": 100}, actor="alice@example.com", notes="init", stream_key="rate-limits"
                 )
             )
+            asyncio.run(runtime.flush())
             ev1 = pub.events[0].model_dump(mode="json")
             policy = AllowlistPolicy(
                 AllowlistConfig(
@@ -633,6 +639,7 @@ class TestReferenceFastApiApp(unittest.TestCase):
                             await ledger.append(
                                 {"amount": amount}, actor="alice", notes="init", stream_key="ord-1"
                             )
+                            await ledger.flush()
                             return pub.events[0].model_dump(mode="json")
                         finally:
                             await rt.close()
@@ -1019,12 +1026,14 @@ class TestReferenceFastApiApp(unittest.TestCase):
                     storage=InMemoryLedgerStorage(),
                     signer=signer,
                     publisher=pub,
+                    background_worker=False,
                 )
                 asyncio.run(
                     rt.get_ledger(ledger_id, stream_key="stream_key").append(
                         {"ok": 1}, actor="a", notes="n1", stream_key=stream_key
                     )
                 )
+                asyncio.run(rt.flush())
 
             # Fork app-a/l1/s2
             fork_pub = InMemoryEventPublisher()
@@ -1033,12 +1042,14 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 storage=InMemoryLedgerStorage(),
                 signer=signer,
                 publisher=fork_pub,
+                background_worker=False,
             )
             asyncio.run(
                 fork_rt.get_ledger("l1", stream_key="stream_key").append(
                     {"ok": 999}, actor="m", notes="fork", stream_key="s2"
                 )
             )
+            asyncio.run(fork_rt.flush())
 
             cp_store = InMemoryCheckpointStorage()
             policy = AllowlistPolicy(

@@ -86,6 +86,7 @@ class TestLoggingStyleLedger(unittest.IsolatedAsyncioTestCase):
                 storage=storage,
                 signer=signer,
                 publisher=pub,
+                background_worker=False,
             )
             cfg_ledger = dapr_ledger.get_ledger(
                 "app_config_ledger", schema=SampleConfig, stream_key="key"
@@ -103,6 +104,7 @@ class TestLoggingStyleLedger(unittest.IsolatedAsyncioTestCase):
                 notes="raise limit",
             )
             self.assertEqual((v1.version, v2.version), (1, 2))
+            self.assertEqual(await cfg_ledger.flush(), 2)
             self.assertEqual(await storage.list_unpublished("app_config_ledger"), [])
             self.assertEqual(len(pub.events), 2)
             self.assertEqual(pub.records[1][0], "ledger-entries")
@@ -182,6 +184,8 @@ class TestLoggingStyleLedger(unittest.IsolatedAsyncioTestCase):
                 {"order_id": "ord-1", "status": "paid"}, actor="checkout", notes="paid"
             )
             self.assertEqual(entry.version, 1)
+            self.assertEqual(len(await storage.list_unpublished("order_events")), 1)
+            self.assertEqual(await ledger.flush(), 0)
             self.assertEqual(len(await storage.list_unpublished("order_events")), 1)
 
             retried = await ledger.retry_unpublished()

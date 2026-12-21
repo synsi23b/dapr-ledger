@@ -149,6 +149,7 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
             )
             await l1.append({"n": 1}, actor="alice", notes="v1", stream_key="s1")
+            await l1.flush()
             ev1 = pub_ok.events[0].model_dump(mode="json")
 
             pub_fork = InMemoryEventPublisher()
@@ -162,6 +163,7 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
             )
             await l2.append({"n": 999}, actor="mallory", notes="fork", stream_key="s1")
+            await l2.flush()
             ev_fork = pub_fork.events[0].model_dump(mode="json")
 
             # 1. InMemoryCheckpointStorage: reset cursor -> active, then delete cursor
@@ -288,6 +290,7 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
             )
             for i in range(1, 5):
                 await l1.append({"v": i}, actor="alice", notes=f"v{i}", stream_key="s1")
+            await l1.flush()
             cp_store = InMemoryCheckpointStorage()
             rec = CheckpointReceiver(storage=cp_store, key_resolver=shared_resolver, policy=policy)
             for ev in pub1.events:
@@ -324,6 +327,7 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
                 key_resolver=shared_resolver,
             )
             await l_other.append({"v": 1}, actor="bob", notes="v1", stream_key="rogue")
+            await l_other.flush()
             cp_rogue = InMemoryCheckpointStorage()
             rec_permissive = CheckpointReceiver(
                 storage=cp_rogue,
@@ -393,6 +397,7 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
             )
             for i in range(1, 5):
                 await l_mid.append({"step": i}, actor="alice", notes=f"m{i}", stream_key="mid")
+            await l_mid.flush()
             for ev in pub_mid.events[2:]:  # only v3..v4 sent to WORM (start_version=3)
                 self.assertEqual(
                     (await rec.handle_event(ev.model_dump(mode="json"))).action, "SUCCESS"
@@ -675,6 +680,7 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
                 publisher=pub,
             )
             await l1.append({"n": 1}, actor="a", notes="v1", stream_key="s1")
+            await l1.flush()
             base_ev = pub.events[0].model_dump(mode="json")
 
             meter = _Meter()
@@ -737,6 +743,7 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
                 publisher=p1,
             )
             await l1.append({"n": 1}, actor="alice", notes="v1", stream_key="s1")
+            await l1.flush()
             await rec_az.handle_event(p1.events[0].model_dump(mode="json"))
 
             p2 = InMemoryEventPublisher()
@@ -749,6 +756,7 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
                 publisher=p2,
             )
             await l2.append({"n": 1}, actor="bob", notes="v1", stream_key="s2")
+            await l2.flush()
             await rec_az.handle_event(p2.events[0].model_dump(mode="json"))
             foreign_blob = blob_svc.containers["checkpoints"]["app2/orders/s2/0000000001.json"]
             blob_svc.containers["checkpoints"]["app1/orders/s1/0000000002.json"] = foreign_blob
@@ -785,6 +793,7 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
             await lm.append(
                 {"n": 1}, actor="alice", notes="t1", stream_key="target"
             )  # line 10 overall -> wait:
+            await lm.flush()
             p_fork = InMemoryEventPublisher()
             lf = Ledger(
                 app_id="app1",
@@ -795,13 +804,16 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
                 publisher=p_fork,
             )
             await lf.append({"n": 999}, actor="mallory", notes="fork", stream_key="target")
+            await lf.flush()
 
             file_cp = FileCheckpointStorage(root / "file-cp")
             await file_cp.ensure_containers()
             rec_file = CheckpointReceiver(storage=file_cp, key_resolver=resolver, policy=policy)
-            for ev in p_multi.events[:8]:
+            other_evs = [ev for ev in p_multi.events if ev.entry.stream_key == "other"]
+            target_ev = next(ev for ev in p_multi.events if ev.entry.stream_key == "target")
+            for ev in other_evs[:8]:
                 await rec_file.handle_event(ev.model_dump(mode="json"))
-            await rec_file.handle_event(p_multi.events[-1].model_dump(mode="json"))  # line 9
+            await rec_file.handle_event(target_ev.model_dump(mode="json"))  # line 9
             # Append conflicting target v1 directly to JSONL on line 10
             tmp_mem = InMemoryCheckpointStorage()
             rec_tmp = CheckpointReceiver(storage=tmp_mem, key_resolver=resolver, policy=policy)
