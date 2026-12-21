@@ -10,9 +10,10 @@ from pydantic import BaseModel, Field, ValidationError
 from dapr_ledger._internal import normalize_timestamp
 from dapr_ledger.allowlist import AllowlistPolicy
 from dapr_ledger.azure import download_blobs_with_prefix
-from dapr_ledger.models import CheckpointRecord, validate_identifier
+from dapr_ledger.errors import LedgerTamperedError
+from dapr_ledger.models import CheckpointRecord, SecurityIncident, validate_identifier
 from dapr_ledger.signing import KeyResolver
-from dapr_ledger.storage import _encode_seg, checkpoint_blob_name
+from dapr_ledger.storage import _encode_seg, checkpoint_blob_name, halt_blob_name
 from dapr_ledger.verification import (
     checkpoint_records_equivalent,
     safe_compute_checkpoint_hash,
@@ -340,25 +341,82 @@ def _matches_filter(
     return True
 
 
-async def verify_worm_jsonl(
-    path: Path | str,
+@dataclass(frozen=True, slots=True)
+class OfflineWormBatch:
+    """Structured raw Checkpoints, Halt Markers, and structural issues from offline WORM."""
+
+    records: list[tuple[str, CheckpointRecord]]
+    halts: dict[tuple[str, str, str], SecurityIncident]
+    parse_issues: list[WormRecordIssue]
+    misplaced_issues: list[WormRecordIssue]
+    stream_issues: dict[tuple[str, str, str], list[WormRecordIssue]]
+    corrupted_count: int = 0
+
+    def index_strict(self) -> dict[tuple[str, str, str], dict[int, CheckpointRecord]]:
+        """Fail closed on any structural issue, duplicate version, or fork."""
+
+        def _raise_issue(issue: WormRecordIssue) -> None:
+            reason = issue.reasons[0]
+            if reason == "corrupted_jsonl_line":
+                formatted = f"corrupted_jsonl_line:{issue.source.rsplit(':line:', 1)[-1]}"
+            elif reason == "corrupted_checkpoint_blob":
+                formatted = f"corrupted_checkpoint_blob:{issue.source}"
+            else:
+                formatted = reason
+            raise LedgerTamperedError(issue.stream_key or "__worm__", [formatted])
+
+        halt_prefixes = (
+            "corrupted_incident_jsonl_line:",
+            "corrupted_halt_blob:",
+            "invalid_halt_blob:",
+        )
+        cp_issues = [
+            *(i for i in self.parse_issues if not i.reasons[0].startswith(halt_prefixes)),
+            *self.misplaced_issues,
+            *(item for items in self.stream_issues.values() for item in items),
+        ]
+        if cp_issues:
+            _raise_issue(cp_issues[0])
+
+        indexed: dict[tuple[str, str, str], dict[int, CheckpointRecord]] = {}
+        for _, rec in self.records:
+            sid = (rec.entry.app_id, rec.entry.ledger_id, rec.entry.stream_key)
+            by_ver = indexed.setdefault(sid, {})
+            existing = by_ver.get(rec.entry.version)
+            if existing is not None:
+                reason = (
+                    f"duplicate_version:v{rec.entry.version}"
+                    if checkpoint_records_equivalent(existing, rec)
+                    else f"fork_detected:v{rec.entry.version}"
+                )
+                raise LedgerTamperedError(rec.entry.stream_key, [reason])
+            by_ver[rec.entry.version] = rec
+
+        for issue in self.parse_issues:
+            if issue.reasons[0].startswith(halt_prefixes):
+                _raise_issue(issue)
+        return indexed
+
+
+def load_worm_jsonl(
+    checkpoints_path: Path | str,
     *,
-    key_resolver: KeyResolver,
-    policy: AllowlistPolicy | None = None,
+    incidents_path: Path | str | None = None,
     app_id: str | None = None,
     ledger_id: str | None = None,
     stream_key: str | None = None,
-    allowed_key_ids: Collection[str] | None = None,
-) -> WormVerificationReport:
-    """Verify a FileCheckpointStorage `checkpoints.jsonl` WORM log offline."""
-    log_path = Path(path)
-    raw_lines = log_path.read_bytes().splitlines()
+    include_halts: bool = False,
+) -> OfflineWormBatch:
+    """Load Checkpoints (and optional Halt Markers) from JSONL without short-circuiting."""
+    log_path = Path(checkpoints_path)
+    if not log_path.is_file():
+        raise FileNotFoundError(f"WORM checkpoints JSONL not found: {log_path}")
 
-    records: list[CheckpointRecord] = []
-    sources: list[str] = []
+    records: list[tuple[str, CheckpointRecord]] = []
     parse_issues: list[WormRecordIssue] = []
+    corrupted_count = 0
 
-    for lineno, line in enumerate(raw_lines, start=1):
+    for lineno, line in enumerate(log_path.read_bytes().splitlines(), start=1):
         stripped = line.strip()
         if not stripped:
             continue
@@ -367,30 +425,43 @@ async def verify_worm_jsonl(
             rec = CheckpointRecord.model_validate_json(stripped)
         except (ValidationError, ValueError):
             parse_issues.append(WormRecordIssue(source=src, reasons=["corrupted_jsonl_line"]))
+            corrupted_count += 1
             continue
         if _matches_filter(rec, app_id, ledger_id, stream_key):
-            records.append(rec)
-            sources.append(src)
+            records.append((src, rec))
 
-    report = await verify_checkpoint_chain(
-        records,
-        key_resolver=key_resolver,
-        policy=policy,
-        expected_app_id=app_id,
-        expected_ledger_id=ledger_id,
-        expected_stream_key=stream_key,
-        allowed_key_ids=allowed_key_ids,
-        sources=sources,
-    )
-    if not parse_issues:
-        return report
-    return report.model_copy(
-        update={
-            "valid": False,
-            "total_records": report.total_records + len(parse_issues),
-            "corrupted_records": report.corrupted_records + len(parse_issues),
-            "global_issues": [*parse_issues, *report.global_issues],
-        }
+    halts: dict[tuple[str, str, str], SecurityIncident] = {}
+    if include_halts:
+        inc_path = (
+            Path(incidents_path)
+            if incidents_path is not None
+            else (cand if (cand := log_path.with_name("incidents.jsonl")).is_file() else None)
+        )
+        if inc_path is not None and inc_path.is_file():
+            for lineno, line in enumerate(inc_path.read_bytes().splitlines(), start=1):
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    inc = SecurityIncident.model_validate_json(stripped)
+                except (ValidationError, ValueError):
+                    parse_issues.append(
+                        WormRecordIssue(
+                            source=f"{inc_path}:line:{lineno}",
+                            reasons=[f"corrupted_incident_jsonl_line:{lineno}"],
+                        )
+                    )
+                    continue
+                if inc.halted and inc.app_id and inc.ledger_id and inc.stream_key:
+                    halts.setdefault((inc.app_id, inc.ledger_id, inc.stream_key), inc)
+
+    return OfflineWormBatch(
+        records=records,
+        halts=halts,
+        parse_issues=parse_issues,
+        misplaced_issues=[],
+        stream_issues={},
+        corrupted_count=corrupted_count,
     )
 
 
@@ -407,20 +478,20 @@ def _blob_prefix(app_id: str | None, ledger_id: str | None, stream_key: str | No
     return "/".join(parts) + "/"
 
 
-async def verify_worm_azure_blob(
+async def load_worm_azure_blob(
     *,
     connection_string: str | None = None,
     account_url: str | None = None,
     checkpoints_container: str = "checkpoints",
+    incidents_container: str = "incidents",
     blob_service_client: Any = None,
-    key_resolver: KeyResolver,
-    policy: AllowlistPolicy | None = None,
     app_id: str | None = None,
     ledger_id: str | None = None,
     stream_key: str | None = None,
-    allowed_key_ids: Collection[str] | None = None,
-) -> WormVerificationReport:
-    """Verify an Azure Blob WORM `checkpoints` container offline using only public keys."""
+    include_halts: bool = False,
+    caller_name: str = "load_worm_azure_blob",
+) -> OfflineWormBatch:
+    """Load Checkpoints (and optional Halt Markers) from Azure Blob without short-circuiting."""
     prefix = _blob_prefix(app_id, ledger_id, stream_key)
     downloaded = await download_blobs_with_prefix(
         container_name=checkpoints_container,
@@ -428,20 +499,21 @@ async def verify_worm_azure_blob(
         connection_string=connection_string,
         account_url=account_url,
         blob_service_client=blob_service_client,
-        caller_name="verify_worm_azure_blob",
+        caller_name=caller_name,
     )
 
-    records: list[CheckpointRecord] = []
-    sources: list[str] = []
+    records: list[tuple[str, CheckpointRecord]] = []
     parse_issues: list[WormRecordIssue] = []
     misplaced_issues: list[WormRecordIssue] = []
-    path_mismatches: dict[tuple[str, str, str], list[WormRecordIssue]] = {}
+    stream_issues: dict[tuple[str, str, str], list[WormRecordIssue]] = {}
+    corrupted_count = 0
 
     for name, raw in downloaded:
         try:
             rec = CheckpointRecord.model_validate_json(raw)
         except (ValidationError, ValueError):
             parse_issues.append(WormRecordIssue(source=name, reasons=["corrupted_checkpoint_blob"]))
+            corrupted_count += 1
             continue
         expected_name = checkpoint_blob_name(
             rec.entry.app_id, rec.entry.ledger_id, rec.entry.stream_key, rec.entry.version
@@ -464,32 +536,81 @@ async def verify_worm_azure_blob(
             continue
         if mismatch_issue is not None:
             sid = (rec.entry.app_id, rec.entry.ledger_id, rec.entry.stream_key)
-            path_mismatches.setdefault(sid, []).append(mismatch_issue)
-        records.append(rec)
-        sources.append(name)
+            stream_issues.setdefault(sid, []).append(mismatch_issue)
+        records.append((name, rec))
 
+    halts: dict[tuple[str, str, str], SecurityIncident] = {}
+    if include_halts:
+        halt_blobs = await download_blobs_with_prefix(
+            container_name=incidents_container,
+            prefix=f"halts/{prefix}",
+            connection_string=connection_string,
+            account_url=account_url,
+            blob_service_client=blob_service_client,
+            caller_name=caller_name,
+        )
+        for name, raw in halt_blobs:
+            try:
+                inc = SecurityIncident.model_validate_json(raw)
+            except (ValidationError, ValueError):
+                parse_issues.append(
+                    WormRecordIssue(source=name, reasons=[f"corrupted_halt_blob:{name}"])
+                )
+                continue
+            if (
+                not inc.halted
+                or not (inc.app_id and inc.ledger_id and inc.stream_key)
+                or name != halt_blob_name(inc.app_id, inc.ledger_id, inc.stream_key)
+            ):
+                parse_issues.append(
+                    WormRecordIssue(
+                        source=name,
+                        stream_key=inc.stream_key,
+                        reasons=[f"invalid_halt_blob:{name}"],
+                    )
+                )
+                continue
+            halts.setdefault((inc.app_id, inc.ledger_id, inc.stream_key), inc)
+
+    return OfflineWormBatch(
+        records=records,
+        halts=halts,
+        parse_issues=parse_issues,
+        misplaced_issues=misplaced_issues,
+        stream_issues=stream_issues,
+        corrupted_count=corrupted_count,
+    )
+
+
+async def _verify_offline_batch(
+    batch: OfflineWormBatch,
+    *,
+    key_resolver: KeyResolver,
+    policy: AllowlistPolicy | None,
+    app_id: str | None,
+    ledger_id: str | None,
+    stream_key: str | None,
+    allowed_key_ids: Collection[str] | None,
+) -> WormVerificationReport:
     report = await verify_checkpoint_chain(
-        records,
+        [rec for _, rec in batch.records],
         key_resolver=key_resolver,
         policy=policy,
         expected_app_id=app_id,
         expected_ledger_id=ledger_id,
         expected_stream_key=stream_key,
         allowed_key_ids=allowed_key_ids,
-        sources=sources,
+        sources=[src for src, _ in batch.records],
     )
-
-    updated_streams: list[WormStreamReport] = []
-    for s in report.streams:
-        extra = path_mismatches.get((s.app_id, s.ledger_id, s.stream_key), [])
-        if extra:
-            updated_streams.append(
-                s.model_copy(update={"valid": False, "issues": [*s.issues, *extra]})
-            )
-        else:
-            updated_streams.append(s)
-
-    extra_global = [*parse_issues, *misplaced_issues]
+    extra_global = [*batch.parse_issues, *batch.misplaced_issues]
+    if not extra_global and not batch.stream_issues:
+        return report
+    updated_streams = [
+        s.model_copy(update={"valid": False, "issues": [*s.issues, *extra]})
+        if (extra := batch.stream_issues.get((s.app_id, s.ledger_id, s.stream_key)))
+        else s
+        for s in report.streams
+    ]
     all_valid = (
         not extra_global and not report.global_issues and all(s.valid for s in updated_streams)
     )
@@ -497,8 +618,66 @@ async def verify_worm_azure_blob(
         update={
             "valid": all_valid,
             "total_records": report.total_records + len(extra_global),
-            "corrupted_records": report.corrupted_records + len(parse_issues),
+            "corrupted_records": report.corrupted_records + batch.corrupted_count,
             "streams": updated_streams,
             "global_issues": [*extra_global, *report.global_issues],
         }
+    )
+
+
+async def verify_worm_jsonl(
+    path: Path | str,
+    *,
+    key_resolver: KeyResolver,
+    policy: AllowlistPolicy | None = None,
+    app_id: str | None = None,
+    ledger_id: str | None = None,
+    stream_key: str | None = None,
+    allowed_key_ids: Collection[str] | None = None,
+) -> WormVerificationReport:
+    """Verify a FileCheckpointStorage `checkpoints.jsonl` WORM log offline."""
+    batch = load_worm_jsonl(path, app_id=app_id, ledger_id=ledger_id, stream_key=stream_key)
+    return await _verify_offline_batch(
+        batch,
+        key_resolver=key_resolver,
+        policy=policy,
+        app_id=app_id,
+        ledger_id=ledger_id,
+        stream_key=stream_key,
+        allowed_key_ids=allowed_key_ids,
+    )
+
+
+async def verify_worm_azure_blob(
+    *,
+    connection_string: str | None = None,
+    account_url: str | None = None,
+    checkpoints_container: str = "checkpoints",
+    blob_service_client: Any = None,
+    key_resolver: KeyResolver,
+    policy: AllowlistPolicy | None = None,
+    app_id: str | None = None,
+    ledger_id: str | None = None,
+    stream_key: str | None = None,
+    allowed_key_ids: Collection[str] | None = None,
+) -> WormVerificationReport:
+    """Verify an Azure Blob WORM `checkpoints` container offline using only public keys."""
+    batch = await load_worm_azure_blob(
+        connection_string=connection_string,
+        account_url=account_url,
+        checkpoints_container=checkpoints_container,
+        blob_service_client=blob_service_client,
+        app_id=app_id,
+        ledger_id=ledger_id,
+        stream_key=stream_key,
+        caller_name="verify_worm_azure_blob",
+    )
+    return await _verify_offline_batch(
+        batch,
+        key_resolver=key_resolver,
+        policy=policy,
+        app_id=app_id,
+        ledger_id=ledger_id,
+        stream_key=stream_key,
+        allowed_key_ids=allowed_key_ids,
     )

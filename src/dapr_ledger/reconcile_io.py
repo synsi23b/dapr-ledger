@@ -15,19 +15,20 @@ from typing import Any, Literal
 from urllib.parse import quote
 
 import httpx2
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field
 
 from dapr_ledger.allowlist import AllowlistPolicy
-from dapr_ledger.azure import AzureKeyVaultKeyResolver, download_blobs_with_prefix
+from dapr_ledger.azure import AzureKeyVaultKeyResolver
 from dapr_ledger.dapr_http import (
     resolve_dapr_http_url,
     validate_dapr_url,
     validate_path_segment,
 )
 from dapr_ledger.dapr_state import DaprStateLedgerStorage
-from dapr_ledger.errors import LedgerTamperedError, StorageUnavailableError
+from dapr_ledger.errors import StorageUnavailableError
 from dapr_ledger.models import (
     CheckpointRecord,
+    MetricsSummary,
     SecurityIncident,
     StreamCursor,
     StreamCursorPage,
@@ -37,15 +38,11 @@ from dapr_ledger.mongo import MongoLedgerStorage
 from dapr_ledger.postgres import PostgresLedgerStorage
 from dapr_ledger.publisher import DaprEventPublisher, EventPublisher
 from dapr_ledger.signing import KeyResolver, LocalPemKeyResolver, LocalSigner
-from dapr_ledger.storage import (
-    LedgerStorage,
-    _encode_seg,
-    checkpoint_blob_name,
-    halt_blob_name,
-)
+from dapr_ledger.storage import LedgerStorage
 from dapr_ledger.storage import WormLedgerReader as WormLedgerReader
 from dapr_ledger.storage import WormStreamReader as WormStreamReader
-from dapr_ledger.verification import checkpoint_records_equivalent
+from dapr_ledger.worm import load_worm_azure_blob, load_worm_jsonl
+from dapr_ledger.worm_state import resolve_worm_stream, synthesize_cursor
 
 logger = logging.getLogger(__name__)
 
@@ -169,9 +166,12 @@ async def shutdown_dapr_sidecar(
 
 
 def _stream_path(app_id: str, ledger_id: str, stream_key: str) -> str:
+    clean_app = validate_identifier(app_id, field_name="app_id")
+    clean_ledger = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
+    clean_stream = validate_identifier(stream_key, field_name="stream_key")
     return (
-        f"/checkpoints/{quote(app_id, safe='')}/"
-        f"{quote(ledger_id, safe='')}/{quote(stream_key, safe='')}"
+        f"/checkpoints/{quote(clean_app, safe='')}/"
+        f"{quote(clean_ledger, safe='')}/{quote(clean_stream, safe='')}"
     )
 
 
@@ -186,8 +186,8 @@ def _clean_header_value(raw: str | None, name: str) -> str | None:
     return cleaned
 
 
-class ReceiverHttpWormReader:
-    """Production HTTP WormLedgerReader backed by CheckpointReceiver's read endpoints."""
+class CheckpointReceiverClient:
+    """Unified HTTP client for CheckpointReceiver read endpoints and WormLedgerReader."""
 
     def __init__(
         self,
@@ -200,6 +200,7 @@ class ReceiverHttpWormReader:
         timeout_seconds: float = 10.0,
         max_retries: int = 4,
         retry_base_delay: float = 0.25,
+        incidents_limit: int = 1000,
         credential: Any = None,
         client: httpx2.AsyncClient | None = None,
         transport: httpx2.AsyncBaseTransport | None = None,
@@ -227,9 +228,16 @@ class ReceiverHttpWormReader:
             or retry_base_delay < 0
         ):
             raise ValueError("retry_base_delay must be finite and >= 0")
+        if (
+            isinstance(incidents_limit, bool)
+            or not isinstance(incidents_limit, int)
+            or incidents_limit < 1
+        ):
+            raise ValueError("incidents_limit must be >= 1")
         self._timeout_seconds = float(timeout_seconds)
         self._max_retries = max_retries
         self._retry_base_delay = float(retry_base_delay)
+        self._incidents_limit = incidents_limit
         self._token_lock = asyncio.Lock()
         self._injected_credential = credential
         self._owned_credential: Any = None
@@ -319,6 +327,52 @@ class ReceiverHttpWormReader:
                 raise StorageUnavailableError(f"Invalid JSON from receiver {path}: {exc}") from exc
         raise AssertionError("unreachable")  # pragma: no cover
 
+    async def __aenter__(self) -> CheckpointReceiverClient:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.close()
+
+    async def get_metrics(self) -> MetricsSummary:
+        """Fetch receiver operational metrics from GET /metrics."""
+        return MetricsSummary.model_validate(await self._get_json("/metrics"))
+
+    async def list_incidents(self, *, limit: int = 100) -> list[SecurityIncident]:
+        """Fetch recent Security Incidents from GET /incidents."""
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+            raise ValueError("limit must be a non-negative integer")
+        if limit == 0:
+            return []
+        data = await self._get_json("/incidents", params={"limit": limit})
+        return [SecurityIncident.model_validate(item) for item in data]
+
+    async def list_cursors(
+        self,
+        *,
+        app_id: str | None = None,
+        ledger_id: str | None = None,
+        status: Literal["active", "halted"] | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> StreamCursorPage:
+        """Fetch a paginated slice of Stream Cursors from GET /checkpoints."""
+        params: dict[str, Any] = {"limit": limit, "offset": offset}
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError("limit must be >= 1")
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise ValueError("offset must be >= 0")
+        if status is not None:
+            if status not in ("active", "halted"):
+                raise ValueError(f"Unsupported cursor status filter: {status!r}")
+            params["status"] = status
+        if app_id is not None:
+            params["app_id"] = validate_identifier(app_id, field_name="app_id")
+        if ledger_id is not None:
+            params["ledger_id"] = validate_identifier(
+                ledger_id, field_name="ledger_id", is_ledger_id=True
+            )
+        return StreamCursorPage.model_validate(await self._get_json("/checkpoints", params=params))
+
     async def get_cursor(
         self, app_id: str, ledger_id: str, stream_key: str
     ) -> tuple[StreamCursor | None, str | None]:
@@ -330,6 +384,8 @@ class ReceiverHttpWormReader:
     async def get_checkpoint(
         self, app_id: str, ledger_id: str, stream_key: str, version: int
     ) -> CheckpointRecord | None:
+        if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+            raise ValueError("version must be a positive integer")
         data = await self._get_json(
             f"{_stream_path(app_id, ledger_id, stream_key)}/{version}", allow_404=True
         )
@@ -346,7 +402,9 @@ class ReceiverHttpWormReader:
         self, app_id: str, ledger_id: str, stream_key: str
     ) -> SecurityIncident | None:
         if self._halted_incidents_cache is None:
-            raw_list = await self._get_json("/incidents", params={"limit": 200}, allow_404=True)
+            raw_list = await self._get_json(
+                "/incidents", params={"limit": self._incidents_limit}, allow_404=True
+            )
             cache: dict[tuple[str, str, str], SecurityIncident] = {}
             if isinstance(raw_list, list):
                 for item in raw_list:
@@ -372,373 +430,166 @@ class ReceiverHttpWormReader:
             raw_event={},
         )
 
-    async def _fast_forward_cursor(
-        self, cursor: StreamCursor, sem: asyncio.Semaphore
-    ) -> StreamCursor | None:
-        if cursor.status == "halted":
-            return cursor
-        async with sem:
-            latest_rec: CheckpointRecord | None = None
-            probe_ver = cursor.last_version + 1
-            while True:
-                rec = await self.get_checkpoint(
-                    cursor.app_id, cursor.ledger_id, cursor.stream_key, probe_ver
-                )
-                if rec is None:
-                    break
-                latest_rec = rec
-                probe_ver += 1
-            if latest_rec is None and cursor.last_version >= 1:
-                latest_rec = await self.get_checkpoint(
-                    cursor.app_id, cursor.ledger_id, cursor.stream_key, cursor.last_version
-                )
-            if latest_rec is None:
-                for cand in dict.fromkeys((cursor.start_version, 1)):
-                    if cand < 1 or cand == cursor.last_version:
-                        continue
-                    rec = await self.get_checkpoint(
-                        cursor.app_id, cursor.ledger_id, cursor.stream_key, cand
-                    )
-                    if rec is not None:
-                        latest_rec = rec
-                        probe_ver = cand + 1
-                        while (
-                            nxt := await self.get_checkpoint(
-                                cursor.app_id, cursor.ledger_id, cursor.stream_key, probe_ver
-                            )
-                        ) is not None:
-                            latest_rec = nxt
-                            probe_ver += 1
-                        break
-            if latest_rec is None:
-                return None
-        return cursor.model_copy(
-            update={
-                "start_version": latest_rec.start_version,
-                "last_version": latest_rec.entry.version,
-                "last_entry_hash": latest_rec.entry_hash,
-                "last_checkpoint_hash": latest_rec.checkpoint_hash,
-                "updated_at": latest_rec.accepted_at,
-            }
-        )
-
     async def list_stream_cursors(self, app_id: str, ledger_id: str) -> list[StreamCursor]:
         app_clean = validate_identifier(app_id, field_name="app_id")
         ledger_clean = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
         cursors: list[StreamCursor] = []
         offset = 0
-        limit = 1000
         while True:
-            data = await self._get_json(
-                "/checkpoints",
-                params={
-                    "app_id": app_clean,
-                    "ledger_id": ledger_clean,
-                    "limit": limit,
-                    "offset": offset,
-                },
+            page = await self.list_cursors(
+                app_id=app_clean, ledger_id=ledger_clean, limit=1000, offset=offset
             )
-            page = StreamCursorPage.model_validate(data)
             cursors.extend(page.items)
             if not page.has_more or not page.items:
                 break
             offset += len(page.items)
         sem = asyncio.Semaphore(_CURSOR_PROBE_CONCURRENCY)
-        gathered = await asyncio.gather(*(self._fast_forward_cursor(c, sem) for c in cursors))
+
+        async def _refresh(cursor: StreamCursor) -> StreamCursor | None:
+            if cursor.status == "halted":
+                return cursor
+            async with sem:
+                state = await resolve_worm_stream(
+                    self,
+                    cursor.app_id,
+                    cursor.ledger_id,
+                    cursor.stream_key,
+                    probe_versions=(1, cursor.start_version, cursor.last_version),
+                    fast_forward=True,
+                    known_cursor=cursor,
+                    known_halt=None,
+                )
+            return state.cursor
+
+        gathered = await asyncio.gather(*(_refresh(c) for c in cursors))
         return [c for c in gathered if c is not None]
 
 
-def _synthesize_cursor(
-    app_id: str,
-    ledger_id: str,
-    stream_key: str,
-    recs_by_ver: Mapping[int, CheckpointRecord],
-    halt_inc: SecurityIncident | None,
-) -> StreamCursor | None:
-    if not recs_by_ver and halt_inc is None:
-        return None
-    if not recs_by_ver and halt_inc is not None:
-        return StreamCursor(
-            app_id=app_id,
-            ledger_id=ledger_id,
-            stream_key=stream_key,
-            start_version=halt_inc.version or 1,
-            last_version=0,
-            last_entry_hash="",
-            last_checkpoint_hash="",
-            status="halted",
-            halted_reason=halt_inc.reason,
-            halted_at=halt_inc.detected_at,
-            updated_at=halt_inc.detected_at,
-        )
-    tip = recs_by_ver[max(recs_by_ver)]
-    return StreamCursor(
-        app_id=app_id,
-        ledger_id=ledger_id,
-        stream_key=stream_key,
-        start_version=tip.start_version,
-        last_version=tip.entry.version,
-        last_entry_hash=tip.entry_hash,
-        last_checkpoint_hash=tip.checkpoint_hash,
-        status="halted" if halt_inc is not None else "active",
-        halted_reason=halt_inc.reason if halt_inc is not None else None,
-        halted_at=halt_inc.detected_at if halt_inc is not None else None,
-        updated_at=tip.accepted_at,
-    )
+class OfflineWormReader:
+    """Fail-closed WormLedgerReader over offline JSONL or Azure Blob WORM storage."""
 
+    def __init__(self, loader: Callable[[str, str], Awaitable[None]]) -> None:
+        self._records: dict[tuple[str, str, str], dict[int, CheckpointRecord]] = {}
+        self._halts: dict[tuple[str, str, str], SecurityIncident] = {}
+        self._loader = loader
 
-class JsonlWormReader:
-    """Offline WormLedgerReader reading append-only JSONL WORM logs directly."""
-
-    def __init__(
-        self,
+    @classmethod
+    def from_jsonl(
+        cls,
         checkpoints_path: Path | str,
         *,
         incidents_path: Path | str | None = None,
-    ) -> None:
-        self.checkpoints_path = Path(checkpoints_path)
-        self.incidents_path = (
-            Path(incidents_path)
-            if incidents_path is not None
-            else (
-                cand
-                if (cand := self.checkpoints_path.with_name("incidents.jsonl")).is_file()
-                else None
+    ) -> OfflineWormReader:
+        """Create a fail-closed OfflineWormReader from append-only JSONL files."""
+        loaded = False
+
+        async def _load(_app_id: str, _ledger_id: str) -> None:
+            nonlocal loaded
+            if loaded:
+                return
+            batch = load_worm_jsonl(
+                checkpoints_path, incidents_path=incidents_path, include_halts=True
             )
-        )
-        self._records: dict[tuple[str, str, str], dict[int, CheckpointRecord]] = {}
-        self._halts: dict[tuple[str, str, str], SecurityIncident] = {}
-        self._loaded = False
+            reader._records = batch.index_strict()
+            reader._halts = dict(batch.halts)
+            loaded = True
 
-    def _ensure_loaded(self) -> None:
-        if self._loaded:
-            return
-        if not self.checkpoints_path.is_file():
-            raise FileNotFoundError(f"WORM checkpoints JSONL not found: {self.checkpoints_path}")
-        for lineno, raw in enumerate(self.checkpoints_path.read_bytes().splitlines(), start=1):
-            stripped = raw.strip()
-            if not stripped:
-                continue
-            try:
-                rec = CheckpointRecord.model_validate_json(stripped)
-            except (ValidationError, ValueError) as exc:
-                raise LedgerTamperedError("__worm__", [f"corrupted_jsonl_line:{lineno}"]) from exc
-            sid = (rec.entry.app_id, rec.entry.ledger_id, rec.entry.stream_key)
-            by_ver = self._records.setdefault(sid, {})
-            existing = by_ver.get(rec.entry.version)
-            if existing is not None:
-                reason = (
-                    f"duplicate_version:v{rec.entry.version}"
-                    if checkpoint_records_equivalent(existing, rec)
-                    else f"fork_detected:v{rec.entry.version}"
-                )
-                raise LedgerTamperedError(rec.entry.stream_key, [reason])
-            by_ver[rec.entry.version] = rec
+        reader = cls(_load)
+        return reader
 
-        if self.incidents_path is not None and self.incidents_path.is_file():
-            for lineno, raw in enumerate(self.incidents_path.read_bytes().splitlines(), start=1):
-                stripped = raw.strip()
-                if not stripped:
-                    continue
-                try:
-                    inc = SecurityIncident.model_validate_json(stripped)
-                except (ValidationError, ValueError) as exc:
-                    raise LedgerTamperedError(
-                        "__worm__", [f"corrupted_incident_jsonl_line:{lineno}"]
-                    ) from exc
-                if inc.halted and inc.app_id and inc.ledger_id and inc.stream_key:
-                    self._halts.setdefault((inc.app_id, inc.ledger_id, inc.stream_key), inc)
-        self._loaded = True
-
-    async def get_checkpoint(
-        self, app_id: str, ledger_id: str, stream_key: str, version: int
-    ) -> CheckpointRecord | None:
-        self._ensure_loaded()
-        return self._records.get((app_id, ledger_id, stream_key), {}).get(version)
-
-    async def get_latest_checkpoint(
-        self, app_id: str, ledger_id: str, stream_key: str
-    ) -> CheckpointRecord | None:
-        self._ensure_loaded()
-        by_ver = self._records.get((app_id, ledger_id, stream_key))
-        if not by_ver:
-            return None
-        return by_ver[max(by_ver)]
-
-    async def get_halt(
-        self, app_id: str, ledger_id: str, stream_key: str
-    ) -> SecurityIncident | None:
-        self._ensure_loaded()
-        return self._halts.get((app_id, ledger_id, stream_key))
-
-    async def get_cursor(
-        self, app_id: str, ledger_id: str, stream_key: str
-    ) -> tuple[StreamCursor | None, str | None]:
-        self._ensure_loaded()
-        sid = (app_id, ledger_id, stream_key)
-        cursor = _synthesize_cursor(
-            app_id, ledger_id, stream_key, self._records.get(sid, {}), self._halts.get(sid)
-        )
-        return cursor, None
-
-    async def list_stream_cursors(self, app_id: str, ledger_id: str) -> list[StreamCursor]:
-        self._ensure_loaded()
-        app_clean = validate_identifier(app_id, field_name="app_id")
-        ledger_clean = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
-        keys = {
-            sid
-            for sid in (*self._records.keys(), *self._halts.keys())
-            if sid[0] == app_clean and sid[1] == ledger_clean
-        }
-        cursors: list[StreamCursor] = []
-        for sid in sorted(keys):
-            cur = _synthesize_cursor(
-                sid[0], sid[1], sid[2], self._records.get(sid, {}), self._halts.get(sid)
-            )
-            if cur is not None:
-                cursors.append(cur)
-        return cursors
-
-    async def close(self) -> None:
-        return None
-
-
-class AzureBlobWormReader:
-    """Read-only WormLedgerReader scanning Azure Blob WORM containers without cursors."""
-
-    def __init__(
-        self,
+    @classmethod
+    def from_azure_blob(
+        cls,
         *,
         connection_string: str | None = None,
         account_url: str | None = None,
         checkpoints_container: str = "checkpoints",
         incidents_container: str = "incidents",
         blob_service_client: Any = None,
-    ) -> None:
-        self._connection_string = connection_string
-        self._account_url = account_url
-        self._checkpoints_container = checkpoints_container
-        self._incidents_container = incidents_container
-        self._blob_service_client = blob_service_client
-        self._loaded_ledgers: set[tuple[str, str]] = set()
-        self._records: dict[tuple[str, str, str], dict[int, CheckpointRecord]] = {}
-        self._halts: dict[tuple[str, str, str], SecurityIncident] = {}
+    ) -> OfflineWormReader:
+        """Create a fail-closed OfflineWormReader scanning Azure Blob WORM containers."""
+        loaded_ledgers: set[tuple[str, str]] = set()
 
-    async def _ensure_ledger_loaded(self, app_id: str, ledger_id: str) -> None:
-        pair = (app_id, ledger_id)
-        if pair in self._loaded_ledgers:
-            return
-        cp_prefix = f"{_encode_seg(app_id)}/{_encode_seg(ledger_id)}/"
-        cp_blobs = await download_blobs_with_prefix(
-            container_name=self._checkpoints_container,
-            prefix=cp_prefix,
-            connection_string=self._connection_string,
-            account_url=self._account_url,
-            blob_service_client=self._blob_service_client,
-            caller_name="AzureBlobWormReader",
-        )
-        for name, raw in cp_blobs:
-            try:
-                rec = CheckpointRecord.model_validate_json(raw)
-            except (ValidationError, ValueError) as exc:
-                raise LedgerTamperedError(
-                    "__worm__", [f"corrupted_checkpoint_blob:{name}"]
-                ) from exc
-            expected_name = checkpoint_blob_name(
-                rec.entry.app_id, rec.entry.ledger_id, rec.entry.stream_key, rec.entry.version
+        async def _load(app_id: str, ledger_id: str) -> None:
+            pair = (app_id, ledger_id)
+            if pair in loaded_ledgers:
+                return
+            batch = await load_worm_azure_blob(
+                connection_string=connection_string,
+                account_url=account_url,
+                checkpoints_container=checkpoints_container,
+                incidents_container=incidents_container,
+                blob_service_client=blob_service_client,
+                app_id=app_id,
+                ledger_id=ledger_id,
+                include_halts=True,
+                caller_name="OfflineWormReader",
             )
-            if name != expected_name:
-                raise LedgerTamperedError(
-                    rec.entry.stream_key, [f"blob_path_mismatch:expected_{expected_name}"]
-                )
-            sid = (rec.entry.app_id, rec.entry.ledger_id, rec.entry.stream_key)
-            by_ver = self._records.setdefault(sid, {})
-            existing = by_ver.get(rec.entry.version)
-            if existing is not None:
-                reason = (
-                    f"duplicate_version:v{rec.entry.version}"
-                    if checkpoint_records_equivalent(existing, rec)
-                    else f"fork_detected:v{rec.entry.version}"
-                )
-                raise LedgerTamperedError(rec.entry.stream_key, [reason])
-            by_ver[rec.entry.version] = rec
+            indexed = batch.index_strict()
+            for sid, by_ver in indexed.items():
+                reader._records.setdefault(sid, {}).update(by_ver)
+            for sid, inc in batch.halts.items():
+                reader._halts.setdefault(sid, inc)
+            loaded_ledgers.add(pair)
 
-        halt_prefix = f"halts/{_encode_seg(app_id)}/{_encode_seg(ledger_id)}/"
-        halt_blobs = await download_blobs_with_prefix(
-            container_name=self._incidents_container,
-            prefix=halt_prefix,
-            connection_string=self._connection_string,
-            account_url=self._account_url,
-            blob_service_client=self._blob_service_client,
-            caller_name="AzureBlobWormReader",
+        reader = cls(_load)
+        return reader
+
+    def _cursor_for(self, sid: tuple[str, str, str]) -> StreamCursor | None:
+        by_ver = self._records.get(sid)
+        tip = by_ver[max(by_ver)] if by_ver else None
+        return synthesize_cursor(
+            app_id=sid[0],
+            ledger_id=sid[1],
+            stream_key=sid[2],
+            tip=tip,
+            halt=self._halts.get(sid),
         )
-        for name, raw in halt_blobs:
-            try:
-                inc = SecurityIncident.model_validate_json(raw)
-            except (ValidationError, ValueError) as exc:
-                raise LedgerTamperedError("__worm__", [f"corrupted_halt_blob:{name}"]) from exc
-            if (
-                not inc.halted
-                or not (inc.app_id and inc.ledger_id and inc.stream_key)
-                or name != halt_blob_name(inc.app_id, inc.ledger_id, inc.stream_key)
-            ):
-                raise LedgerTamperedError(
-                    inc.stream_key or "__worm__", [f"invalid_halt_blob:{name}"]
-                )
-            self._halts.setdefault((inc.app_id, inc.ledger_id, inc.stream_key), inc)
-        self._loaded_ledgers.add(pair)
 
     async def get_checkpoint(
         self, app_id: str, ledger_id: str, stream_key: str, version: int
     ) -> CheckpointRecord | None:
-        await self._ensure_ledger_loaded(app_id, ledger_id)
+        await self._loader(app_id, ledger_id)
         return self._records.get((app_id, ledger_id, stream_key), {}).get(version)
 
     async def get_latest_checkpoint(
         self, app_id: str, ledger_id: str, stream_key: str
     ) -> CheckpointRecord | None:
-        await self._ensure_ledger_loaded(app_id, ledger_id)
+        await self._loader(app_id, ledger_id)
         by_ver = self._records.get((app_id, ledger_id, stream_key))
-        if not by_ver:
-            return None
-        return by_ver[max(by_ver)]
+        return by_ver[max(by_ver)] if by_ver else None
 
     async def get_halt(
         self, app_id: str, ledger_id: str, stream_key: str
     ) -> SecurityIncident | None:
-        await self._ensure_ledger_loaded(app_id, ledger_id)
+        await self._loader(app_id, ledger_id)
         return self._halts.get((app_id, ledger_id, stream_key))
 
     async def get_cursor(
         self, app_id: str, ledger_id: str, stream_key: str
     ) -> tuple[StreamCursor | None, str | None]:
-        await self._ensure_ledger_loaded(app_id, ledger_id)
-        sid = (app_id, ledger_id, stream_key)
-        cursor = _synthesize_cursor(
-            app_id, ledger_id, stream_key, self._records.get(sid, {}), self._halts.get(sid)
-        )
-        return cursor, None
+        await self._loader(app_id, ledger_id)
+        return self._cursor_for((app_id, ledger_id, stream_key)), None
 
     async def list_stream_cursors(self, app_id: str, ledger_id: str) -> list[StreamCursor]:
         app_clean = validate_identifier(app_id, field_name="app_id")
         ledger_clean = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
-        await self._ensure_ledger_loaded(app_clean, ledger_clean)
+        await self._loader(app_clean, ledger_clean)
         keys = {
             sid
             for sid in (*self._records.keys(), *self._halts.keys())
             if sid[0] == app_clean and sid[1] == ledger_clean
         }
-        cursors: list[StreamCursor] = []
-        for sid in sorted(keys):
-            cur = _synthesize_cursor(
-                sid[0], sid[1], sid[2], self._records.get(sid, {}), self._halts.get(sid)
-            )
-            if cur is not None:
-                cursors.append(cur)
-        return cursors
+        return [cur for sid in sorted(keys) if (cur := self._cursor_for(sid)) is not None]
 
     async def close(self) -> None:
         return None
+
+    async def __aenter__(self) -> OfflineWormReader:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.close()
 
 
 def _parse_bool(raw: str | None, *, default: bool = False) -> bool:
@@ -1316,14 +1167,16 @@ async def open_gate_resources(
                     raise ValueError(
                         "WORM_SOURCE=jsonl requires --worm-jsonl or CHECKPOINT_WORM_FILE"
                     )
-                worm_reader = JsonlWormReader(cfg.worm_jsonl, incidents_path=cfg.incidents_jsonl)
+                worm_reader = OfflineWormReader.from_jsonl(
+                    cfg.worm_jsonl, incidents_path=cfg.incidents_jsonl
+                )
             elif cfg.worm_source == "azure":
                 if not cfg.azure_account_url and not cfg.azure_connection_string:
                     raise ValueError(
                         "WORM_SOURCE=azure requires AZURE_STORAGE_ACCOUNT_URL or "
                         "AZURE_STORAGE_CONNECTION_STRING"
                     )
-                worm_reader = AzureBlobWormReader(
+                worm_reader = OfflineWormReader.from_azure_blob(
                     connection_string=cfg.azure_connection_string,
                     account_url=cfg.azure_account_url,
                     checkpoints_container=cfg.checkpoints_container,
@@ -1332,7 +1185,7 @@ async def open_gate_resources(
             else:
                 if not cfg.receiver_url:
                     raise ValueError("WORM_SOURCE=receiver requires RECEIVER_URL")
-                worm_reader = ReceiverHttpWormReader(
+                worm_reader = CheckpointReceiverClient(
                     cfg.receiver_url,
                     bearer_token=cfg.receiver_bearer_token,
                     entra_scope=cfg.receiver_entra_scope,

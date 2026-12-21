@@ -43,7 +43,7 @@ from dapr_ledger.models import (  # noqa: E402
     StreamCursor,
 )
 from dapr_ledger.reconcile import reconcile_ledgers, replay_ahead_entries  # noqa: E402
-from dapr_ledger.reconcile_io import JsonlWormReader  # noqa: E402
+from dapr_ledger.reconcile_io import OfflineWormReader  # noqa: E402
 from dapr_ledger.storage import policy_blob_name, validate_append_continuity  # noqa: E402
 from dapr_ledger.testing import (  # noqa: E402
     InMemoryCheckpointStorage,
@@ -508,7 +508,7 @@ class TestLedgerScopedOneWayChainReset(unittest.IsolatedAsyncioTestCase):
             app_id="app1",
             ledger_ids=["orders"],
             producer_storage=clean_db,
-            worm_reader=JsonlWormReader(worm_path),
+            worm_reader=OfflineWormReader.from_jsonl(worm_path),
             key_resolver=self.resolver,
             mode="restore",
         )
@@ -1375,7 +1375,7 @@ class TestLedgerScopedOneWayChainReset(unittest.IsolatedAsyncioTestCase):
             app_id="app1",
             ledger_ids=["orders"],
             producer_storage=rec_prod,
-            worm_reader=JsonlWormReader(empty_jsonl),
+            worm_reader=OfflineWormReader.from_jsonl(empty_jsonl),
             key_resolver=self.resolver,
             mode="verify",
             replay_ahead=False,
@@ -1427,7 +1427,7 @@ class TestLedgerScopedOneWayChainReset(unittest.IsolatedAsyncioTestCase):
             app_id="app1",
             ledger_ids=["orders"],
             producer_storage=norm_prod,
-            worm_reader=JsonlWormReader(fcp_gate.checkpoints_path),
+            worm_reader=OfflineWormReader.from_jsonl(fcp_gate.checkpoints_path),
             key_resolver=self.resolver,
             mode="verify",
             replay_ahead=False,

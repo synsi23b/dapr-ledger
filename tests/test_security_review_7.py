@@ -41,9 +41,8 @@ from dapr_ledger.models import (
 )
 from dapr_ledger.reconcile import cutover_stream_epoch, reconcile_ledgers
 from dapr_ledger.reconcile_io import (
-    AzureBlobWormReader,
-    JsonlWormReader,
-    ReceiverHttpWormReader,
+    CheckpointReceiverClient,
+    OfflineWormReader,
     ReconcileGateConfig,
     open_gate_resources,
 )
@@ -145,7 +144,7 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
             report = await reconcile_ledgers(
                 app_id="app1",
                 ledger_ids=["led1"],
-                worm_reader=JsonlWormReader(jsonl),
+                worm_reader=OfflineWormReader.from_jsonl(jsonl),
                 producer_storage=storage,
                 publisher=None,
                 key_resolver=resolver,
@@ -169,7 +168,7 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
             report2 = await reconcile_ledgers(
                 app_id="app1",
                 ledger_ids=["led1"],
-                worm_reader=JsonlWormReader(jsonl),
+                worm_reader=OfflineWormReader.from_jsonl(jsonl),
                 producer_storage=storage,
                 publisher=None,
                 key_resolver=resolver,
@@ -295,7 +294,7 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
                     )
                 return httpx2.Response(404)
 
-            reader = ReceiverHttpWormReader(
+            reader = CheckpointReceiverClient(
                 "http://127.0.0.1:8080",
                 transport=httpx2.MockTransport(handler),
             )
@@ -380,13 +379,17 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
             dup_jsonl = Path(td) / "dup.jsonl"
             _write_jsonl(dup_jsonl, [cp1, cp1])
             with self.assertRaisesRegex(LedgerTamperedError, "duplicate_version:v1"):
-                await JsonlWormReader(dup_jsonl).get_checkpoint("app1", "led1", "s1", 1)
+                await OfflineWormReader.from_jsonl(dup_jsonl).get_checkpoint(
+                    "app1", "led1", "s1", 1
+                )
 
             fork_jsonl = Path(td) / "fork.jsonl"
             cp_fork = cp1.model_copy(update={"entry_hash": "0" * 64})
             _write_jsonl(fork_jsonl, [cp1, cp_fork])
             with self.assertRaisesRegex(LedgerTamperedError, "fork_detected:v1"):
-                await JsonlWormReader(fork_jsonl).get_checkpoint("app1", "led1", "s1", 1)
+                await OfflineWormReader.from_jsonl(fork_jsonl).get_checkpoint(
+                    "app1", "led1", "s1", 1
+                )
 
             bad_halt = SecurityIncident(
                 incident_id="inc-bad",
@@ -409,9 +412,11 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
                     ]
                 return [(cp_blob, cp1.model_dump_json().encode("utf-8"))]
 
-            az_reader = AzureBlobWormReader(connection_string="UseDevelopmentStorage=true")
+            az_reader = OfflineWormReader.from_azure_blob(
+                connection_string="UseDevelopmentStorage=true"
+            )
             with patch(
-                "dapr_ledger.reconcile_io.download_blobs_with_prefix",
+                "dapr_ledger.worm.download_blobs_with_prefix",
                 new=AsyncMock(side_effect=fake_download),
             ):
                 with self.assertRaisesRegex(LedgerTamperedError, "invalid_halt_blob:"):
@@ -421,9 +426,11 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
                 raw_cp = cp1.model_dump_json().encode("utf-8")
                 return [(cp_blob, raw_cp), (cp_blob, raw_cp)]
 
-            az_dup = AzureBlobWormReader(connection_string="UseDevelopmentStorage=true")
+            az_dup = OfflineWormReader.from_azure_blob(
+                connection_string="UseDevelopmentStorage=true"
+            )
             with patch(
-                "dapr_ledger.reconcile_io.download_blobs_with_prefix",
+                "dapr_ledger.worm.download_blobs_with_prefix",
                 new=AsyncMock(side_effect=fake_dup_cp),
             ):
                 with self.assertRaisesRegex(LedgerTamperedError, "duplicate_version:v1"):
@@ -962,7 +969,7 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
                 {"bearer_token": "tok\r\nEvil: 1"},
             ):
                 with self.assertRaises(ValueError):
-                    ReceiverHttpWormReader("http://127.0.0.1:8080", **bad_kwargs)
+                    CheckpointReceiverClient("http://127.0.0.1:8080", **bad_kwargs)
 
             if importlib.util.find_spec("fastapi") is not None:
                 from dapr_ledger.reference.config import ReferenceConfig
@@ -986,7 +993,7 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
                 return httpx2.Response(404)
 
             cred = _SlowCredential()
-            reader = ReceiverHttpWormReader(
+            reader = CheckpointReceiverClient(
                 "http://127.0.0.1:8080",
                 entra_scope="api://rx/.default",
                 credential=cred,

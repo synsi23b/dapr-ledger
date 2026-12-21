@@ -38,19 +38,19 @@
         "src/dapr_ledger/testing.py": 95.2,
         "src/dapr_ledger/verification.py": 100.0,
         "src/dapr_ledger/version.py": 100.0,
-        "src/dapr_ledger/worm.py": 98.7,
+        "src/dapr_ledger/worm.py": 98.8,
         "src/dapr_ledger/worm_state.py": 99.5
       }
     },
     "cli": {
       "source": "tools/ledger-cli/ledger_cli",
       "test_dir": "tools/ledger-cli/tests",
-      "total_min": 77.3,
+      "total_min": 77.9,
       "files": {
         "tools/ledger-cli/ledger_cli/__init__.py": 100.0,
         "tools/ledger-cli/ledger_cli/attacks.py": 88.9,
         "tools/ledger-cli/ledger_cli/cli.py": 57.5,
-        "tools/ledger-cli/ledger_cli/client.py": 91.0
+        "tools/ledger-cli/ledger_cli/client.py": 96.4
       }
     }
   }

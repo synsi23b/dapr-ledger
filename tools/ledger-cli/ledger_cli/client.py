@@ -29,24 +29,22 @@ from dapr_ledger import (
 )
 from dapr_ledger._internal import utc_now_iso
 from dapr_ledger.dapr_http import resolve_dapr_http_url, validate_dapr_url, validate_path_segment
-from dapr_ledger.models import (
-    CheckpointRecord,
-    SecurityIncident,
-    StreamCursor,
-    validate_identifier,
-)
-from dapr_ledger.reconcile_io import JsonlWormReader
+from dapr_ledger.errors import StorageUnavailableError
+from dapr_ledger.reconcile_io import CheckpointReceiverClient, OfflineWormReader
 from dapr_ledger.signing import KeyResolver
-from dapr_ledger.storage import _encode_seg
 
 
-def _receiver_stream_path(app_id: str, ledger_id: str, stream: str) -> str:
-    clean_app = validate_identifier(app_id, field_name="app_id")
-    clean_ledger = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
-    clean_stream = validate_identifier(stream, field_name="stream_key")
-    return (
-        f"/checkpoints/{_encode_seg(clean_app)}/"
-        f"{_encode_seg(clean_ledger)}/{_encode_seg(clean_stream)}"
+def _open_receiver(
+    cfg: CliConfig, *, transport: httpx2.AsyncBaseTransport | None = None
+) -> CheckpointReceiverClient:
+    return CheckpointReceiverClient(
+        cfg.receiver_url,
+        bearer_token=cfg.receiver_bearer_token,
+        entra_scope=cfg.receiver_entra_scope,
+        actor=cfg.receiver_actor,
+        roles=cfg.receiver_roles,
+        timeout_seconds=cfg.timeout_seconds,
+        transport=transport,
     )
 
 
@@ -65,6 +63,9 @@ class CliConfig:
     public_key_export_path: Path | None = None
     receiver_url: str = "http://localhost:8000"
     receiver_actor: str = "ledger-cli"
+    receiver_bearer_token: str | None = None
+    receiver_entra_scope: str | None = None
+    receiver_roles: str | None = None
     timeout_seconds: float = 5.0
 
     def __post_init__(self) -> None:
@@ -152,6 +153,21 @@ class CliConfig:
                 ov["receiver_actor"]
                 if "receiver_actor" in ov
                 else (env.get("RECEIVER_ACTOR", "").strip() or "ledger-cli")
+            ),
+            receiver_bearer_token=(
+                ov["receiver_bearer_token"]
+                if "receiver_bearer_token" in ov
+                else (env.get("RECEIVER_BEARER_TOKEN", "").strip() or None)
+            ),
+            receiver_entra_scope=(
+                ov["receiver_entra_scope"]
+                if "receiver_entra_scope" in ov
+                else (env.get("RECEIVER_ENTRA_SCOPE", "").strip() or None)
+            ),
+            receiver_roles=(
+                ov["receiver_roles"]
+                if "receiver_roles" in ov
+                else (env.get("RECEIVER_ROLES", "").strip() or None)
             ),
             timeout_seconds=(
                 ov["timeout_seconds"]
@@ -499,147 +515,39 @@ async def op_receiver(
     transport: httpx2.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
     """Query the Checkpoint Receiver read API."""
-    base = cfg.receiver_url.rstrip("/")
-    if action == "metrics":
-        path = "/metrics"
-        params: dict[str, Any] | None = None
-    elif action == "incidents":
-        path = "/incidents"
-        params = {"limit": limit}
-    elif action == "checkpoints":
-        path = "/checkpoints"
-        params = {"limit": limit, "offset": offset}
-        if app_id is not None:
-            params["app_id"] = app_id
-        if ledger_id is not None:
-            params["ledger_id"] = ledger_id
-        if status is not None:
-            params["status"] = status
-    elif action == "cursor":
-        if not stream:
-            raise ValueError("stream is required for receiver cursor")
-        path = _receiver_stream_path(cfg.app_id, cfg.ledger_id, stream)
-        params = None
-    elif action == "checkpoint":
-        if not stream or not isinstance(version, int) or isinstance(version, bool) or version < 1:
-            raise ValueError(
-                "stream and positive integer version are required for receiver checkpoint"
+    async with _open_receiver(cfg, transport=transport) as rx:
+        if action == "metrics":
+            return (await rx.get_metrics()).model_dump(mode="json")
+        if action == "incidents":
+            items = await rx.list_incidents(limit=limit)
+            return {"count": len(items), "items": [i.model_dump(mode="json") for i in items]}
+        if action == "checkpoints":
+            page = await rx.list_cursors(
+                app_id=app_id, ledger_id=ledger_id, status=status, limit=limit, offset=offset
             )
-        path = f"{_receiver_stream_path(cfg.app_id, cfg.ledger_id, stream)}/{version}"
-        params = None
-    else:
-        raise ValueError(f"Unsupported receiver action: {action!r}")
-
-    headers = {"X-Actor": cfg.receiver_actor}
-    async with httpx2.AsyncClient(
-        base_url=base,
-        timeout=cfg.timeout_seconds,
-        transport=transport,
-    ) as client:
-        resp = await client.get(path, params=params, headers=headers)
-        resp.raise_for_status()
-        data = resp.json()
-        if isinstance(data, list):
-            return {"count": len(data), "items": data}
-        if isinstance(data, dict):
-            return data
-        return {"result": data}
-
-
-class _ReceiverWormStreamReader:
-    """Read-only WormStreamReader adapter backed by the Checkpoint Receiver HTTP API."""
-
-    def __init__(self, client: httpx2.AsyncClient, *, receiver_actor: str) -> None:
-        self._client = client
-        self._headers = {"X-Actor": receiver_actor}
-
-    async def get_cursor(
-        self, app_id: str, ledger_id: str, stream_key: str
-    ) -> tuple[StreamCursor | None, str | None]:
-        resp = await self._client.get(
-            _receiver_stream_path(app_id, ledger_id, stream_key), headers=self._headers
-        )
-        if resp.status_code == 404:
-            return None, None
-        resp.raise_for_status()
-        return StreamCursor.model_validate(resp.json()), None
-
-    async def get_halt(
-        self, app_id: str, ledger_id: str, stream_key: str
-    ) -> SecurityIncident | None:
-        resp = await self._client.get("/incidents", params={"limit": 1000}, headers=self._headers)
-        if resp.status_code == 404:
-            return None
-        resp.raise_for_status()
-        for item in resp.json():
-            inc = SecurityIncident.model_validate(item)
+            return page.model_dump(mode="json")
+        if action == "cursor":
+            if not stream:
+                raise ValueError("stream is required for receiver cursor")
+            cur, _ = await rx.get_cursor(cfg.app_id, cfg.ledger_id, stream)
+            if cur is None:
+                raise StorageUnavailableError(f"Stream cursor {stream!r} not found")
+            return cur.model_dump(mode="json")
+        if action == "checkpoint":
             if (
-                inc.halted
-                and inc.app_id == app_id
-                and inc.ledger_id == ledger_id
-                and inc.stream_key == stream_key
+                not stream
+                or not isinstance(version, int)
+                or isinstance(version, bool)
+                or version < 1
             ):
-                return inc
-        return None
-
-    async def get_latest_checkpoint(
-        self, app_id: str, ledger_id: str, stream_key: str
-    ) -> CheckpointRecord | None:
-        return None
-
-    async def get_checkpoint(
-        self, app_id: str, ledger_id: str, stream_key: str, version: int
-    ) -> CheckpointRecord | None:
-        resp = await self._client.get(
-            f"{_receiver_stream_path(app_id, ledger_id, stream_key)}/{version}",
-            headers=self._headers,
-        )
-        if resp.status_code == 404:
-            return None
-        resp.raise_for_status()
-        return CheckpointRecord.model_validate(resp.json())
-
-
-async def _fetch_worm_from_receiver(
-    cfg: CliConfig,
-    *,
-    stream: str,
-    transport: httpx2.AsyncBaseTransport | None = None,
-) -> LoadedWormStream:
-    async with httpx2.AsyncClient(
-        base_url=cfg.receiver_url.rstrip("/"),
-        timeout=cfg.timeout_seconds,
-        transport=transport,
-    ) as client:
-        reader = _ReceiverWormStreamReader(client, receiver_actor=cfg.receiver_actor)
-        loaded = await load_worm_checkpoints_for_stream(
-            reader=reader,
-            app_id=cfg.app_id,
-            ledger_id=cfg.ledger_id,
-            stream_key=stream,
-        )
-    if loaded.missing_versions:
-        raise LedgerTamperedError(
-            stream, [f"missing_worm_checkpoint:v{v}" for v in loaded.missing_versions]
-        )
-    return loaded
-
-
-async def _load_worm_from_jsonl(
-    path: Path, *, app_id: str, ledger_id: str, stream: str
-) -> LoadedWormStream:
-    reader = JsonlWormReader(path)
-    loaded = await load_worm_checkpoints_for_stream(
-        reader=reader,
-        app_id=app_id,
-        ledger_id=ledger_id,
-        stream_key=stream,
-    )
-    if loaded.missing_versions:
-        raise LedgerTamperedError(
-            stream, [f"missing_worm_checkpoint:v{v}" for v in loaded.missing_versions]
-        )
-    return loaded
+                raise ValueError(
+                    "stream and positive integer version are required for receiver checkpoint"
+                )
+            cp = await rx.get_checkpoint(cfg.app_id, cfg.ledger_id, stream, version)
+            if cp is None:
+                raise StorageUnavailableError(f"Checkpoint {stream!r} v{version} not found")
+            return cp.model_dump(mode="json")
+    raise ValueError(f"Unsupported receiver action: {action!r}")
 
 
 async def op_reconcile(
@@ -659,13 +567,22 @@ async def op_reconcile(
     receiver_transport: httpx2.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
     """Diff producer storage against WORM checkpoints and optionally restore or cut over."""
-    loaded = (
-        await _load_worm_from_jsonl(
-            worm_jsonl, app_id=cfg.app_id, ledger_id=cfg.ledger_id, stream=stream
-        )
+    worm_reader = (
+        OfflineWormReader.from_jsonl(worm_jsonl)
         if worm_jsonl is not None
-        else await _fetch_worm_from_receiver(cfg, stream=stream, transport=receiver_transport)
+        else _open_receiver(cfg, transport=receiver_transport)
     )
+    async with worm_reader:
+        loaded: LoadedWormStream = await load_worm_checkpoints_for_stream(
+            reader=worm_reader,
+            app_id=cfg.app_id,
+            ledger_id=cfg.ledger_id,
+            stream_key=stream,
+        )
+    if loaded.missing_versions:
+        raise LedgerTamperedError(
+            stream, [f"missing_worm_checkpoint:v{v}" for v in loaded.missing_versions]
+        )
     worm_records = loaded.records
     cursor = loaded.cursor
     halt_incident = loaded.halt_incident

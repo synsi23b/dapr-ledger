@@ -44,7 +44,7 @@ from dapr_ledger import (
 from dapr_ledger.azure import AzureBlobCheckpointStorage, AzureKeyVaultKeyResolver
 from dapr_ledger.models import SecurityIncident, StoredLedgerEntry
 from dapr_ledger.mongo import MongoLedgerStorage
-from dapr_ledger.reconcile_io import AzureBlobWormReader
+from dapr_ledger.reconcile_io import OfflineWormReader
 
 
 class _ReadOnlySigner:
@@ -293,7 +293,7 @@ class GapChecker:
         if halted:
             global_problems.append(f"halted stream(s): {', '.join(halted)}")
 
-        reader = AzureBlobWormReader(
+        reader = OfflineWormReader.from_azure_blob(
             connection_string=self.args.azure_connection_string,
             checkpoints_container=self.args.checkpoints_container,
             incidents_container=self.args.incidents_container,
@@ -331,7 +331,7 @@ class GapChecker:
         self,
         stream: str,
         worm_stream: Any,
-        reader: AzureBlobWormReader,
+        reader: OfflineWormReader,
         produced: dict[str, Any] | None,
     ) -> StreamResult:
         res = StreamResult(stream=stream)
