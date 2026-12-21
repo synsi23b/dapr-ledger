@@ -743,13 +743,13 @@ class TestLedgerScopedOneWayChainReset(unittest.IsolatedAsyncioTestCase):
         from unittest.mock import patch
 
         from dapr_ledger.models import StreamSnapshot, StreamSnapshotData
+        from dapr_ledger.policy import ProducerChainResetInspector
         from dapr_ledger.signing import SignerKeyResolver
         from dapr_ledger.verification import (
             _entry_to_canonical_dict,
             canonical_entry_digest,
             canonical_snapshot_digest,
             verify_entry,
-            verify_producer_policy_snapshot,
         )
         from dapr_ledger.worm import verify_stream_checkpoints
         from tests._fake_azure import FakeBlobServiceClient as _FakeBlobServiceClient
@@ -794,7 +794,7 @@ class TestLedgerScopedOneWayChainReset(unittest.IsolatedAsyncioTestCase):
                 chain_reset="yes",  # type: ignore[arg-type]
             )
 
-        # verify_producer_policy_snapshot unauthorized key & invalid (version, hash)
+        # ProducerChainResetInspector unauthorized key, invalid (version, hash), and cached()
         prod_pol = InMemoryLedgerStorage()
         bad_snap_data = StreamSnapshotData(
             app_id="app1",
@@ -819,26 +819,30 @@ class TestLedgerScopedOneWayChainReset(unittest.IsolatedAsyncioTestCase):
                 signature=ssig,
             ),
         )
-        with self.assertRaisesRegex(LedgerTamperedError, "policy:invalid_policy_state"):
-            await verify_producer_policy_snapshot(
-                prod_pol,
-                app_id="app1",
-                ledger_id="orders",
-                key_resolver=self.resolver,
-            )
+        inspector = ProducerChainResetInspector(prod_pol, app_id="app1", key_resolver=self.resolver)
+        bad_status = await inspector.inspect("orders")
+        self.assertEqual(bad_status.state, "tampered")
+        self.assertFalse(bad_status.allows_chain_reset)
+        self.assertIn("policy:invalid_policy_state", bad_status.tamper_reasons)
+
         strict_pol = AllowlistPolicy(
             AllowlistConfig(
                 apps={"app1": AppAllowlistEntry(ledgers=["orders"], key_ids=["other-key"])}
             )
         )
-        with self.assertRaisesRegex(LedgerTamperedError, "policy:unauthorized_key_id"):
-            await verify_producer_policy_snapshot(
-                prod_pol,
-                app_id="app1",
-                ledger_id="orders",
-                key_resolver=self.resolver,
-                policy=strict_pol,
-            )
+        cached_inspector = ProducerChainResetInspector(
+            prod_pol,
+            app_id="app1",
+            key_resolver=self.resolver,
+            allowlist=strict_pol,
+        ).cached()
+        unauth_status = await cached_inspector.inspect("orders")
+        self.assertEqual(unauth_status.state, "tampered")
+        self.assertFalse(unauth_status.allows_chain_reset)
+        self.assertTrue(
+            any(r.startswith("policy:unauthorized_key_id") for r in unauth_status.tamper_reasons)
+        )
+        self.assertIs(await cached_inspector.inspect("orders"), unauth_status)
 
         # 2. worm.py: invalid genesis/prev_hash/not_opted_in chain_reset checks
         e1_data = LedgerEntryData(
@@ -1210,7 +1214,7 @@ class TestLedgerScopedOneWayChainReset(unittest.IsolatedAsyncioTestCase):
             algorithm="ES256",
             signature=e1_s,
         )
-        with self.assertLogs("dapr_ledger.checkpoint", level="ERROR"):
+        with self.assertLogs("dapr_ledger.policy", level="ERROR"):
             await rx2.handle_event(ev_opt.model_dump(mode="json"))
         e1_w2_data = e1_data.model_copy(update={"stream_key": "w2"})
         e1_w2_d = canonical_entry_digest(e1_w2_data)
@@ -1281,7 +1285,7 @@ class TestLedgerScopedOneWayChainReset(unittest.IsolatedAsyncioTestCase):
             algorithm="ES256",
             signature=eb_s,
         )
-        with self.assertLogs("dapr_ledger.checkpoint", level="ERROR"):
+        with self.assertLogs("dapr_ledger.policy", level="ERROR"):
             await rx2.handle_event(ev_bill.model_dump(mode="json"))
 
         # 6. Reconcile ahead reset + tampered policy snapshot in reconcile
@@ -1433,6 +1437,58 @@ class TestLedgerScopedOneWayChainReset(unittest.IsolatedAsyncioTestCase):
         ).run_gate(["orders"], mode="verify", replay_ahead=False)
         self.assertFalse(gate_bad.ok)
         self.assertEqual(gate_bad.ledgers[0].streams[0].status, "tampered")
+
+    async def test_policy_module_multi_replica_receiver_opt_in_race(self) -> None:
+        from dapr_ledger.models import LedgerEntryData, LedgerPolicyRecord
+        from dapr_ledger.policy import ReceiverChainResetSeal, _step_policy
+
+        # Pure monotonic transition helper edges
+        self.assertEqual(_step_policy("opt_in", want_reset=True), (True, None, None))
+        self.assertEqual(_step_policy("sealed", want_reset=False), (False, None, None))
+        self.assertEqual(
+            _step_policy("unset", want_reset=True, eligible=False, seal_on_strict=False),
+            (False, None, "ineligible"),
+        )
+        self.assertEqual(
+            _step_policy("unset", want_reset=False, seal_on_strict=True),
+            (False, "sealed", None),
+        )
+
+        # Simulate another replica sealing WORM right after this replica writes opt_in
+        cp_store = InMemoryCheckpointStorage()
+        orig_put = cp_store.put_ledger_policy_if_absent
+
+        async def racing_put(record: LedgerPolicyRecord) -> None:
+            await orig_put(record)
+            if record.marker == "opt_in":
+                await orig_put(
+                    LedgerPolicyRecord(
+                        app_id=record.app_id,
+                        ledger_id=record.ledger_id,
+                        marker="sealed",
+                        recorded_at="2026-12-21T00:00:00Z",
+                    )
+                )
+
+        cp_store.put_ledger_policy_if_absent = racing_put  # type: ignore[method-assign]
+        seal = ReceiverChainResetSeal(cp_store, self.policy)
+        entry = LedgerEntryData(
+            app_id="app1",
+            ledger_id="orders",
+            ledger_module_version="0.3.0",
+            stream_key="race-s1",
+            version=1,
+            allow_chain_reset=True,
+            actor="alice",
+            notes="genesis",
+            timestamp="2026-12-21T00:00:00Z",
+            prev_hash=None,
+            payload={"k": 1},
+        )
+        self.assertFalse(await seal.allows_entry_chain_reset(entry, is_empty_stream=True))
+        self.assertIn("sealed", await cp_store.get_ledger_policy("app1", "orders"))
+        # Subsequent call hits cached sealed state directly
+        self.assertFalse(await seal.allows_chain_reset("app1", "orders"))
 
 
 if __name__ == "__main__":

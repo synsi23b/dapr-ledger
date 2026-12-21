@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import base64
 import inspect
 import logging
@@ -20,9 +19,6 @@ from dapr_ledger.errors import (
 )
 from dapr_ledger.jcs import canonicalize
 from dapr_ledger.models import (
-    POLICY_OPT_IN_HASH,
-    POLICY_SEALED_HASH,
-    POLICY_STREAM_KEY,
     HeadAttestationData,
     HeadAttestationEvent,
     LedgerEntry,
@@ -40,6 +36,7 @@ from dapr_ledger.outbox import (
     DEFAULT_STREAM_BATCH_SIZE,
     Outbox,
 )
+from dapr_ledger.policy import ProducerChainResetSeal
 from dapr_ledger.publisher import EventPublisher
 from dapr_ledger.schema import LedgerSchema, SchemaSpec, extract_schema_version
 from dapr_ledger.signing import KeyResolver, Signer, SignerKeyResolver
@@ -57,7 +54,6 @@ from dapr_ledger.verification import (
     canonical_entry_digest,
     canonical_snapshot_digest,
     verify_chain,
-    verify_producer_policy_snapshot,
     verify_stream_snapshot,
 )
 from dapr_ledger.version import __version__
@@ -155,9 +151,16 @@ class Ledger(Generic[TPayload]):
         # Highest head whose full prefix v1..version was verified in this process.
         self._verified_heads: dict[str, StreamHeadRef] = {}
         self._stream_locks: KeyedAsyncLock[str] = KeyedAsyncLock()
-        self._policy_lock = asyncio.Lock()
-        self._policy_checked = False
-        self._can_reset_chain = False
+        self._policy_seal = ProducerChainResetSeal(
+            storage,
+            app_id=self.app_id,
+            ledger_id=self.ledger_id,
+            signer=signer,
+            key_resolver=self._key_resolver,
+            on_tamper=on_tamper,
+            allowed_key_ids=self._allowed_key_ids,
+            ledger_module_version=ledger_module_version,
+        )
 
     @property
     def allowed_key_ids(self) -> frozenset[str] | None:
@@ -299,92 +302,9 @@ class Ledger(Generic[TPayload]):
         if known is None or head[0] > known[0]:
             self._verified_heads[stream_key] = head
 
-    def _signer_authorized(self) -> bool:
-        return (
-            self._allowed_key_ids is None or self._signer.key_id in self._allowed_key_ids
-        ) and self._signer.algorithm == "ES256"
-
-    async def _verify_existing_streams_allow_reset(self) -> None:
-        for sk in await self._storage.list_stream_keys(self.ledger_id):
-            raw = await self._storage.get_latest(self.ledger_id, sk)
-            ver = inspect_stored_entry(raw).version if raw is not None else None
-            if raw is None or not isinstance(ver, int) or isinstance(ver, bool) or ver < 1:
-                raise LedgerPolicyError(
-                    "on_tamper='continue' is only allowed on new ledgers; "
-                    f"{self.ledger_id!r} has existing streams"
-                )
-            checked = await verify_chain(
-                [raw],
-                key_resolver=self._key_resolver,
-                expected_start_version=ver,
-                expected_app_id=self.app_id,
-                expected_ledger_id=self.ledger_id,
-                expected_stream_key=sk,
-                allowed_key_ids=self._allowed_key_ids,
-                allow_chain_reset=True,
-            )
-            if checked[0].tamper_reasons or checked[0].doc.get("allow_chain_reset") is not True:
-                raise LedgerPolicyError(
-                    "on_tamper='continue' is only allowed on new ledgers; "
-                    f"{self.ledger_id!r} already has strict streams"
-                )
-
-    async def _ensure_ledger_policy(self) -> None:
-        async with self._policy_lock:
-            if self._policy_checked:
-                return
-            state = await verify_producer_policy_snapshot(
-                self._storage,
-                app_id=self.app_id,
-                ledger_id=self.ledger_id,
-                key_resolver=self._key_resolver,
-                allowed_key_ids=self._allowed_key_ids,
-            )
-            if self._on_tamper == "continue":
-                if state == "sealed":
-                    raise LedgerPolicyError(
-                        "on_tamper='continue' cannot be enabled on sealed ledger "
-                        f"{self.ledger_id!r}"
-                    )
-                if not self._signer_authorized():
-                    raise LedgerPolicyError(
-                        "on_tamper='continue' requires an authorized ES256 signer for ledger "
-                        f"{self.ledger_id!r}"
-                    )
-                if state == "unset":
-                    await self._verify_existing_streams_allow_reset()
-                    snap = await self._sign_snapshot(POLICY_STREAM_KEY, 1, POLICY_OPT_IN_HASH)
-                    await self._storage.put_snapshot(self.ledger_id, snap)
-                    recheck = await verify_producer_policy_snapshot(
-                        self._storage,
-                        app_id=self.app_id,
-                        ledger_id=self.ledger_id,
-                        key_resolver=self._key_resolver,
-                        allowed_key_ids=self._allowed_key_ids,
-                    )
-                    if recheck != "opt_in":
-                        raise LedgerPolicyError(
-                            "Concurrent policy seal prevented on_tamper='continue' for "
-                            f"{self.ledger_id!r}"
-                        )
-                self._can_reset_chain = True
-                self._policy_checked = True
-                return
-
-            self._can_reset_chain = False
-            if state == "opt_in":
-                if not self._signer_authorized():
-                    raise LedgerPolicyError(
-                        f"Cannot seal opt-in ledger {self.ledger_id!r} "
-                        "without an authorized ES256 signer"
-                    )
-                snap = await self._sign_snapshot(POLICY_STREAM_KEY, 2, POLICY_SEALED_HASH)
-                await self._storage.put_snapshot(self.ledger_id, snap)
-            self._policy_checked = True
-
     async def ensure_indexes(self) -> None:
         await self._storage.ensure_indexes(self.ledger_id)
-        await self._ensure_ledger_policy()
+        await self._policy_seal.enforce()
 
     async def append(
         self,
@@ -559,17 +479,17 @@ class Ledger(Generic[TPayload]):
         require_empty: bool = False,
     ) -> LedgerEntry[TPayload]:
         async with self._stream_locks.acquire(stream_clean):
-            await self._ensure_ledger_policy()
+            can_reset = await self._policy_seal.enforce()
             latest = await self._storage.get_latest(self.ledger_id, stream_clean)
             if require_empty and latest is not None:
                 raise ValueError(f"Target stream {stream_clean!r} already exists")
             reset_after_tamper = False
             try:
                 version, prev_hash, tail_verified = await self._verify_append_base(
-                    stream_clean, latest
+                    stream_clean, latest, can_reset=can_reset
                 )
             except LedgerTamperedError as exc:
-                if not self._can_reset_chain:
+                if not can_reset:
                     raise
                 reset_after_tamper = True
                 version = await self._resolve_reset_version(stream_clean)
@@ -584,7 +504,7 @@ class Ledger(Generic[TPayload]):
                 )
 
             timestamp_iso = utc_now_iso()
-            allow_reset_entry = self._can_reset_chain
+            allow_reset_entry = can_reset
             digest = canonical_entry_digest(
                 {
                     "app_id": self.app_id,
@@ -660,7 +580,7 @@ class Ledger(Generic[TPayload]):
             return self._doc_to_entry(stored, validated_payload=validated_payload)
 
     async def _verify_append_base(
-        self, stream_key: str, latest: StoredEntry | None
+        self, stream_key: str, latest: StoredEntry | None, *, can_reset: bool = False
     ) -> tuple[int, str | None, bool]:
         try:
             head = extract_stored_head(latest)
@@ -728,12 +648,11 @@ class Ledger(Generic[TPayload]):
             expected_ledger_id=self.ledger_id,
             expected_stream_key=stream_key,
             allowed_key_ids=self._allowed_key_ids,
-            allow_chain_reset=(self._can_reset_chain or head_allows_reset),
+            allow_chain_reset=(can_reset or head_allows_reset),
         )
         reasons = list(checked[0].tamper_reasons)
         if ver > 1 and not (
-            (self._can_reset_chain or head_allows_reset)
-            and checked[0].doc.get("allow_chain_reset") is True
+            (can_reset or head_allows_reset) and checked[0].doc.get("allow_chain_reset") is True
         ):
             ph = checked[0].doc.get("prev_hash")
             if not isinstance(ph, str) or not ph:
@@ -807,7 +726,7 @@ class Ledger(Generic[TPayload]):
 
     async def create_snapshot(self, stream_key: str) -> StreamSnapshot | None:
         """Verify stream up to tip and persist a signed tail snapshot for fast cold starts."""
-        await self._ensure_ledger_policy()
+        await self._policy_seal.enforce()
         latest = await self.get_latest(stream_key)
         if latest is None:
             return None
@@ -826,7 +745,7 @@ class Ledger(Generic[TPayload]):
         use_lease: bool = False,
     ) -> bool:
         """Drain unpublished Entries in strict per-Stream FIFO waves; return True if clean."""
-        await self._ensure_ledger_policy()
+        await self._policy_seal.enforce()
         return await self._outbox.drain(
             self.ledger_id,
             topic=self.topic_name,
@@ -851,7 +770,7 @@ class Ledger(Generic[TPayload]):
         """
         if max_streams_per_event < 1:
             raise ValueError("max_streams_per_event must be >= 1")
-        await self._ensure_ledger_policy()
+        await self._policy_seal.enforce()
         # Taken before reading storage: entries signed earlier than this must be visible.
         attested_at = utc_now_iso()
         batch_id = uuid.uuid4().hex
@@ -959,7 +878,7 @@ class Ledger(Generic[TPayload]):
 
     async def get_latest(self, stream_key: str) -> LedgerEntry[TPayload] | None:
         """Safe read: verifies from v1 once (or signed snapshot anchor), then incrementally."""
-        await self._ensure_ledger_policy()
+        await self._policy_seal.enforce()
         stream_clean = self._clean_stream_key(stream_key)
         for attempt in range(4):
             known_before = self._known_heads.get(stream_clean)
@@ -1087,7 +1006,7 @@ class Ledger(Generic[TPayload]):
 
     async def get_history(self, stream_key: str) -> list[LedgerEntry[TPayload]]:
         """Safe read: verifies the full stream chain and raises LedgerTamperedError if invalid."""
-        await self._ensure_ledger_policy()
+        await self._policy_seal.enforce()
         stream_clean = self._clean_stream_key(stream_key)
         for attempt in range(4):
             known_before = self._known_heads.get(stream_clean)
@@ -1136,7 +1055,7 @@ class Ledger(Generic[TPayload]):
             raise ValueError("min_version must be >= 1")
         if page_size < 1:
             raise ValueError("page_size must be >= 1")
-        await self._ensure_ledger_policy()
+        await self._policy_seal.enforce()
         stream_clean = self._clean_stream_key(stream_key)
         cursor_ver = min_version
         expected_prev_hash: str | None = None
@@ -1239,7 +1158,7 @@ class Ledger(Generic[TPayload]):
             raise ValueError("min_version must be >= 1")
         if page_size < 1:
             raise ValueError("page_size must be >= 1")
-        await self._ensure_ledger_policy()
+        await self._policy_seal.enforce()
         stream_clean = self._clean_stream_key(stream_key)
         cursor_ver = min_version
         while True:
@@ -1308,7 +1227,7 @@ class Ledger(Generic[TPayload]):
         return self._wrap_verified_docs(await self._verify_docs(stream_clean, docs))
 
     async def verify_stream(self, stream_key: str) -> list[VerifiedLedgerEntry[TPayload]]:
-        await self._ensure_ledger_policy()
+        await self._policy_seal.enforce()
         stream_clean = self._clean_stream_key(stream_key)
         out = await self._read_verified_stream(stream_clean)
         known = self._known_heads.get(stream_clean)
@@ -1403,7 +1322,7 @@ class Ledger(Generic[TPayload]):
         return summaries
 
     async def verify_all(self) -> list[StreamSummary[TPayload]]:
-        await self._ensure_ledger_policy()
+        await self._policy_seal.enforce()
         keys = await self._storage.list_stream_keys(self.ledger_id)
         summaries: list[StreamSummary[TPayload]] = []
         for stream_key in sorted(set(keys) | set(self._known_heads)):

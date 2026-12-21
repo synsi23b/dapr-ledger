@@ -17,12 +17,9 @@ from pydantic import ValidationError
 
 from dapr_ledger._internal import _cap_str, normalize_timestamp, parse_utc_timestamp
 from dapr_ledger.allowlist import AllowlistDenialReason, AllowlistPolicy
-from dapr_ledger.errors import KeyNotFoundError, LedgerTamperedError
+from dapr_ledger.errors import KeyNotFoundError
 from dapr_ledger.jcs import canonicalize
 from dapr_ledger.models import (
-    POLICY_OPT_IN_HASH,
-    POLICY_SEALED_HASH,
-    POLICY_STREAM_KEY,
     CheckpointRecord,
     HeadAttestationData,
     HeadAttestationEvent,
@@ -39,7 +36,7 @@ from dapr_ledger.schema import (
     extract_schema_version,
 )
 from dapr_ledger.signing import KeyResolver
-from dapr_ledger.storage import LedgerStorage, stored_entry_to_dict
+from dapr_ledger.storage import stored_entry_to_dict
 
 logger = logging.getLogger(__name__)
 
@@ -481,42 +478,6 @@ def safe_compute_checkpoint_hash(
         )
     except (TypeError, ValueError, RecursionError):
         return None
-
-
-async def verify_producer_policy_snapshot(
-    storage: LedgerStorage,
-    *,
-    app_id: str,
-    ledger_id: str,
-    key_resolver: KeyResolver,
-    allowed_key_ids: Collection[str] | None = None,
-    policy: AllowlistPolicy | None = None,
-) -> Literal["unset", "opt_in", "sealed"]:
-    """Read and verify the signed producer-side ledger policy snapshot."""
-    snap = await storage.get_latest_snapshot(ledger_id, POLICY_STREAM_KEY)
-    if snap is None:
-        return "unset"
-    snap_check = await verify_stream_snapshot(
-        snap,
-        key_resolver=key_resolver,
-        expected_app_id=app_id,
-        expected_ledger_id=ledger_id,
-        expected_stream_key=POLICY_STREAM_KEY,
-        allowed_key_ids=allowed_key_ids,
-    )
-    reasons = list(snap_check.tamper_reasons)
-    if policy is not None:
-        decision = policy.is_authorized(app_id, ledger_id, snap.key_id)
-        if not decision:
-            reasons.append(decision.detail or "unauthorized_producer")
-    if reasons:
-        raise LedgerTamperedError(POLICY_STREAM_KEY, [f"policy:{r}" for r in reasons])
-    ver, eh = snap.snapshot.version, snap.snapshot.entry_hash
-    if ver == 1 and eh == POLICY_OPT_IN_HASH:
-        return "opt_in"
-    if ver == 2 and eh == POLICY_SEALED_HASH:
-        return "sealed"
-    raise LedgerTamperedError(POLICY_STREAM_KEY, ["policy:invalid_policy_state"])
 
 
 def _normalized_entry_dict(entry: LedgerEntryData) -> dict[str, Any]:

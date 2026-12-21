@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
-from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -19,6 +19,7 @@ from dapr_ledger.models import (
     validate_identifier,
 )
 from dapr_ledger.outbox import stored_entry_to_event
+from dapr_ledger.policy import ProducerChainResetInspector
 from dapr_ledger.publisher import EventPublisher
 from dapr_ledger.reconcile_io import ReconcileGateConfig, open_gate_resources
 from dapr_ledger.signing import KeyResolver
@@ -33,7 +34,7 @@ from dapr_ledger.storage import (
 )
 from dapr_ledger.storage import WormLedgerReader as WormLedgerReader
 from dapr_ledger.storage import WormStreamReader as WormStreamReader
-from dapr_ledger.verification import verify_chain, verify_producer_policy_snapshot
+from dapr_ledger.verification import verify_chain
 from dapr_ledger.worm import verify_stream_checkpoints
 from dapr_ledger.worm_state import resolve_worm_stream
 
@@ -453,6 +454,13 @@ class Reconciler:
         self._topic_name = topic_name
         self._allowed_key_ids = frozenset(allowed_key_ids) if allowed_key_ids is not None else None
         self._policy = policy
+        self._policy_inspector = ProducerChainResetInspector(
+            producer_storage,
+            app_id=self._app_id,
+            key_resolver=key_resolver,
+            allowed_key_ids=self._allowed_key_ids,
+            allowlist=policy,
+        )
 
     async def _publish_entries(
         self,
@@ -566,25 +574,6 @@ class Reconciler:
             sorted(missing),
         )
 
-    async def _resolve_reset_policy(self, ledger_id: str) -> tuple[bool, tuple[str, ...]]:
-        try:
-            state = await verify_producer_policy_snapshot(
-                self._producer_storage,
-                app_id=self._app_id,
-                ledger_id=ledger_id,
-                key_resolver=self._key_resolver,
-                allowed_key_ids=self._allowed_key_ids,
-                policy=self._policy,
-            )
-        except LedgerTamperedError as exc:
-            return False, tuple(exc.reasons)
-        allows = (
-            True
-            if self._policy is None
-            else self._policy.allows_chain_reset(self._app_id, ledger_id)
-        )
-        return state == "opt_in" and allows, ()
-
     async def _inspect_loaded(
         self,
         ledger_id: str,
@@ -594,7 +583,7 @@ class Reconciler:
         cursor: StreamCursor | None,
         halt_incident: SecurityIncident | None,
         missing_worm: Sequence[int],
-        policy_state: tuple[bool, tuple[str, ...]] | None = None,
+        policy_inspector: ProducerChainResetInspector | None = None,
     ) -> StreamReconciliation:
         worm_check = await verify_stream_checkpoints(
             records,
@@ -612,11 +601,8 @@ class Reconciler:
             worm_reasons_by_ver.setdefault(ver, []).append("missing_worm_checkpoint")
             worm_all_reasons.append(f"missing_worm_checkpoint:v{ver}")
 
-        can_reset_ahead, policy_reasons = (
-            policy_state
-            if policy_state is not None
-            else await self._resolve_reset_policy(ledger_id)
-        )
+        pol = await (policy_inspector or self._policy_inspector).inspect(ledger_id)
+        can_reset_ahead, policy_reasons = pol.allows_chain_reset, pol.tamper_reasons
         producer_docs = await self._producer_storage.get_history(ledger_id, stream_key)
         max_worm_ver = max(worm_by_ver, default=1)
         prod_resets = {ver for ver, rec in worm_by_ver.items() if rec.chain_reset}
@@ -865,7 +851,7 @@ class Reconciler:
         *,
         cursor: StreamCursor | None,
         worm_reader: WormStreamReader,
-        get_policy_state: Callable[[], Awaitable[tuple[bool, tuple[str, ...]]]],
+        policy_inspector: ProducerChainResetInspector,
         replay_ahead: bool,
         dry_run: bool,
     ) -> StreamGateOutcome:
@@ -922,7 +908,8 @@ class Reconciler:
             )
         if prod_ver is None and worm_ver == 0:
             return _outcome(stream_key, "empty", True)
-        can_reset_ahead, policy_reasons = await get_policy_state()
+        pol = await policy_inspector.inspect(ledger_id)
+        can_reset_ahead, policy_reasons = pol.allows_chain_reset, pol.tamper_reasons
         if policy_reasons:
             return _outcome(
                 stream_key,
@@ -1019,7 +1006,7 @@ class Reconciler:
         stream_key: str,
         *,
         worm_reader: WormStreamReader,
-        get_policy_state: Callable[[], Awaitable[tuple[bool, tuple[str, ...]]]],
+        policy_inspector: ProducerChainResetInspector,
         replay_ahead: bool,
         dry_run: bool,
     ) -> StreamGateOutcome:
@@ -1033,7 +1020,7 @@ class Reconciler:
             cursor=cursor,
             halt_incident=halt,
             missing_worm=missing_worm,
-            policy_state=await get_policy_state(),
+            policy_inspector=policy_inspector,
         )
         rep = rec.report
         if rec.missing_worm_versions:
@@ -1131,6 +1118,7 @@ class Reconciler:
             else None
         )
         ledger_reports: list[LedgerGateReport] = []
+        gate_inspector = self._policy_inspector.cached()
         for ledger_clean in clean_ledgers:
             cursor_by_stream = {
                 c.stream_key: c
@@ -1142,14 +1130,6 @@ class Reconciler:
                 if filter_streams is not None
                 else sorted(set(cursor_by_stream) | set(prod_keys))
             )
-            cached_policy: tuple[bool, tuple[str, ...]] | None = None
-
-            async def _get_policy(lid: str = ledger_clean) -> tuple[bool, tuple[str, ...]]:
-                nonlocal cached_policy
-                if cached_policy is None:
-                    cached_policy = await self._resolve_reset_policy(lid)
-                return cached_policy
-
             outcomes: list[StreamGateOutcome] = []
             for sk in targets:
                 if mode == "verify":
@@ -1158,7 +1138,7 @@ class Reconciler:
                         sk,
                         cursor=cursor_by_stream.get(sk),
                         worm_reader=worm_reader,
-                        get_policy_state=_get_policy,
+                        policy_inspector=gate_inspector,
                         replay_ahead=replay_ahead,
                         dry_run=dry_run,
                     )
@@ -1167,7 +1147,7 @@ class Reconciler:
                         ledger_clean,
                         sk,
                         worm_reader=worm_reader,
-                        get_policy_state=_get_policy,
+                        policy_inspector=gate_inspector,
                         replay_ahead=replay_ahead,
                         dry_run=dry_run,
                     )
