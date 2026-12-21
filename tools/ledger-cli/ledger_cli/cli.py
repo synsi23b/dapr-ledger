@@ -11,14 +11,12 @@ from typing import Any
 
 import httpx2
 from dapr_ledger import (
-    AllowlistPolicy,
     LedgerRollbackError,
     LedgerTamperedError,
-    LocalPemKeyResolver,
     verify_worm_azure_blob,
     verify_worm_jsonl,
 )
-from dapr_ledger.azure import AzureKeyVaultKeyResolver
+from dapr_ledger.config import build_allowlist_policy, build_key_resolver, split_env_csv
 from dapr_ledger.signing import KeyResolver
 
 from ledger_cli import __version__
@@ -445,21 +443,16 @@ async def _run_loop(args: argparse.Namespace, cfg: CliConfig) -> dict[str, Any]:
 
 
 async def _run_verify_worm(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
-    policy = (
-        AllowlistPolicy.from_env({"ALLOWLIST_PATH": str(args.allowlist_path)})
-        if args.allowlist_path is not None
-        else None
-    )
-    resolver: KeyResolver
-    owns_close = False
-    if args.key_vault_allowed_hosts:
-        hosts = [h.strip() for h in args.key_vault_allowed_hosts.split(",") if h.strip()]
-        resolver = AzureKeyVaultKeyResolver(allowed_vault_hosts=hosts)
-        owns_close = True
-    elif args.public_key is not None:
-        resolver = LocalPemKeyResolver(key_path=args.public_key)
-    else:
+    policy = build_allowlist_policy({}, allowlist_path=args.allowlist_path, optional=True)
+    hosts = split_env_csv(args.key_vault_allowed_hosts)
+    if not hosts and args.public_key is None:
         raise ValueError("--public-key or --key-vault-allowed-hosts is required for verify-worm")
+    owns_close = bool(hosts)
+    resolver: KeyResolver = build_key_resolver(
+        backend="azure" if hosts else "local",
+        public_key_path=args.public_key,
+        allowed_vault_hosts=hosts,
+    )
 
     try:
         if args.jsonl is not None:
@@ -524,11 +517,7 @@ async def _dispatch(args: argparse.Namespace, cfg: CliConfig) -> tuple[int, Any]
     if cmd == "verify-worm":
         return await _run_verify_worm(args)
     if cmd == "reconcile":
-        rec_policy = (
-            AllowlistPolicy.from_env({"ALLOWLIST_PATH": str(args.allowlist_path)})
-            if args.allowlist_path is not None
-            else None
-        )
+        rec_policy = build_allowlist_policy({}, allowlist_path=args.allowlist_path, optional=True)
         res = await op_reconcile(
             cfg,
             stream=args.stream,

@@ -87,7 +87,7 @@ class TestDaprStateBackends(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([s.stream_key for s in await ledger.list_streams()], ["ord-1"])
 
                 # Concurrent same-stream head race -> ConcurrentWriteError
-                head_key = storage._head_key("orders", "ord-1")
+                head_key = storage.head_key("orders", "ord-1")
                 saved_head = store.items[head_key]
 
                 def _advance_same_stream_head(_body: object) -> None:
@@ -103,7 +103,7 @@ class TestDaprStateBackends(unittest.IsolatedAsyncioTestCase):
 
                 # Cross-stream index ETag contention retries cleanly without losing entries
                 streams_key = storage._streams_key("orders")
-                cursor_key = storage._pub_cursor_key("orders", "ord-other")
+                cursor_key = storage.pub_cursor_key("orders", "ord-other")
 
                 def _race_other_stream_indexes(_body: object) -> None:
                     s_cur, s_ver = store.items[streams_key]
@@ -130,8 +130,8 @@ class TestDaprStateBackends(unittest.IsolatedAsyncioTestCase):
                         self.assertIn("p", val)
                         self.assertIn("eh", val)
                         self.assertEqual(ver, 1)
-                v1_raw, _ = store.items[storage._entry_key("orders", "ord-1", 1)]
-                v2_raw, _ = store.items[storage._entry_key("orders", "ord-1", 2)]
+                v1_raw, _ = store.items[storage.entry_key("orders", "ord-1", 1)]
+                v2_raw, _ = store.items[storage.entry_key("orders", "ord-1", 2)]
                 self.assertNotIn("ph", v1_raw)
                 self.assertIn("ph", v2_raw)
 
@@ -155,7 +155,7 @@ class TestDaprStateBackends(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(store.items[cursor_key][0], {"published_through": 3})
 
                 # Out-of-band tampering: v1 caught by get_history(), v2 by warm get_latest()
-                v1_key = storage._entry_key("orders", "ord-1", 1)
+                v1_key = storage.entry_key("orders", "ord-1", 1)
                 raw_v1, ver1 = store.items[v1_key]
                 raw_v1["n"] = "TAMPERED"
                 store.items[v1_key] = (raw_v1, ver1 + 1)
@@ -163,7 +163,7 @@ class TestDaprStateBackends(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(LedgerTamperedError):
                     await ledger.get_history("ord-1")
 
-                v2_key = storage._entry_key("orders", "ord-1", 2)
+                v2_key = storage.entry_key("orders", "ord-1", 2)
                 raw_v2, ver2 = store.items[v2_key]
                 raw_v2["n"] = "TAMPERED_V2"
                 store.items[v2_key] = (raw_v2, ver2 + 1)
@@ -293,7 +293,7 @@ class TestDaprStateEdgeCases(unittest.IsolatedAsyncioTestCase):
             )
 
             # Corrupted head raises LedgerTamperedError on append_entry
-            hkey = storage._head_key("orders", "s1")
+            hkey = storage.head_key("orders", "s1")
             sidecar.items[hkey] = ({"version": "bad"}, 1)
             sidecar.partitions[hkey] = "orders"
             with self.assertRaisesRegex(LedgerTamperedError, "corrupted_head"):
@@ -306,7 +306,7 @@ class TestDaprStateEdgeCases(unittest.IsolatedAsyncioTestCase):
 
             # Existing genesis v1 without head raises ConcurrentWriteError
             del sidecar.items[hkey]
-            ekey1 = storage._entry_key("orders", "s1", 1)
+            ekey1 = storage.entry_key("orders", "s1", 1)
             sidecar.items[ekey1] = (rec1.model_dump(mode="json"), 1)
             sidecar.partitions[ekey1] = "orders"
             with self.assertRaises(ConcurrentWriteError):
@@ -335,7 +335,7 @@ class TestDaprStateEdgeCases(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 await storage.get_history("orders", "s1", min_version=5, max_version=2), []
             )
-            ckey = storage._pub_cursor_key("orders", "s1")
+            ckey = storage.pub_cursor_key("orders", "s1")
             sidecar.items[ckey] = ({"published_through": "bad", "extra": [True, 0, "x"]}, 10)
             sidecar.partitions[ckey] = "orders"
             self.assertEqual(len(await storage.list_unpublished("orders", limit=1)), 1)
@@ -584,9 +584,9 @@ class TestDaprStateEdgeCases(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await st_a.list_unpublished("rr", stream_keys=["a"]), [])
 
                 # Missing entry doc + corrupted head skipped cleanly in list_unpublished
-                del sidecar.items[st_a._entry_key("rr", "b", 2)]
-                sidecar.items[st_a._head_key("rr", "ghost")] = ({"version": "bad"}, 1)
-                sidecar.partitions[st_a._head_key("rr", "ghost")] = "rr"
+                del sidecar.items[st_a.entry_key("rr", "b", 2)]
+                sidecar.items[st_a.head_key("rr", "ghost")] = ({"version": "bad"}, 1)
+                sidecar.partitions[st_a.head_key("rr", "ghost")] = "rr"
                 rem_ghost = await st_a.list_unpublished("rr", stream_keys=["ghost"])
                 self.assertEqual(rem_ghost, [])
                 rem_b = await st_a.list_unpublished("rr", stream_keys=["b"])
@@ -595,7 +595,7 @@ class TestDaprStateEdgeCases(unittest.IsolatedAsyncioTestCase):
                     [("b", 1), ("b", 3)],
                 )
                 # All versions already marked via extra while pt < head -> returns []
-                b_ckey = st_a._pub_cursor_key("rr", "b")
+                b_ckey = st_a.pub_cursor_key("rr", "b")
                 sidecar.items[b_ckey] = (
                     {"published_through": 0, "extra": [1, 2, 3]},
                     5,

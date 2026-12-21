@@ -4,7 +4,6 @@ import asyncio
 import inspect
 import logging
 import math
-import os
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType, TracebackType
@@ -12,6 +11,7 @@ from typing import Any, Literal, Self, TypedDict, TypeVar, Unpack, overload
 
 from pydantic import BaseModel
 
+from dapr_ledger._internal import resolve_app_id
 from dapr_ledger.dapr_http import ENV_API_TOKEN, ApiTokenArg
 from dapr_ledger.errors import (
     LedgerNotConfiguredError,
@@ -298,15 +298,6 @@ def _validate_stream_keys(stream_keys: Iterable[str] | None) -> tuple[str, ...] 
     )
 
 
-def _resolve_app_id(app_id: str | None) -> str:
-    if app_id and app_id.strip():
-        return validate_identifier(app_id.strip(), field_name="app_id")
-    env_val = os.getenv("DAPR_APP_ID", "").strip() or os.getenv("APP_ID", "").strip()
-    if env_val:
-        return validate_identifier(env_val, field_name="app_id")
-    raise ValueError("app_id is required (pass app_id=... or set DAPR_APP_ID / APP_ID)")
-
-
 class LedgerRuntime:
     """Instantiable ledger runtime holding storage, signer, publisher, and cached Ledgers."""
 
@@ -402,7 +393,7 @@ class LedgerRuntime:
         _validate_interval("attest_interval", attest_interval)
         _validate_interval("outbox_lease_ttl", outbox_lease_ttl)
         resolved_stream_keys = _validate_stream_keys(outbox_stream_keys)
-        resolved_app_id = _resolve_app_id(app_id)
+        resolved_app_id = resolve_app_id(app_id)
         allowed_set = frozenset(allowed_key_ids) if allowed_key_ids is not None else None
         owns_publisher = publisher is None
         resolved_publisher = publisher or DaprEventPublisher(

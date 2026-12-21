@@ -10,35 +10,22 @@ from cryptography.hazmat.primitives.asymmetric import ec, utils
 from dapr_ledger import LocalSigner, __version__
 from dapr_ledger._internal import normalize_timestamp, utc_now_iso
 from dapr_ledger.dapr_http import DaprHttpClient
-from dapr_ledger.models import LedgerEntryAppendedEvent, LedgerEntryData
+from dapr_ledger.dapr_state import (
+    state_entry_key,
+    state_head_key,
+    state_ledger_metadata,
+    state_pub_cursor_key,
+)
+from dapr_ledger.models import LedgerEntryAppendedEvent, LedgerEntryData, StoredLedgerEntry
 from dapr_ledger.signing import compute_local_key_id
-from dapr_ledger.storage import encode_storage_segment
+from dapr_ledger.storage import (
+    deserialize_stored_entry,
+    inspect_stored_entry,
+    serialize_stored_entry,
+)
 from dapr_ledger.verification import canonical_entry_digest
 
 from ledger_cli.client import CliConfig, append_entry, entry_to_dict, open_ledger_context
-
-
-def _head_key(ledger_id: str, stream_key: str, *, key_prefix: str = "dapr-ledger") -> str:
-    return (
-        f"{key_prefix}:head:{encode_storage_segment(ledger_id)}:"
-        f"{encode_storage_segment(stream_key)}"
-    )
-
-
-def _pub_cursor_key(ledger_id: str, stream_key: str, *, key_prefix: str = "dapr-ledger") -> str:
-    return (
-        f"{key_prefix}:pub-cursor:{encode_storage_segment(ledger_id)}:"
-        f"{encode_storage_segment(stream_key)}"
-    )
-
-
-def _entry_key(
-    ledger_id: str, stream_key: str, version: int, *, key_prefix: str = "dapr-ledger"
-) -> str:
-    return (
-        f"{key_prefix}:entry:{encode_storage_segment(ledger_id)}:"
-        f"{encode_storage_segment(stream_key)}:{version:010d}"
-    )
 
 
 class _EphemeralSigner:
@@ -485,31 +472,35 @@ async def attack_tamper_storage(
     transport: httpx2.AsyncBaseTransport | None = None,
 ) -> AttackResult:
     """Directly mutate an entry in Dapr State Store without updating its hash or signature."""
-    meta = {"partitionKey": cfg.ledger_id}
+    meta = state_ledger_metadata(cfg.ledger_id)
     async with _open_dapr_http(cfg, transport=transport) as raw:
         target_ver = version
         if target_ver is None:
             head, _ = await raw.state_get(
-                cfg.statestore, _head_key(cfg.ledger_id, stream), consistency=None, metadata=meta
+                cfg.statestore,
+                state_head_key(cfg.ledger_id, stream),
+                consistency=None,
+                metadata=meta,
             )
             if not isinstance(head, dict) or not isinstance(head.get("version"), int):
                 raise ValueError(f"Stream {stream!r} has no head in Dapr state store")
             target_ver = int(head["version"])
 
-        ekey = _entry_key(cfg.ledger_id, stream, target_ver)
+        ekey = state_entry_key(cfg.ledger_id, stream, target_ver)
         doc, etag = await raw.state_get(cfg.statestore, ekey, consistency=None, metadata=meta)
         if not isinstance(doc, dict):
             raise ValueError(f"Entry {stream!r} v{target_ver} not found in Dapr state store")
 
-        payload_key = "p" if "p" in doc else "payload"
-        original_payload = doc.get(payload_key)
-        mutated = dict(doc)
+        decoded = deserialize_stored_entry(doc)
+        if not isinstance(decoded, StoredLedgerEntry):
+            raise ValueError(f"Entry {stream!r} v{target_ver} is corrupted in Dapr state store")
+        original_payload: Any = decoded.payload
         if payload is not None:
-            mutated[payload_key] = payload
+            new_payload: Any = payload
         else:
             new_payload = dict(original_payload) if isinstance(original_payload, dict) else {}
             new_payload["tampered_in_storage"] = True
-            mutated[payload_key] = new_payload
+        mutated = serialize_stored_entry(decoded.model_copy(update={"payload": new_payload}))
 
         await raw.state_save(cfg.statestore, _state_item(ekey, mutated, etag=etag), metadata=meta)
 
@@ -521,7 +512,7 @@ async def attack_tamper_storage(
             "version": target_ver,
             "state_key": ekey,
             "original_payload": original_payload,
-            "mutated_payload": mutated[payload_key],
+            "mutated_payload": new_payload,
         },
     )
 
@@ -538,9 +529,9 @@ async def attack_rollback_storage(
     transport: httpx2.AsyncBaseTransport | None = None,
 ) -> AttackResult:
     """Roll back the stream head in Dapr State Store and delete newer entries."""
-    meta = {"partitionKey": cfg.ledger_id}
+    meta = state_ledger_metadata(cfg.ledger_id)
     async with _open_dapr_http(cfg, transport=transport) as raw:
-        hkey = _head_key(cfg.ledger_id, stream)
+        hkey = state_head_key(cfg.ledger_id, stream)
         head, head_etag = await raw.state_get(cfg.statestore, hkey, consistency=None, metadata=meta)
         if not isinstance(head, dict) or not isinstance(head.get("version"), int):
             raise ValueError(f"Stream {stream!r} has no head in Dapr state store")
@@ -557,14 +548,14 @@ async def attack_rollback_storage(
         else:
             target_doc, _ = await raw.state_get(
                 cfg.statestore,
-                _entry_key(cfg.ledger_id, stream, target_ver),
+                state_entry_key(cfg.ledger_id, stream, target_ver),
                 consistency=None,
                 metadata=meta,
             )
             eh = (
-                target_doc.get("eh")
-                if isinstance(target_doc, dict) and "eh" in target_doc
-                else (target_doc.get("entry_hash") if isinstance(target_doc, dict) else None)
+                inspect_stored_entry(deserialize_stored_entry(target_doc)).entry_hash
+                if isinstance(target_doc, dict)
+                else None
             )
             if not isinstance(eh, str):
                 raise ValueError(f"Target rollback entry v{target_ver} missing in Dapr state store")
@@ -579,11 +570,11 @@ async def attack_rollback_storage(
         deleted_versions: list[int] = []
         for ver in range(target_ver + 1, current_ver + 1):
             await raw.state_delete(
-                cfg.statestore, _entry_key(cfg.ledger_id, stream, ver), metadata=meta
+                cfg.statestore, state_entry_key(cfg.ledger_id, stream, ver), metadata=meta
             )
             deleted_versions.append(ver)
         await raw.state_delete(
-            cfg.statestore, _pub_cursor_key(cfg.ledger_id, stream), metadata=meta
+            cfg.statestore, state_pub_cursor_key(cfg.ledger_id, stream), metadata=meta
         )
 
     attest_chunks = 0

@@ -291,7 +291,7 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
                 publisher=NullPublisher(),
             )
             await dled.append({"n": 1}, actor="a", notes="v1", stream_key="s")
-            sidecar.items[dst._head_key(LEDGER, "s")] = ({"version": "bad", "entry_hash": "x"}, 2)
+            sidecar.items[dst.head_key(LEDGER, "s")] = ({"version": "bad", "entry_hash": "x"}, 2)
             with self.assertRaises(LedgerTamperedError):
                 await dled.append({"n": 2}, actor="a", notes="v2", stream_key="s")
 
@@ -429,7 +429,7 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
 
             # Genesis clobber guard (simulating state.redis ignoring first-write on etag=None)
             def _clobber_genesis(_body: object) -> None:
-                hkey = st._head_key(LEDGER, "race-stream")
+                hkey = st.head_key(LEDGER, "race-stream")
                 sidecar.items[hkey] = ({"version": 1, "entry_hash": "other-pod"}, 1)
                 sidecar.partitions[hkey] = LEDGER
 

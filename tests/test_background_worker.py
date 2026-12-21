@@ -24,7 +24,7 @@ from dapr_ledger import (  # noqa: E402
     LedgerRuntime,
     LocalSigner,
 )
-from dapr_ledger.registry import _resolve_app_id  # noqa: E402
+from dapr_ledger._internal import resolve_app_id  # noqa: E402
 from dapr_ledger.testing import InMemoryEventPublisher, InMemoryLedgerStorage  # noqa: E402
 
 
@@ -380,12 +380,12 @@ class TestProducerBackgroundWorker(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(dapr_ledger.get_background_worker())
 
     async def test_registry_worker_error_callbacks_app_id_and_sync_close_edges(self) -> None:
-        # _resolve_app_id from env and missing ValueError
+        # resolve_app_id from env and missing ValueError
         with patch.dict(os.environ, {"DAPR_APP_ID": "env-app"}, clear=False):
-            self.assertEqual(_resolve_app_id(None), "env-app")
+            self.assertEqual(resolve_app_id(None), "env-app")
         with patch.dict(os.environ, {"DAPR_APP_ID": "", "APP_ID": ""}, clear=False):
             with self.assertRaisesRegex(ValueError, "app_id is required"):
-                _resolve_app_id(None)
+                resolve_app_id(None)
 
         # on_error raising inside worker is logged; notify_ledger_registered filters & dedups
         pub = _FlakyPublisher()

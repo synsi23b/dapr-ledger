@@ -24,8 +24,15 @@ from dapr_ledger import (
     Reconciler,
 )
 from dapr_ledger._internal import utc_now_iso
-from dapr_ledger.dapr_http import resolve_dapr_http_url, validate_dapr_url, validate_path_segment
+from dapr_ledger.config import (
+    ENV_API_TOKEN,
+    resolve_app_id,
+    resolve_dapr_api_token,
+    resolve_dapr_http_url,
+)
+from dapr_ledger.dapr_http import validate_dapr_url, validate_path_segment
 from dapr_ledger.errors import StorageUnavailableError
+from dapr_ledger.models import validate_identifier
 from dapr_ledger.reconcile_io import CheckpointReceiverClient, OfflineWormReader
 from dapr_ledger.signing import KeyResolver
 
@@ -67,6 +74,12 @@ class CliConfig:
     def __post_init__(self) -> None:
         object.__setattr__(self, "dapr_http_url", validate_dapr_url(self.dapr_http_url))
         object.__setattr__(self, "receiver_url", validate_dapr_url(self.receiver_url))
+        object.__setattr__(self, "app_id", validate_identifier(self.app_id, field_name="app_id"))
+        object.__setattr__(
+            self,
+            "ledger_id",
+            validate_identifier(self.ledger_id, field_name="ledger_id", is_ledger_id=True),
+        )
         object.__setattr__(self, "statestore", validate_path_segment(self.statestore, "statestore"))
         object.__setattr__(self, "pubsub", validate_path_segment(self.pubsub, "pubsub"))
         object.__setattr__(self, "topic", validate_path_segment(self.topic, "topic"))
@@ -94,19 +107,14 @@ class CliConfig:
             dapr_http_url=(
                 ov["dapr_http_url"] if "dapr_http_url" in ov else resolve_dapr_http_url(environ=env)
             ),
-            dapr_api_token=(
-                ov["dapr_api_token"]
-                if "dapr_api_token" in ov
-                else (env.get("DAPR_API_TOKEN", "").strip() or None)
+            dapr_api_token=resolve_dapr_api_token(
+                ov["dapr_api_token"] if "dapr_api_token" in ov else ENV_API_TOKEN,
+                environ=env,
             ),
-            app_id=(
-                ov["app_id"]
-                if "app_id" in ov
-                else (
-                    env.get("DAPR_APP_ID", "").strip()
-                    or env.get("APP_ID", "").strip()
-                    or "playground-producer"
-                )
+            app_id=resolve_app_id(
+                ov.get("app_id"),
+                environ=env,
+                default="playground-producer",
             ),
             ledger_id=(
                 ov["ledger_id"]

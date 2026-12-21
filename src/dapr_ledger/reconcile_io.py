@@ -17,7 +17,16 @@ import httpx2
 
 from dapr_ledger._internal import close_resource, close_resources
 from dapr_ledger.allowlist import AllowlistPolicy
-from dapr_ledger.azure import AzureKeyVaultKeyResolver
+from dapr_ledger.config import (
+    ENV_API_TOKEN,
+    build_allowlist_policy,
+    build_key_resolver,
+    parse_env_bool,
+    resolve_app_id,
+    resolve_dapr_api_token,
+    resolve_key_resolver_backend,
+    split_env_csv,
+)
 from dapr_ledger.dapr_http import (
     ApiTokenArg,
     DaprHttpClient,
@@ -38,7 +47,7 @@ from dapr_ledger.models import (
 from dapr_ledger.mongo import MongoLedgerStorage
 from dapr_ledger.postgres import PostgresLedgerStorage
 from dapr_ledger.publisher import DaprEventPublisher, EventPublisher
-from dapr_ledger.signing import KeyResolver, LocalPemKeyResolver, LocalSigner
+from dapr_ledger.signing import KeyResolver
 from dapr_ledger.storage import LedgerStorage, halt_stream_id, validate_incident_limit
 from dapr_ledger.storage import WormLedgerReader as WormLedgerReader
 from dapr_ledger.storage import WormStreamReader as WormStreamReader
@@ -542,18 +551,6 @@ class OfflineWormReader:
         await self.close()
 
 
-def _parse_bool(raw: str | None, *, default: bool = False) -> bool:
-    if raw is None or not raw.strip():
-        return default
-    return raw.strip().lower() in ("1", "true", "yes", "on")
-
-
-def _split_csv(raw: str | None) -> tuple[str, ...]:
-    if not raw or not raw.strip():
-        return ()
-    return tuple(item.strip() for item in raw.split(",") if item.strip())
-
-
 def build_arg_parser() -> argparse.ArgumentParser:
     """Build the CLI parser for the dapr-ledger-reconcile pre-start gate."""
     parser = argparse.ArgumentParser(
@@ -737,15 +734,16 @@ class ReconcileGateConfig:
         env = dict(os.environ if environ is None else environ)
         args = build_arg_parser().parse_args(list(argv) if argv is not None else None)
 
-        raw_app = args.app_id or env.get("DAPR_APP_ID", "").strip() or env.get("APP_ID", "").strip()
-        if not raw_app:
-            raise ValueError("app_id is required (--app-id, DAPR_APP_ID, or APP_ID)")
-        app_id = validate_identifier(raw_app.strip(), field_name="app_id")
+        app_id = resolve_app_id(
+            args.app_id,
+            environ=env,
+            missing_message="app_id is required (--app-id, DAPR_APP_ID, or APP_ID)",
+        )
 
         raw_ledgers = (
             tuple(args.ledger_ids)
             if args.ledger_ids
-            else _split_csv(env.get("LEDGER_IDS") or env.get("LEDGER_ID"))
+            else split_env_csv(env.get("LEDGER_IDS") or env.get("LEDGER_ID"))
         )
         if not raw_ledgers:
             raise ValueError(
@@ -757,7 +755,7 @@ class ReconcileGateConfig:
         )
 
         raw_streams = (
-            tuple(args.streams) if args.streams else _split_csv(env.get("RECONCILE_STREAMS"))
+            tuple(args.streams) if args.streams else split_env_csv(env.get("RECONCILE_STREAMS"))
         )
         streams = tuple(validate_identifier(s, field_name="stream_key") for s in raw_streams)
 
@@ -771,11 +769,11 @@ class ReconcileGateConfig:
             raise ValueError(f"Unsupported RECONCILE_MODE: {mode_raw!r} (expected verify/restore)")
         mode: Literal["verify", "restore"] = mode_raw  # type: ignore[assignment]
 
-        dry_run = bool(args.dry_run or _parse_bool(env.get("RECONCILE_DRY_RUN"), default=False))
+        dry_run = bool(args.dry_run or parse_env_bool(env.get("RECONCILE_DRY_RUN"), default=False))
         replay_ahead = (
             False
             if args.no_replay_ahead
-            else _parse_bool(env.get("RECONCILE_REPLAY_AHEAD"), default=True)
+            else parse_env_bool(env.get("RECONCILE_REPLAY_AHEAD"), default=True)
         )
 
         postgres_dsn = (
@@ -813,7 +811,7 @@ class ReconcileGateConfig:
         shutdown_dapr = (
             args.shutdown_dapr_sidecar
             if args.shutdown_dapr_sidecar is not None
-            else _parse_bool(env.get("DAPR_SHUTDOWN_ON_EXIT"), default=False)
+            else parse_env_bool(env.get("DAPR_SHUTDOWN_ON_EXIT"), default=False)
         )
         dapr_env_present = bool(
             args.dapr_url
@@ -825,10 +823,9 @@ class ReconcileGateConfig:
         dapr_http_url = (
             resolve_dapr_http_url(args.dapr_url, environ=env) if has_dapr_sidecar else None
         )
-        dapr_api_token = (
-            args.dapr_api_token.strip() or None
-            if args.dapr_api_token is not None
-            else (env.get("DAPR_API_TOKEN", "").strip() or None)
+        dapr_api_token = resolve_dapr_api_token(
+            args.dapr_api_token if args.dapr_api_token is not None else ENV_API_TOKEN,
+            environ=env,
         )
 
         wait_timeout_raw = (
@@ -883,18 +880,16 @@ class ReconcileGateConfig:
             or None
         )
 
-        kv_hosts = _split_csv(args.key_vault_allowed_hosts or env.get("KEY_VAULT_ALLOWED_HOSTS"))
-        kv_names = _split_csv(
+        kv_hosts = split_env_csv(args.key_vault_allowed_hosts or env.get("KEY_VAULT_ALLOWED_HOSTS"))
+        kv_names = split_env_csv(
             args.key_vault_allowed_key_names or env.get("KEY_VAULT_ALLOWED_KEY_NAMES")
         )
-        kr_raw = (
-            args.key_resolver_backend
-            or env.get("KEY_RESOLVER_BACKEND", "").strip().lower()
-            or ("azure" if kv_hosts else "local")
+        key_resolver_backend = resolve_key_resolver_backend(
+            args.key_resolver_backend,
+            environ=env,
+            allowed_vault_hosts=kv_hosts,
+            auto_detect_azure=True,
         )
-        if kr_raw not in ("local", "azure"):
-            raise ValueError(f"Unsupported KEY_RESOLVER_BACKEND: {kr_raw!r}")
-        key_resolver_backend: Literal["local", "azure"] = kr_raw  # type: ignore[assignment]
 
         pub_key_path = args.public_key_path or (
             Path(raw) if (raw := env.get("LOCAL_PUBLIC_KEY_PATH", "").strip()) else None
@@ -905,7 +900,7 @@ class ReconcileGateConfig:
         allowed_kids = (
             tuple(args.allowed_key_ids)
             if args.allowed_key_ids
-            else (_split_csv(env.get("ALLOWED_KEY_IDS")) or None)
+            else (split_env_csv(env.get("ALLOWED_KEY_IDS")) or None)
         )
         allowlist_path = args.allowlist_path or (
             Path(raw) if (raw := env.get("ALLOWLIST_PATH", "").strip()) else None
@@ -955,7 +950,7 @@ class ReconcileGateConfig:
             postgres_auto_create_tables=(
                 args.postgres_auto_create_tables
                 if args.postgres_auto_create_tables is not None
-                else _parse_bool(env.get("POSTGRES_AUTO_CREATE_TABLES"), default=False)
+                else parse_env_bool(env.get("POSTGRES_AUTO_CREATE_TABLES"), default=False)
             ),
             mongo_uri=mongo_uri,
             mongo_db=mongo_db,
@@ -972,7 +967,7 @@ class ReconcileGateConfig:
             mongo_auto_create_indexes=(
                 args.mongo_auto_create_indexes
                 if args.mongo_auto_create_indexes is not None
-                else _parse_bool(env.get("MONGO_AUTO_CREATE_INDEXES"), default=False)
+                else parse_env_bool(env.get("MONGO_AUTO_CREATE_INDEXES"), default=False)
             ),
             worm_source=worm_source,
             receiver_url=receiver_url,
@@ -1014,31 +1009,6 @@ class ReconcileGateConfig:
             json_output=json_output,
             _environ=env,
         )
-
-
-def _build_key_resolver(cfg: ReconcileGateConfig) -> KeyResolver:
-    if cfg.key_resolver_backend == "azure":
-        return AzureKeyVaultKeyResolver(
-            allowed_vault_hosts=cfg.key_vault_allowed_hosts,
-            allowed_key_names=cfg.key_vault_allowed_key_names or None,
-        )
-    if cfg.public_key_path is not None:
-        return LocalPemKeyResolver(key_path=cfg.public_key_path)
-    if cfg.signing_key_path is not None:
-        signer = LocalSigner(cfg.signing_key_path)
-        return LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
-    raise ValueError(
-        "KeyResolver requires --public-key-path / LOCAL_PUBLIC_KEY_PATH, "
-        "--signing-key-path / SIGNING_KEY_PATH, or KEY_RESOLVER_BACKEND=azure"
-    )
-
-
-def _build_policy(cfg: ReconcileGateConfig) -> AllowlistPolicy | None:
-    if cfg.allowlist_path is not None:
-        return AllowlistPolicy.from_env({"ALLOWLIST_PATH": str(cfg.allowlist_path)})
-    if cfg._environ.get("ALLOWLIST_JSON", "").strip():
-        return AllowlistPolicy.from_env(cfg._environ)
-    return None
 
 
 @asynccontextmanager
@@ -1146,9 +1116,19 @@ async def open_gate_resources(
                 )
             stack.push_async_callback(close_resource, worm_reader)
 
-            key_resolver = _build_key_resolver(cfg)
+            key_resolver = build_key_resolver(
+                backend=cfg.key_resolver_backend,
+                public_key_path=cfg.public_key_path,
+                signing_key_path=cfg.signing_key_path,
+                allowed_vault_hosts=cfg.key_vault_allowed_hosts,
+                allowed_key_names=cfg.key_vault_allowed_key_names,
+            )
             stack.push_async_callback(close_resource, key_resolver)
-            policy = _build_policy(cfg)
+            policy = build_allowlist_policy(
+                cfg._environ,
+                allowlist_path=cfg.allowlist_path,
+                optional=True,
+            )
 
             yield storage, publisher, worm_reader, key_resolver, policy
         finally:

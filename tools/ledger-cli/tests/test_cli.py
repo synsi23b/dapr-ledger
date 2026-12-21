@@ -714,6 +714,10 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
             CliConfig(dapr_http_url="http://user@evil.example:3500")
         with self.assertRaises(ValueError):
             CliConfig(receiver_url="http://evil.example:8000?leak=1")
+        with self.assertRaises(ValueError):
+            CliConfig(app_id="bad/app")
+        with self.assertRaises(ValueError):
+            CliConfig(ledger_id="../escape")
 
         seen_requests: list[str] = []
 
@@ -937,7 +941,7 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
             ]
         )
         with (
-            patch("ledger_cli.cli.AzureKeyVaultKeyResolver") as mock_kv,
+            patch("dapr_ledger.azure.AzureKeyVaultKeyResolver") as mock_kv,
             self.assertRaises((OSError, ValueError)),
         ):
             await cli._run_verify_worm(ns)
@@ -1054,6 +1058,20 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
             self.cfg, stream="edge-s", version=1, payload={"override": True}, transport=tr
         )
         self.assertEqual(tamper_res.details["mutated_payload"], {"override": True})
+        from dapr_ledger.dapr_state import state_entry_key
+
+        self.dapr.items[state_entry_key(self.cfg.ledger_id, "edge-s", 1)] = ({"bad": 1}, 1)
+        with self.assertRaisesRegex(ValueError, "is corrupted"):
+            await attack_tamper_storage(self.cfg, stream="edge-s", version=1, transport=tr)
+        await op_append(
+            self.cfg, stream="edge-rb", payload={"step": 1}, actor="alice", notes="1", transport=tr
+        )
+        await op_append(
+            self.cfg, stream="edge-rb", payload={"step": 2}, actor="alice", notes="2", transport=tr
+        )
+        del self.dapr.items[state_entry_key(self.cfg.ledger_id, "edge-rb", 1)]
+        with self.assertRaisesRegex(ValueError, "missing in Dapr state store"):
+            await attack_rollback_storage(self.cfg, stream="edge-rb", to_version=1, transport=tr)
         with self.assertRaisesRegex(ValueError, "to_version must be between"):
             await attack_rollback_storage(self.cfg, stream="edge-s", to_version=1, transport=tr)
 

@@ -55,6 +55,9 @@ logger = logging.getLogger(__name__)
 _BULK_GET_CHUNK_SIZE = 500
 
 
+DEFAULT_KEY_PREFIX = "dapr-ledger"
+
+
 def _state_key(prefix: str, kind: str, *segments: str, version: int | None = None) -> str:
     parts = [prefix, kind, *(encode_storage_segment(s) for s in segments)]
     if version is not None:
@@ -62,8 +65,28 @@ def _state_key(prefix: str, kind: str, *segments: str, version: int | None = Non
     return ":".join(parts)
 
 
-def _ledger_meta(ledger_id: str) -> dict[str, str]:
+def state_ledger_metadata(ledger_id: str) -> dict[str, str]:
+    """Return Dapr state store partition metadata for a ledger."""
     return {"partitionKey": ledger_id}
+
+
+def state_head_key(ledger_id: str, stream_key: str, *, key_prefix: str = DEFAULT_KEY_PREFIX) -> str:
+    """Return the Dapr state key for a stream's head record."""
+    return _state_key(key_prefix, "head", ledger_id, stream_key)
+
+
+def state_entry_key(
+    ledger_id: str, stream_key: str, version: int, *, key_prefix: str = DEFAULT_KEY_PREFIX
+) -> str:
+    """Return the Dapr state key for a single versioned ledger entry."""
+    return _state_key(key_prefix, "entry", ledger_id, stream_key, version=version)
+
+
+def state_pub_cursor_key(
+    ledger_id: str, stream_key: str, *, key_prefix: str = DEFAULT_KEY_PREFIX
+) -> str:
+    """Return the Dapr state key for a stream's publish cursor."""
+    return _state_key(key_prefix, "pub-cursor", ledger_id, stream_key)
 
 
 async def _chunked_bulk_get(
@@ -162,17 +185,17 @@ class DaprStateLedgerStorage(_DaprClientMixin):
             transport=transport,
         )
 
-    def _head_key(self, ledger_id: str, stream_key: str) -> str:
-        return _state_key(self.key_prefix, "head", ledger_id, stream_key)
+    def head_key(self, ledger_id: str, stream_key: str) -> str:
+        return state_head_key(ledger_id, stream_key, key_prefix=self.key_prefix)
 
-    def _entry_key(self, ledger_id: str, stream_key: str, version: int) -> str:
-        return _state_key(self.key_prefix, "entry", ledger_id, stream_key, version=version)
+    def entry_key(self, ledger_id: str, stream_key: str, version: int) -> str:
+        return state_entry_key(ledger_id, stream_key, version, key_prefix=self.key_prefix)
 
     def _streams_key(self, ledger_id: str) -> str:
         return _state_key(self.key_prefix, "streams", ledger_id)
 
-    def _pub_cursor_key(self, ledger_id: str, stream_key: str) -> str:
-        return _state_key(self.key_prefix, "pub-cursor", ledger_id, stream_key)
+    def pub_cursor_key(self, ledger_id: str, stream_key: str) -> str:
+        return state_pub_cursor_key(ledger_id, stream_key, key_prefix=self.key_prefix)
 
     def _lease_key(self, ledger_id: str, stream_key: str) -> str:
         return _state_key(self.key_prefix, "pub-lease", ledger_id, stream_key)
@@ -197,9 +220,9 @@ class DaprStateLedgerStorage(_DaprClientMixin):
     async def append_entry(self, ledger_id: str, record: StoredLedgerEntry) -> StoredLedgerEntry:
         max_retries = 5
         doc = serialize_stored_entry(record)
-        meta = _ledger_meta(ledger_id)
-        ekey = self._entry_key(ledger_id, record.stream_key, record.version)
-        hkey = self._head_key(ledger_id, record.stream_key)
+        meta = state_ledger_metadata(ledger_id)
+        ekey = self.entry_key(ledger_id, record.stream_key, record.version)
+        hkey = self.head_key(ledger_id, record.stream_key)
         skey = self._streams_key(ledger_id)
 
         for attempt in range(max_retries):
@@ -266,8 +289,8 @@ class DaprStateLedgerStorage(_DaprClientMixin):
         done_vers = normalize_published_versions(versions)
         if not done_vers:
             return
-        meta = _ledger_meta(ledger_id)
-        ckey = self._pub_cursor_key(ledger_id, stream_key)
+        meta = state_ledger_metadata(ledger_id)
+        ckey = self.pub_cursor_key(ledger_id, stream_key)
         for attempt in range(10):
             raw, etag = await self._http.state_get(self.store_name, ckey, metadata=meta)
             updated = PublishCursor.from_raw(raw).advance(done_vers)
@@ -292,7 +315,7 @@ class DaprStateLedgerStorage(_DaprClientMixin):
         ttl_seconds: float = 15.0,
     ) -> bool:
         validate_lease_request(owner, ttl_seconds)
-        meta = _ledger_meta(ledger_id)
+        meta = state_ledger_metadata(ledger_id)
         lkey = self._lease_key(ledger_id, stream_key)
         now = self._clock()
         raw, etag = await self._http.state_get(self.store_name, lkey, metadata=meta)
@@ -334,9 +357,9 @@ class DaprStateLedgerStorage(_DaprClientMixin):
                 streams = [s for s in streams if s not in excluded]
         if not streams:
             return []
-        meta = _ledger_meta(ledger_id)
-        head_keys = [self._head_key(ledger_id, sk) for sk in streams]
-        cursor_keys = [self._pub_cursor_key(ledger_id, sk) for sk in streams]
+        meta = state_ledger_metadata(ledger_id)
+        head_keys = [self.head_key(ledger_id, sk) for sk in streams]
+        cursor_keys = [self.pub_cursor_key(ledger_id, sk) for sk in streams]
         fetched_meta = await _chunked_bulk_get(
             self._http, self.store_name, head_keys + cursor_keys, metadata=meta
         )
@@ -353,7 +376,7 @@ class DaprStateLedgerStorage(_DaprClientMixin):
         pairs = select_unpublished_versions(behind, limit=limit)
         if not pairs:
             return []
-        keys = [self._entry_key(ledger_id, sk, ver) for sk, ver in pairs]
+        keys = [self.entry_key(ledger_id, sk, ver) for sk, ver in pairs]
         chunk_size = (
             min(_BULK_GET_CHUNK_SIZE, max(limit, 64)) if limit is not None else _BULK_GET_CHUNK_SIZE
         )
@@ -372,9 +395,9 @@ class DaprStateLedgerStorage(_DaprClientMixin):
         return entries
 
     async def get_latest(self, ledger_id: str, stream_key: str) -> StoredEntry | None:
-        meta = _ledger_meta(ledger_id)
+        meta = state_ledger_metadata(ledger_id)
         head, _ = await self._http.state_get(
-            self.store_name, self._head_key(ledger_id, stream_key), metadata=meta
+            self.store_name, self.head_key(ledger_id, stream_key), metadata=meta
         )
         if head is None:
             return None
@@ -383,7 +406,7 @@ class DaprStateLedgerStorage(_DaprClientMixin):
             raw_ver = head.get("version") if isinstance(head, dict) else None
             return {"version": raw_ver, "corrupted_head": head}
         doc, _ = await self._http.state_get(
-            self.store_name, self._entry_key(ledger_id, stream_key, ver), metadata=meta
+            self.store_name, self.entry_key(ledger_id, stream_key, ver), metadata=meta
         )
         if not isinstance(doc, dict):
             return {"version": ver, "missing_head_entry": True}
@@ -400,9 +423,9 @@ class DaprStateLedgerStorage(_DaprClientMixin):
     ) -> list[StoredEntry]:
         if limit is not None and limit < 1:
             raise ValueError("limit must be >= 1")
-        meta = _ledger_meta(ledger_id)
+        meta = state_ledger_metadata(ledger_id)
         head, _ = await self._http.state_get(
-            self.store_name, self._head_key(ledger_id, stream_key), metadata=meta
+            self.store_name, self.head_key(ledger_id, stream_key), metadata=meta
         )
         if head is None:
             return []
@@ -419,7 +442,7 @@ class DaprStateLedgerStorage(_DaprClientMixin):
         docs: list[dict[str, Any]] = []
         for start in range(start_ver, end_ver + 1, _BULK_GET_CHUNK_SIZE):
             end = min(start + _BULK_GET_CHUNK_SIZE - 1, end_ver)
-            chunk_keys = [self._entry_key(ledger_id, stream_key, v) for v in range(start, end + 1)]
+            chunk_keys = [self.entry_key(ledger_id, stream_key, v) for v in range(start, end + 1)]
             fetched = await self._http.state_bulk_get(self.store_name, chunk_keys, metadata=meta)
             chunk_docs = [fetched[k] for k in chunk_keys if isinstance(fetched.get(k), dict)]
             docs.extend(chunk_docs)
@@ -441,7 +464,7 @@ class DaprStateLedgerStorage(_DaprClientMixin):
     async def put_snapshot(self, ledger_id: str, snapshot: StreamSnapshot) -> None:
         if snapshot.snapshot.ledger_id != ledger_id:
             raise ValueError(f"Snapshot ledger_id {snapshot.snapshot.ledger_id!r} != {ledger_id!r}")
-        meta = _ledger_meta(ledger_id)
+        meta = state_ledger_metadata(ledger_id)
         key = self._snapshot_key(ledger_id, snapshot.snapshot.stream_key)
         payload = snapshot.model_dump(mode="json")
         for attempt in range(5):
@@ -469,7 +492,7 @@ class DaprStateLedgerStorage(_DaprClientMixin):
         raw, _ = await self._http.state_get(
             self.store_name,
             self._snapshot_key(ledger_id, stream_key),
-            metadata=_ledger_meta(ledger_id),
+            metadata=state_ledger_metadata(ledger_id),
         )
         if raw is None:
             return None
@@ -477,7 +500,7 @@ class DaprStateLedgerStorage(_DaprClientMixin):
 
     async def list_stream_keys(self, ledger_id: str) -> list[str]:
         streams_raw, _ = await self._http.state_get(
-            self.store_name, self._streams_key(ledger_id), metadata=_ledger_meta(ledger_id)
+            self.store_name, self._streams_key(ledger_id), metadata=state_ledger_metadata(ledger_id)
         )
         if not isinstance(streams_raw, list):
             return []

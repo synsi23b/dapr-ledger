@@ -434,7 +434,7 @@ class TestAuditedBugFixes(unittest.IsolatedAsyncioTestCase):
                 publisher=NullPublisher(),
             )
             await led.append({"n": 1}, actor="alice", notes="v1", stream_key="s1")
-            hkey = storage._head_key("cfg", "s1")
+            hkey = storage.head_key("cfg", "s1")
             sidecar.items[hkey] = ({"version": 100_000_000, "entry_hash": "x"}, 2)
             req_before = len(sidecar.requests)
             with self.assertRaises(LedgerTamperedError):

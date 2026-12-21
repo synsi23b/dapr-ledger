@@ -941,7 +941,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         with (
             patch("dapr_ledger.reconcile_io.wait_for_dapr_sidecar", return_value=None),
             patch("dapr_ledger.reconcile_io.shutdown_dapr_sidecar", return_value=True) as mock_sd,
-            patch("dapr_ledger.reconcile_io.AzureKeyVaultKeyResolver", return_value=self.resolver),
+            patch("dapr_ledger.azure.AzureKeyVaultKeyResolver", return_value=self.resolver),
         ):
             async with open_gate_resources(dapr_cfg) as (st, pub, wr, _, pol):
                 self.assertEqual(type(st).__name__, "DaprStateLedgerStorage")

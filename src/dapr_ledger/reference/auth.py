@@ -15,6 +15,8 @@ import jwt
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
+from dapr_ledger.config import parse_env_bool
+
 _bearer = HTTPBearer(auto_error=False)
 _DEFAULT_DEV_AUDIENCE = "dapr-ledger-checkpoint"
 _DEFAULT_DEV_ISSUER = "https://dev-local-issuer"
@@ -151,11 +153,7 @@ class Authenticator:
     def from_env(cls, environ: Mapping[str, str] | None = None) -> Authenticator:
         env = os.environ if environ is None else environ
         mode = env.get("AUTH_MODE", "local").strip().lower()
-        trust_easy_auth = env.get("TRUST_EASY_AUTH", "false").strip().lower() in (
-            "1",
-            "true",
-            "yes",
-        )
+        trust_easy_auth = parse_env_bool(env.get("TRUST_EASY_AUTH"), default=False)
         if mode == "entra":
             tenant_id = env.get("ENTRA_TENANT_ID", "").strip()
             if not tenant_id:

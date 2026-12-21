@@ -334,7 +334,7 @@ class TestFailureModesHelpers(unittest.IsolatedAsyncioTestCase):
             finally:
                 await rt.close()
 
-            v2_key = storage._entry_key("demo_ledger", "orders-fm6", 2)
+            v2_key = storage.entry_key("demo_ledger", "orders-fm6", 2)
             raw_v2, ver_v2 = sidecar.items[v2_key]
             raw_v2["p"]["amount"] = 999999
             sidecar.items[v2_key] = (raw_v2, ver_v2 + 1)

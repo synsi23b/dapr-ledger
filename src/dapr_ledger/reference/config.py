@@ -5,14 +5,24 @@ import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import cast
 
-from dapr_ledger._internal import parse_reload_interval
 from dapr_ledger.allowlist import AllowlistPolicy
-from dapr_ledger.dapr_http import resolve_dapr_http_url, validate_path_segment
+from dapr_ledger.config import (
+    build_allowlist_policy,
+    build_key_resolver,
+    parse_env_bool,
+    parse_reload_interval,
+    resolve_dapr_api_token,
+    resolve_dapr_http_url,
+    resolve_key_resolver_backend,
+    split_env_csv,
+)
+from dapr_ledger.dapr_http import validate_path_segment
 from dapr_ledger.dapr_state import DaprStateCheckpointStorage
 from dapr_ledger.file_storage import FileCheckpointStorage
 from dapr_ledger.reference.auth import Authenticator
-from dapr_ledger.signing import KeyResolver, LocalPemKeyResolver
+from dapr_ledger.signing import KeyResolver
 from dapr_ledger.storage import CheckpointStorage
 from dapr_ledger.testing import InMemoryCheckpointStorage
 
@@ -119,9 +129,7 @@ class ReferenceConfig:
                 "(expected 'azure', 'file', 'dapr', or 'memory')"
             )
 
-        key_resolver_backend = env.get("KEY_RESOLVER_BACKEND", "local").strip().lower()
-        if key_resolver_backend not in ("local", "azure"):
-            raise ValueError(f"Unsupported KEY_RESOLVER_BACKEND: {key_resolver_backend!r}")
+        key_resolver_backend = resolve_key_resolver_backend(environ=env)
 
         retry_attempts = int(env.get("STARTUP_RETRY_ATTEMPTS", "15").strip() or "15")
         if retry_attempts < 1:
@@ -182,7 +190,7 @@ class ReferenceConfig:
             checkpoint_incidents_file=Path(incidents_file_raw) if incidents_file_raw else None,
             dapr_statestore_name=validate_path_segment(statestore or "statestore", "statestore"),
             dapr_http_url=dapr_http_url,
-            dapr_api_token=env.get("DAPR_API_TOKEN", "").strip() or None,
+            dapr_api_token=resolve_dapr_api_token(environ=env),
             key_resolver_backend=key_resolver_backend,
             local_public_key_path=Path(
                 env.get("LOCAL_PUBLIC_KEY_PATH", "/data/public-keys/local-es256.pub.pem")
@@ -202,24 +210,16 @@ class ReferenceConfig:
             port=port,
             auth_mode=env.get("AUTH_MODE", "local").strip().lower() or "local",
             read_role=env.get("READ_ROLE", "").strip() or None,
-            allowed_vault_hosts=tuple(
-                h.strip() for h in env.get("KEY_VAULT_ALLOWED_HOSTS", "").split(",") if h.strip()
-            ),
-            allowed_key_names=tuple(
-                n.strip()
-                for n in env.get("KEY_VAULT_ALLOWED_KEY_NAMES", "").split(",")
-                if n.strip()
-            ),
+            allowed_vault_hosts=split_env_csv(env.get("KEY_VAULT_ALLOWED_HOSTS")),
+            allowed_key_names=split_env_csv(env.get("KEY_VAULT_ALLOWED_KEY_NAMES")),
             attestation_clock_skew_seconds=attestation_clock_skew_seconds,
             gap_timeout_seconds=gap_timeout_seconds,
             allowlist_reload_interval_seconds=allowlist_reload,
             local_public_key_reload_interval_seconds=local_key_reload,
-            readyz_fail_on_halted=env.get("READYZ_FAIL_ON_HALTED", "").strip().lower()
-            in ("1", "true", "yes"),
-            dashboard_enabled=env.get("DASHBOARD_ENABLED", "").strip().lower()
-            in ("1", "true", "yes"),
+            readyz_fail_on_halted=parse_env_bool(env.get("READYZ_FAIL_ON_HALTED"), default=False),
+            dashboard_enabled=parse_env_bool(env.get("DASHBOARD_ENABLED"), default=False),
             log_format=log_format,
-            insecure_dev=env.get(INSECURE_DEV_ENV, "").strip().lower() in ("1", "true", "yes"),
+            insecure_dev=parse_env_bool(env.get(INSECURE_DEV_ENV), default=False),
             _environ=env,
         )
 
@@ -249,30 +249,23 @@ class ReferenceConfig:
         return InMemoryCheckpointStorage()
 
     def build_key_resolver(self) -> KeyResolver:
-        if self.key_resolver_backend == "azure":
-            from dapr_ledger.azure import AzureKeyVaultKeyResolver
-
-            key_names = self.allowed_key_names or None
-            if self.insecure_dev and not self.allowed_vault_hosts:
-                return AzureKeyVaultKeyResolver.create_unsafe(allowed_key_names=key_names)
-            return AzureKeyVaultKeyResolver(
-                allowed_vault_hosts=self.allowed_vault_hosts,
-                allowed_key_names=key_names,
-            )
-        return LocalPemKeyResolver(
-            key_path=self.local_public_key_path,
+        return build_key_resolver(
+            backend=self.key_resolver_backend,
+            public_key_path=self.local_public_key_path,
+            allowed_vault_hosts=self.allowed_vault_hosts,
+            allowed_key_names=self.allowed_key_names,
             reload_interval_seconds=self.local_public_key_reload_interval_seconds,
+            allow_unsafe_azure=self.insecure_dev,
         )
 
     def build_policy(self) -> AllowlistPolicy:
-        if self.insecure_dev:
-            return AllowlistPolicy.from_env_insecure_dev(
+        return cast(
+            AllowlistPolicy,
+            build_allowlist_policy(
                 self._environ,
+                insecure_dev=self.insecure_dev,
                 reload_interval_seconds=self.allowlist_reload_interval_seconds,
-            )
-        return AllowlistPolicy.from_env(
-            self._environ,
-            reload_interval_seconds=self.allowlist_reload_interval_seconds,
+            ),
         )
 
     def build_authenticator(self) -> Authenticator:
