@@ -1098,6 +1098,70 @@ class TestSecurityReview8(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(cfg.local_public_key_path, Path("/data/public-keys/local-es256.pub.pem"))
 
+    def test_f9_release_ci_and_playground_hygiene(self) -> None:
+        repo_root = Path(__file__).resolve().parents[1]
+
+        # 1. benchmark.py uses dapr_ledger.__version__ (no hardcoded 0.3.0 literals)
+        bench_text = (repo_root / "playground/benchmark/benchmark.py").read_text(encoding="utf-8")
+        self.assertNotIn('"0.3.0"', bench_text)
+        self.assertIn("__version__", bench_text)
+
+        # 2. bump_version.sh tracks bare_append.py and excludes docs/benchmark-results.md
+        bump_text = (repo_root / "scripts/bump_version.sh").read_text(encoding="utf-8")
+        self.assertIn("playground/benchmark/bare_append.py", bump_text)
+        self.assertIn(":!docs/benchmark-results.md", bump_text)
+
+        # 3. CI base-package matrix includes test_config, test_playground_failure_modes, and rev 8
+        ci_text = (repo_root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        for test_name in (
+            "tests/test_config.py",
+            "tests/test_playground_failure_modes.py",
+            "tests/test_security_review_8.py",
+        ):
+            self.assertIn(test_name, ci_text)
+
+        # 4. playground/init_keys.py preserves chain_reset_ledgers on existing entries
+        sys.path.insert(0, str(repo_root / "playground"))
+        try:
+            from init_keys import init_playground  # type: ignore[import-not-found]
+        finally:
+            sys.path.remove(str(repo_root / "playground"))
+
+        allow_path = self.root / "allowlist.json"
+        allow_path.write_text(
+            AllowlistConfig(
+                apps={
+                    "app1": AppAllowlistEntry(
+                        ledgers=["orders"],
+                        chain_reset_ledgers=["orders"],
+                        key_ids=["old-key"],
+                    )
+                }
+            ).model_dump_json(),
+            encoding="utf-8",
+        )
+        init_playground(
+            key_path=self.root / "p.pem",
+            public_key_path=self.root / "p.pub.pem",
+            allowlist_path=allow_path,
+            checkpoint_dir=self.root / "cp",
+            app_id="app1",
+            ledger_id="billing",
+        )
+        updated_cfg = AllowlistConfig.model_validate_json(allow_path.read_text(encoding="utf-8"))
+        self.assertEqual(updated_cfg.apps["app1"].chain_reset_ledgers, ["orders"])
+        self.assertIn("billing", updated_cfg.apps["app1"].ledgers)
+
+        # 5. Both loadtest check_gaps.py scripts fail on worm_global/not worm.valid and list_halts
+        for rel in (
+            "playground/loadtest/check_gaps.py",
+            "playground/loadtest_dapr_store_combined/check_gaps.py",
+        ):
+            txt = (repo_root / rel).read_text(encoding="utf-8")
+            self.assertIn("WORM global issue:", txt)
+            self.assertIn("elif not worm.valid:", txt)
+            self.assertIn("self.blob_storage.list_halts()", txt)
+
 
 if __name__ == "__main__":
     unittest.main()
