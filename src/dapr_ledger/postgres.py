@@ -578,8 +578,8 @@ class PostgresLedgerStorage:
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
         sql, _, _ = _require_psycopg()
         query = sql.SQL(
-            "SELECT stream_key FROM {heads} WHERE ledger_id = %s ORDER BY stream_key ASC"
-        ).format(heads=self._tbl(sql, self.heads_table))
+            "SELECT DISTINCT stream_key FROM {entries} WHERE ledger_id = %s ORDER BY stream_key ASC"
+        ).format(entries=self._tbl(sql, self.entries_table))
         pool = await self._get_pool()
         async with pool.connection() as conn:
             cur = await conn.execute(query, (ledger_id,))

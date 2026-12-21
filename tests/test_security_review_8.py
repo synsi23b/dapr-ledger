@@ -817,6 +817,140 @@ class TestSecurityReview8(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIsInstance(res_ok, VerifiedHeadAttestation)
 
+    def test_f6_publish_cursor_malformed_extra_json(self) -> None:
+        from dapr_ledger.storage import PublishCursor
+
+        self.assertEqual(PublishCursor.from_fields(3, "not-json"), PublishCursor(3, frozenset()))
+        self.assertEqual(
+            PublishCursor.from_fields(2, "[" * 5000 + "]" * 5000), PublishCursor(2, frozenset())
+        )
+
+    async def test_f6_dapr_state_index_non_strings_and_get_history_tail_above_500(self) -> None:
+        from dapr_ledger.dapr_state import DaprStateCheckpointStorage, DaprStateLedgerStorage
+
+        class _FakeStateHttp:
+            def __init__(self) -> None:
+                self.data: dict[str, Any] = {}
+
+            async def state_get(self, _store: str, key: str, **_kw: Any) -> tuple[Any, str | None]:
+                return self.data.get(key), ("e1" if key in self.data else None)
+
+            async def state_save(
+                self, _store: str, items: list[dict[str, Any]], **_kw: Any
+            ) -> None:
+                for item in items:
+                    self.data[item["key"]] = item["value"]
+
+            async def state_transaction(
+                self, _store: str, ops: list[dict[str, Any]], **_kw: Any
+            ) -> None:
+                for op in ops:
+                    req = op["request"]
+                    self.data[req["key"]] = req["value"]
+
+            async def state_bulk_get(
+                self, _store: str, keys: list[str], **_kw: Any
+            ) -> dict[str, Any]:
+                return {k: self.data[k] for k in keys if k in self.data}
+
+        http = _FakeStateHttp()
+        store = DaprStateLedgerStorage(store_name="statestore", http=http)  # type: ignore[arg-type]
+        http.data["dapr-ledger:streams:orders"] = [123, None, {}, "existing"]
+        ledger = Ledger(
+            app_id="app1",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=store,
+            signer=self.signer,
+            publisher=InMemoryEventPublisher(),
+            key_resolver=self.resolver,
+        )
+        await ledger.append({"seq": 1}, actor="a", notes="n1", stream_key="s1")
+        self.assertIn("s1", http.data["dapr-ledger:streams:orders"])
+
+        # get_history recovers tail docs above v500 when v1..v504 are missing
+        http.data[store.head_key("orders", "tail")] = {"version": 507}
+        for ver in (505, 506, 507):
+            http.data[store.entry_key("orders", "tail", ver)] = {
+                "stream_key": "tail",
+                "version": ver,
+                "entry_hash": f"h{ver}",
+            }
+        hist = await store.get_history("orders", "tail")
+        self.assertEqual([d["version"] for d in hist], [505, 506, 507])
+        # Missing tail above v500 breaks cleanly instead of scanning down to v1
+        http.data[store.head_key("orders", "empty_tail")] = {"version": 1010}
+        empty_hist = await store.get_history("orders", "empty_tail")
+        self.assertEqual(empty_hist, [{"version": None, "missing_head_version": 1010}])
+
+        # Non-string entries in cursor/halt/incident indexes do not crash writes
+        cp = DaprStateCheckpointStorage(store_name="statestore")
+        cp._http = http  # type: ignore[assignment]
+        http.data[cp._cursors_index_key()] = [123, None, {}]
+        http.data[cp._halts_index_key()] = [456, {"bad": 1}]
+        http.data[cp._incidents_index_key()] = [789, None]
+        await cp.put_cursor(
+            StreamCursor(
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="s1",
+                start_version=1,
+                last_version=1,
+                last_entry_hash="eh",
+                last_checkpoint_hash="ch",
+                status="active",
+                updated_at="2026-01-01T00:00:00Z",
+            ),
+            None,
+        )
+        await cp.put_incident(
+            SecurityIncident(
+                incident_id="inc1",
+                detected_at="2026-01-01T00:00:00Z",
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="s1",
+                reason="stream_halted:fork",
+                detail="d",
+                version=1,
+                halted=True,
+                raw_event={},
+            )
+        )
+        self.assertEqual(len(http.data[cp._cursors_index_key()]), 1)
+        self.assertEqual(len(http.data[cp._halts_index_key()]), 1)
+        self.assertEqual(len(http.data[cp._incidents_index_key()]), 1)
+
+    @unittest.skipIf(importlib.util.find_spec("psycopg") is None, "psycopg not installed")
+    async def test_f6_postgres_list_stream_keys_uses_immutable_entries(self) -> None:
+        from dapr_ledger.postgres import PostgresLedgerStorage
+        from tests.test_postgres import _FakePool
+
+        pool = _FakePool()
+        store = PostgresLedgerStorage(pool=pool)  # type: ignore[arg-type]
+        pool.entries.append(
+            {
+                "app_id": "app1",
+                "ledger_id": "orders",
+                "ledger_module_version": "0.3.0",
+                "stream_key": "hidden_from_heads",
+                "version": 1,
+                "schema_version": 1,
+                "allow_chain_reset": False,
+                "actor": "a",
+                "notes": "n1",
+                "timestamp": "2026-01-01T00:00:00Z",
+                "prev_hash": None,
+                "payload": {},
+                "entry_hash": "h1",
+                "key_id": "k1",
+                "algorithm": "ES256",
+                "signature": "sig",
+            }
+        )
+        # Mutable stream_heads is completely empty
+        self.assertEqual(await store.list_stream_keys("orders"), ["hidden_from_heads"])
+
 
 if __name__ == "__main__":
     unittest.main()

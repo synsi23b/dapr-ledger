@@ -28,13 +28,13 @@ CORE_SLOC_BUDGET: dict[str, int] = {
     "registry.py": 627,
     "schema.py": 142,
     "signing.py": 240,
-    "storage.py": 517,
+    "storage.py": 523,
     "stream_verifier.py": 764,
     "verification.py": 699,
     "version.py": 2,
     "worm_state.py": 384,
 }
-MAX_CORE_SLOC = 7037
+MAX_CORE_SLOC = 7043
 
 # Backend/storage adapters, consumer/framework adapters, tools, and test doubles.
 # Capped per-file so existing adapters do not bloat; adding a new backend only
@@ -42,7 +42,7 @@ MAX_CORE_SLOC = 7037
 ADAPTER_SLOC_BUDGET: dict[str, int] = {
     "azure.py": 618,
     "config.py": 88,
-    "dapr_state.py": 714,
+    "dapr_state.py": 734,
     "fastapi.py": 128,
     "file_storage.py": 537,
     "mongo.py": 404,

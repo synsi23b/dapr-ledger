@@ -247,7 +247,11 @@ class DaprStateLedgerStorage(_DaprClientMixin):
                 streams_raw, streams_etag = await self._http.state_get(
                     self.store_name, skey, metadata=meta
                 )
-                streams = list(streams_raw) if isinstance(streams_raw, list) else []
+                streams = (
+                    [x for x in streams_raw if isinstance(x, str)]
+                    if isinstance(streams_raw, list)
+                    else []
+                )
                 include_streams = record.stream_key not in streams
                 if include_streams:
                     streams.append(record.stream_key)
@@ -506,6 +510,21 @@ class DaprStateLedgerStorage(_DaprClientMixin):
             chunk_docs = [fetched[k] for k in chunk_keys if isinstance(fetched.get(k), dict)]
             docs.extend(chunk_docs)
             if not chunk_docs and end < end_ver:
+                tail_end = end_ver
+                while tail_end > end:
+                    tail_start = max(end + 1, tail_end - _BULK_GET_CHUNK_SIZE + 1)
+                    b_keys = [
+                        self.entry_key(ledger_id, stream_key, v)
+                        for v in range(tail_start, tail_end + 1)
+                    ]
+                    b_fetched = await self._http.state_bulk_get(
+                        self.store_name, b_keys, metadata=meta
+                    )
+                    b_docs = [b_fetched[k] for k in b_keys if isinstance(b_fetched.get(k), dict)]
+                    if not b_docs:
+                        break
+                    docs.extend(b_docs)
+                    tail_end = tail_start - 1
                 break
         entries = [deserialize_stored_entry(d) for d in docs]
         entries.sort(
@@ -710,7 +729,8 @@ class DaprStateCheckpointStorage(_DaprClientMixin):
                 raise PreconditionFailedError(f"Cursor already exists: {key}")
 
         def _add_cursor(idx: list[Any]) -> list[Any] | None:
-            return None if key in idx else sorted([*idx, key])
+            clean = [x for x in idx if isinstance(x, str)]
+            return None if key in clean else sorted([*clean, key])
 
         await _update_index_list(
             self._http, self.store_name, self._cursors_index_key(), _add_cursor
@@ -743,17 +763,19 @@ class DaprStateCheckpointStorage(_DaprClientMixin):
                     pass
 
             def _add_halt(idx: list[Any]) -> list[Any] | None:
-                return None if hkey in idx else sorted([*idx, hkey])
+                clean = [x for x in idx if isinstance(x, str)]
+                return None if hkey in clean else sorted([*clean, hkey])
 
             await _update_index_list(
                 self._http, self.store_name, self._halts_index_key(), _add_halt
             )
 
         def _add_incident(idx: list[Any]) -> list[Any] | None:
-            if key in idx:
+            clean = [x for x in idx if isinstance(x, str)]
+            if key in clean:
                 return None
-            updated = sorted([*idx, key], reverse=True)[: self.max_indexed_incidents]
-            return updated if updated != idx else None
+            updated = sorted([*clean, key], reverse=True)[: self.max_indexed_incidents]
+            return updated if updated != clean else None
 
         await _update_index_list(
             self._http, self.store_name, self._incidents_index_key(), _add_incident

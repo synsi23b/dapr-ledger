@@ -203,9 +203,11 @@ class _FakeConn:
             matches.sort(key=lambda pair: pair[0], reverse=True)
             return _FakeCursor([(matches[0][0], matches[0][1])] if matches else [])
 
-        if "SELECT stream_key FROM" in sql_text and "_stream_heads" in sql_text:
+        if "SELECT DISTINCT stream_key FROM" in sql_text and "_entries" in sql_text:
             ledger_id = params[0]
-            keys = sorted(sk for (lid, sk) in self._pool.heads if lid == ledger_id)
+            keys = sorted(
+                {str(r["stream_key"]) for r in self._pool.entries if r["ledger_id"] == ledger_id}
+            )
             return _FakeCursor([(k,) for k in keys])
 
         if "WITH behind AS (" in sql_text and "_stream_heads" in sql_text:
