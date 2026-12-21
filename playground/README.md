@@ -11,6 +11,8 @@ The playground holds local Compose projects for Docker or Podman. Each project i
 
 Do not use these playground values in production. Both projects use `AUTH_MODE=insecure-headers` and `DAPR_LEDGER_INSECURE_DEV=1` only for local tests.
 
+Every project that runs `checkpoint-receiver` enables the read-only dashboard at `http://127.0.0.1:<receiver-port>/dashboard` (`DASHBOARD_ENABLED=true`). Because playground stacks use `AUTH_MODE=insecure-headers`, click **Auth** in the dashboard and select **Dev Headers** (for example `X-Actor: dev`) to view metrics, streams, and incidents.
+
 ## Quickstart
 
 ```bash

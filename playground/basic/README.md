@@ -25,7 +25,7 @@ docker compose logs -f producer checkpoint-receiver
 
 ## Inspecting the stack with `dapr-ledger-cli`
 
-After the stack is running, run these commands from the `playground/basic` directory. The `cli` container uses the shared signing key that `init-keys` created. These commands query receiver metrics, list stream cursors, read checkpoints, and append new entries. You can also query `GET /readyz` or `GET /metrics/prometheus` (with header `-H "X-Actor: dev"`) on `http://127.0.0.1:8000`:
+After the stack is running, run these commands from the `playground/basic` directory. The `cli` container uses the shared signing key that `init-keys` created. These commands query receiver metrics, list stream cursors, read checkpoints, and append new entries. You can also open the read-only dashboard at `http://127.0.0.1:8000/dashboard` (click **Auth** -> **Dev Headers** with e.g. `X-Actor: dev`), or query `GET /readyz` or `GET /metrics/prometheus` (with header `-H "X-Actor: dev"`) on `http://127.0.0.1:8000`:
 
 ```bash
 # Check receiver metrics, cursors, and heartbeat stream checkpoint
