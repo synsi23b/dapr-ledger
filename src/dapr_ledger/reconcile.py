@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
@@ -36,7 +37,7 @@ from dapr_ledger.storage import WormLedgerReader as WormLedgerReader
 from dapr_ledger.storage import WormStreamReader as WormStreamReader
 from dapr_ledger.verification import verify_chain
 from dapr_ledger.worm import verify_stream_checkpoints
-from dapr_ledger.worm_state import resolve_worm_stream
+from dapr_ledger.worm_state import resolve_worm_stream, synthesize_cursor
 
 _DiffStatus = Literal[
     "match",
@@ -545,6 +546,10 @@ class Reconciler:
                 else:
                     missing.add(cursor.last_version)
         candidates = [1]
+        if self._policy is not None:
+            pinned = self._policy.expected_start_version(self._app_id, ledger_id, stream_key)
+            if pinned is not None and pinned > 1:
+                candidates.append(pinned)
         if cursor is not None:
             candidates.append(cursor.start_version)
         if halt is not None and halt.version is not None:
@@ -567,6 +572,17 @@ class Reconciler:
                             missing.add(ver)
                 else:
                     missing.add(min_rec_start)
+        if halt is None and cursor is not None and cursor.status == "halted":
+            cursor = (
+                synthesize_cursor(
+                    app_id=self._app_id,
+                    ledger_id=ledger_id,
+                    stream_key=stream_key,
+                    tip=fetched[max(fetched)],
+                )
+                if fetched
+                else None
+            )
         return (
             sorted(fetched.values(), key=lambda r: r.entry.version),
             cursor,
@@ -884,7 +900,14 @@ class Reconciler:
         prod_ver = prod_head[0] if prod_head is not None else None
         prod_hash = prod_head[1] if prod_head is not None else None
         if cursor is None:
-            probes = [v for v in ((prod_ver or 0) + 1, prod_ver, 1) if v is not None and v >= 1]
+            pinned = (
+                self._policy.expected_start_version(self._app_id, ledger_id, stream_key)
+                if self._policy is not None
+                else None
+            )
+            probes = [
+                v for v in ((prod_ver or 0) + 1, prod_ver, pinned, 1) if v is not None and v >= 1
+            ]
             cursor = (
                 await resolve_worm_stream(
                     worm_reader,
@@ -950,7 +973,7 @@ class Reconciler:
                 )
             return _outcome(stream_key, "in_sync", True, prod=prod_ver, worm=worm_ver)
 
-        slice_start = cur_start if (worm_ver > 1 and not can_reset_ahead) else max(1, worm_ver)
+        slice_start = cur_start if worm_ver > 1 else 1
         prod_by_ver, reasons, reset_at_next = await self._verify_producer_slice(
             ledger_id,
             stream_key,
@@ -960,9 +983,14 @@ class Reconciler:
             start_version=slice_start,
             allow_reset_at_next=True,
         )
-        if reasons:
+        if reasons or (prod_ver is not None and prod_ver not in prod_by_ver):
             return _outcome(
-                stream_key, "tampered", False, prod=prod_ver, worm=worm_ver or None, reasons=reasons
+                stream_key,
+                "tampered",
+                False,
+                prod=prod_ver,
+                worm=worm_ver or None,
+                reasons=reasons or [f"missing_version:v{prod_ver}"],
             )
         if worm_ver >= 1 and not reset_at_next:
             anchor = prod_by_ver.get(worm_ver)
@@ -1218,7 +1246,10 @@ async def async_main(
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Console entrypoint for `dapr-ledger-reconcile` and `python -m dapr_ledger.reconcile`."""
-    json_mode = "--json" in (argv if argv is not None else sys.argv[1:])
+    json_mode = (
+        "--json" in (argv if argv is not None else sys.argv[1:])
+        or os.environ.get("LOG_FORMAT", "").strip().lower() == "json"
+    )
     try:
         code, payload = asyncio.run(async_main(argv))
     except SystemExit as exc:

@@ -40,6 +40,7 @@ FILES=(
   "tools/ledger-cli/ledger_cli/__init__.py"
   "README.md"
   "playground/README.md"
+  "playground/benchmark/bare_append.py"
 )
 
 missing=0
@@ -94,7 +95,7 @@ while IFS= read -r matched; do
   if ! is_known_file "${matched}"; then
     extra_files+=("${matched}")
   fi
-done < <(git grep -lE -- "(^|[^0-9.])${OLD_REGEX}([^0-9.]|$)" -- . ':!tests/' ':!tools/ledger-cli/tests/' ':!sec_reviews/' || true)
+done < <(git grep -lE -- "(^|[^0-9.])${OLD_REGEX}([^0-9.]|$)" -- . ':!tests/' ':!tools/ledger-cli/tests/' ':!sec_reviews/' ':!docs/benchmark-results.md' || true)
 
 if [ "${#extra_files[@]}" -gt 0 ]; then
   echo "ERROR: extra file(s) match previous version ${OLD_VERSION}:" >&2

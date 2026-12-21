@@ -1002,7 +1002,8 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
             )
             (td_path / "src" / "dapr_ledger").mkdir(parents=True)
             (td_path / "tools" / "ledger-cli" / "ledger_cli").mkdir(parents=True)
-            (td_path / "playground").mkdir()
+            (td_path / "playground" / "benchmark").mkdir(parents=True)
+            (td_path / "docs").mkdir()
             (td_path / "tests").mkdir()
             (td_path / "sec_reviews").mkdir()
 
@@ -1018,6 +1019,12 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
             )
             (td_path / "README.md").write_text("0.3.0/0.3.0 10.3.0 0.3.01\n", encoding="utf-8")
             (td_path / "playground" / "README.md").write_text("0.3.0\n", encoding="utf-8")
+            (td_path / "playground" / "benchmark" / "bare_append.py").write_text(
+                'V = "0.3.0"\n', encoding="utf-8"
+            )
+            (td_path / "docs" / "benchmark-results.md").write_text(
+                "Recorded on 0.3.0\n", encoding="utf-8"
+            )
             (td_path / "tests" / "sample.py").write_text('v = "0.3.0"\n', encoding="utf-8")
             (td_path / "sec_reviews" / "security_review_7.md").write_text(
                 "v = 0.3.0\n", encoding="utf-8"
@@ -1045,6 +1052,16 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 (td_path / "README.md").read_text(encoding="utf-8"),
                 "0.4.0/0.4.0 10.3.0 0.3.01\n",
+            )
+            self.assertEqual(
+                (td_path / "playground" / "benchmark" / "bare_append.py").read_text(
+                    encoding="utf-8"
+                ),
+                'V = "0.4.0"\n',
+            )
+            self.assertEqual(
+                (td_path / "docs" / "benchmark-results.md").read_text(encoding="utf-8"),
+                "Recorded on 0.3.0\n",
             )
             self.assertEqual(
                 (td_path / "tests" / "sample.py").read_text(encoding="utf-8"),

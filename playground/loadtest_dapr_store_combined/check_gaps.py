@@ -262,6 +262,10 @@ class GapChecker:
         }
         if worm_corrupted:
             global_problems.append(f"{worm_corrupted} corrupted WORM record(s)")
+        if worm_global:
+            global_problems.extend(f"WORM global issue: {issue}" for issue in worm_global)
+        elif not worm.valid:
+            global_problems.append("WORM verification failed")
         for orphan in sorted(set(worm_by_stream) - set(db_streams)):
             global_problems.append(f"stream {orphan} is in WORM but not in the DB")
 
@@ -270,7 +274,15 @@ class GapChecker:
             for inc in await self.blob_storage.list_incidents(limit=1000)
             if inc.app_id in (None, self.app_id) and inc.ledger_id in (None, self.ledger_id)
         ]
-        halted = sorted({i.stream_key or "?" for i in all_incidents if i.halted})
+        all_halts = [
+            inc
+            for inc in await self.blob_storage.list_halts()
+            if inc.app_id in (None, self.app_id) and inc.ledger_id in (None, self.ledger_id)
+        ]
+        halted = sorted(
+            {i.stream_key or "?" for i in all_incidents if i.halted}
+            | {i.stream_key or "?" for i in all_halts if i.halted}
+        )
         incident_counts = dict(Counter(i.reason.split(":", 1)[0] for i in all_incidents))
         if halted:
             global_problems.append(f"halted stream(s): {', '.join(halted)}")

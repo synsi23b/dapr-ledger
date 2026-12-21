@@ -1714,7 +1714,9 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             worm_reader=af_cp,
             key_resolver=self.resolver,
         ).run_gate(["orders"], mode="verify", stream_keys=["eh"], replay_ahead=False)
-        self.assertTrue(eh_rep.ok)
+        self.assertFalse(eh_rep.ok)
+        self.assertEqual(eh_rep.ledgers[0].streams[0].status, "tampered")
+        self.assertEqual(eh_rep.ledgers[0].streams[0].reasons, ["missing_version:v1"])
 
         # reset_at_next=True in run_gate(mode="verify")
         rn_store = InMemoryLedgerStorage()

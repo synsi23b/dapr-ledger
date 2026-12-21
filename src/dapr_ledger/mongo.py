@@ -4,7 +4,6 @@ import json
 import logging
 import math
 import time
-from collections import defaultdict
 from collections.abc import Callable, Collection, Iterable, Sequence
 from typing import Any
 
@@ -17,7 +16,6 @@ from dapr_ledger.storage import (
     deserialize_stream_snapshot,
     normalize_published_versions,
     resolve_unpublished_filter,
-    select_unpublished_versions,
     serialize_stored_entry,
     validate_append_continuity,
     validate_lease_request,
@@ -222,8 +220,10 @@ class MongoLedgerStorage:
                     continue
             cas_filter = {
                 **key_filter,
-                "published_through": cur.get("published_through", 0),
-                "extra": cur.get("extra", []),
+                "published_through": (
+                    cur["published_through"] if "published_through" in cur else {"$exists": False}
+                ),
+                "extra": cur["extra"] if "extra" in cur else {"$exists": False},
             }
             res = await cursors.update_one(cas_filter, {"$set": updated.to_dict()})
             if res.matched_count == 1:
@@ -328,56 +328,52 @@ class MongoLedgerStorage:
 
         col = self._collection(ledger_id)
         now = self._clock()
+        per_stream: list[list[StoredEntry]] = []
+        for sk, head_ver, cursor in behind:
+            cap = (limit + len(cursor.extra)) if limit is not None else None
+            q = col.find({"sk": sk, "v": {"$gte": cursor.published_through + 1}}, sort=[("v", 1)])
+            if cap is not None:
+                q = q.limit(cap)
+            docs = await q.to_list(length=cap)
+            items: list[StoredEntry] = []
+            max_seen = 0
+            for doc in docs:
+                dv = doc.get("v")
+                if not _is_strict_int(dv):
+                    continue
+                max_seen = max(max_seen, dv)
+                if dv not in cursor.extra:
+                    items.append(deserialize_stored_entry(doc))
+            if items:
+                per_stream.append(items)
+            if (cap is None or len(docs) < cap) and max_seen < head_ver:
+                _, updated_at = head_meta[sk]
+                if self._is_stale_head(updated_at, now):
+                    await heads.update_one(
+                        {
+                            "ledger_id": ledger_id,
+                            "stream_key": sk,
+                            "head_version": head_ver,
+                        },
+                        {"$set": {"head_version": max_seen}},
+                    )
+        if not per_stream:
+            return []
+        if limit is None:
+            return [entry for items in per_stream for entry in items]
         results: list[StoredEntry] = []
-        excluded_missing: set[str] = set()
-        while cur_behind := [b for b in behind if b[0] not in excluded_missing]:
-            rem = None if limit is None else (limit - len(results))
-            pairs = select_unpublished_versions(cur_behind, limit=rem)
-            if not pairs:
+        round_idx = 0
+        while len(results) < limit:
+            added = False
+            for items in per_stream:
+                if round_idx < len(items):
+                    results.append(items[round_idx])
+                    added = True
+                    if len(results) >= limit:
+                        return results
+            if not added:
                 break
-
-            wanted_by_stream: dict[str, list[int]] = defaultdict(list)
-            for sk, ver in pairs:
-                wanted_by_stream[sk].append(ver)
-
-            found: dict[tuple[str, int], StoredEntry] = {}
-            newly_missing = False
-            for sk, vers in wanted_by_stream.items():
-                docs = await col.find(
-                    {"sk": sk, "v": {"$gte": min(vers), "$lte": max(vers)}},
-                    sort=[("v", 1)],
-                ).to_list(length=None)
-                present: set[int] = set()
-                for doc in docs:
-                    dv = doc.get("v")
-                    if _is_strict_int(dv):
-                        present.add(dv)
-                        found[(sk, dv)] = deserialize_stored_entry(doc)
-                if any(v not in present for v in vers):
-                    newly_missing = True
-                    excluded_missing.add(sk)
-                    head_ver, updated_at = head_meta[sk]
-                    if self._is_stale_head(updated_at, now):
-                        latest = await col.find_one(
-                            {"sk": sk}, projection={"v": 1}, sort=[("v", -1)]
-                        )
-                        actual_max = (
-                            latest.get("v")
-                            if isinstance(latest, dict) and _is_strict_int(latest.get("v"))
-                            else 0
-                        )
-                        if actual_max < head_ver:
-                            await heads.update_one(
-                                {
-                                    "ledger_id": ledger_id,
-                                    "stream_key": sk,
-                                    "head_version": head_ver,
-                                },
-                                {"$set": {"head_version": actual_max}},
-                            )
-            results.extend(found[pair] for pair in pairs if pair in found)
-            if limit is None or not newly_missing or len(results) >= limit:
-                break
+            round_idx += 1
         return results
 
     async def get_latest(self, ledger_id: str, stream_key: str) -> StoredEntry | None:

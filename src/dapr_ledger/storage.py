@@ -550,7 +550,13 @@ class PublishCursor:
         pt = (
             published_through if _is_strict_int(published_through) and published_through >= 0 else 0
         )
-        raw_extra = json.loads(extra) if isinstance(extra, str) else extra
+        if isinstance(extra, str):
+            try:
+                raw_extra = json.loads(extra)
+            except (ValueError, RecursionError):
+                raw_extra = None
+        else:
+            raw_extra = extra
         parsed_extra = (
             frozenset(v for v in raw_extra if _is_strict_int(v) and v > pt)
             if isinstance(raw_extra, (list, set, frozenset, tuple))

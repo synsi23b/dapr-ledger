@@ -22,7 +22,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, utils
 from pymongo import AsyncMongoClient
 
-from dapr_ledger import DaprEventPublisher, Ledger, LocalSigner
+from dapr_ledger import DaprEventPublisher, Ledger, LocalSigner, __version__
 from dapr_ledger.models import LedgerEntryAppendedEvent, LedgerEntryData, StoredLedgerEntry
 from dapr_ledger.mongo import MongoLedgerStorage
 from dapr_ledger.signing import SignerKeyResolver
@@ -116,7 +116,7 @@ def _make_sample_entry(stream_key: str, version: int, prev_hash: str | None) -> 
     return {
         "app_id": APP_ID,
         "ledger_id": "bench_db_ledger",
-        "ledger_module_version": "0.3.0",
+        "ledger_module_version": __version__,
         "stream_key": stream_key,
         "version": version,
         "schema_version": 0,
@@ -349,7 +349,7 @@ def run_benchmark(
                     record = StoredLedgerEntry(
                         app_id=APP_ID,
                         ledger_id="bench_db_ledger",
-                        ledger_module_version="0.3.0",
+                        ledger_module_version=__version__,
                         stream_key=stream_key,
                         version=db_ledger_ver,
                         schema_version=0,
@@ -380,7 +380,7 @@ def run_benchmark(
                     doc = {
                         "app_id": APP_ID,
                         "ledger_id": "bench_db_bare",
-                        "ledger_module_version": "0.3.0",
+                        "ledger_module_version": __version__,
                         "stream_key": stream_key,
                         "version": db_bare_ver,
                         "schema_version": 0,
@@ -420,7 +420,7 @@ def run_benchmark(
                         entry=LedgerEntryData(
                             app_id=APP_ID,
                             ledger_id="bench_dapr_ledger",
-                            ledger_module_version="0.3.0",
+                            ledger_module_version=__version__,
                             stream_key=stream_key,
                             version=pub_seq,
                             schema_version=0,
@@ -449,7 +449,7 @@ def run_benchmark(
                         "entry": {
                             "app_id": APP_ID,
                             "ledger_id": "bench_bare",
-                            "ledger_module_version": "0.3.0",
+                            "ledger_module_version": __version__,
                             "stream_key": stream_key,
                             "version": bare_pub_seq,
                             "schema_version": 0,

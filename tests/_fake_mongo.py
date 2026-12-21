@@ -67,6 +67,8 @@ class FakeAsyncCollection:
 
     @staticmethod
     def _matches_field(doc_val: Any, cond: Any) -> bool:
+        if isinstance(cond, dict) and "$exists" in cond:
+            return (doc_val is not None) if cond["$exists"] else (doc_val is None)
         if isinstance(cond, dict) and ("$gte" in cond or "$lte" in cond):
             if not isinstance(doc_val, (int, float)) or isinstance(doc_val, bool):
                 return False

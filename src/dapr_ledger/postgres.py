@@ -17,7 +17,6 @@ from dapr_ledger.storage import (
     deserialize_stream_snapshot,
     normalize_published_versions,
     resolve_unpublished_filter,
-    select_unpublished_versions,
     validate_append_continuity,
     validate_lease_request,
 )
@@ -443,39 +442,49 @@ class PostgresLedgerStorage:
         elif excluded:
             clauses.append("AND NOT (h.stream_key = ANY(%s))")
             params.append(sorted(excluded))
-        clauses.append("ORDER BY h.stream_key ASC")
         sql, _, _ = _require_psycopg()
-        behind_query = sql.SQL(
-            "SELECT h.stream_key, h.head_version, "
-            "COALESCE(c.published_through, 0), COALESCE(c.extra, '[]'::jsonb) "
-            "FROM {heads} h LEFT JOIN {cur} c USING (ledger_id, stream_key) "
+        cols = sql.SQL(", ").join(sql.Identifier("e", c) for c in _ENTRY_COLUMNS)
+        behind_cte = sql.SQL(
+            "WITH behind AS ("
+            "SELECT h.stream_key, "
+            "COALESCE(c.published_through, 0) AS pt, "
+            "CASE WHEN jsonb_typeof(c.extra) = 'array' THEN c.extra ELSE '[]'::jsonb END AS extra "
+            "FROM {heads} h LEFT JOIN {cur} c "
+            "ON c.ledger_id = h.ledger_id AND c.stream_key = h.stream_key "
         ).format(
             heads=self._tbl(sql, self.heads_table),
             cur=self._tbl(sql, self.cursors_table),
-        ) + sql.SQL(" ".join(clauses))
+        ) + sql.SQL(" ".join(clauses) + ")")
+        if limit is not None:
+            query = behind_cte + sql.SQL(
+                ", ranked AS ("
+                "SELECT {cols}, "
+                "ROW_NUMBER() OVER (PARTITION BY e.stream_key ORDER BY e.version ASC) AS rn "
+                "FROM behind b "
+                "JOIN {entries} e ON e.ledger_id = %s AND e.stream_key = b.stream_key "
+                "AND e.version > b.pt "
+                "WHERE NOT (b.extra @> to_jsonb(e.version))"
+                ") SELECT {out_cols} FROM ranked ORDER BY rn ASC, stream_key ASC LIMIT %s"
+            ).format(
+                cols=cols,
+                out_cols=sql.SQL(", ").join(sql.Identifier(c) for c in _ENTRY_COLUMNS),
+                entries=self._tbl(sql, self.entries_table),
+            )
+            params.extend([ledger_id, limit])
+        else:
+            query = behind_cte + sql.SQL(
+                " SELECT {cols} FROM behind b "
+                "JOIN {entries} e ON e.ledger_id = %s AND e.stream_key = b.stream_key "
+                "AND e.version > b.pt "
+                "WHERE NOT (b.extra @> to_jsonb(e.version)) "
+                "ORDER BY e.stream_key ASC, e.version ASC"
+            ).format(cols=cols, entries=self._tbl(sql, self.entries_table))
+            params.append(ledger_id)
         pool = await self._get_pool()
         async with pool.connection() as conn:
-            cur = await conn.execute(behind_query, tuple(params))
-            meta_rows = await cur.fetchall()
-            behind: list[tuple[str, int, PublishCursor]] = []
-            for sk, head_ver, pt_raw, raw_extra in meta_rows:
-                cursor = PublishCursor.from_fields(pt_raw, raw_extra)
-                if cursor.published_through < head_ver:
-                    behind.append((str(sk), int(head_ver), cursor))
-            pairs = select_unpublished_versions(behind, limit=limit)
-            if not pairs:
-                return []
-            fetch_query = self._select_entries(sql) + sql.SQL(
-                "JOIN unnest(%s::text[], %s::integer[]) AS want(stream_key, version) "
-                "ON e.stream_key = want.stream_key AND e.version = want.version "
-                "WHERE e.ledger_id = %s"
-            )
-            want_streams = [sk for sk, _ in pairs]
-            want_vers = [ver for _, ver in pairs]
-            cur = await conn.execute(fetch_query, (want_streams, want_vers, ledger_id))
+            cur = await conn.execute(query, tuple(params))
             rows = await cur.fetchall()
-        by_key = {(str(r[3]), int(r[4])): _row_to_stored_entry(r) for r in rows}
-        return [by_key[pair] for pair in pairs if pair in by_key]
+        return [_row_to_stored_entry(r) for r in rows]
 
     async def get_latest(self, ledger_id: str, stream_key: str) -> StoredEntry | None:
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
@@ -569,8 +578,8 @@ class PostgresLedgerStorage:
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
         sql, _, _ = _require_psycopg()
         query = sql.SQL(
-            "SELECT stream_key FROM {heads} WHERE ledger_id = %s ORDER BY stream_key ASC"
-        ).format(heads=self._tbl(sql, self.heads_table))
+            "SELECT DISTINCT stream_key FROM {entries} WHERE ledger_id = %s ORDER BY stream_key ASC"
+        ).format(entries=self._tbl(sql, self.entries_table))
         pool = await self._get_pool()
         async with pool.connection() as conn:
             cur = await conn.execute(query, (ledger_id,))

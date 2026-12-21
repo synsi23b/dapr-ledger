@@ -39,7 +39,6 @@ from dapr_ledger.models import (  # noqa: E402
     LedgerEntryData,
     LedgerPolicyRecord,
     StoredLedgerEntry,
-    StreamCursor,
 )
 from dapr_ledger.storage import policy_blob_name, validate_append_continuity  # noqa: E402
 from dapr_ledger.testing import (  # noqa: E402
@@ -1229,22 +1228,23 @@ class TestLedgerScopedOneWayChainReset(unittest.IsolatedAsyncioTestCase):
         )
         await rx2.handle_event(ev_opt2.model_dump(mode="json"))
 
-        # Existing cursor without opt_in seals on first event and warns only once
+        # Existing WORM-backed cursor without opt_in seals on first event and warns only once
         cp_store3 = InMemoryCheckpointStorage()
-        await cp_store3.put_cursor(
-            StreamCursor(
-                app_id="app1",
-                ledger_id="orders",
-                stream_key="legacy",
-                start_version=1,
-                last_version=1,
-                last_entry_hash="0" * 64,
-                last_checkpoint_hash="1" * 64,
-                status="active",
-                updated_at="2026-12-18T00:00:00Z",
-            ),
-            None,
+        leg_data = e1_data.model_copy(update={"stream_key": "legacy"})
+        leg_d = canonical_entry_digest(leg_data)
+        leg_s = base64.b64encode(await self.signer.sign(leg_d)).decode("ascii")
+        leg_ev = LedgerEntryAppendedEvent(
+            event_id=leg_d.hex(),
+            entry=leg_data,
+            entry_hash=leg_d.hex(),
+            key_id=self.signer.key_id,
+            algorithm="ES256",
+            signature=leg_s,
         )
+        await CheckpointReceiver(
+            storage=cp_store3, key_resolver=self.resolver, policy=self.policy
+        ).handle_event(leg_ev.model_dump(mode="json"))
+        cp_store3.policies.clear()
         rx3 = CheckpointReceiver(storage=cp_store3, key_resolver=self.resolver, policy=self.policy)
         for sk_n in ("n1", "n2"):
             en_data = e1_data.model_copy(update={"stream_key": sk_n})

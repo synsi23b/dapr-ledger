@@ -117,12 +117,9 @@ class TestStorageOutboxHelpers(unittest.IsolatedAsyncioTestCase):
             parsed_json.to_dict(omit_empty_extra=True), {"published_through": 2, "extra": [4, 5]}
         )
 
-        parsed_bad = (
-            PublishCursor.from_fields(-1, "not-json")
-            if False
-            else PublishCursor.from_fields(-1, 99)
-        )
+        parsed_bad = PublishCursor.from_fields(-1, "not-json")
         self.assertEqual(parsed_bad, PublishCursor(0, frozenset()))
+        self.assertEqual(PublishCursor.from_fields(-1, 99), PublishCursor(0, frozenset()))
 
         step1 = empty.advance([2, 4])
         assert step1 is not None

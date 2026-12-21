@@ -189,7 +189,7 @@ class Outbox:
             raise
 
         unleased: set[str] = set()
-        renew_at = self._clock() + ttl_seconds * (2.0 / 3.0)
+        renew_at = now + ttl_seconds * (2.0 / 3.0)
         for sk, ok in results:
             if ok:
                 self._lease_cache[(ledger_id, sk)] = (renew_at, ttl_seconds)
@@ -197,6 +197,13 @@ class Outbox:
             else:
                 self._lease_cache.pop((ledger_id, sk), None)
                 unleased.add(sk)
+        if len(self._lease_cache) > _MAX_PENDING_STREAMS:
+            for k in [k for k, (exp, _ttl) in self._lease_cache.items() if exp <= now]:
+                self._lease_cache.pop(k, None)
+            if len(self._lease_cache) > _MAX_PENDING_STREAMS:
+                overflow = len(self._lease_cache) - _MAX_PENDING_STREAMS
+                for k, _ in sorted(self._lease_cache.items(), key=lambda kv: kv[1][0])[:overflow]:
+                    self._lease_cache.pop(k, None)
         return active, unleased
 
     async def drain(

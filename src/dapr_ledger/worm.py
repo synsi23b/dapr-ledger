@@ -443,11 +443,12 @@ def _load_worm_jsonl(
 
     halts: dict[tuple[str, str, str], SecurityIncident] = {}
     if include_halts:
-        inc_path = (
-            Path(incidents_path)
-            if incidents_path is not None
-            else (cand if (cand := log_path.with_name("incidents.jsonl")).is_file() else None)
-        )
+        if incidents_path is not None:
+            inc_path: Path | None = Path(incidents_path)
+            if not inc_path.is_file():
+                raise FileNotFoundError(f"Incidents JSONL file not found: {inc_path}")
+        else:
+            inc_path = cand if (cand := log_path.with_name("incidents.jsonl")).is_file() else None
         if inc_path is not None and inc_path.is_file():
             for lineno, line in enumerate(inc_path.read_bytes().splitlines(), start=1):
                 stripped = line.strip()

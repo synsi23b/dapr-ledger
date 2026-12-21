@@ -692,8 +692,13 @@ async def verify_incoming_attestation(
     *,
     key_resolver: KeyResolver,
     policy: AllowlistPolicy | None = None,
-) -> VerifiedHeadAttestation | RejectedEvent:
+    ledger_ids: Collection[str] | None = None,
+    expected_app_ids: Collection[str] | None = None,
+    allowed_key_ids: Collection[str] | None = None,
+) -> VerifiedHeadAttestation | IgnoredEvent | RejectedEvent:
     """Validate, authorize, and cryptographically verify an unwrapped Head Attestation dict."""
+    if policy is not None and (expected_app_ids is not None or allowed_key_ids is not None):
+        raise ValueError("Cannot pass both policy and expected_app_id/allowed_key_ids")
     if not isinstance(raw_event, dict):
         return _reject(DropReason.INVALID_EVENT_PAYLOAD, "invalid_event_payload", raw_event)
     try:
@@ -706,6 +711,8 @@ async def verify_incoming_attestation(
         )
 
     data = event.attestation
+    if ledger_ids is not None and data.ledger_id not in ledger_ids:
+        return IgnoredEvent(detail="ignored_ledger", raw_event=raw_event)
     if event.event_version != 1 or event.algorithm != "ES256":
         return _reject(
             DropReason.UNSUPPORTED_VERSION_OR_ALGORITHM,
@@ -738,7 +745,14 @@ async def verify_incoming_attestation(
             event,
         )
 
-    auth_err = _authorize_producer(data.app_id, data.ledger_id, event.key_id, policy=policy)
+    auth_err = _authorize_producer(
+        data.app_id,
+        data.ledger_id,
+        event.key_id,
+        policy=policy,
+        expected_app_ids=expected_app_ids,
+        allowed_key_ids=allowed_key_ids,
+    )
     if auth_err is not None:
         return _reject(auth_err[0], f"attestation_rejected:{auth_err[1]}", raw_event, event)
 
@@ -792,7 +806,12 @@ async def verify_incoming(
         if not accept_attestations:
             return IgnoredEvent(detail="ignored_head_attestation", raw_event=raw_event)
         return await verify_incoming_attestation(
-            raw_event, key_resolver=key_resolver, policy=policy
+            raw_event,
+            key_resolver=key_resolver,
+            policy=policy,
+            ledger_ids=ledger_ids,
+            expected_app_ids=expected_app_ids,
+            allowed_key_ids=allowed_key_ids,
         )
     return await verify_incoming_entry(
         raw_event,

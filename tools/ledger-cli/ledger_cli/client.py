@@ -572,6 +572,10 @@ async def op_reconcile(
     receiver_transport: httpx2.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
     """Diff producer storage against WORM checkpoints and optionally restore or cut over."""
+    if restore and cutover_to is not None:
+        raise ValueError("Cannot combine restore=True and cutover_to")
+    if dry_run and not restore:
+        raise ValueError("dry_run=True is only supported with restore=True")
     worm_reader = (
         OfflineWormReader.from_jsonl(worm_jsonl)
         if worm_jsonl is not None
