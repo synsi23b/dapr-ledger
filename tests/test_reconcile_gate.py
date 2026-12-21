@@ -385,6 +385,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             self.prod_storage.docs["orders"] = [
                 d for d in self.prod_storage.docs["orders"] if d["stream_key"] != "a2"
             ]
+            self.prod_storage.pub_cursors.pop(("orders", "a2"), None)
             fork_ledger = Ledger(
                 app_id="app1",
                 ledger_id="orders",

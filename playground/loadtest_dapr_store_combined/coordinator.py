@@ -695,17 +695,12 @@ class Coordinator:
             bg_ticks = sum(
                 (d.get("background_worker") or {}).get("outbox_ticks", 0) for d in drains
             )
-            bg_retried = sum(
-                (d.get("background_worker") or {}).get("retried_published", 0) for d in drains
-            )
             bg_errors = sum((d.get("background_worker") or {}).get("errors", 0) for d in drains)
             drained = sum(d.get("published_by_drain", 0) for d in drains)
             remaining = max((d.get("remaining_unpublished", 0) for d in drains), default=0)
             logger.info(
-                "Outbox Stats: bg_ticks=%d bg_retried=%d bg_errors=%d "
-                "published_by_drain=%d max_remaining=%d",
+                "Outbox Stats: bg_ticks=%d bg_errors=%d published_by_drain=%d max_remaining=%d",
                 bg_ticks,
-                bg_retried,
                 bg_errors,
                 drained,
                 remaining,

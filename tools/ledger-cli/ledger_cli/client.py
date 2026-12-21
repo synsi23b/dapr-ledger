@@ -461,11 +461,11 @@ async def op_retry_unpublished(
 ) -> dict[str, Any]:
     """Drain unpublished entries from producer outbox to Dapr Pub/Sub."""
     async with open_ledger_context(cfg, transport=transport) as ctx:
-        published = await ctx.ledger.flush()
+        flushed = await ctx.ledger.flush()
         return {
             "app_id": cfg.app_id,
             "ledger_id": cfg.ledger_id,
-            "retried_published": published,
+            "flushed": flushed,
         }
 
 

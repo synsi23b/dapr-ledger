@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import logging
+import time
 import uuid
+from collections.abc import Callable, Collection, Sequence
 from typing import Any
 
 from pydantic import ValidationError
@@ -24,6 +26,7 @@ from dapr_ledger.models import (
     StreamSnapshot,
 )
 from dapr_ledger.storage import (
+    PublishCursor,
     StoredEntry,
     _encode_seg,
     checkpoint_blob_name,
@@ -31,9 +34,13 @@ from dapr_ledger.storage import (
     deserialize_stored_entry,
     halt_blob_name,
     incident_blob_name,
+    normalize_published_versions,
     parse_cursor_payload,
     policy_blob_name,
+    resolve_unpublished_filter,
+    select_unpublished_versions,
     validate_append_continuity,
+    validate_lease_request,
 )
 
 logger = logging.getLogger(__name__)
@@ -70,12 +77,15 @@ class InMemoryEventPublisher:
 
 
 class InMemoryLedgerStorage:
-    """Transactional in-memory LedgerStorage adapter for testing and ephemeral ledgers."""
+    """Transactional in-memory LedgerStorage adapter with Publish Cursors and Stream Leases."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, clock: Callable[[], float] = time.time) -> None:
         self.docs: dict[str, list[dict[str, Any]]] = {}
+        self.pub_cursors: dict[tuple[str, str], dict[str, Any]] = {}
+        self.leases: dict[tuple[str, str], tuple[str, float]] = {}
         self._locks: KeyedAsyncLock[tuple[str, str]] = KeyedAsyncLock()
         self.snapshots: dict[tuple[str, str], StreamSnapshot] = {}
+        self._clock = clock
 
     async def ensure_indexes(self, ledger_id: str) -> None:
         self.docs.setdefault(ledger_id, [])
@@ -99,14 +109,36 @@ class InMemoryLedgerStorage:
                 latest = max(stream_docs, key=lambda d: d["version"])
                 current_head = (latest["version"], latest["entry_hash"])
             validate_append_continuity(record.stream_key, record, current_head)
-            docs.append({**record.model_dump(mode="json"), "published": False})
+            docs.append(record.model_dump(mode="json"))
             return record
 
-    async def mark_published(self, ledger_id: str, stream_key: str, version: int) -> None:
-        for doc in self.docs.get(ledger_id, []):
-            if doc.get("stream_key") == stream_key and doc.get("version") == version:
-                doc["published"] = True
-                return
+    async def mark_published(
+        self, ledger_id: str, stream_key: str, versions: int | Sequence[int]
+    ) -> None:
+        done_vers = normalize_published_versions(versions)
+        if not done_vers:
+            return
+        key = (ledger_id, stream_key)
+        updated = PublishCursor.from_raw(self.pub_cursors.get(key)).advance(done_vers)
+        if updated is not None:
+            self.pub_cursors[key] = updated.to_dict(omit_empty_extra=True)
+
+    async def try_acquire_stream_lease(
+        self,
+        ledger_id: str,
+        stream_key: str,
+        owner: str,
+        *,
+        ttl_seconds: float = 15.0,
+    ) -> bool:
+        validate_lease_request(owner, ttl_seconds)
+        key = (ledger_id, stream_key)
+        now = self._clock()
+        cur = self.leases.get(key)
+        if cur is not None and cur[0] != owner and cur[1] > now:
+            return False
+        self.leases[key] = (owner, now + ttl_seconds)
+        return True
 
     @staticmethod
     def _version_sort_key(doc: dict[str, Any]) -> tuple[int, int]:
@@ -116,22 +148,41 @@ class InMemoryLedgerStorage:
         return (1, 0)
 
     async def list_unpublished(
-        self, ledger_id: str, *, limit: int | None = None
+        self,
+        ledger_id: str,
+        *,
+        limit: int | None = None,
+        stream_keys: Sequence[str] | None = None,
+        exclude_streams: Collection[str] | None = None,
     ) -> list[StoredEntry]:
-        if limit is not None and limit < 1:
-            raise ValueError("limit must be >= 1")
-        matches = [
-            deserialize_stored_entry(d)
-            for d in self.docs.get(ledger_id, [])
-            if d.get("published") is False
-        ]
-        matches.sort(
-            key=lambda e: (
-                str(e.stream_key if isinstance(e, StoredLedgerEntry) else e.get("stream_key", "")),
-                (0, e.version) if isinstance(e, StoredLedgerEntry) else self._version_sort_key(e),
-            )
+        included, excluded = resolve_unpublished_filter(
+            limit=limit, stream_keys=stream_keys, exclude_streams=exclude_streams
         )
-        return matches[:limit] if limit is not None else matches
+        if included is not None and not included:
+            return []
+        allowed = set(included) if included is not None else None
+        heads: dict[str, int] = {}
+        by_key: dict[tuple[str, int], dict[str, Any]] = {}
+        for doc in self.docs.get(ledger_id, []):
+            sk = doc.get("stream_key")
+            ver = doc.get("version")
+            if (
+                not isinstance(sk, str)
+                or (allowed is not None and sk not in allowed)
+                or sk in excluded
+            ):
+                continue
+            if isinstance(ver, int) and not isinstance(ver, bool) and ver >= 1:
+                by_key[(sk, ver)] = doc
+                if ver > heads.get(sk, 0):
+                    heads[sk] = ver
+        behind: list[tuple[str, int, PublishCursor]] = []
+        for sk in sorted(heads):
+            cursor = PublishCursor.from_raw(self.pub_cursors.get((ledger_id, sk)))
+            if cursor.published_through < heads[sk]:
+                behind.append((sk, heads[sk], cursor))
+        pairs = select_unpublished_versions(behind, limit=limit)
+        return [deserialize_stored_entry(by_key[p]) for p in pairs if p in by_key]
 
     async def get_latest(self, ledger_id: str, stream_key: str) -> StoredEntry | None:
         stream_docs = [d for d in self.docs.get(ledger_id, []) if d.get("stream_key") == stream_key]

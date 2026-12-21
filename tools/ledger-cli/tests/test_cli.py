@@ -276,10 +276,28 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.dapr.published), 0)
 
         retried = await op_retry_unpublished(self.cfg, transport=tr)
-        self.assertEqual(retried["retried_published"], 1)
+        self.assertTrue(retried["flushed"])
         cursor = await self.receiver.get_cursor("playground-producer", "demo_ledger", "outbox-test")
         self.assertIsNotNone(cursor)
         self.assertEqual(cursor.last_version, 1)
+
+        from unittest.mock import AsyncMock, patch
+
+        args = cli.build_parser().parse_args(["retry-unpublished"])
+        with patch.object(
+            cli,
+            "op_retry_unpublished",
+            AsyncMock(return_value={"app_id": "a", "ledger_id": "l", "flushed": True}),
+        ):
+            code, payload = await cli._dispatch(args, self.cfg)
+        self.assertEqual((code, payload["flushed"]), (0, True))
+        with patch.object(
+            cli,
+            "op_retry_unpublished",
+            AsyncMock(return_value={"app_id": "a", "ledger_id": "l", "flushed": False}),
+        ):
+            code, payload = await cli._dispatch(args, self.cfg)
+        self.assertEqual((code, payload["flushed"]), (1, False))
 
     async def test_non_halting_attacks(self) -> None:
         tr = self.dapr.transport()

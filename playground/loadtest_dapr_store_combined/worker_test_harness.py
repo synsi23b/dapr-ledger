@@ -294,13 +294,13 @@ async def drain_outbox_before_exit(
     that loop immediately, so this helper drains any trailing backlog before ``check_gaps``.
     """
     deadline = time.monotonic() + cfg.drain_timeout_seconds
-    published = 0
+    drained = False
     remaining = -1
     target_streams = owned_streams if cfg.scope == "owned" else None
     use_lease = cfg.scope != "all"
     while True:
         try:
-            published += await ledger.retry_unpublished(
+            drained = await ledger.flush(
                 batch_size=cfg.batch_size,
                 stream_keys=target_streams,
                 stream_batch_size=cfg.stream_batch_size,
@@ -317,11 +317,10 @@ async def drain_outbox_before_exit(
     bg_stats = runtime.background_worker.stats if runtime.background_worker else None
     return {
         "drain_scope": cfg.scope,
-        "published_by_drain": published,
+        "drained": drained,
         "remaining_unpublished": remaining,
         "background_worker": {
             "outbox_ticks": bg_stats.outbox_ticks if bg_stats else 0,
-            "retried_published": bg_stats.retried_published if bg_stats else 0,
             "attest_ticks": bg_stats.attest_ticks if bg_stats else 0,
             "attestations_published": bg_stats.attestations_published if bg_stats else 0,
             "errors": bg_stats.errors if bg_stats else 0,

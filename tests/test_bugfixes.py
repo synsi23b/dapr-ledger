@@ -253,11 +253,11 @@ class TestAuditedBugFixes(unittest.IsolatedAsyncioTestCase):
         )
         await deferred_led.append({"ok": True}, actor="alice", notes="valid", stream_key="s1")
         await deferred_led.append({"ok": True}, actor="alice", notes="valid", stream_key="s2")
-        # Corrupt s1 unpublished doc so _build_event fails; s2 must still retry cleanly
+        # Corrupt s1 unpublished doc so stored_entry_to_event fails; s2 must still drain cleanly
         self.storage.tamper_doc("cfg", 0, timestamp="not-a-timestamp")
-        retried = await led.retry_unpublished()
-        self.assertEqual(retried, 1)
-        self.assertTrue(self.storage.docs["cfg"][1]["published"])
+        self.assertFalse(await led.flush())
+        remaining = await self.storage.list_unpublished("cfg")
+        self.assertEqual([e.stream_key for e in remaining], ["s1"])  # type: ignore[union-attr]
 
         # Corrupt notes length in storage -> verify_chain & get_latest raise LedgerTamperedError
         self.storage.clear_stream("cfg", "s1")

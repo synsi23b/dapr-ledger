@@ -25,10 +25,10 @@ from dapr_ledger import (  # noqa: E402
 from dapr_ledger.models import StoredLedgerEntry  # noqa: E402
 from dapr_ledger.postgres import (  # noqa: E402
     PostgresLedgerStorage,
-    _decode_extra,
     _require_psycopg,
     _row_to_stored_entry,
 )
+from dapr_ledger.storage import PublishCursor  # noqa: E402
 
 
 class _FakeCursor:
@@ -400,7 +400,7 @@ class TestPostgresLedgerStorage(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((e1.version, e2.version), (1, 2))
             # Outbox-only: entries remain unpublished until flush/worker runs
             self.assertEqual(len(await storage.list_unpublished("orders")), 2)
-            self.assertEqual(await ledger.flush(), 2)
+            self.assertTrue(await ledger.flush())
             self.assertEqual(await storage.list_unpublished("orders"), [])
             self.assertEqual(pool.ddl_calls, 1)
             self.assertEqual(len(pool.advisory_locks), 2)
@@ -456,12 +456,12 @@ class TestPostgresLedgerStorage(unittest.IsolatedAsyncioTestCase):
             excl_ord2 = await storage.list_unpublished("orders", exclude_streams={"ord-2"})
             self.assertEqual([e.stream_key for e in excl_ord2], ["ord-3"])  # type: ignore[union-attr]
 
-            # Empty/idempotent mark_published_batch + out-of-order extra folding
-            await storage.mark_published_batch("orders", "ord-2", [])
-            await storage.mark_published_batch("orders", "ord-2", [2])
+            # Empty/idempotent mark_published + out-of-order extra folding
+            await storage.mark_published("orders", "ord-2", [])
+            await storage.mark_published("orders", "ord-2", [2])
             # All versions up to head are in extra (covers pt < head_ver with empty pairs)
-            await storage.mark_published_batch("orders", "ord-2", [1])
-            await storage.mark_published_batch("orders", "ord-2", [1, 2])  # idempotent no-op
+            await storage.mark_published("orders", "ord-2", [1])
+            await storage.mark_published("orders", "ord-2", [1, 2])  # idempotent no-op
             await storage.mark_published("orders", "ord-3", 1)
             self.assertEqual(await storage.list_unpublished("orders"), [])
 
@@ -477,7 +477,7 @@ class TestPostgresLedgerStorage(unittest.IsolatedAsyncioTestCase):
             pool.heads.pop(("orders", "ord-4"))
             pool.cursors.pop(("orders", "ord-4"))
 
-            # Lease acquisition, cache hit, conflict, and expiry takeover
+            # Lease acquisition, renewal, conflict, and expiry takeover
             with self.assertRaises(ValueError):
                 await storage.try_acquire_stream_lease("orders", "ord-2", "w1", ttl_seconds=0)
             with self.assertRaises(ValueError):
@@ -485,7 +485,7 @@ class TestPostgresLedgerStorage(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(
                 await storage.try_acquire_stream_lease("orders", "ord-2", "w1", ttl_seconds=15.0)
             )
-            # Cache hit for same owner
+            # Re-entrant renewal by same owner
             self.assertTrue(
                 await storage.try_acquire_stream_lease("orders", "ord-2", "w1", ttl_seconds=15.0)
             )
@@ -538,9 +538,9 @@ class TestPostgresLedgerStorage(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(ro_pool.ddl_calls, 0)
 
     async def test_snapshots_and_bounded_history_and_extra_decode(self) -> None:
-        self.assertEqual(_decode_extra("[1, 2]"), [1, 2])
-        self.assertEqual(_decode_extra([3]), [3])
-        self.assertEqual(_decode_extra(None), [])
+        self.assertEqual(PublishCursor.from_fields(0, "[1, 2]").extra, frozenset({1, 2}))
+        self.assertEqual(PublishCursor.from_fields(0, [3]).extra, frozenset({3}))
+        self.assertEqual(PublishCursor.from_fields(0, None).extra, frozenset())
 
         with tempfile.TemporaryDirectory() as tmp:
             signer = LocalSigner(Path(tmp) / "pg.pem")
@@ -626,8 +626,7 @@ class TestPostgresLedgerStorage(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(await storage.list_unpublished("orders", limit=2)), 2)
             with self.assertRaises(ValueError):
                 await storage.list_unpublished("orders", limit=0)
-            drained = await cold.retry_unpublished(batch_size=2)
-            self.assertEqual(drained, 7)
+            self.assertTrue(await cold.flush(batch_size=2))
             self.assertEqual(await storage.list_unpublished("orders"), [])
 
             # List unpublished with a corrupted cursor row whose pt >= head_ver skips cleanly

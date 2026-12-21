@@ -602,27 +602,43 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
             pub.fail_streams = {"a-bad", "b-bad"}
 
             # Also inject a corrupted unpublished doc with non-numeric version
-            st.docs["orders"].append(
-                {
-                    "app_id": "app1",
-                    "ledger_id": "orders",
-                    "ledger_module_version": "0.1.1",
-                    "stream_key": "0-corrupt",
-                    "version": None,
-                    "actor": "a",
-                    "notes": "bad",
-                    "timestamp": "2026-01-01T00:00:00Z",
-                    "prev_hash": None,
-                    "payload": {},
-                    "entry_hash": "0" * 64,
-                    "key_id": signer.key_id,
-                    "algorithm": "ES256",
-                    "signature": "A" * 86 + "==",
-                    "published": False,
-                }
-            )
-            drained = await ledger.retry_unpublished(batch_size=2)
-            self.assertEqual(drained, 2)
+            corrupt_doc = {
+                "app_id": "app1",
+                "ledger_id": "orders",
+                "ledger_module_version": "0.1.1",
+                "stream_key": "0-corrupt",
+                "version": None,
+                "actor": "a",
+                "notes": "bad",
+                "timestamp": "2026-01-01T00:00:00Z",
+                "prev_hash": None,
+                "payload": {},
+                "entry_hash": "0" * 64,
+                "key_id": signer.key_id,
+                "algorithm": "ES256",
+                "signature": "A" * 86 + "==",
+            }
+            orig_list = st.list_unpublished
+
+            async def _list_with_corrupt(
+                ledger_id: str,
+                *,
+                limit: int | None = None,
+                stream_keys: Any = None,
+                exclude_streams: Any = None,
+            ) -> list[Any]:
+                items = await orig_list(
+                    ledger_id,
+                    limit=limit,
+                    stream_keys=stream_keys,
+                    exclude_streams=exclude_streams,
+                )
+                if exclude_streams and "0-corrupt" in exclude_streams:
+                    return items
+                return [corrupt_doc, *items][:limit] if limit is not None else [corrupt_doc, *items]
+
+            st.list_unpublished = _list_with_corrupt  # type: ignore[method-assign]
+            self.assertFalse(await ledger.flush(batch_size=2))
             self.assertEqual(len(pub.events), 2)
 
             # 2. DaprStateLedgerStorage.list_unpublished filters published & sorts BEFORE limit

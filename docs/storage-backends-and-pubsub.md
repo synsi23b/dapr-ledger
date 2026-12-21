@@ -17,8 +17,8 @@ Pub cursor (updated only by background worker): pub_cursors / pub-cursor -> (pub
 
 1. **Zero outbox-cursor contention on append.** `append_entry()` updates only the write head and immutable entry — never the publisher cursor or entries' `"published"` flags.
 2. **O(1) cursor size forever.** Even a prolonged broker outage leaves `pub-cursor` at ~30 bytes per **Stream**, with zero append-vs-drainer contention.
-3. **Strict FIFO wave draining + leases.** `Ledger.retry_unpublished()` (aliased as `Ledger.flush()`) drains round-robin waves across streams (never publishing a later version of a failed stream ahead of an earlier version) and acquires per-stream leases (15s TTL by default) so multiple replicas do not storm duplicates.
-4. **Outbox-only with wake-on-append & explicit `flush()`.** `Ledger.append()` always records the stream in `_pending_outbox_streams`, wakes `BackgroundWorker` with brief coalescing (backing off to `outbox_interval` on failures), and returns immediately. Scripts or CronJobs without a background worker call `await ledger.flush()`, `await runtime.flush()`, or `await runtime.close(drain=True)`.
+3. **Strict FIFO wave draining + leases.** `Outbox.drain()` (exposed via `Ledger.flush() -> bool`) drains round-robin waves across streams (defaults `batch_size=50`, `stream_batch_size=25`, `publish_concurrency=16`), never publishing a later version of a failed stream ahead of an earlier version, and caches per-stream leases (15s TTL by default) inside `Outbox` so storage adapters stay stateless on leases.
+4. **Outbox-only with wake-on-append & explicit `flush()`.** `Ledger.append()` always notifies `Outbox` (which tracks bounded pending streams and wakes `BackgroundWorker` with brief coalescing, backing off to `outbox_interval` on failures) and returns immediately. Scripts or CronJobs without a background worker call `await ledger.flush()`, `await runtime.flush()`, or `await runtime.close(drain=True)`.
 
 ---
 
@@ -26,17 +26,17 @@ Pub cursor (updated only by background worker): pub_cursors / pub-cursor -> (pub
 
 ### Producer Write & Outbox-Only Publishing (`ledger.py`, `publisher.py`)
 - `Ledger.append()` ([`src/dapr_ledger/ledger.py`](../src/dapr_ledger/ledger.py)) acquires a per-**Stream** `KeyedAsyncLock`, verifies head continuity, computes the JCS + SHA-256 `entry_hash` and `ES256` signature, and calls `storage.append_entry(ledger_id, record)` so the **Entry** is durably persisted.
-- Every backend uses **outbox-only publishing**: `append()` records the stream in `_pending_outbox_streams`, wakes `BackgroundWorker`, and returns immediately without blocking on Pub/Sub.
+- Every backend uses **outbox-only publishing**: `append()` calls `Outbox.notify(ledger_id, stream_key)` to record the stream and wake `BackgroundWorker`, returning immediately without blocking on Pub/Sub.
 - Short-lived scripts or processes running with `background_worker=False` call `await ledger.flush()`, `await runtime.flush()`, `await dapr_ledger.flush()`, or `await runtime.close(drain=True)` to publish immediately via `DaprEventPublisher.publish(topic, event)` ([`src/dapr_ledger/publisher.py`](../src/dapr_ledger/publisher.py)) -> `POST /v1.0/publish/{pubsub}/{topic}`.
 
-### Background Retry & Head Attestations (`registry.py`, `ledger.py`)
+### Background Retry & Head Attestations (`registry.py`, `outbox.py`, `ledger.py`)
 - `LedgerRuntime` ([`src/dapr_ledger/registry.py`](../src/dapr_ledger/registry.py)) auto-starts `BackgroundWorker` with defaults `outbox_interval=5.0`s, `attest_interval=300.0`s, `outbox_lease_ttl=15.0`s, and `run_on_start=True`.
-- The **Outbox** loop wakes on local outbox appends (coalesced up to `min(0.1, outbox_interval)`) and sweeps all streams on timer ticks, backing off to `outbox_interval` whenever a tick encounters failures.
-- `Ledger.retry_unpublished(batch_size=200, stream_keys=None, stream_batch_size=50, publish_concurrency=16, lease_ttl=None, use_lease=True)`:
-  - Reads unpublished **Entries** (passing `stream_keys` / `exclude_streams` when `storage.supports_stream_filter` is `True`).
-  - Acquires per-stream leases when available (`try_acquire_stream_lease`).
-  - Publishes strictly FIFO per stream in **round-robin waves** across streams, batch-marking via `mark_published_batch()` (or falling back to `mark_published()`).
-  - On publish/mark failure for a stream, halts that stream for the rest of the tick so later versions never jump ahead of earlier unpublished versions.
+- The **Outbox** loop waits via `Outbox.wait_for_work(...)` (coalesced up to `min(0.1, outbox_interval)`) and sweeps all streams on timer ticks, backing off to `outbox_interval` whenever `Outbox.drain()` returns `False`.
+- `Ledger.flush(stream_keys=None, batch_size=50, stream_batch_size=25, publish_concurrency=16, lease_ttl=None, use_lease=False) -> bool` delegates to `Outbox.drain(...)` ([`src/dapr_ledger/outbox.py`](../src/dapr_ledger/outbox.py)):
+  - Reads unpublished **Entries** via the mandatory `LedgerStorage.list_unpublished(..., stream_keys, exclude_streams)` contract.
+  - Acquires per-stream leases via stateless `LedgerStorage.try_acquire_stream_lease(...)` (2/3-TTL local cache owned by `Outbox`).
+  - Publishes strictly FIFO per stream in **round-robin waves** across streams, batch-marking via `LedgerStorage.mark_published(ledger_id, stream_key, versions)`.
+  - On publish or mark failure for a stream, halts that stream for the rest of the tick so later versions never jump ahead of earlier unpublished versions and returns `False`.
 - The attestation loop calls `Ledger.publish_head_attestation(max_streams_per_event=500)` directly to Pub/Sub (fire-and-forget; bypasses the **Outbox**).
 
 ### Consumer Ingress & Delivery Semantics (`fastapi.py`, `subscriber.py`, `checkpoint.py`)
@@ -64,14 +64,14 @@ sequenceDiagram
     Ledger-->>Caller: "LedgerEntry (does not block on Pub/Sub)"
 
     loop "Wake-on-append / outbox_interval (or manual flush())"
-        Worker->>Ledger: "retry_unpublished(batch_size=200)"
-        Ledger->>Store: "list_unpublished(ledger_id, limit=200, stream_keys, exclude)"
+        Worker->>Ledger: "Outbox.drain(batch_size=50, use_lease=True)"
+        Ledger->>Store: "list_unpublished(ledger_id, limit=50, stream_keys, exclude)"
         Store-->>Ledger: "Round-robin FIFO wave entries"
         Ledger->>Store: "try_acquire_stream_lease(ledger_id, stream_key, worker_id)"
         Ledger->>Pub: "POST /v1.0/publish/{pubsub}/{topic}"
         alt "Publish succeeds"
             Pub-->>Ledger: "200 / 204 OK"
-            Ledger->>Store: "mark_published_batch(ledger_id, stream_key, versions)"
+            Ledger->>Store: "mark_published(ledger_id, stream_key, versions)"
         else "Publish fails"
             Pub-->>Ledger: "Error / timeout"
             Note over Ledger: "Halts stream for tick; backs off to outbox_interval"
@@ -97,13 +97,11 @@ async def append(payload, actor, notes, stream_key):
         version, prev_hash = verify_append_base(stream_key)
         record = sign_entry(stream_key, version, prev_hash, payload, actor, notes)
         stored = await storage.append_entry(ledger_id, record)  # updates entry + write head
-        _pending_outbox_streams.add(stream_key)
-        if _on_outbox_pending:
-            _on_outbox_pending()
+        _outbox.notify(ledger_id, stream_key)
         return to_ledger_entry(stored)
 
 # Short-lived scripts call flush() or runtime.close(drain=True)
-await ledger.flush()  # alias for retry_unpublished()
+ok: bool = await ledger.flush()  # delegates to Outbox.drain()
 
 # Consumer HTTP ingress (src/dapr_ledger/fastapi.py)
 async def on_ledger_event(request):
@@ -118,10 +116,10 @@ async def on_ledger_event(request):
 
 | Backend | Data Model | Outbox Storage | `append_entry` Cost ($N$ unpublished) | `mark_published` Cost ($N$ unpublished) | `list_unpublished` Query | Contention Scope During Publisher Outage | Least-Privilege / Append-Only Profile |
 |---|---|---|---|---|---|---|---|
-| **`DaprStateLedgerStorage`** (`dapr_state.py`) | KV keys partitioned by `ledger_id` | Immutable entries + per-stream watermark `{prefix}:pub-cursor:{ledger_id}:{stream_key}` | **$O(1)$** (`entry` + `head` only; no outbox write) | **$O(1)$** single cursor CAS (`mark_published_batch`) | Bulk-get `head` + `pub-cursor`, round-robin `state_bulk_get` (up to `500`/batch) | **Per-Stream** only (`pub-lease` coordinates replicas; zero append-vs-drainer contention) | No DB-enforced WORM; relies on app ETag CAS |
-| **`PostgresLedgerStorage`** (`postgres.py`) | Relational tables `_entries`, `_stream_heads`, `_pub_cursors`, `_snapshots` | Two-head watermark: `_stream_heads` vs `_pub_cursors` (`published_through`, `extra`, lease) | **$O(1)$** `INSERT` into `_entries` + atomic upsert on `_stream_heads` | **$O(1)$** `FOR UPDATE` watermark advance (`mark_published_batch`) | Join O(streams) `_stream_heads` LEFT JOIN `_pub_cursors` + single `unnest` fetch | **Per-Stream** `pg_advisory_xact_lock` + lease column (zero append-vs-drainer lock contention) | `SELECT, INSERT` on `_entries`/`_snapshots`; `SELECT, INSERT, UPDATE` on heads/cursors |
-| **`MongoLedgerStorage`** (`mongo.py`) | `{ledger_id}`, `{ledger_id}__snapshots`, `dapr_ledger_stream_heads`, `dapr_ledger_pub_cursors` | Two-head watermark: write-ahead `$max` head vs cursor doc (`published_through`, `extra`, lease) | **$O(1)$** write-ahead `$max` on `heads` + `insert_one` on `{ledger_id}` | **$O(1)$** CAS `update_one` on `cursors` (`mark_published_batch`) | Read O(streams) heads + cursors + range query per behind stream | **Per-Stream** unique index + conditional lease (zero append-vs-drainer contention) | `find, insert` on ledger/snapshots; `find, insert, update` on heads/cursors |
-| **`InMemoryLedgerStorage`** (`testing.py`) | `dict[ledger_id, list[dict]]` | Inline `"published": False` flag on each dict | **$O(S)$** stream scan under per-stream lock | **$O(E)$** linear scan of ledger list | **$O(E)$** linear scan + sort | **Per-Stream** `KeyedAsyncLock` | Test double only (ephemeral) |
+| **`DaprStateLedgerStorage`** (`dapr_state.py`) | KV keys partitioned by `ledger_id` | Immutable entries + per-stream watermark `{prefix}:pub-cursor:{ledger_id}:{stream_key}` | **$O(1)$** (`entry` + `head` only; no outbox write) | **$O(1)$** single cursor CAS (`mark_published`) | Bulk-get `head` + `pub-cursor`, round-robin `state_bulk_get` (up to `500`/batch) | **Per-Stream** only (`pub-lease` coordinates replicas; zero append-vs-drainer contention) | No DB-enforced WORM; relies on app ETag CAS |
+| **`PostgresLedgerStorage`** (`postgres.py`) | Relational tables `_entries`, `_stream_heads`, `_pub_cursors`, `_snapshots` | Two-head watermark: `_stream_heads` vs `_pub_cursors` (`published_through`, `extra`, lease) | **$O(1)$** `INSERT` into `_entries` + atomic upsert on `_stream_heads` | **$O(1)$** `FOR UPDATE` watermark advance (`mark_published`) | Join O(streams) `_stream_heads` LEFT JOIN `_pub_cursors` + single `unnest` fetch | **Per-Stream** `pg_advisory_xact_lock` + lease column (zero append-vs-drainer lock contention) | `SELECT, INSERT` on `_entries`/`_snapshots`; `SELECT, INSERT, UPDATE` on heads/cursors |
+| **`MongoLedgerStorage`** (`mongo.py`) | `{ledger_id}`, `{ledger_id}__snapshots`, `dapr_ledger_stream_heads`, `dapr_ledger_pub_cursors` | Two-head watermark: write-ahead `$max` head vs cursor doc (`published_through`, `extra`, lease) | **$O(1)$** write-ahead `$max` on `heads` + `insert_one` on `{ledger_id}` | **$O(1)$** CAS `update_one` on `cursors` (`mark_published`) | Read O(streams) heads + cursors + range query per behind stream | **Per-Stream** unique index + conditional lease (zero append-vs-drainer contention) | `find, insert` on ledger/snapshots; `find, insert, update` on heads/cursors |
+| **`InMemoryLedgerStorage`** (`testing.py`) | `dict[ledger_id, list[dict]]` | Two-head parity: `pub_cursors` (`PublishCursor`) + `leases` | **$O(S)$** stream scan under per-stream lock | **$O(1)$** `PublishCursor.advance()` | Scan heads vs `pub_cursors` + round-robin select | **Per-Stream** `KeyedAsyncLock` | Test double only (ephemeral) |
 
 ---
 
@@ -142,14 +140,14 @@ flowchart LR
     App["append_entry()"] -->|"/transaction (O(1))"| Entry["entry + head (immutable, no outbox key)"]
     List["list_unpublished()"] -->|"bulk_get head + pub-cursor"| Cur["pub-cursor:{stream} (~30B watermark)"]
     Lease["try_acquire_stream_lease()"] -->|"ETag CAS (15s TTL)"| LKey["pub-lease:{stream}"]
-    Mark["mark_published_batch()"] -->|"single CAS advance"| Cur
+    Mark["mark_published()"] -->|"single CAS advance"| Cur
 ```
 
 **How it works:**
 - `append_entry()` reads `head` (and `streams` only on genesis or unseen streams) and commits `entry` + `head` in a single `/transaction` — **zero** reads or writes on `pub-cursor`, and zero `"published"` rewrites on entries.
-- `mark_published()` and `mark_published_batch()` advance `pub-cursor:{ledger}:{stream}` in a single ETag CAS (up to 10 retries), folding any contiguous out-of-order `"extra"` versions into `published_through`.
+- `mark_published(ledger_id, stream_key, versions)` accepts an `int` or `Sequence[int]` and advances `pub-cursor:{ledger}:{stream}` in a single ETag CAS (up to 10 retries) using `PublishCursor.advance()`, folding any contiguous out-of-order `"extra"` versions into `published_through`.
 - `list_unpublished()` bulk-gets `head` + `pub-cursor` for the target streams (`stream_keys` minus `exclude_streams`), selects behind versions round-robin when `limit` is set, and fetches entry docs in chunks via `state_bulk_get`.
-- `try_acquire_stream_lease()` caches owned leases in memory for `2/3 * ttl_seconds` so steady-state draining avoids redundant lease writes.
+- `try_acquire_stream_lease()` is stateless on all adapters; `Outbox` caches owned leases in memory for `2/3 * ttl_seconds` so steady-state draining avoids redundant lease writes.
 
 ```python
 # DaprStateLedgerStorage pseudocode
@@ -174,15 +172,14 @@ async def append_entry(ledger_id, record):
             if head_changed or attempt == 4:
                 raise ConcurrentWriteError(...)
 
-async def mark_published_batch(ledger_id, stream_key, versions):
+async def mark_published(ledger_id, stream_key, versions):
     for attempt in range(10):
         raw, etag = state_get(pub_cursor_key)
-        pt, extra = parse_pub_cursor(raw)
-        new_pt, new_extra, changed = advance_pub_cursor(pt, extra, versions)
-        if not changed:
+        updated = PublishCursor.from_raw(raw).advance(versions)
+        if updated is None:
             return
         try:
-            state_save(pub_cursor_key, serialize(new_pt, new_extra), etag=etag)
+            state_save(pub_cursor_key, updated.to_dict(omit_empty_extra=True), etag=etag)
             return
         except PreconditionFailedError:
             if attempt == 9: raise
@@ -207,7 +204,7 @@ Tables:
 ```mermaid
 flowchart LR
     App["append_entry()"] -->|"pg_advisory_xact_lock(stream)"| Ent["INSERT INTO _entries + UPSERT _stream_heads"]
-    Pub["mark_published_batch()"] -->|"O(1) FOR UPDATE advance"| Cur["_pub_cursors (watermark + lease)"]
+    Pub["mark_published()"] -->|"O(1) FOR UPDATE advance"| Cur["_pub_cursors (watermark + lease)"]
     List["list_unpublished()"] -->|"O(streams) JOIN + unnest fetch"| Ent
     List -->|"Compare head_version > published_through"| Cur
 ```
@@ -228,12 +225,12 @@ async def append_entry(ledger_id, record):
         execute("INSERT INTO _entries (...) VALUES (...)")
         execute("INSERT INTO _stream_heads (...) VALUES (...) ON CONFLICT DO UPDATE SET head_version = GREATEST(...)")
 
-async def mark_published_batch(ledger_id, stream_key, versions):
+async def mark_published(ledger_id, stream_key, versions):
     async with conn.transaction():
         execute("INSERT INTO _pub_cursors (ledger_id, stream_key) VALUES (%s, %s) ON CONFLICT DO NOTHING")
         row = fetch_one("SELECT published_through, extra FROM _pub_cursors WHERE ... FOR UPDATE")
-        new_pt, new_extra, changed = advance_pub_cursor(row.pt, row.extra, versions)
-        if changed:
+        updated = PublishCursor.from_fields(row.pt, row.extra).advance(versions)
+        if updated is not None:
             execute("UPDATE _pub_cursors SET published_through=%s, extra=%s::jsonb WHERE ...")
 
 async def list_unpublished(ledger_id, limit=None, stream_keys=None, exclude_streams=None):
@@ -256,7 +253,7 @@ Collections:
 flowchart LR
     App["append_entry()"] -->|"1. Write-ahead $max head"| Heads["dapr_ledger_stream_heads (1 doc per stream)"]
     App -->|"2. insert_one (no remove needed)"| Col["{ledger_id} collection"]
-    Pub["mark_published_batch()"] -->|"CAS update_one"| Cur["dapr_ledger_pub_cursors (watermark + lease)"]
+    Pub["mark_published()"] -->|"CAS update_one"| Cur["dapr_ledger_pub_cursors (watermark + lease)"]
     List["list_unpublished()"] -->|"1. Compare heads vs cursors + heal stale"| Heads
     List -->|"2. Range query ($gte..$lte)"| Col
 ```
@@ -281,12 +278,12 @@ async def append_entry(ledger_id, record):
     except DuplicateKeyError:
         raise ConcurrentWriteError(...)
 
-async def mark_published_batch(ledger_id, stream_key, versions):
+async def mark_published(ledger_id, stream_key, versions):
     # Up to 10 CAS retries on cursors_collection
     cur = await cursors.find_one({"ledger_id": ledger_id, "stream_key": stream_key})
-    new_pt, new_extra, changed = advance_pub_cursor(pt, extra, versions)
-    if changed:
-        await cursors.update_one(cas_filter, {"$set": {"published_through": new_pt, "extra": sorted(new_extra)}})
+    updated = PublishCursor.from_raw(cur).advance(versions)
+    if updated is not None:
+        await cursors.update_one(cas_filter, {"$set": updated.to_dict()})
 
 async def list_unpublished(ledger_id, limit=None, stream_keys=None, exclude_streams=None):
     pairs = select_unpublished_versions(behind_from_heads_and_cursors, limit=limit)

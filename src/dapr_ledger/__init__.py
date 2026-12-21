@@ -25,6 +25,7 @@ from dapr_ledger.models import (
     StreamSnapshot,
     StreamSnapshotData,
 )
+from dapr_ledger.outbox import Outbox
 from dapr_ledger.publisher import DaprEventPublisher, NullPublisher
 from dapr_ledger.reconcile import (
     EpochCutoverResult,
@@ -96,6 +97,7 @@ __all__ = [
     "LocalSigner",
     "MAX_SCHEMA_VERSION",
     "NullPublisher",
+    "Outbox",
     "ProcessResult",
     "ReconcileReport",
     "RestoreResult",

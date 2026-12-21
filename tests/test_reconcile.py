@@ -229,6 +229,7 @@ class TestReconcileAndHaltRecovery(unittest.IsolatedAsyncioTestCase):
         self.prod_storage.docs["orders"] = [
             d for d in self.prod_storage.docs["orders"] if d["version"] == 1
         ]
+        self.prod_storage.pub_cursors[("orders", "fk")] = {"published_through": 1}
         fork_ledger = Ledger(
             app_id="app1",
             ledger_id="orders",

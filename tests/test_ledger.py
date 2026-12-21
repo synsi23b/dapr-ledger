@@ -104,7 +104,7 @@ class TestLoggingStyleLedger(unittest.IsolatedAsyncioTestCase):
                 notes="raise limit",
             )
             self.assertEqual((v1.version, v2.version), (1, 2))
-            self.assertEqual(await cfg_ledger.flush(), 2)
+            self.assertTrue(await cfg_ledger.flush())
             self.assertEqual(await storage.list_unpublished("app_config_ledger"), [])
             self.assertEqual(len(pub.events), 2)
             self.assertEqual(pub.records[1][0], "ledger-entries")
@@ -185,11 +185,10 @@ class TestLoggingStyleLedger(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(entry.version, 1)
             self.assertEqual(len(await storage.list_unpublished("order_events")), 1)
-            self.assertEqual(await ledger.flush(), 0)
+            self.assertFalse(await ledger.flush())
             self.assertEqual(len(await storage.list_unpublished("order_events")), 1)
 
-            retried = await ledger.retry_unpublished()
-            self.assertEqual(retried, 1)
+            self.assertTrue(await ledger.flush())
             self.assertEqual(await storage.list_unpublished("order_events"), [])
             latest = await ledger.get_latest("ord-1")
             assert latest is not None
@@ -648,7 +647,7 @@ class TestLedgerEdgeCasesAndFallbacks(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "actor is required"):
             await ledger.append({"n": 1}, actor="   ", notes="ok", stream_key="s1")
         with self.assertRaisesRegex(ValueError, "batch_size"):
-            await ledger.retry_unpublished(batch_size=0)
+            await ledger.flush(batch_size=0)
         with self.assertRaisesRegex(ValueError, "max_streams_per_event"):
             await ledger.publish_head_attestation(max_streams_per_event=0)
 

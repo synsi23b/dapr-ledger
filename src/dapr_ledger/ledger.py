@@ -4,10 +4,7 @@ import asyncio
 import base64
 import inspect
 import logging
-import math
-import socket
 import uuid
-from collections import defaultdict
 from collections.abc import AsyncIterator, Callable, Iterable, Sequence
 from datetime import datetime
 from typing import Any, Generic, Literal, TypeVar
@@ -30,8 +27,6 @@ from dapr_ledger.models import (
     HeadAttestationData,
     HeadAttestationEvent,
     LedgerEntry,
-    LedgerEntryAppendedEvent,
-    LedgerEntryData,
     SchemaSpec,
     SchemaTable,
     StoredLedgerEntry,
@@ -44,6 +39,12 @@ from dapr_ledger.models import (
     compile_schema_table,
     resolve_schema_for_version,
     validate_identifier,
+)
+from dapr_ledger.outbox import (
+    DEFAULT_BATCH_SIZE,
+    DEFAULT_PUBLISH_CONCURRENCY,
+    DEFAULT_STREAM_BATCH_SIZE,
+    Outbox,
 )
 from dapr_ledger.publisher import EventPublisher
 from dapr_ledger.signing import KeyResolver, Signer, SignerKeyResolver
@@ -110,10 +111,7 @@ class Ledger(Generic[TPayload]):
         allowed_key_ids: Iterable[str] | None = None,
         snapshot_interval: int | None = None,
         on_tamper: Literal["halt", "continue"] = "halt",
-        outbox_lease_ttl: float | None = 15.0,
-        worker_id: str | None = None,
-        _on_async_activity: Callable[[], Any] | None = None,
-        _on_outbox_pending: Callable[[], Any] | None = None,
+        outbox: Outbox | None = None,
     ) -> None:
         schema_table, schema_pairs, active_sv = compile_schema_table(
             schema, schema_version=schema_version
@@ -136,18 +134,19 @@ class Ledger(Generic[TPayload]):
             raise ValueError("snapshot_interval must be >= 1 or None")
         if on_tamper not in ("halt", "continue"):
             raise ValueError("on_tamper must be 'halt' or 'continue'")
-        if outbox_lease_ttl is not None and (
-            not math.isfinite(outbox_lease_ttl) or outbox_lease_ttl <= 0
-        ):
-            raise ValueError("outbox_lease_ttl must be finite and > 0 (or None)")
         self._snapshot_interval = snapshot_interval
         self._on_tamper: Literal["halt", "continue"] = on_tamper
-        self._outbox_lease_ttl = outbox_lease_ttl
-        self._worker_id = worker_id or f"{socket.gethostname()}-{uuid.uuid4().hex[:8]}"
-        self._on_outbox_pending = _on_outbox_pending
-        self._pending_outbox_streams: set[str] = set()
-        self._last_retry_had_failures = False
         self._publisher = publisher
+        self._outbox = (
+            outbox
+            if outbox is not None
+            else Outbox(
+                storage,
+                publisher,
+                app_id=self.app_id,
+                ledger_module_version=ledger_module_version,
+            )
+        )
         self._schema_table = schema_table
         self._schema_pairs = schema_pairs
         self._schema_version = active_sv
@@ -163,7 +162,6 @@ class Ledger(Generic[TPayload]):
         self._policy_lock = asyncio.Lock()
         self._policy_checked = False
         self._can_reset_chain = False
-        self._on_async_activity = _on_async_activity
 
     @property
     def allowed_key_ids(self) -> frozenset[str] | None:
@@ -198,12 +196,6 @@ class Ledger(Generic[TPayload]):
     def on_tamper(self) -> Literal["halt", "continue"]:
         """Policy applied when append detects tampering or rollback ('halt' or 'continue')."""
         return self._on_tamper
-
-    def pop_pending_outbox_streams(self) -> list[str]:
-        """Return and clear streams appended in outbox mode since the last pop."""
-        pending = sorted(self._pending_outbox_streams)
-        self._pending_outbox_streams.clear()
-        return pending
 
     def reconcile_registration(
         self,
@@ -243,10 +235,6 @@ class Ledger(Generic[TPayload]):
             self._schema_pairs = new_pairs
             self._schema = new_active
             self._schema_version = new_sv
-
-    def _notify_async_activity(self) -> None:
-        if self._on_async_activity is not None:
-            self._on_async_activity()
 
     @staticmethod
     def _head_of(raw: StoredEntry | None) -> StreamHeadRef | None:
@@ -433,7 +421,6 @@ class Ledger(Generic[TPayload]):
             self._policy_checked = True
 
     async def ensure_indexes(self) -> None:
-        self._notify_async_activity()
         await self._storage.ensure_indexes(self.ledger_id)
         await self._ensure_ledger_policy()
 
@@ -447,7 +434,6 @@ class Ledger(Generic[TPayload]):
         require_empty: bool = False,
     ) -> LedgerEntry[TPayload]:
         """Append a signed entry to transactional storage."""
-        self._notify_async_activity()
         actor_clean, notes_clean, validated_payload, payload_dict, stream_clean = (
             self._prepare_append_inputs(
                 payload,
@@ -482,7 +468,6 @@ class Ledger(Generic[TPayload]):
         """
         if on_error is not None and not callable(on_error):
             raise TypeError("on_error must be callable or None")
-        self._notify_async_activity()
         actor_clean, notes_clean, validated_payload, payload_dict, stream_clean = (
             self._prepare_append_inputs(
                 payload,
@@ -708,9 +693,7 @@ class Ledger(Generic[TPayload]):
                             stored.version,
                             exc,
                         )
-            self._pending_outbox_streams.add(stream_clean)
-            if self._on_outbox_pending is not None:
-                self._on_outbox_pending()
+            self._outbox.notify(self.ledger_id, stream_clean)
 
             return self._doc_to_entry(stored, validated_payload=validated_payload)
 
@@ -856,33 +839,6 @@ class Ledger(Generic[TPayload]):
         except (ValidationError, KeyError, TypeError, ValueError):
             return raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else raw
 
-    def _build_event(self, raw: StoredEntry) -> LedgerEntryAppendedEvent:
-        doc = raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else raw
-        ts_iso = normalize_timestamp(doc["timestamp"])
-        entry_data = LedgerEntryData(
-            app_id=doc.get("app_id", self.app_id),
-            ledger_id=doc.get("ledger_id", self.ledger_id),
-            ledger_module_version=doc.get("ledger_module_version", self.ledger_module_version),
-            stream_key=doc["stream_key"],
-            version=int(doc["version"]),
-            schema_version=doc["schema_version"] if "schema_version" in doc else 0,
-            allow_chain_reset=bool(doc.get("allow_chain_reset") is True),
-            actor=doc["actor"],
-            notes=doc["notes"],
-            timestamp=ts_iso,
-            prev_hash=doc.get("prev_hash"),
-            payload=doc["payload"],
-        )
-        return LedgerEntryAppendedEvent(
-            event_version=1,
-            event_id=doc["entry_hash"],
-            entry=entry_data,
-            entry_hash=doc["entry_hash"],
-            key_id=doc["key_id"],
-            algorithm=doc["algorithm"],
-            signature=doc["signature"],
-        )
-
     async def _sign_snapshot(
         self, stream_key: str, version: int, entry_hash: str
     ) -> StreamSnapshot:
@@ -907,7 +863,6 @@ class Ledger(Generic[TPayload]):
 
     async def create_snapshot(self, stream_key: str) -> StreamSnapshot | None:
         """Verify stream up to tip and persist a signed tail snapshot for fast cold starts."""
-        self._notify_async_activity()
         await self._ensure_ledger_policy()
         latest = await self.get_latest(stream_key)
         if latest is None:
@@ -920,203 +875,24 @@ class Ledger(Generic[TPayload]):
         self,
         *,
         stream_keys: Sequence[str] | None = None,
-        batch_size: int = 200,
-        stream_batch_size: int = 50,
-        publish_concurrency: int = 16,
+        batch_size: int = DEFAULT_BATCH_SIZE,
+        stream_batch_size: int = DEFAULT_STREAM_BATCH_SIZE,
+        publish_concurrency: int = DEFAULT_PUBLISH_CONCURRENCY,
         lease_ttl: float | None = None,
         use_lease: bool = False,
-    ) -> int:
-        """Drain unpublished outbox entries immediately (alias for retry_unpublished)."""
-        return await self.retry_unpublished(
-            batch_size=batch_size,
+    ) -> bool:
+        """Drain unpublished Entries in strict per-Stream FIFO waves; return True if clean."""
+        await self._ensure_ledger_policy()
+        return await self._outbox.drain(
+            self.ledger_id,
+            topic=self.topic_name,
             stream_keys=stream_keys,
+            batch_size=batch_size,
             stream_batch_size=stream_batch_size,
             publish_concurrency=publish_concurrency,
             lease_ttl=lease_ttl,
             use_lease=use_lease,
         )
-
-    async def retry_unpublished(
-        self,
-        *,
-        batch_size: int = 200,
-        stream_keys: Sequence[str] | None = None,
-        stream_batch_size: int = 50,
-        publish_concurrency: int = 16,
-        lease_ttl: float | None = None,
-        use_lease: bool = True,
-    ) -> int:
-        self._notify_async_activity()
-        await self._ensure_ledger_policy()
-        if batch_size < 1:
-            raise ValueError("batch_size must be >= 1")
-        if stream_batch_size < 1:
-            raise ValueError("stream_batch_size must be >= 1")
-        if publish_concurrency < 1:
-            raise ValueError("publish_concurrency must be >= 1")
-        if lease_ttl is not None and (not math.isfinite(lease_ttl) or lease_ttl <= 0):
-            raise ValueError("lease_ttl must be finite and > 0 (or None)")
-        effective_ttl = (
-            (self._outbox_lease_ttl if lease_ttl is None else lease_ttl) if use_lease else None
-        )
-        supports_filter = bool(getattr(self._storage, "supports_stream_filter", False))
-        mark_batch_fn = getattr(self._storage, "mark_published_batch", None)
-        lease_fn = (
-            getattr(self._storage, "try_acquire_stream_lease", None)
-            if effective_ttl is not None
-            else None
-        )
-        allowed_streams = (
-            set(stream_keys) if stream_keys is not None and not supports_filter else None
-        )
-        self._last_retry_had_failures = False
-        retried = 0
-        failed_streams: set[str] = set()
-        unleased_streams: set[str] = set()
-        unusable: set[tuple[str, Any]] = set()
-        sem = asyncio.Semaphore(publish_concurrency)
-
-        async def _flush_marks(sk: str, vers: list[int]) -> int:
-            try:
-                if callable(mark_batch_fn):
-                    await mark_batch_fn(self.ledger_id, sk, vers)
-                else:
-                    for v in vers:
-                        await self._storage.mark_published(self.ledger_id, sk, v)
-                return len(vers)
-            except Exception as exc:
-                self._last_retry_had_failures = True
-                failed_streams.add(sk)
-                logger.warning("Failed marking published for %s %s: %s", sk, vers, exc)
-                return 0
-
-        async def _publish_one(sk: str, ver: int, raw_entry: Any) -> tuple[str, int, bool]:
-            async with sem:
-                try:
-                    event = self._build_event(raw_entry)
-                    await self._publisher.publish(self.topic_name, event)
-                    return sk, ver, True
-                except Exception as exc:
-                    logger.warning("Retry publish failed for %s v%s: %s", sk, ver, exc)
-                    return sk, ver, False
-
-        while True:
-            prev_unusable = len(unusable)
-            excluded = failed_streams | unleased_streams
-            prev_excluded = len(excluded)
-            if supports_filter:
-                q_streams = (
-                    [s for s in sorted(set(stream_keys)) if s not in excluded]
-                    if stream_keys is not None
-                    else None
-                )
-                if stream_keys is not None and not q_streams:
-                    break
-                query_limit = batch_size
-                docs = await self._storage.list_unpublished(
-                    self.ledger_id,
-                    limit=query_limit,
-                    stream_keys=q_streams,
-                    exclude_streams=excluded or None,
-                )
-            else:
-                query_limit = batch_size + len(unusable)
-                docs = await self._storage.list_unpublished(self.ledger_id, limit=query_limit)
-            if not docs:
-                break
-
-            by_stream: dict[str, list[tuple[int, Any]]] = defaultdict(list)
-            for raw in docs:
-                doc = raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else raw
-                sk = str(doc.get("stream_key", ""))
-                raw_ver = doc.get("version")
-                ver_key: Any = (
-                    raw_ver
-                    if isinstance(raw_ver, int) and not isinstance(raw_ver, bool)
-                    else f"corrupt:{raw_ver!r}"
-                )
-                key = (sk, ver_key)
-                if allowed_streams is not None and sk not in allowed_streams:
-                    unusable.add(key)
-                    continue
-                if sk in excluded or key in unusable:
-                    unusable.add(key)
-                    continue
-                if not isinstance(ver_key, int) or ver_key < 1:
-                    self._last_retry_had_failures = True
-                    failed_streams.add(sk)
-                    unusable.add(key)
-                    logger.warning("Retry publish failed for %s v%s: invalid version", sk, raw_ver)
-                    continue
-                by_stream[sk].append((ver_key, raw))
-
-            active_queues: dict[str, list[tuple[int, Any]]] = {}
-            if callable(lease_fn):
-
-                async def _acquire(
-                    sk: str, items: list[tuple[int, Any]]
-                ) -> tuple[str, list[tuple[int, Any]], bool]:
-                    ok = await lease_fn(
-                        self.ledger_id, sk, self._worker_id, ttl_seconds=effective_ttl
-                    )
-                    return sk, items, bool(ok)
-
-                for sk, items, ok in await asyncio.gather(
-                    *(_acquire(sk, items) for sk, items in by_stream.items())
-                ):
-                    if ok:
-                        active_queues[sk] = sorted(items, key=lambda x: x[0])
-                    else:
-                        unleased_streams.add(sk)
-                        unusable.update((sk, v) for v, _ in items)
-            else:
-                for sk, items in by_stream.items():
-                    active_queues[sk] = sorted(items, key=lambda x: x[0])
-
-            pending_marks: dict[str, list[int]] = defaultdict(list)
-            batch_published = 0
-            while active_queues:
-                wave = [(sk, q.pop(0)) for sk, q in active_queues.items()]
-                wave_results = await asyncio.gather(
-                    *(_publish_one(sk, ver, raw_entry) for sk, (ver, raw_entry) in wave)
-                )
-                flush_tasks: list[Any] = []
-                for sk, ver, ok in wave_results:
-                    if not ok:
-                        self._last_retry_had_failures = True
-                        failed_streams.add(sk)
-                        unusable.add((sk, ver))
-                        rem_q = active_queues.pop(sk)
-                        unusable.update((sk, v) for v, _ in rem_q)
-                        if pending_marks[sk]:
-                            flush_tasks.append(_flush_marks(sk, pending_marks.pop(sk)))
-                        continue
-                    pending_marks[sk].append(ver)
-                    if len(pending_marks[sk]) >= stream_batch_size:
-                        flush_tasks.append(_flush_marks(sk, pending_marks.pop(sk)))
-                    if not active_queues[sk]:
-                        active_queues.pop(sk)
-                if flush_tasks:
-                    batch_published += sum(await asyncio.gather(*flush_tasks))
-
-            remaining_flushes = [(sk, vers) for sk, vers in pending_marks.items() if vers]
-            if remaining_flushes:
-                batch_published += sum(
-                    await asyncio.gather(
-                        *(_flush_marks(sk, vers) for sk, vers in remaining_flushes)
-                    )
-                )
-            retried += batch_published
-
-            if len(docs) < query_limit:
-                break
-            if batch_published == 0 and (
-                (len(failed_streams) + len(unleased_streams) == prev_excluded)
-                if supports_filter
-                else (len(unusable) == prev_unusable)
-            ):
-                break
-        return retried
 
     async def publish_head_attestation(self, *, max_streams_per_event: int = 500) -> int:
         """Publish signed Head Attestation event(s) listing every stream head in storage.
@@ -1131,7 +907,6 @@ class Ledger(Generic[TPayload]):
         """
         if max_streams_per_event < 1:
             raise ValueError("max_streams_per_event must be >= 1")
-        self._notify_async_activity()
         await self._ensure_ledger_policy()
         # Taken before reading storage: entries signed earlier than this must be visible.
         attested_at = utc_now_iso()
@@ -1255,7 +1030,6 @@ class Ledger(Generic[TPayload]):
 
     async def get_latest(self, stream_key: str) -> LedgerEntry[TPayload] | None:
         """Safe read: verifies from v1 once (or signed snapshot anchor), then incrementally."""
-        self._notify_async_activity()
         await self._ensure_ledger_policy()
         stream_clean = self._clean_stream_key(stream_key)
         for attempt in range(4):
@@ -1378,14 +1152,12 @@ class Ledger(Generic[TPayload]):
         self, stream_key: str
     ) -> LedgerEntry[TPayload] | dict[str, Any] | None:
         """Unsafe fast read: returns latest stored entry without verifying chain integrity."""
-        self._notify_async_activity()
         stream_clean = self._clean_stream_key(stream_key)
         raw = await self._storage.get_latest(self.ledger_id, stream_clean)
         return None if raw is None else self._doc_to_entry_or_raw(raw)
 
     async def get_history(self, stream_key: str) -> list[LedgerEntry[TPayload]]:
         """Safe read: verifies the full stream chain and raises LedgerTamperedError if invalid."""
-        self._notify_async_activity()
         await self._ensure_ledger_policy()
         stream_clean = self._clean_stream_key(stream_key)
         for attempt in range(4):
@@ -1408,7 +1180,6 @@ class Ledger(Generic[TPayload]):
         self, stream_key: str
     ) -> list[LedgerEntry[TPayload] | dict[str, Any]]:
         """Unsafe fast read: returns stored stream history without verifying chain integrity."""
-        self._notify_async_activity()
         stream_clean = self._clean_stream_key(stream_key)
         docs = await self._storage.get_history(self.ledger_id, stream_clean)
         return [self._doc_to_entry_or_raw(raw) for raw in docs]
@@ -1436,7 +1207,6 @@ class Ledger(Generic[TPayload]):
             raise ValueError("min_version must be >= 1")
         if page_size < 1:
             raise ValueError("page_size must be >= 1")
-        self._notify_async_activity()
         await self._ensure_ledger_policy()
         stream_clean = self._clean_stream_key(stream_key)
         cursor_ver = min_version
@@ -1540,7 +1310,6 @@ class Ledger(Generic[TPayload]):
             raise ValueError("min_version must be >= 1")
         if page_size < 1:
             raise ValueError("page_size must be >= 1")
-        self._notify_async_activity()
         await self._ensure_ledger_policy()
         stream_clean = self._clean_stream_key(stream_key)
         cursor_ver = min_version
@@ -1610,7 +1379,6 @@ class Ledger(Generic[TPayload]):
         return self._wrap_verified_docs(await self._verify_docs(stream_clean, docs))
 
     async def verify_stream(self, stream_key: str) -> list[VerifiedLedgerEntry[TPayload]]:
-        self._notify_async_activity()
         await self._ensure_ledger_policy()
         stream_clean = self._clean_stream_key(stream_key)
         out = await self._read_verified_stream(stream_clean)
@@ -1701,7 +1469,6 @@ class Ledger(Generic[TPayload]):
             )
 
     async def list_streams(self) -> list[StreamSummary[TPayload]]:
-        self._notify_async_activity()
         keys = await self._storage.list_stream_keys(self.ledger_id)
         summaries: list[StreamSummary[TPayload]] = []
         for stream_key in keys:
@@ -1714,7 +1481,6 @@ class Ledger(Generic[TPayload]):
         return summaries
 
     async def verify_all(self) -> list[StreamSummary[TPayload]]:
-        self._notify_async_activity()
         await self._ensure_ledger_policy()
         keys = await self._storage.list_stream_keys(self.ledger_id)
         summaries: list[StreamSummary[TPayload]] = []

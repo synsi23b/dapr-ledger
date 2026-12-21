@@ -18,9 +18,6 @@ flowchart TD
         l_append["Ledger.append -> _append_internal"]
         l_base["Ledger._verify_append_base"]
         l_snap["Ledger._sign_snapshot / create_snapshot"]
-        l_evt["Ledger._build_event"]
-        l_retry["Ledger.retry_unpublished"]
-        l_att["Ledger.publish_head_attestation -> _build_attestation"]
         l_latest["Ledger.get_latest"]
         l_hist["Ledger.get_history / iter_history"]
         l_ver["Ledger.verify_stream / verify_all"]
@@ -29,8 +26,6 @@ flowchart TD
 
         l_append --> l_base
         l_append --> l_snap
-        l_append --> l_evt
-        l_retry --> l_evt
         l_snap --> l_latest
         l_latest --> l_vdocs
         l_latest --> l_guard
@@ -39,6 +34,14 @@ flowchart TD
         l_ver --> l_vdocs
         l_base --> l_vdocs
         l_att --> l_guard
+    end
+
+    subgraph outbox["outbox.py (Outbox Drainer & Lease Cache)"]
+        ob_notify["Outbox.notify"]
+        ob_drain["Outbox.drain"]
+        ob_wait["Outbox.wait_for_work"]
+        ob_ev["stored_entry_to_event"]
+        ob_drain --> ob_ev
     end
 
     subgraph checkpoint["checkpoint.py (WORM Checkpoint Receiver)"]
@@ -117,8 +120,12 @@ flowchart TD
 
     %% Cross-module calls
     rt_get --> l_append
-    bw_op --> l_retry
+    bw_op --> ob_drain
     bw_op --> l_att
+    bw_loop --> ob_wait
+    l_append --> ob_notify
+    ob_drain --> st_l
+    ob_drain --> pub_p
 
     l_append --> v_cdig
     l_append --> sig_s
@@ -128,8 +135,6 @@ flowchart TD
     l_snap --> v_cdig
     l_snap --> sig_s
     l_snap --> st_l
-    l_retry --> st_l
-    l_retry --> pub_p
     l_att --> v_cdig
     l_att --> sig_s
     l_att --> pub_p

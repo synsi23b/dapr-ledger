@@ -268,7 +268,6 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
                 "key_id": self.signer.key_id,
                 "algorithm": "ES256",
                 "signature": "AA==",
-                "published": False,
             }
         )
         with self.assertRaises(LedgerTamperedError):

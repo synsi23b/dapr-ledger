@@ -286,7 +286,7 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual((v1.version, v2.version), (1, 2))
             self.assertEqual(len(await storage.list_unpublished("orders")), 2)
-            self.assertEqual(await ledger.flush(), 2)
+            self.assertTrue(await ledger.flush())
             self.assertEqual(await storage.list_unpublished("orders"), [])
 
             col = db["orders"]
@@ -405,10 +405,10 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(hdoc2["head_version"], 2)
 
             # Cursor batching + out-of-order extra + idempotency
-            await storage.mark_published_batch("orders", "ord-1", [])
-            await storage.mark_published_batch("orders", "ord-1", [2])
-            await storage.mark_published_batch("orders", "ord-1", [1])
-            await storage.mark_published_batch("orders", "ord-1", [1, 2])
+            await storage.mark_published("orders", "ord-1", [])
+            await storage.mark_published("orders", "ord-1", [2])
+            await storage.mark_published("orders", "ord-1", [1])
+            await storage.mark_published("orders", "ord-1", [1, 2])
             await storage.mark_published("orders", "ord-2", 1)
             self.assertEqual(await storage.list_unpublished("orders"), [])
 
@@ -465,7 +465,7 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
             assert hgap is not None
             self.assertEqual(hgap["head_version"], 2)
 
-            # Leases: validation, insert, cache hit, conflict, expiry takeover, dup race
+            # Leases: validation, insert, renewal, conflict, expiry takeover, dup race
             with self.assertRaises(ValueError):
                 await storage.try_acquire_stream_lease("orders", "ord-1", "w1", ttl_seconds=0)
             with self.assertRaises(ValueError):
@@ -603,16 +603,16 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
                 [1],
             )
 
-            # CAS race on mark_published_batch insert retries cleanly
+            # CAS race on mark_published insert retries cleanly
             cursors = db["dapr_ledger_pub_cursors"]
             cursors.inject_duplicate_on_next_insert = True
-            await storage.mark_published_batch("orders", "s1", [1])
+            await storage.mark_published("orders", "s1", [1])
             # Exhausted CAS retries on update_one -> ConcurrentWriteError
             with (
                 patch.object(cursors, "update_one", return_value=_UpdateResult(0)),
                 self.assertRaises(ConcurrentWriteError),
             ):
-                await storage.mark_published_batch("orders", "s1", [2])
+                await storage.mark_published("orders", "s1", [2])
 
             snap = await led.create_snapshot("s1")
             assert snap is not None

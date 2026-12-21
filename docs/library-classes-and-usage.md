@@ -19,7 +19,8 @@ Use this table as a table of contents for the library classes. Each row links to
 | [LedgerRuntime](#ledgerruntime-and-module-functions) | `dapr_ledger.LedgerRuntime` | Holds producer configuration, cached ledgers, and the background worker. |
 | [Ledger](#ledger) | `dapr_ledger.Ledger` | Appends signed entries, replays hash chains on safe reads, and manages snapshots. |
 | [BackgroundWorker](#backgroundworker-and-backgroundworkerstats) | `dapr_ledger.BackgroundWorker` | Runs periodic asyncio tasks for outbox retries and head attestations. |
-| [BackgroundWorkerStats](#backgroundworker-and-backgroundworkerstats) | `dapr_ledger.BackgroundWorkerStats` | Counts outbox ticks, retried entries, attestation ticks, published attestations, and errors. |
+| [BackgroundWorkerStats](#backgroundworker-and-backgroundworkerstats) | `dapr_ledger.BackgroundWorkerStats` | Counts outbox ticks, attestation ticks, published attestations, and errors. |
+| [Outbox](#backgroundworker-and-backgroundworkerstats) | `dapr_ledger.Outbox` | Lease-cached, FIFO-per-stream outbox drainer between `LedgerStorage` and `EventPublisher`. |
 | [LedgerStorage](#producer-storage-protocol-and-daprstateledgerstorage) | `dapr_ledger.storage.LedgerStorage` | Structural protocol implemented by all transactional producer storage adapters. |
 | [DaprStateLedgerStorage](#producer-storage-protocol-and-daprstateledgerstorage) | `dapr_ledger.DaprStateLedgerStorage` | Stores producer entries and snapshots in a transactional Dapr State Store. |
 | [MongoLedgerStorage](#mongoledgerstorage) | `dapr_ledger.mongo.MongoLedgerStorage` | Stores append-only producer entries, snapshots, and outbox pointers in MongoDB (`dapr-ledger[mongo]`). |
@@ -69,7 +70,7 @@ Use this table as a table of contents for the library classes. Each row links to
 | `Ledger` | `iter_history(stream_key, *, min_version=1, page_size=500)` | Async iterator that replays pages and cross-page links. |
 | `Ledger` | `iter_history_unverified(stream_key, *, min_version=1, page_size=500)` | Async iterator that yields stored pages without chain replay. |
 | `Ledger` | `create_snapshot(stream_key)` | Replay a stream and save a signed `StreamSnapshot` anchor. |
-| `Ledger` | `retry_unpublished(*, batch_size=200)` | Publish queued outbox entries and clear their outbox markers. |
+| `Ledger` | `flush(*, stream_keys=None, batch_size=50, stream_batch_size=25, publish_concurrency=16, lease_ttl=None, use_lease=False)` | Publish queued outbox entries in FIFO waves; returns `True` if clean. |
 | `Ledger` | `publish_head_attestation(*, max_streams_per_event=500)` | Publish signed stream head summaries for rollback detection. |
 | `Ledger` | `verify_stream(stream_key)` | Inspect one stream and return per-entry `VerifiedLedgerEntry` results. |
 | `Ledger` | `verify_all()` | Inspect every stream in the ledger and return `StreamSummary` items. |
@@ -90,7 +91,6 @@ Use this table as a table of contents for the library classes. Each row links to
 | `BackgroundWorker` | `is_running` | `True` when any worker or startup task is active. |
 | `BackgroundWorker` | `stats` | `BackgroundWorkerStats` counters for this worker. |
 | `BackgroundWorkerStats` | `outbox_ticks` | Number of completed outbox retry ticks. |
-| `BackgroundWorkerStats` | `retried_published` | Total unpublished entries published by the worker. |
 | `BackgroundWorkerStats` | `attest_ticks` | Number of completed head attestation ticks. |
 | `BackgroundWorkerStats` | `attestations_published` | Total head attestation events published by the worker. |
 | `BackgroundWorkerStats` | `errors` | Count of errors caught during background worker ticks. |
@@ -316,14 +316,14 @@ async with LedgerRuntime.create(
 
     stream_report = await ledger.verify_stream("acct-1")
     all_summaries = await ledger.verify_all()
-    retried = await ledger.retry_unpublished(batch_size=200)
+    ok = await ledger.flush(batch_size=50)
 ```
 
 ### BackgroundWorker and BackgroundWorkerStats
 
-A head attestation is a signed summary of the newest entry per stream. `LedgerRuntime` starts `BackgroundWorker` automatically when `background_worker=True` (the default) inside a running asyncio event loop. On startup or on the first async ledger call, the worker runs `retry_unpublished()` and `publish_head_attestation()` once per ledger when `run_on_start=True`.
+A head attestation is a signed summary of the newest entry per stream. `LedgerRuntime` starts `BackgroundWorker` automatically when `background_worker=True` (the default) inside a running asyncio event loop. On startup or on the first append / async runtime entry, the worker drains the outbox via `Outbox.drain(..., use_lease=True)` and runs `publish_head_attestation()` once per ledger when `run_on_start=True`.
 
-Read `worker.stats` (`BackgroundWorkerStats`) to monitor `outbox_ticks`, `retried_published`, `attest_ticks`, `attestations_published`, and `errors`. Pass `background_worker=False` (or pass `None` for intervals) if you prefer to call `start_background_worker(...)` and `await stop_background_worker()` manually.
+Read `worker.stats` (`BackgroundWorkerStats`) to monitor `outbox_ticks`, `attest_ticks`, `attestations_published`, and `errors`. Pass `background_worker=False` (or pass `None` for intervals) if you prefer to call `start_background_worker(...)` and `await stop_background_worker()` manually.
 
 ```python
 import dapr_ledger

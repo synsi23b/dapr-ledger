@@ -44,8 +44,21 @@ class _StaleOnceStorage(InMemoryLedgerStorage):
 
 def _delete_newest(storage: InMemoryLedgerStorage, count: int = 1) -> None:
     docs = storage.docs[LEDGER]
+    touched: set[str] = set()
     for _ in range(count):
-        docs.remove(max(docs, key=lambda d: d["version"]))
+        victim = max(docs, key=lambda d: d["version"])
+        docs.remove(victim)
+        touched.add(victim["stream_key"])
+    for sk in touched:
+        key = (LEDGER, sk)
+        if key not in storage.pub_cursors:
+            continue
+        remaining = [d["version"] for d in docs if d["stream_key"] == sk]
+        if not remaining:
+            storage.pub_cursors.pop(key, None)
+        else:
+            cur_pt = storage.pub_cursors[key].get("published_through", 0)
+            storage.pub_cursors[key] = {"published_through": min(cur_pt, max(remaining))}
 
 
 class _Base(unittest.IsolatedAsyncioTestCase):

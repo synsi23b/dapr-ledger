@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import math
 import re
 import time
 from collections.abc import Callable, Collection, Sequence
@@ -12,13 +11,15 @@ from typing import Any, Self
 from dapr_ledger.errors import ConcurrentWriteError
 from dapr_ledger.models import StoredLedgerEntry, StreamSnapshot, validate_identifier
 from dapr_ledger.storage import (
+    PublishCursor,
     StoredEntry,
-    advance_pub_cursor,
     deserialize_stored_entry,
     deserialize_stream_snapshot,
-    parse_pub_cursor,
+    normalize_published_versions,
+    resolve_unpublished_filter,
     select_unpublished_versions,
     validate_append_continuity,
+    validate_lease_request,
 )
 
 _PG_IDENT_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]{0,62}\Z")
@@ -74,12 +75,6 @@ def _row_to_stored_entry(row: tuple[Any, ...]) -> StoredEntry:
     return deserialize_stored_entry(data)
 
 
-def _decode_extra(raw: Any) -> list[Any]:
-    if isinstance(raw, str):
-        raw = json.loads(raw)
-    return list(raw) if isinstance(raw, list) else []
-
-
 class PostgresLedgerStorage:
     """Transactional PostgreSQL LedgerStorage with immutable entries and two-head cursors.
 
@@ -88,8 +83,6 @@ class PostgresLedgerStorage:
     in `{schema}.{table_prefix}_stream_heads` and publisher watermarks/leases live in
     `{schema}.{table_prefix}_pub_cursors` (`SELECT, INSERT, UPDATE`; no `DELETE`).
     """
-
-    supports_stream_filter: bool = True
 
     def __init__(
         self,
@@ -131,7 +124,6 @@ class PostgresLedgerStorage:
         self._pool_lock = asyncio.Lock()
         self._auto_create_tables = auto_create_tables
         self._clock = clock
-        self._lease_cache: dict[tuple[str, str], tuple[str, float]] = {}
         self._tables_ensured = False
         self._initialized_ledgers: set[str] = set()
 
@@ -346,17 +338,12 @@ class PostgresLedgerStorage:
                 )
         return record
 
-    async def mark_published(self, ledger_id: str, stream_key: str, version: int) -> None:
-        await self.mark_published_batch(ledger_id, stream_key, (version,))
-
-    async def mark_published_batch(
-        self, ledger_id: str, stream_key: str, versions: Sequence[int]
+    async def mark_published(
+        self, ledger_id: str, stream_key: str, versions: int | Sequence[int]
     ) -> None:
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
         stream_key = validate_identifier(stream_key, field_name="stream_key")
-        done_vers = sorted(
-            {v for v in versions if isinstance(v, int) and not isinstance(v, bool) and v >= 1}
-        )
+        done_vers = normalize_published_versions(versions)
         if not done_vers:
             return
         sql, _, _ = _require_psycopg()
@@ -379,14 +366,16 @@ class PostgresLedgerStorage:
                 await conn.execute(ensure_row, (ledger_id, stream_key))
                 cur = await conn.execute(lock_row, (ledger_id, stream_key))
                 row = await cur.fetchone()
-                pt, extra = parse_pub_cursor(
-                    {"published_through": row[0], "extra": _decode_extra(row[1])}
-                )
-                new_pt, new_extra, changed = advance_pub_cursor(pt, extra, done_vers)
-                if changed:
+                updated = PublishCursor.from_fields(row[0], row[1]).advance(done_vers)
+                if updated is not None:
                     await conn.execute(
                         update_row,
-                        (new_pt, json.dumps(sorted(new_extra)), ledger_id, stream_key),
+                        (
+                            updated.published_through,
+                            json.dumps(sorted(updated.extra)),
+                            ledger_id,
+                            stream_key,
+                        ),
                     )
 
     async def try_acquire_stream_lease(
@@ -399,15 +388,8 @@ class PostgresLedgerStorage:
     ) -> bool:
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
         stream_key = validate_identifier(stream_key, field_name="stream_key")
-        if not math.isfinite(ttl_seconds) or ttl_seconds <= 0:
-            raise ValueError("ttl_seconds must be finite and > 0")
-        if not isinstance(owner, str) or not owner.strip():
-            raise ValueError("owner is required")
-        cache_key = (ledger_id, stream_key)
+        validate_lease_request(owner, ttl_seconds)
         now = self._clock()
-        cached = self._lease_cache.get(cache_key)
-        if cached is not None and cached[0] == owner and now < cached[1]:
-            return True
         sql, _, _ = _require_psycopg()
         cursors_tbl = self._tbl(sql, self.cursors_table)
         stmt = sql.SQL(
@@ -429,11 +411,7 @@ class PostgresLedgerStorage:
                     stmt, (ledger_id, stream_key, owner, now + ttl_seconds, now)
                 )
                 row = await cur.fetchone()
-        if row is not None:
-            self._lease_cache[cache_key] = (owner, now + ttl_seconds * (2.0 / 3.0))
-            return True
-        self._lease_cache.pop(cache_key, None)
-        return False
+        return row is not None
 
     def _select_entries(self, sql: Any) -> Any:
         return sql.SQL(
@@ -452,21 +430,19 @@ class PostgresLedgerStorage:
         exclude_streams: Collection[str] | None = None,
     ) -> list[StoredEntry]:
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
-        if limit is not None and limit < 1:
-            raise ValueError("limit must be >= 1")
+        included, excluded = resolve_unpublished_filter(
+            limit=limit, stream_keys=stream_keys, exclude_streams=exclude_streams
+        )
         clauses = ["WHERE h.ledger_id = %s AND h.head_version > COALESCE(c.published_through, 0)"]
         params: list[Any] = [ledger_id]
-        if stream_keys is not None:
-            filtered = sorted(
-                {s for s in stream_keys if not exclude_streams or s not in exclude_streams}
-            )
-            if not filtered:
+        if included is not None:
+            if not included:
                 return []
             clauses.append("AND h.stream_key = ANY(%s)")
-            params.append(filtered)
-        elif exclude_streams:
+            params.append(included)
+        elif excluded:
             clauses.append("AND NOT (h.stream_key = ANY(%s))")
-            params.append(sorted(exclude_streams))
+            params.append(sorted(excluded))
         clauses.append("ORDER BY h.stream_key ASC")
         sql, _, _ = _require_psycopg()
         behind_query = sql.SQL(
@@ -481,13 +457,11 @@ class PostgresLedgerStorage:
         async with pool.connection() as conn:
             cur = await conn.execute(behind_query, tuple(params))
             meta_rows = await cur.fetchall()
-            behind: list[tuple[str, int, int, set[int]]] = []
+            behind: list[tuple[str, int, PublishCursor]] = []
             for sk, head_ver, pt_raw, raw_extra in meta_rows:
-                pt, extra = parse_pub_cursor(
-                    {"published_through": pt_raw, "extra": _decode_extra(raw_extra)}
-                )
-                if pt < head_ver:
-                    behind.append((str(sk), pt, int(head_ver), extra))
+                cursor = PublishCursor.from_fields(pt_raw, raw_extra)
+                if cursor.published_through < head_ver:
+                    behind.append((str(sk), int(head_ver), cursor))
             pairs = select_unpublished_versions(behind, limit=limit)
             if not pairs:
                 return []

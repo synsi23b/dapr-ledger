@@ -497,7 +497,7 @@ class TestSchemaVersioning(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(got.schema_version, 5)
             self.assertIsInstance(got.payload, _OrderV2)
 
-            # Verify replay_ahead_entries preserves schema_version via _doc_to_event
+            # Verify replay_ahead_entries preserves schema_version via stored_entry_to_event
             replayed: list[LedgerEntryAppendedEvent] = []
 
             class _ReplayPub:

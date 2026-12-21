@@ -74,7 +74,7 @@ class TestDaprStateBackends(unittest.IsolatedAsyncioTestCase):
                     {"total": 25.5}, actor="svc", notes="updated", stream_key="ord-1"
                 )
                 self.assertEqual((v1.version, v2.version), (1, 2))
-                self.assertEqual(await ledger.flush(), 2)
+                self.assertTrue(await ledger.flush())
                 self.assertEqual(await storage.list_unpublished("orders"), [])
                 self.assertEqual(len(pub.events), 2)
 
@@ -502,9 +502,10 @@ class TestDaprStateEdgeCases(unittest.IsolatedAsyncioTestCase):
 
     async def test_pub_cursor_round_robin_batch_and_stream_leases(self) -> None:
         sidecar = FakeDaprSidecar()
+        now = [1000.0]
         async with sidecar.client() as client:
-            st_a = DaprStateLedgerStorage("statestore", client=client)
-            st_b = DaprStateLedgerStorage("statestore", client=client)
+            st_a = DaprStateLedgerStorage("statestore", client=client, clock=lambda: now[0])
+            st_b = DaprStateLedgerStorage("statestore", client=client, clock=lambda: now[0])
             with tempfile.TemporaryDirectory() as tmp:
                 signer = LocalSigner(Path(tmp) / "k.pem")
                 led = Ledger(
@@ -538,9 +539,9 @@ class TestDaprStateEdgeCases(unittest.IsolatedAsyncioTestCase):
                     ["a", "c"],
                 )
 
-                # Empty / idempotent mark_published_batch + out-of-order extra skipping
-                await st_a.mark_published_batch("rr", "a", [])
-                await st_a.mark_published_batch("rr", "a", [1, 3])
+                # Empty / idempotent mark_published + out-of-order extra skipping
+                await st_a.mark_published("rr", "a", [])
+                await st_a.mark_published("rr", "a", [1, 3])
                 self.assertEqual(
                     [
                         (e.stream_key, e.version)
@@ -555,8 +556,8 @@ class TestDaprStateEdgeCases(unittest.IsolatedAsyncioTestCase):
                     ],  # type: ignore[union-attr]
                     [("a", 2)],
                 )
-                await st_a.mark_published_batch("rr", "a", [2])
-                await st_a.mark_published_batch("rr", "a", [1, 2, 3])  # idempotent no-op
+                await st_a.mark_published("rr", "a", [2])
+                await st_a.mark_published("rr", "a", [1, 2, 3])  # idempotent no-op
                 self.assertEqual(await st_a.list_unpublished("rr", stream_keys=["a"]), [])
 
                 # Missing entry doc + corrupted head skipped cleanly in list_unpublished
@@ -580,7 +581,7 @@ class TestDaprStateEdgeCases(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await st_a.list_unpublished("rr", stream_keys=["b"]), [])
                 self.assertEqual(await st_a.list_unpublished("rr", stream_keys=["b"], limit=2), [])
 
-                # Stream lease validation, cache hit, conflict, expiry takeover, PreconditionFailed
+                # Stateless stream lease validation, renewal, conflict, expiry, PreconditionFailed
                 with self.assertRaisesRegex(ValueError, "ttl_seconds"):
                     await st_a.try_acquire_stream_lease("rr", "c", "w1", ttl_seconds=0)
                 with self.assertRaisesRegex(ValueError, "owner"):
@@ -588,29 +589,20 @@ class TestDaprStateEdgeCases(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(
                     await st_a.try_acquire_stream_lease("rr", "c", "w1", ttl_seconds=5.0)
                 )
-                save_calls = len(
-                    [r for r in sidecar.requests if r[0] == "POST" and "/bulk" not in r[1]]
-                )
-                # Cache hit skips state_save
+                # Re-entrant renewal by same owner succeeds
                 self.assertTrue(
                     await st_a.try_acquire_stream_lease("rr", "c", "w1", ttl_seconds=5.0)
-                )
-                self.assertEqual(
-                    len([r for r in sidecar.requests if r[0] == "POST" and "/bulk" not in r[1]]),
-                    save_calls,
                 )
                 # Competing owner blocked while lease active
                 self.assertFalse(
                     await st_b.try_acquire_stream_lease("rr", "c", "w2", ttl_seconds=5.0)
                 )
-                # Expired lease taken over cleanly
-                lkey = st_a._lease_key("rr", "c")
-                sidecar.items[lkey] = ({"owner": "w1", "expires_at": 1.0}, 99)
+                # Advance unified clock past TTL -> takeover succeeds
+                now[0] = 1010.0
                 self.assertTrue(
                     await st_b.try_acquire_stream_lease("rr", "c", "w2", ttl_seconds=5.0)
                 )
-                # PreconditionFailedError returns False and clears cache
-                st_b._lease_cache.clear()
+                # PreconditionFailedError returns False
                 with patch.object(
                     st_b._http, "state_save", side_effect=PreconditionFailedError("race")
                 ):

@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Iterable, Mapping, Sequence
+import math
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol
 from urllib.parse import quote
@@ -111,11 +113,27 @@ class LedgerStorage(Protocol):
         self, ledger_id: str, record: StoredLedgerEntry
     ) -> StoredLedgerEntry: ...
 
-    async def mark_published(self, ledger_id: str, stream_key: str, version: int) -> None: ...
+    async def mark_published(
+        self, ledger_id: str, stream_key: str, versions: int | Sequence[int]
+    ) -> None: ...
 
     async def list_unpublished(
-        self, ledger_id: str, *, limit: int | None = None
+        self,
+        ledger_id: str,
+        *,
+        limit: int | None = None,
+        stream_keys: Sequence[str] | None = None,
+        exclude_streams: Collection[str] | None = None,
     ) -> list[StoredEntry]: ...
+
+    async def try_acquire_stream_lease(
+        self,
+        ledger_id: str,
+        stream_key: str,
+        owner: str,
+        *,
+        ttl_seconds: float = 15.0,
+    ) -> bool: ...
 
     async def get_latest(self, ledger_id: str, stream_key: str) -> StoredEntry | None: ...
 
@@ -228,54 +246,109 @@ def _is_strict_int(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool)
 
 
-def parse_pub_cursor(raw: Any) -> tuple[int, set[int]]:
-    """Extract (published_through, extra_versions) from a persisted pub-cursor mapping."""
-    if not isinstance(raw, Mapping):
-        return 0, set()
-    pt_raw = raw.get("published_through")
-    pt = pt_raw if _is_strict_int(pt_raw) and pt_raw >= 0 else 0
-    extra_raw = raw.get("extra")
-    extra = (
-        {v for v in extra_raw if _is_strict_int(v) and v > pt}
-        if isinstance(extra_raw, list)
-        else set()
-    )
-    return pt, extra
+def normalize_published_versions(versions: int | Sequence[int]) -> tuple[int, ...]:
+    """Normalize an int or sequence of versions into sorted unique strict ints >= 1."""
+    if isinstance(versions, (str, bytes, bytearray)):
+        raise TypeError("versions must be an int or sequence of ints")
+    if isinstance(versions, bool):
+        return ()
+    if isinstance(versions, int):
+        return (versions,) if versions >= 1 else ()
+    return tuple(sorted({v for v in versions if _is_strict_int(v) and v >= 1}))
 
 
-def advance_pub_cursor(
-    pt: int, extra: set[int], versions: Iterable[int]
-) -> tuple[int, set[int], bool]:
-    """Fold newly published versions into (published_through, extra) and report if changed."""
-    new_pt, new_extra = pt, set(extra)
-    for v in versions:
-        if _is_strict_int(v) and v > new_pt:
-            new_extra.add(v)
-    while (new_pt + 1) in new_extra:
-        new_extra.remove(new_pt + 1)
-        new_pt += 1
-    return new_pt, new_extra, (new_pt != pt or new_extra != extra)
+@dataclass(frozen=True, slots=True)
+class PublishCursor:
+    """Two-head watermark tracking published Entry versions for one Stream."""
+
+    published_through: int = 0
+    extra: frozenset[int] = frozenset()
+
+    @classmethod
+    def from_fields(cls, published_through: Any, extra: Any = None) -> PublishCursor:
+        pt = (
+            published_through if _is_strict_int(published_through) and published_through >= 0 else 0
+        )
+        raw_extra = json.loads(extra) if isinstance(extra, str) else extra
+        parsed_extra = (
+            frozenset(v for v in raw_extra if _is_strict_int(v) and v > pt)
+            if isinstance(raw_extra, (list, set, frozenset, tuple))
+            else frozenset()
+        )
+        return cls(published_through=pt, extra=parsed_extra)
+
+    @classmethod
+    def from_raw(cls, raw: Any) -> PublishCursor:
+        if not isinstance(raw, Mapping):
+            return cls()
+        return cls.from_fields(raw.get("published_through"), raw.get("extra"))
+
+    def advance(self, versions: int | Sequence[int]) -> PublishCursor | None:
+        """Fold newly published versions into this cursor; return None if unchanged."""
+        new_pt = self.published_through
+        new_extra = set(self.extra)
+        for v in normalize_published_versions(versions):
+            if v > new_pt:
+                new_extra.add(v)
+        while (new_pt + 1) in new_extra:
+            new_extra.remove(new_pt + 1)
+            new_pt += 1
+        frozen = frozenset(new_extra)
+        if new_pt == self.published_through and frozen == self.extra:
+            return None
+        return PublishCursor(published_through=new_pt, extra=frozen)
+
+    def to_dict(self, *, omit_empty_extra: bool = False) -> dict[str, Any]:
+        """Serialize this Publish Cursor watermark."""
+        if omit_empty_extra and not self.extra:
+            return {"published_through": self.published_through}
+        return {"published_through": self.published_through, "extra": sorted(self.extra)}
 
 
-def serialize_pub_cursor(pt: int, extra: set[int]) -> dict[str, Any]:
-    """Serialize a pub-cursor watermark, omitting 'extra' when empty."""
-    if extra:
-        return {"published_through": pt, "extra": sorted(extra)}
-    return {"published_through": pt}
+def resolve_unpublished_filter(
+    *,
+    limit: int | None,
+    stream_keys: Sequence[str] | None,
+    exclude_streams: Collection[str] | None,
+) -> tuple[list[str] | None, frozenset[str]]:
+    """Validate limit >= 1 and normalize (stream_keys, exclude_streams)."""
+    if limit is not None and (isinstance(limit, bool) or limit < 1):
+        raise ValueError("limit must be >= 1")
+    excluded = frozenset(exclude_streams) if exclude_streams else frozenset()
+    if stream_keys is not None:
+        return sorted({s for s in stream_keys if s not in excluded}), excluded
+    return None, excluded
+
+
+def validate_lease_request(owner: str, ttl_seconds: float) -> None:
+    """Validate Stream Lease owner and finite positive TTL."""
+    if (
+        isinstance(ttl_seconds, bool)
+        or not isinstance(ttl_seconds, (int, float))
+        or not math.isfinite(ttl_seconds)
+        or ttl_seconds <= 0
+    ):
+        raise ValueError("ttl_seconds must be finite and > 0")
+    if not isinstance(owner, str) or not owner.strip():
+        raise ValueError("owner is required")
 
 
 def select_unpublished_versions(
-    behind: Sequence[tuple[str, int, int, set[int]]],
+    behind: Sequence[tuple[str, int, PublishCursor]],
     *,
     limit: int | None,
 ) -> list[tuple[str, int]]:
     """Select unpublished (stream_key, version) pairs, round-robin when limit is set."""
     pairs: list[tuple[str, int]] = []
     if limit is None:
-        for sk, pt, head_ver, extra in behind:
-            pairs.extend((sk, v) for v in range(pt + 1, head_ver + 1) if v not in extra)
+        for sk, head_ver, cur in behind:
+            pairs.extend(
+                (sk, v)
+                for v in range(cur.published_through + 1, head_ver + 1)
+                if v not in cur.extra
+            )
         return pairs
-    active = [[sk, pt + 1, head_ver, extra] for sk, pt, head_ver, extra in behind]
+    active = [[sk, cur.published_through + 1, head_ver, cur.extra] for sk, head_ver, cur in behind]
     while active and len(pairs) < limit:
         next_active: list[list[Any]] = []
         for state in active:

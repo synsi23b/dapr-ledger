@@ -8,19 +8,17 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from dapr_ledger._internal import normalize_timestamp
 from dapr_ledger.allowlist import AllowlistPolicy
 from dapr_ledger.errors import ConcurrentWriteError, LedgerTamperedError, StorageUnavailableError
 from dapr_ledger.ledger import Ledger
 from dapr_ledger.models import (
     CheckpointRecord,
-    LedgerEntryAppendedEvent,
-    LedgerEntryData,
     SecurityIncident,
     StoredLedgerEntry,
     StreamCursor,
     validate_identifier,
 )
+from dapr_ledger.outbox import stored_entry_to_event
 from dapr_ledger.publisher import EventPublisher
 from dapr_ledger.reconcile_io import LoadedWormStream as LoadedWormStream
 from dapr_ledger.reconcile_io import ReconcileGateConfig, WormLedgerReader, open_gate_resources
@@ -678,18 +676,21 @@ async def restore_stream_from_worm(
     already_present = sorted(prod_by_ver)
     to_restore = [ver for ver in sorted(worm_by_ver) if ver not in prod_by_ver]
     if not dry_run:
-        unpublished_docs = await producer_storage.list_unpublished(ledger_clean)
+        unpublished_docs = await producer_storage.list_unpublished(
+            ledger_clean, stream_keys=[stream_clean]
+        )
         unpublished_vers: set[int] = set()
         for raw in unpublished_docs:
             doc = raw.model_dump(mode="json") if isinstance(raw, StoredLedgerEntry) else raw
-            if doc.get("stream_key") == stream_clean:
-                raw_ver = doc.get("version")
-                if isinstance(raw_ver, int) and not isinstance(raw_ver, bool):
-                    unpublished_vers.add(raw_ver)
+            raw_ver = doc.get("version")
+            if isinstance(raw_ver, int) and not isinstance(raw_ver, bool):
+                unpublished_vers.add(raw_ver)
 
-        for ver in already_present:
-            if ver in worm_by_ver and ver in unpublished_vers:
-                await producer_storage.mark_published(ledger_clean, stream_clean, ver)
+        already_to_mark = [
+            ver for ver in already_present if ver in worm_by_ver and ver in unpublished_vers
+        ]
+        if already_to_mark:
+            await producer_storage.mark_published(ledger_clean, stream_clean, already_to_mark)
 
         for ver in to_restore:
             cp = worm_by_ver[ver]
@@ -814,32 +815,6 @@ async def cutover_stream_epoch(
     )
 
 
-def _doc_to_event(doc: Mapping[str, Any]) -> LedgerEntryAppendedEvent:
-    entry_data = LedgerEntryData(
-        app_id=doc["app_id"],
-        ledger_id=doc["ledger_id"],
-        ledger_module_version=doc["ledger_module_version"],
-        stream_key=doc["stream_key"],
-        version=int(doc["version"]),
-        schema_version=doc["schema_version"] if "schema_version" in doc else 0,
-        allow_chain_reset=bool(doc.get("allow_chain_reset") is True),
-        actor=doc["actor"],
-        notes=doc["notes"],
-        timestamp=normalize_timestamp(doc["timestamp"]),
-        prev_hash=doc.get("prev_hash"),
-        payload=doc["payload"],
-    )
-    return LedgerEntryAppendedEvent(
-        event_version=1,
-        event_id=doc["entry_hash"],
-        entry=entry_data,
-        entry_hash=doc["entry_hash"],
-        key_id=doc["key_id"],
-        algorithm=doc["algorithm"],
-        signature=doc["signature"],
-    )
-
-
 async def replay_ahead_entries(
     *,
     app_id: str,
@@ -946,7 +921,7 @@ async def replay_ahead_entries(
     ahead_versions = [ver for ver in sorted(prod_by_ver) if ver > after_version]
     if not dry_run and publisher is not None:
         for ver in ahead_versions:
-            event = _doc_to_event(prod_by_ver[ver])
+            event = stored_entry_to_event(prod_by_ver[ver])
             await publisher.publish(topic_name, event)
             await producer_storage.mark_published(ledger_clean, stream_clean, ver)
     return ahead_versions

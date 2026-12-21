@@ -517,7 +517,8 @@ async def _dispatch(args: argparse.Namespace, cfg: CliConfig) -> tuple[int, Any]
     if cmd == "attest":
         return 0, await op_attest(cfg)
     if cmd == "retry-unpublished":
-        return 0, await op_retry_unpublished(cfg)
+        res = await op_retry_unpublished(cfg)
+        return (0 if res["flushed"] else 1), res
     if cmd == "key-info":
         return 0, op_key_info(cfg)
     if cmd == "verify-worm":

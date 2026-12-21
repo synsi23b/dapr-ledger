@@ -390,18 +390,18 @@ class Worker:
         self, storage: MongoLedgerStorage, ledger: Ledger[Any]
     ) -> dict[str, Any]:
         deadline = time.monotonic() + self.drain_timeout
-        published = 0
+        drained = False
         remaining = -1
         while True:
             try:
-                published += await ledger.retry_unpublished()
+                drained = await ledger.flush()
                 remaining = len(await storage.list_unpublished(self.ledger_id))
             except Exception as exc:
                 logger.warning("Outbox drain attempt failed: %s", exc)
             if remaining == 0 or time.monotonic() >= deadline:
                 break
             await asyncio.sleep(1.0)
-        return {"published_by_drain": published, "remaining_unpublished": remaining}
+        return {"drained": drained, "remaining_unpublished": remaining}
 
     async def run(self) -> int:
         loop = asyncio.get_running_loop()
