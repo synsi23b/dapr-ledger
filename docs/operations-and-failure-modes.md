@@ -187,7 +187,7 @@ Recover either the single halted stream or the whole database depending on what 
 
 1. If an entire database backup was restored, scale all producer pods to zero replicas.
 2. Inspect database audit logs to find who deleted rows or restored an older backup.
-3. If only one stream halted, run `cutover_stream_epoch` to start a new stream name anchored to the last WORM receipt.
+3. If only one stream halted, run `Reconciler.inspect()` and `StreamReconciliation.cutover()` to start a new stream name anchored to the last WORM receipt.
 4. If you intentionally restored a whole-database backup, rotate `CheckpointReceiver` to new WORM containers with `expected_start_versions` set to `"any"`.
 
 ### Failure mode 5: Two different entries exist for the same version (`fork_detected`)
@@ -201,8 +201,8 @@ The receiver permanently locks `alice` in WORM and drops the conflicting entry a
 Resolve a forked stream by retiring the conflicted stream name and anchoring a new one:
 
 1. If a duplicate deployment shares your production signing key, stop that duplicate deployment immediately.
-2. Run `reconcile_stream` (or `dapr-ledger-cli reconcile`) to compare the database entry against the WORM receipt at the forked version.
-3. Run `cutover_stream_epoch` to start a fresh stream name (such as `alice-v2`) anchored to the last accepted WORM receipt.
+2. Run `Reconciler.inspect()` (or `dapr-ledger-cli reconcile`) to compare the database entry against the WORM receipt at the forked version.
+3. Run `StreamReconciliation.cutover()` to start a fresh stream name (such as `alice-v2`) anchored to the last accepted WORM receipt.
 4. Point application lookups for `alice` to `alice-v2`.
 5. Append any needed compensating entries on `alice-v2`.
 
@@ -217,8 +217,8 @@ The producer refuses safe reads and new writes on that single damaged stream so 
 Treat in-place database modification as a security or hardware-corruption incident and follow these steps:
 
 1. Revoke all `UPDATE` and `DELETE` permissions on ledger tables so that the runtime role holds only `SELECT` and `INSERT`.
-2. Run `reconcile_stream` against WORM to identify the exact version and payload fields that changed in the database.
-3. If the receiver stream is halted, run `cutover_stream_epoch` to move that record to a new stream name.
+2. Run `Reconciler.inspect()` against WORM to identify the exact version and payload fields that changed in the database.
+3. If the receiver stream is halted, run `StreamReconciliation.cutover()` to move that record to a new stream name.
 4. If the receiver stream is still active, scale pods to zero and restore a clean database instance with `RECONCILE_MODE=restore`.
 
 ### Failure mode 7: False tamper alarm after key rotation or data-model change

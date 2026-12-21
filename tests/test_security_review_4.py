@@ -27,10 +27,7 @@ from dapr_ledger import (  # noqa: E402
     LocalPemKeyResolver,
     LocalSigner,
     NullPublisher,
-    cutover_stream_epoch,
-    load_worm_checkpoints_for_stream,
-    reconcile_stream,
-    restore_stream_from_worm,
+    Reconciler,
     verify_worm_azure_blob,
     verify_worm_jsonl,
 )
@@ -305,13 +302,13 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
                 '"tampered-start"',
             )
             worm = (
-                await load_worm_checkpoints_for_stream(
-                    reader=cp_store,
+                await Reconciler(
                     app_id="app1",
-                    ledger_id="orders",
-                    stream_key="s1",
-                )
-            ).records
+                    producer_storage=InMemoryLedgerStorage(),
+                    worm_reader=cp_store,
+                    key_resolver=shared_resolver,
+                ).inspect("orders", "s1")
+            ).worm_records
             self.assertEqual([w.entry.version for w in worm], [1, 2, 3, 4])
 
             # 2. Unauthorized key_id / policy / wrong app_id rejected by reconcile/restore/cutover
@@ -340,47 +337,30 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
                 ).action,
                 "SUCCESS",
             )
-            rogue_worm = (
-                await load_worm_checkpoints_for_stream(
-                    reader=cp_rogue,
-                    app_id="app1",
-                    ledger_id="orders",
-                    stream_key="rogue",
-                )
-            ).records
-            rep_unauth = await reconcile_stream(
+            rogue_rec = await Reconciler(
                 app_id="app1",
-                ledger_id="orders",
-                stream_key="rogue",
                 producer_storage=prod_other,
-                worm_checkpoints=rogue_worm,
+                worm_reader=cp_rogue,
                 key_resolver=shared_resolver,
                 allowed_key_ids=[s_good.key_id],
                 policy=policy,
-            )
-            self.assertEqual(rep_unauth.classification, "tampered")
+            ).inspect("orders", "rogue")
+            self.assertEqual(rogue_rec.report.classification, "tampered")
             with self.assertRaises(LedgerTamperedError):
-                await restore_stream_from_worm(
+                wrong_app_rec = await Reconciler(
                     app_id="app2",
-                    ledger_id="orders",
-                    stream_key="s1",
                     producer_storage=InMemoryLedgerStorage(),
-                    worm_checkpoints=worm,
                     key_resolver=shared_resolver,
                     allowed_key_ids=[s_good.key_id],
                     policy=policy,
-                )
+                ).inspect("orders", "s1", worm_checkpoints=worm)
+                await wrong_app_rec.restore()
             with self.assertRaises(LedgerTamperedError):
-                await cutover_stream_epoch(
+                await rogue_rec.cutover(
                     ledger=l1,
-                    old_stream_key="rogue",
                     new_stream_key="rogue-epoch2",
-                    worm_checkpoints=rogue_worm,
-                    key_resolver=shared_resolver,
                     actor="sre@example.com",
                     notes="cutover",
-                    allowed_key_ids=[s_good.key_id],
-                    policy=policy,
                 )
 
             # 3. Mid-history stream (start_version=3): v1..v2 valid prefix + restore v4 only
@@ -402,54 +382,27 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(
                     (await rec.handle_event(ev.model_dump(mode="json"))).action, "SUCCESS"
                 )
-            mid_loaded = await load_worm_checkpoints_for_stream(
-                reader=cp_store,
+            mid_reconciler = Reconciler(
                 app_id="app1",
-                ledger_id="orders",
-                stream_key="mid",
-            )
-            mid_worm, mid_cur = mid_loaded.records, mid_loaded.cursor
-            rep_mid = await reconcile_stream(
-                app_id="app1",
-                ledger_id="orders",
-                stream_key="mid",
                 producer_storage=prod_mid,
-                worm_checkpoints=mid_worm,
+                worm_reader=cp_store,
                 key_resolver=shared_resolver,
-                cursor=mid_cur,
                 allowed_key_ids=[s_good.key_id],
                 policy=policy,
             )
-            self.assertEqual(rep_mid.classification, "in_sync")
-            self.assertEqual(rep_mid.missing_in_worm_versions, [])
+            mid_loaded = await mid_reconciler.inspect("orders", "mid")
+            self.assertEqual(mid_loaded.report.classification, "in_sync")
+            self.assertEqual(mid_loaded.report.missing_in_worm_versions, [])
 
-            # Roll back v4 from producer -> restore_stream_from_worm succeeds keeping v1..v3 prefix
+            # Roll back v4 from producer -> restore succeeds keeping v1..v3 prefix
             prod_mid.docs["orders"] = [d for d in prod_mid.docs["orders"] if d["version"] <= 3]
-            res_mid = await restore_stream_from_worm(
-                app_id="app1",
-                ledger_id="orders",
-                stream_key="mid",
-                producer_storage=prod_mid,
-                worm_checkpoints=mid_worm,
-                key_resolver=shared_resolver,
-                allowed_key_ids=[s_good.key_id],
-                policy=policy,
-            )
+            res_mid = await (await mid_reconciler.inspect("orders", "mid")).restore()
             self.assertEqual(res_mid.restored_versions, [4])
 
             # Wipe v1..v4 completely on mid-history stream -> fails loudly (missing_pre_worm_prefix)
             prod_mid.docs["orders"] = []
             with self.assertRaises(LedgerTamperedError):
-                await restore_stream_from_worm(
-                    app_id="app1",
-                    ledger_id="orders",
-                    stream_key="mid",
-                    producer_storage=prod_mid,
-                    worm_checkpoints=mid_worm,
-                    key_resolver=shared_resolver,
-                    allowed_key_ids=[s_good.key_id],
-                    policy=policy,
-                )
+                await (await mid_reconciler.inspect("orders", "mid")).restore()
 
     async def test_f3_iter_history_and_snapshot_binding_guards(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

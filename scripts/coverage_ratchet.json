@@ -5,7 +5,7 @@
     "core": {
       "source": "src/dapr_ledger",
       "test_dir": "tests",
-      "total_min": 99.1,
+      "total_min": 99.2,
       "files": {
         "src/dapr_ledger/__init__.py": 100.0,
         "src/dapr_ledger/_internal.py": 100.0,
@@ -24,7 +24,7 @@
         "src/dapr_ledger/outbox.py": 100.0,
         "src/dapr_ledger/postgres.py": 100.0,
         "src/dapr_ledger/publisher.py": 100.0,
-        "src/dapr_ledger/reconcile.py": 99.4,
+        "src/dapr_ledger/reconcile.py": 100.0,
         "src/dapr_ledger/reconcile_io.py": 98.2,
         "src/dapr_ledger/reference/__init__.py": 100.0,
         "src/dapr_ledger/reference/app.py": 100.0,
@@ -45,12 +45,12 @@
     "cli": {
       "source": "tools/ledger-cli/ledger_cli",
       "test_dir": "tools/ledger-cli/tests",
-      "total_min": 77.9,
+      "total_min": 78.6,
       "files": {
         "tools/ledger-cli/ledger_cli/__init__.py": 100.0,
         "tools/ledger-cli/ledger_cli/attacks.py": 88.9,
         "tools/ledger-cli/ledger_cli/cli.py": 57.5,
-        "tools/ledger-cli/ledger_cli/client.py": 96.4
+        "tools/ledger-cli/ledger_cli/client.py": 99.2
       }
     }
   }

@@ -820,7 +820,7 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen_requests, [])
 
     async def test_f5_fetch_worm_from_receiver_cursor_tamper_and_incidents_limit(self) -> None:
-        from dapr_ledger import load_worm_checkpoints_for_stream
+        from dapr_ledger import LocalPemKeyResolver, Reconciler
         from dapr_ledger.models import (
             LedgerEntryAppendedEvent,
             LedgerEntryData,
@@ -828,6 +828,7 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
             StreamCursor,
         )
         from dapr_ledger.reconcile_io import CheckpointReceiverClient
+        from dapr_ledger.testing import InMemoryLedgerStorage
 
         for idx in range(1, 3):
             res = await op_append(
@@ -895,17 +896,17 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
                 actor=self.cfg.receiver_actor,
                 transport=httpx2.MockTransport(_handler),
             ) as reader:
-                loaded = await load_worm_checkpoints_for_stream(
-                    reader=reader,
+                loaded = await Reconciler(
                     app_id=self.cfg.app_id,
-                    ledger_id=self.cfg.ledger_id,
-                    stream_key="f5-s1",
-                )
-            if loaded.missing_versions:
+                    producer_storage=InMemoryLedgerStorage(),
+                    worm_reader=reader,
+                    key_resolver=LocalPemKeyResolver(key_path=self.pub_path),
+                ).inspect(self.cfg.ledger_id, "f5-s1")
+            if loaded.missing_worm_versions:
                 raise LedgerTamperedError(
-                    "f5-s1", [f"missing_worm_checkpoint:v{v}" for v in loaded.missing_versions]
+                    "f5-s1", [f"missing_worm_checkpoint:v{v}" for v in loaded.missing_worm_versions]
                 )
-            return loaded.records, loaded.cursor, loaded.halt_incident, calls
+            return loaded.worm_records, loaded.cursor, loaded.halt_incident, calls
 
         # 1. Deleted cursor (404) still recovers v1..v2, halt incident, and queries limit=1000
         w404, c404, h404, calls404 = await _run_case(None, cur_status=404)
@@ -1416,13 +1417,27 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
         ticks: list[dict[str, object]] = []
         loop_err = await op_loop(
             self.cfg,
-            **loop_kw,  # type: ignore[arg-type]
-            count=1,
+            stream="s1",
+            interval=0.001,
+            actor="a",
+            notes="n",
+            payload_template={"k": 1},
+            count=2,
             on_tick=ticks.append,
             transport=httpx2.MockTransport(lambda _r: httpx2.Response(503)),
         )
-        self.assertEqual(len(loop_err["errors"]), 1)
+        self.assertEqual(len(loop_err["errors"]), 2)
         self.assertEqual(ticks[0]["event"], "error")
+        from dapr_ledger.errors import StorageUnavailableError
+
+        with self.assertRaises(StorageUnavailableError):
+            await op_loop(
+                self.cfg,
+                **loop_kw,  # type: ignore[arg-type]
+                count=1,
+                stop_on_error=True,
+                transport=httpx2.MockTransport(lambda _r: httpx2.Response(503)),
+            )
 
 
 if __name__ == "__main__":

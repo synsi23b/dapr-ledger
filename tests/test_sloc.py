@@ -11,7 +11,7 @@ SRC_DIR = Path(__file__).resolve().parents[1] / "src" / "dapr_ledger"
 # Core protocol, crypto, state-machine, and runtime kernel.
 # Neither any individual core file nor the total core SLOC may exceed these caps.
 CORE_SLOC_BUDGET: dict[str, int] = {
-    "__init__.py": 127,
+    "__init__.py": 121,
     "_internal.py": 161,
     "allowlist.py": 192,
     "dapr_http.py": 329,
@@ -29,7 +29,7 @@ CORE_SLOC_BUDGET: dict[str, int] = {
     "version.py": 2,
     "worm_state.py": 365,
 }
-MAX_CORE_SLOC = 6343
+MAX_CORE_SLOC = 6337
 
 # Backend/storage adapters, consumer/framework adapters, tools, and test doubles.
 # Capped per-file so existing adapters do not bloat; adding a new backend only
@@ -41,8 +41,8 @@ ADAPTER_SLOC_BUDGET: dict[str, int] = {
     "file_storage.py": 559,
     "mongo.py": 405,
     "postgres.py": 533,
-    "reconcile.py": 1346,
-    "reconcile_io.py": 1099,
+    "reconcile.py": 1180,
+    "reconcile_io.py": 1093,
     "subscriber.py": 197,
     "testing.py": 326,
     "worm.py": 604,

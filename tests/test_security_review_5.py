@@ -419,7 +419,7 @@ class TestSecurityReview5ReconcileAndWorm(unittest.IsolatedAsyncioTestCase):
     async def test_f4_epoch_cutover_schema_validation_and_atomic_genesis(self) -> None:
         from pydantic import BaseModel
 
-        from dapr_ledger.reconcile import cutover_stream_epoch, load_worm_checkpoints_for_stream
+        from dapr_ledger.reconcile import Reconciler
 
         class StrictPayload(BaseModel):
             sk: str
@@ -453,25 +453,20 @@ class TestSecurityReview5ReconcileAndWorm(unittest.IsolatedAsyncioTestCase):
             await strict_led.flush()
             await receiver.handle_event(pub.events[-1].model_dump(mode="json"))
 
-            loaded = await load_worm_checkpoints_for_stream(
-                reader=cp_store,
+            loaded = await Reconciler(
                 app_id=APP,
-                ledger_id=LEDGER,
-                stream_key="s-old",
-            )
-            worm, halt = loaded.records, loaded.halt_incident
+                producer_storage=prod_store,
+                worm_reader=cp_store,
+                key_resolver=resolver,
+                policy=policy,
+            ).inspect(LEDGER, "s-old")
             with self.assertRaisesRegex(ValueError, "epoch_cutover"):
-                await cutover_stream_epoch(
+                await loaded.cutover(
                     ledger=strict_led,
-                    old_stream_key="s-old",
                     new_stream_key="s-new",
-                    worm_checkpoints=worm,
-                    key_resolver=resolver,
                     actor="ops",
                     notes="cutover",
-                    halt_incident=halt,
                     extra_payload={"sk": "s-new"},
-                    policy=policy,
                 )
 
             cutover_led = Ledger(
@@ -500,20 +495,16 @@ class TestSecurityReview5ReconcileAndWorm(unittest.IsolatedAsyncioTestCase):
 
             prod_store.get_latest = _racing_get_latest  # type: ignore[method-assign]
             with self.assertRaisesRegex(ValueError, "already exists"):
-                await cutover_stream_epoch(
+                await loaded.cutover(
                     ledger=cutover_led,
-                    old_stream_key="s-old",
                     new_stream_key="s-race",
-                    worm_checkpoints=worm,
-                    key_resolver=resolver,
                     actor="ops",
                     notes="race",
                     extra_payload={"sk": "s-race"},
-                    policy=policy,
                 )
 
     async def test_f4_reconcile_bounds_halt_derivation_and_non_jcs_worm(self) -> None:
-        from dapr_ledger.reconcile import load_worm_checkpoints_for_stream, reconcile_stream
+        from dapr_ledger.reconcile import Reconciler
         from dapr_ledger.worm import verify_checkpoint_chain
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -551,15 +542,17 @@ class TestSecurityReview5ReconcileAndWorm(unittest.IsolatedAsyncioTestCase):
                 return await orig_get_cp(a, l_id, s, v)
 
             cp_store.get_checkpoint = _counted_get_cp  # type: ignore[method-assign]
-            loaded_inf = await load_worm_checkpoints_for_stream(
-                reader=cp_store,
+            reconciler = Reconciler(
                 app_id=APP,
-                ledger_id=LEDGER,
-                stream_key=STREAM,
+                producer_storage=prod_store,
+                worm_reader=cp_store,
+                key_resolver=resolver,
+                policy=policy,
             )
-            worm = loaded_inf.records
+            loaded_inf = await reconciler.inspect(LEDGER, STREAM)
+            worm = loaded_inf.worm_records
             self.assertEqual([r.entry.version for r in worm], [1])
-            self.assertEqual(loaded_inf.missing_versions, [1_000_000_000])
+            self.assertEqual(loaded_inf.missing_worm_versions, (1_000_000_000,))
             self.assertLess(get_calls, 10)
 
             # Trigger fork halt at v1 via legitimately signed conflicting v1
@@ -582,24 +575,7 @@ class TestSecurityReview5ReconcileAndWorm(unittest.IsolatedAsyncioTestCase):
                 halt_cur.model_copy(update={"status": "active", "halted_reason": None}),
                 halt_etag,
             )
-            loaded2 = await load_worm_checkpoints_for_stream(
-                reader=cp_store,
-                app_id=APP,
-                ledger_id=LEDGER,
-                stream_key=STREAM,
-            )
-            worm2, cur2, halt2 = loaded2.records, loaded2.cursor, loaded2.halt_incident
-            rep = await reconcile_stream(
-                app_id=APP,
-                ledger_id=LEDGER,
-                stream_key=STREAM,
-                producer_storage=prod_store,
-                worm_checkpoints=worm2,
-                key_resolver=resolver,
-                cursor=cur2,
-                halt_incident=halt2,
-                policy=policy,
-            )
+            rep = (await reconciler.inspect(LEDGER, STREAM)).report
             self.assertEqual(rep.cursor_status, "halted")
             self.assertEqual(rep.recommended_action, "cutover_new_epoch")
 
@@ -613,14 +589,13 @@ class TestSecurityReview5ReconcileAndWorm(unittest.IsolatedAsyncioTestCase):
             )
             off_rep = await verify_checkpoint_chain([worm[0], non_jcs_rec], key_resolver=resolver)
             self.assertFalse(off_rep.valid)
-            rec_rep = await reconcile_stream(
-                app_id=APP,
-                ledger_id=LEDGER,
-                stream_key=STREAM,
-                producer_storage=prod_store,
-                worm_checkpoints=[worm[0], non_jcs_rec],
-                key_resolver=resolver,
-            )
+            rec_rep = (
+                await Reconciler(
+                    app_id=APP,
+                    producer_storage=prod_store,
+                    key_resolver=resolver,
+                ).inspect(LEDGER, STREAM, worm_checkpoints=[worm[0], non_jcs_rec])
+            ).report
             self.assertEqual(rec_rep.classification, "tampered")
 
             # Mid-history WORM rollback missing prefix recommends cutover_new_epoch
@@ -649,28 +624,15 @@ class TestSecurityReview5ReconcileAndWorm(unittest.IsolatedAsyncioTestCase):
             for ev in pub_mid.events[2:]:
                 await mid_rec.handle_event(ev.model_dump(mode="json"))
             prod_mid.docs[LEDGER].clear()
-            mid_loaded = await load_worm_checkpoints_for_stream(
-                reader=cp_store,
-                app_id=APP,
-                ledger_id=LEDGER,
-                stream_key="mid",
-            )
-            mid_worm, mid_cur, mid_halt = (
-                mid_loaded.records,
-                mid_loaded.cursor,
-                mid_loaded.halt_incident,
-            )
-            mid_rep = await reconcile_stream(
-                app_id=APP,
-                ledger_id=LEDGER,
-                stream_key="mid",
-                producer_storage=prod_mid,
-                worm_checkpoints=mid_worm,
-                key_resolver=resolver,
-                cursor=mid_cur,
-                halt_incident=mid_halt,
-                policy=mid_policy,
-            )
+            mid_rep = (
+                await Reconciler(
+                    app_id=APP,
+                    producer_storage=prod_mid,
+                    worm_reader=cp_store,
+                    key_resolver=resolver,
+                    policy=mid_policy,
+                ).inspect(LEDGER, "mid")
+            ).report
             self.assertEqual(mid_rep.classification, "rollback_detected")
             self.assertEqual(mid_rep.recommended_action, "cutover_new_epoch")
 

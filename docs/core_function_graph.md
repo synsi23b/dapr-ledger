@@ -44,16 +44,24 @@ flowchart TD
         ob_drain --> ob_ev
     end
 
+    subgraph worm_state["worm_state.py (Authoritative WORM Stream State Resolver)"]
+        ws_res["resolve_worm_stream (read-only)"]
+        ws_heal["heal_worm_stream (write-back)"]
+        ws_tip["scan_worm_tip O(log N)"]
+        ws_list["resolve_authoritative_cursors"]
+        ws_syn["synthesize_cursor"]
+        ws_res --> ws_tip
+        ws_heal --> ws_tip
+    end
+
     subgraph checkpoint["checkpoint.py (WORM Checkpoint Receiver)"]
         cp_in["CheckpointReceiver.handle_bytes / handle_event / process_raw_event / process_head_attestation"]
         cp_run["CheckpointReceiver._run_incoming"]
         cp_sm["CheckpointReceiver._apply_state_machine"]
         cp_empty["CheckpointReceiver._handle_empty_stream"]
-        cp_res["CheckpointReceiver._resolve_stream_state"]
-        cp_rec["CheckpointReceiver._recover_cursor_if_worm_exists / _fast_forward_stale_cursor / _scan_worm_tip"]
         cp_pers["CheckpointReceiver._persist_checkpoint_and_cursor"]
         cp_gap["CheckpointReceiver._defer_version_gap -> _maybe_record_gap_timeout"]
-        cp_inc["CheckpointReceiver._drop_with_incident -> _record_incident -> _persist_halted_cursor"]
+        cp_inc["CheckpointReceiver._drop_with_incident -> _record_incident"]
         cp_att["CheckpointReceiver._apply_verified_attestation"]
         cp_chk["CheckpointReceiver._check_attested_head / _check_missing_attested_stream -> _check_rollback_skew"]
 
@@ -61,9 +69,7 @@ flowchart TD
         cp_run --> cp_sm
         cp_run --> cp_att
         cp_run --> cp_inc
-        cp_sm --> cp_res
-        cp_res --> cp_rec
-        cp_res --> cp_inc
+        cp_sm --> ws_heal
         cp_sm --> cp_empty
         cp_sm --> cp_pers
         cp_sm --> cp_gap
@@ -73,7 +79,7 @@ flowchart TD
         cp_empty --> cp_inc
         cp_gap --> cp_inc
         cp_att --> cp_chk
-        cp_chk --> cp_res
+        cp_chk --> ws_heal
         cp_chk --> cp_inc
         cp_chk --> cp_gap
     end
@@ -114,8 +120,8 @@ flowchart TD
         int_l["_internal.KeyedAsyncLock / FailClosedReloader / normalize_timestamp / utc_now_iso / parse_utc_timestamp"]
         pub_p["publisher.EventPublisher / DaprEventPublisher.publish"]
         http_c["dapr_http.DaprHttpClient.publish"]
-        st_l["storage.LedgerStorage + deserialize_stored_entry / validate_append_continuity"]
-        st_c["storage.CheckpointStorage + blob/cursor helpers"]
+        st_l["storage.LedgerStorage + Entry codec (inspect_stored_entry, stored_entry_to_dict, extract_stored_head, iter_chain_reset_candidates, checkpoint_to_stored_entry)"]
+        st_c["storage.WormStreamReader / WormLedgerReader / CheckpointStorage + blob/cursor helpers"]
     end
 
     %% Cross-module calls
@@ -153,7 +159,10 @@ flowchart TD
     cp_empty --> al_pol
     cp_pers --> v_cph
     cp_pers --> st_c
-    cp_res --> st_c
+    ws_res --> st_c
+    ws_heal --> st_c
+    ws_list --> st_c
+    cp_inc --> ws_heal
     cp_inc --> st_c
     cp_chk --> al_pol
 

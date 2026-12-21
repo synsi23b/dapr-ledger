@@ -39,7 +39,7 @@ from dapr_ledger.models import (
     compile_schema_table,
     resolve_schema_for_version,
 )
-from dapr_ledger.reconcile import cutover_stream_epoch, reconcile_ledgers
+from dapr_ledger.reconcile import Reconciler
 from dapr_ledger.reconcile_io import (
     CheckpointReceiverClient,
     OfflineWormReader,
@@ -141,16 +141,12 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
                 if d["stream_key"] == "s1" and d["version"] == 2:
                     d["payload"] = {"a": 999}
 
-            report = await reconcile_ledgers(
+            report = await Reconciler(
                 app_id="app1",
-                ledger_ids=["led1"],
                 worm_reader=OfflineWormReader.from_jsonl(jsonl),
                 producer_storage=storage,
-                publisher=None,
                 key_resolver=resolver,
-                mode="verify",
-                replay_ahead=False,
-            )
+            ).run_gate(["led1"], mode="verify", replay_ahead=False)
             self.assertFalse(report.ok)
             self.assertEqual(report.ledgers[0].streams[0].status, "tampered")
 
@@ -165,16 +161,12 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
                 if not (d["stream_key"] == "s1" and d["version"] == 1)
             ]
 
-            report2 = await reconcile_ledgers(
+            report2 = await Reconciler(
                 app_id="app1",
-                ledger_ids=["led1"],
                 worm_reader=OfflineWormReader.from_jsonl(jsonl),
                 producer_storage=storage,
-                publisher=None,
                 key_resolver=resolver,
-                mode="verify",
-                replay_ahead=False,
-            )
+            ).run_gate(["led1"], mode="verify", replay_ahead=False)
             self.assertFalse(report2.ok)
             self.assertEqual(report2.ledgers[0].streams[0].status, "tampered")
 
@@ -304,16 +296,12 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(by_sk["s-spoof"].last_version, 2)
             self.assertEqual(by_sk["s-spoof"].last_entry_hash, cps_spoof[1].entry_hash)
 
-            report = await reconcile_ledgers(
+            report = await Reconciler(
                 app_id="app1",
-                ledger_ids=["led1"],
                 worm_reader=reader,
                 producer_storage=storage,
-                publisher=None,
                 key_resolver=resolver,
-                mode="verify",
-                replay_ahead=False,
-            )
+            ).run_gate(["led1"], mode="verify", replay_ahead=False)
             self.assertFalse(report.ok)
             outcomes = {s.stream_key: s for s in report.ledgers[0].streams}
             self.assertEqual(outcomes["s-spoof"].status, "in_sync")
@@ -321,7 +309,7 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(outcomes["s-del-sync"].status, "in_sync")
             self.assertEqual(outcomes["s-halted"].status, "halted")
 
-            # Ledger-scoped chain reset exercises _verify_producer_gate_prefix reset scan
+            # Ledger-scoped chain reset exercises _verify_producer_slice reset scan
             rst_ledger: Ledger[dict[str, Any]] = Ledger(
                 storage=storage,
                 publisher=InMemoryEventPublisher(),
@@ -348,17 +336,12 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
             cp_map[("s-rst", 1)] = cps_rst[0]
             cp_map[("s-rst", 2)] = cps_rst[1]
             cp_map[("s-rst", 3)] = cps_rst[2]
-            report_reset = await reconcile_ledgers(
+            report_reset = await Reconciler(
                 app_id="app1",
-                ledger_ids=["led-rst"],
                 worm_reader=reader,
                 producer_storage=storage,
-                publisher=None,
                 key_resolver=resolver,
-                stream_keys=["s-rst"],
-                mode="verify",
-                replay_ahead=False,
-            )
+            ).run_gate(["led-rst"], stream_keys=["s-rst"], mode="verify", replay_ahead=False)
             self.assertTrue(report_reset.ok)
 
     async def test_f1_jsonl_duplicate_fork_and_azure_misplaced_halt_blob_rejected(self) -> None:
@@ -782,21 +765,25 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
                 for rec in worm_all
             ]
             with self.assertRaises(LedgerTamperedError):
-                await cutover_stream_epoch(
-                    ledger=strict_ledger,
-                    old_stream_key="s-hist",
-                    new_stream_key="s-hist-e2-fail",
-                    worm_checkpoints=bad_worm,
+                bad_rec = await Reconciler(
+                    app_id="app1",
+                    producer_storage=storage,
                     key_resolver=resolver,
+                ).inspect("led1", "s-hist", worm_checkpoints=bad_worm)
+                await bad_rec.cutover(
+                    ledger=strict_ledger,
+                    new_stream_key="s-hist-e2-fail",
                     actor="u",
                     notes="cutover",
                 )
-            cut_res = await cutover_stream_epoch(
-                ledger=strict_ledger,
-                old_stream_key="s-hist",
-                new_stream_key="s-hist-e2",
-                worm_checkpoints=worm_all,
+            good_rec = await Reconciler(
+                app_id="app1",
+                producer_storage=storage,
                 key_resolver=resolver,
+            ).inspect("led1", "s-hist", worm_checkpoints=worm_all)
+            cut_res = await good_rec.cutover(
+                ledger=strict_ledger,
+                new_stream_key="s-hist-e2",
                 actor="u",
                 notes="cutover",
             )

@@ -21,8 +21,7 @@ from dapr_ledger import (
     LedgerRuntime,
     LedgerTamperedError,
     NullPublisher,
-    load_worm_checkpoints_for_stream,
-    reconcile_stream,
+    Reconciler,
     verify_worm_azure_blob,
 )
 from dapr_ledger.azure import AzureBlobCheckpointStorage, AzureKeyVaultKeyResolver
@@ -363,28 +362,23 @@ class GapChecker:
             if res.worm_issues:
                 res.problems.append(f"WORM verification failed: {res.worm_issues[:3]}")
 
-        loaded = None
+        result = None
         try:
-            loaded = await load_worm_checkpoints_for_stream(
-                reader=reader, app_id=self.app_id, ledger_id=self.ledger_id, stream_key=stream
-            )
-        except LedgerTamperedError as exc:
-            res.problems.append(f"WORM log unreadable: {exc}")
-        if loaded is not None:
-            res.worm_missing = list(loaded.missing_versions)
-            if res.worm_missing:
-                res.problems.append(f"WORM version gap: missing v{short(res.worm_missing)}")
-            rec = await reconcile_stream(
+            reconciler = Reconciler(
                 app_id=self.app_id,
-                ledger_id=self.ledger_id,
-                stream_key=stream,
                 producer_storage=self.storage,
-                worm_checkpoints=loaded.records,
+                worm_reader=reader,
                 key_resolver=self.key_resolver,
-                cursor=loaded.cursor,
-                halt_incident=loaded.halt_incident,
                 policy=self.policy,
             )
+            result = await reconciler.inspect(self.ledger_id, stream)
+        except LedgerTamperedError as exc:
+            res.problems.append(f"WORM log unreadable: {exc}")
+        if result is not None:
+            res.worm_missing = list(result.missing_worm_versions)
+            if res.worm_missing:
+                res.problems.append(f"WORM version gap: missing v{short(res.worm_missing)}")
+            rec = result.report
             res.classification = rec.classification
             res.cursor_status = rec.cursor_status
             res.missing_in_worm = list(rec.missing_in_worm_versions)

@@ -206,10 +206,8 @@ Every checkpoint storage adapter implements the `CheckpointStorage` protocol. In
 | `verify_worm_azure_blob(...)` | Function | Audit an Azure Blob checkpoints container offline with public keys. |
 | `verify_checkpoint_chain(records, ...)` | Function | Audit an in-memory sequence of `CheckpointRecord` items. |
 | `verify_stream_checkpoints(records, ...)` | Function | Audit all WORM checkpoints for a single stream. |
-| `load_worm_checkpoints_for_stream(...)` | Function | Load WORM checkpoints, cursor, and halt marker for one stream. |
-| `reconcile_stream(...)` | Function | Compare producer storage against WORM checkpoints and classify differences. |
-| `restore_stream_from_worm(...)` | Function | Restore missing rolled-back producer entries from inspected WORM checkpoints. |
-| `cutover_stream_epoch(...)` | Function | Start a fresh stream anchored to the last valid WORM checkpoint. |
+| `Reconciler` | Class | Stateful reconciler providing single-pass `inspect(...)` and pre-start `run_gate(...)`. |
+| `StreamReconciliation` | Class | Verified snapshot handle supporting `restore()`, `replay_ahead()`, and `cutover(...)`. |
 
 ## Detailed class guides and usage examples
 
@@ -694,7 +692,7 @@ assert result.action == "SUCCESS"
 
 Use `verify_checkpoint_chain`, `verify_stream_checkpoints`, `verify_worm_jsonl`, and `verify_worm_azure_blob` to audit WORM checkpoints offline with public keys only. They ignore mutable cursors and return a `WormVerificationReport` with `valid`, `total_records`, `total_streams`, `corrupted_records`, `streams`, and `global_issues`. Use `canonicalize(value)` when external tools must compute matching RFC 8785 JCS bytes.
 
-Reconciliation compares producer storage against WORM checkpoints to detect rollbacks, forks, or tampering. Use `load_worm_checkpoints_for_stream` and `reconcile_stream` to get a `ReconcileReport`. Call `restore_stream_from_worm` to restore missing rolled-back entries, or call `cutover_stream_epoch` to perform an epoch cutover (starting a new `v1` stream anchored to WORM). All library exceptions inherit from `LedgerError`. These classes include `LedgerNotConfiguredError`, `ConcurrentWriteError`, `LedgerTamperedError`, `LedgerRollbackError`, `KeyNotFoundError`, `KeyResolutionTransientError`, `StorageUnavailableError`, `BlobAlreadyExistsError`, and `PreconditionFailedError`.
+Reconciliation compares producer storage against WORM checkpoints to detect rollbacks, forks, or tampering. Construct a `Reconciler` and call `await reconciler.inspect(ledger_id, stream_key)` to obtain a verified `StreamReconciliation` handle with `.report`. Call `await rec.restore()`, `await rec.replay_ahead()`, or `await rec.cutover(...)` on that handle without re-reading producer history or re-verifying WORM checkpoints, or call `await reconciler.run_gate(ledger_ids, mode=...)` for pre-start gating. All library exceptions inherit from `LedgerError`. These classes include `LedgerNotConfiguredError`, `ConcurrentWriteError`, `LedgerTamperedError`, `LedgerRollbackError`, `KeyNotFoundError`, `KeyResolutionTransientError`, `StorageUnavailableError`, `BlobAlreadyExistsError`, and `PreconditionFailedError`.
 
 ```python
 from dapr_ledger import (
@@ -702,11 +700,8 @@ from dapr_ledger import (
     LedgerRollbackError,
     LedgerTamperedError,
     LocalPemKeyResolver,
+    Reconciler,
     canonicalize,
-    cutover_stream_epoch,
-    load_worm_checkpoints_for_stream,
-    reconcile_stream,
-    restore_stream_from_worm,
     verify_worm_jsonl,
 )
 
@@ -719,41 +714,21 @@ report = await verify_worm_jsonl(
 )
 print("worm valid:", report.valid, "streams:", report.total_streams)
 
-loaded = await load_worm_checkpoints_for_stream(
-    reader=cp_storage,
+reconciler = Reconciler(
     app_id="time-tracker",
-    ledger_id="verified_days",
-    stream_key="alice",
-)
-diff = await reconcile_stream(
-    app_id="time-tracker",
-    ledger_id="verified_days",
-    stream_key="alice",
     producer_storage=prod_storage,
-    worm_checkpoints=loaded.records,
+    worm_reader=cp_storage,
     key_resolver=resolver,
-    cursor=loaded.cursor,
-    halt_incident=loaded.halt_incident,
 )
-if diff.recommended_action == "restore_from_worm":
-    await restore_stream_from_worm(
-        ledger_id="verified_days",
-        stream_key="alice",
-        producer_storage=prod_storage,
-        worm_checkpoints=loaded.records,
-        key_resolver=resolver,
-        app_id="time-tracker",
-    )
-elif diff.recommended_action == "cutover_new_epoch":
-    await cutover_stream_epoch(
+rec = await reconciler.inspect("verified_days", "alice")
+if rec.report.recommended_action == "restore_from_worm":
+    await rec.restore()
+elif rec.report.recommended_action == "cutover_new_epoch":
+    await rec.cutover(
         ledger=verified_days,
-        old_stream_key="alice",
         new_stream_key="alice-v2",
-        worm_checkpoints=loaded.records,
-        key_resolver=resolver,
         actor="ops@example.com",
         notes="recover halted stream",
-        halt_incident=loaded.halt_incident,
     )
 
 try:

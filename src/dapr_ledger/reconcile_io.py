@@ -15,7 +15,6 @@ from typing import Any, Literal
 from urllib.parse import quote
 
 import httpx2
-from pydantic import BaseModel, Field
 
 from dapr_ledger.allowlist import AllowlistPolicy
 from dapr_ledger.azure import AzureKeyVaultKeyResolver
@@ -48,15 +47,6 @@ logger = logging.getLogger(__name__)
 
 _TRANSIENT_HTTP_STATUSES = frozenset({429, 502, 503, 504})
 _CURSOR_PROBE_CONCURRENCY = 16
-
-
-class LoadedWormStream(BaseModel):
-    """Loaded WORM checkpoints, cursor, halt marker, and missing versions for one stream."""
-
-    records: list[CheckpointRecord]
-    cursor: StreamCursor | None = None
-    halt_incident: SecurityIncident | None = None
-    missing_versions: list[int] = Field(default_factory=list)
 
 
 def _require_default_azure_credential() -> type[Any]:

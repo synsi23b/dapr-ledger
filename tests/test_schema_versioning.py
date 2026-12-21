@@ -29,7 +29,7 @@ from dapr_ledger.models import (  # noqa: E402
     compile_schema_table,
     resolve_schema_for_version,
 )
-from dapr_ledger.reconcile import replay_ahead_entries, restore_stream_from_worm  # noqa: E402
+from dapr_ledger.reconcile import Reconciler  # noqa: E402
 from dapr_ledger.testing import InMemoryLedgerStorage  # noqa: E402
 from dapr_ledger.verification import (  # noqa: E402
     canonical_entry_digest,
@@ -472,13 +472,12 @@ class TestSchemaVersioning(unittest.IsolatedAsyncioTestCase):
 
             restored_pool = _FakePool()
             restored_pg = PostgresLedgerStorage(pool=restored_pool)
-            res = await restore_stream_from_worm(
-                ledger_id="orders",
-                stream_key="o-1",
-                worm_checkpoints=[cp],
+            restored_rec = await Reconciler(
+                app_id="shop",
                 producer_storage=restored_pg,
                 key_resolver=resolver,
-            )
+            ).inspect("orders", "o-1", worm_checkpoints=[cp])
+            res = await restored_rec.restore()
             self.assertEqual(res.restored_versions, [1])
             self.assertEqual(restored_pool.entries[0]["schema_version"], 5)
 
@@ -497,23 +496,21 @@ class TestSchemaVersioning(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(got.schema_version, 5)
             self.assertIsInstance(got.payload, _OrderV2)
 
-            # Verify replay_ahead_entries preserves schema_version via stored_entry_to_event
+            # Verify replay_ahead preserves schema_version via stored_entry_to_event
             replayed: list[LedgerEntryAppendedEvent] = []
 
             class _ReplayPub:
                 async def publish(self, topic: str, event: LedgerEntryAppendedEvent) -> None:
                     replayed.append(event)
 
-            replayed_vers = await replay_ahead_entries(
+            replay_rec = await Reconciler(
                 app_id="shop",
-                ledger_id="orders",
-                stream_key="o-1",
                 producer_storage=restored_pg,
                 publisher=_ReplayPub(),
                 key_resolver=resolver,
                 topic_name="ledger-entries",
-                after_version=0,
-            )
+            ).inspect("orders", "o-1", worm_checkpoints=[])
+            replayed_vers = await replay_rec.replay_ahead()
             self.assertEqual(replayed_vers, [1])
             self.assertEqual(replayed[0].entry.schema_version, 5)
 

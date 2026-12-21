@@ -83,7 +83,7 @@ Options: `--interval <sec>`, `--rounds <n>` (`0` = until coordinator stops), `--
 
 - MongoDB version contiguity (`1..N`), hash chain, and ES256 signatures against Lowkey Vault.
 - Azurite WORM checkpoints via `verify_worm_azure_blob`.
-- DB vs WORM reconciliation via `reconcile_stream`.
+- DB vs WORM reconciliation via `Reconciler.inspect()`.
 - Payload `seq` contiguity for the run and zero halted streams or unexpected incidents.
 
 ```bash

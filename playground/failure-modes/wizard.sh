@@ -289,13 +289,13 @@ show_fix_outline() {
       ;;
     4)
       echo "  1. Run forensic reconcile diff on halted 'orders-fm4'."
-      echo "  2. Run cutover_stream_epoch ('orders-fm4' -> 'orders-fm4-v2') anchored to WORM v3."
+      echo "  2. Run Reconciler.inspect() + cutover() ('orders-fm4' -> 'orders-fm4-v2') anchored to WORM v3."
       echo "  3. Append a new entry on 'orders-fm4-v2' to confirm writes resume."
       ;;
     5)
       echo "  1. Remind operator to stop any duplicate deployment sharing signing keys."
       echo "  2. Run forensic reconcile diff on 'alice-fm5' (preserving halted fork evidence)."
-      echo "  3. Run cutover_stream_epoch ('alice-fm5' -> 'alice-fm5-v2') anchored to WORM v3."
+      echo "  3. Run Reconciler.inspect() + cutover() ('alice-fm5' -> 'alice-fm5-v2') anchored to WORM v3."
       echo "  4. Append compensating entry on 'alice-fm5-v2' and verify chain."
       ;;
     6)
