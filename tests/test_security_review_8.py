@@ -732,6 +732,91 @@ class TestSecurityReview8(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(gate2.ledgers[0].streams[0].status, "rollback_detected")
         cp_store2.get_latest_checkpoint = orig_latest  # type: ignore[method-assign]
 
+    @unittest.skipIf(importlib.util.find_spec("fastapi") is None, "fastapi not installed")
+    def test_f5_fastapi_non_ascii_dapr_api_token_returns_401(self) -> None:
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from dapr_ledger.fastapi import DaprPubSubRoute, mount_dapr_pubsub
+
+        app = FastAPI()
+
+        class _NoopHandler:
+            async def handle_bytes(self, _raw: bytes) -> Any:
+                return type("R", (), {"action": "SUCCESS"})()
+
+        mount_dapr_pubsub(
+            app,
+            [DaprPubSubRoute(handler=_NoopHandler(), pubsub_name="ps", topic="t", route="/ev")],
+            app_api_token="secret-token",
+        )
+        client = TestClient(app)
+        resp = client.get("/dapr/subscribe", headers=[(b"dapr-api-token", b"t\xf6k\xe9n")])
+        self.assertEqual(resp.status_code, 401)
+        resp_ok = client.get("/dapr/subscribe", headers={"dapr-api-token": "secret-token"})
+        self.assertEqual(resp_ok.status_code, 200)
+
+    async def test_f5_verify_incoming_enforces_attestation_filters(self) -> None:
+        from dapr_ledger.verification import (
+            IgnoredEvent,
+            RejectedEvent,
+            VerifiedHeadAttestation,
+            verify_incoming,
+            verify_incoming_attestation,
+        )
+
+        pub = InMemoryEventPublisher()
+        ledger = Ledger(
+            app_id="app1",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=InMemoryLedgerStorage(),
+            signer=self.signer,
+            publisher=pub,
+            key_resolver=self.resolver,
+        )
+        await ledger.append({"seq": 1}, actor="a", notes="n1", stream_key="s1")
+        await ledger.publish_head_attestation()
+        raw = pub.attestations[-1].model_dump(mode="json")
+
+        # Mutual exclusion with policy
+        with self.assertRaises(ValueError):
+            await verify_incoming_attestation(
+                raw, key_resolver=self.resolver, policy=self.policy, expected_app_ids=["app1"]
+            )
+
+        # ledger_ids filter -> IgnoredEvent
+        res_l = await verify_incoming(
+            raw, key_resolver=self.resolver, accept_attestations=True, ledger_ids=["other"]
+        )
+        self.assertIsInstance(res_l, IgnoredEvent)
+        self.assertEqual(res_l.detail, "ignored_ledger")
+
+        # expected_app_ids filter -> RejectedEvent
+        res_a = await verify_incoming(
+            raw, key_resolver=self.resolver, accept_attestations=True, expected_app_ids=["other"]
+        )
+        self.assertIsInstance(res_a, RejectedEvent)
+        self.assertIn("unauthorized_app_id", res_a.detail)
+
+        # allowed_key_ids filter -> RejectedEvent
+        res_k = await verify_incoming(
+            raw, key_resolver=self.resolver, accept_attestations=True, allowed_key_ids=["other"]
+        )
+        self.assertIsInstance(res_k, RejectedEvent)
+        self.assertIn("unauthorized_key_id", res_k.detail)
+
+        # Matching all filters -> VerifiedHeadAttestation
+        res_ok = await verify_incoming(
+            raw,
+            key_resolver=self.resolver,
+            accept_attestations=True,
+            ledger_ids=["orders"],
+            expected_app_ids=["app1"],
+            allowed_key_ids=[self.signer.key_id],
+        )
+        self.assertIsInstance(res_ok, VerifiedHeadAttestation)
+
 
 if __name__ == "__main__":
     unittest.main()
