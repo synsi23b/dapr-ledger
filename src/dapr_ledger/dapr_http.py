@@ -426,14 +426,16 @@ class _DaprClientMixin:
     """Shared async lifecycle methods for Dapr adapters backed by DaprHttpClient."""
 
     _http: DaprHttpClient
+    _owns_http: bool = True
 
     async def close(self) -> None:
         """Close any internally owned HTTP client."""
-        await self._http.close()
+        if self._owns_http:
+            await self._http.close()
 
     def close_nowait(self) -> asyncio.Task[None] | None:
         """Retire any internally owned HTTP client without awaiting."""
-        return self._http.close_nowait()
+        return self._http.close_nowait() if self._owns_http else None
 
     async def __aenter__(self) -> Self:
         return self

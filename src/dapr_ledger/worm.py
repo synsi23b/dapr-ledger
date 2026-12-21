@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -11,7 +11,12 @@ from dapr_ledger._internal import normalize_timestamp
 from dapr_ledger.allowlist import AllowlistPolicy
 from dapr_ledger.azure import download_blobs_with_prefix
 from dapr_ledger.errors import LedgerTamperedError
-from dapr_ledger.models import CheckpointRecord, SecurityIncident
+from dapr_ledger.models import (
+    CheckpointRecord,
+    SecurityIncident,
+    StreamCursor,
+    validate_identifier,
+)
 from dapr_ledger.signing import KeyResolver
 from dapr_ledger.storage import (
     checkpoint_blob_name,
@@ -24,6 +29,7 @@ from dapr_ledger.verification import (
     safe_compute_checkpoint_hash,
     verify_entry,
 )
+from dapr_ledger.worm_state import synthesize_cursor
 
 
 class WormRecordIssue(BaseModel):
@@ -403,7 +409,7 @@ class OfflineWormBatch:
         return indexed
 
 
-def load_worm_jsonl(
+def _load_worm_jsonl(
     checkpoints_path: Path | str,
     *,
     incidents_path: Path | str | None = None,
@@ -470,7 +476,7 @@ def load_worm_jsonl(
     )
 
 
-async def load_worm_azure_blob(
+async def _load_worm_azure_blob(
     *,
     connection_string: str | None = None,
     account_url: str | None = None,
@@ -628,7 +634,7 @@ async def verify_worm_jsonl(
     allowed_key_ids: Collection[str] | None = None,
 ) -> WormVerificationReport:
     """Verify a FileCheckpointStorage `checkpoints.jsonl` WORM log offline."""
-    batch = load_worm_jsonl(path, app_id=app_id, ledger_id=ledger_id, stream_key=stream_key)
+    batch = _load_worm_jsonl(path, app_id=app_id, ledger_id=ledger_id, stream_key=stream_key)
     return await _verify_offline_batch(
         batch,
         key_resolver=key_resolver,
@@ -654,7 +660,7 @@ async def verify_worm_azure_blob(
     allowed_key_ids: Collection[str] | None = None,
 ) -> WormVerificationReport:
     """Verify an Azure Blob WORM `checkpoints` container offline using only public keys."""
-    batch = await load_worm_azure_blob(
+    batch = await _load_worm_azure_blob(
         connection_string=connection_string,
         account_url=account_url,
         checkpoints_container=checkpoints_container,
@@ -673,3 +679,130 @@ async def verify_worm_azure_blob(
         stream_key=stream_key,
         allowed_key_ids=allowed_key_ids,
     )
+
+
+class OfflineWormReader:
+    """Fail-closed WormLedgerReader over offline JSONL or Azure Blob WORM storage."""
+
+    def __init__(self, loader: Callable[[str, str], Awaitable[None]]) -> None:
+        self._records: dict[tuple[str, str, str], dict[int, CheckpointRecord]] = {}
+        self._halts: dict[tuple[str, str, str], SecurityIncident] = {}
+        self._loader = loader
+
+    @classmethod
+    def from_jsonl(
+        cls,
+        checkpoints_path: Path | str,
+        *,
+        incidents_path: Path | str | None = None,
+    ) -> OfflineWormReader:
+        """Create a fail-closed OfflineWormReader from append-only JSONL files."""
+        loaded = False
+
+        async def _load(_app_id: str, _ledger_id: str) -> None:
+            nonlocal loaded
+            if loaded:
+                return
+            batch = _load_worm_jsonl(
+                checkpoints_path, incidents_path=incidents_path, include_halts=True
+            )
+            reader._records = batch.index_strict()
+            reader._halts = dict(batch.halts)
+            loaded = True
+
+        reader = cls(_load)
+        return reader
+
+    @classmethod
+    def from_azure_blob(
+        cls,
+        *,
+        connection_string: str | None = None,
+        account_url: str | None = None,
+        checkpoints_container: str = "checkpoints",
+        incidents_container: str = "incidents",
+        blob_service_client: Any = None,
+    ) -> OfflineWormReader:
+        """Create a fail-closed OfflineWormReader scanning Azure Blob WORM containers."""
+        loaded_ledgers: set[tuple[str, str]] = set()
+
+        async def _load(app_id: str, ledger_id: str) -> None:
+            pair = (app_id, ledger_id)
+            if pair in loaded_ledgers:
+                return
+            batch = await _load_worm_azure_blob(
+                connection_string=connection_string,
+                account_url=account_url,
+                checkpoints_container=checkpoints_container,
+                incidents_container=incidents_container,
+                blob_service_client=blob_service_client,
+                app_id=app_id,
+                ledger_id=ledger_id,
+                include_halts=True,
+                caller_name="OfflineWormReader",
+            )
+            indexed = batch.index_strict()
+            for sid, by_ver in indexed.items():
+                reader._records.setdefault(sid, {}).update(by_ver)
+            for sid, inc in batch.halts.items():
+                reader._halts.setdefault(sid, inc)
+            loaded_ledgers.add(pair)
+
+        reader = cls(_load)
+        return reader
+
+    def _cursor_for(self, sid: tuple[str, str, str]) -> StreamCursor | None:
+        by_ver = self._records.get(sid)
+        tip = by_ver[max(by_ver)] if by_ver else None
+        return synthesize_cursor(
+            app_id=sid[0],
+            ledger_id=sid[1],
+            stream_key=sid[2],
+            tip=tip,
+            halt=self._halts.get(sid),
+        )
+
+    async def get_checkpoint(
+        self, app_id: str, ledger_id: str, stream_key: str, version: int
+    ) -> CheckpointRecord | None:
+        await self._loader(app_id, ledger_id)
+        return self._records.get((app_id, ledger_id, stream_key), {}).get(version)
+
+    async def get_latest_checkpoint(
+        self, app_id: str, ledger_id: str, stream_key: str
+    ) -> CheckpointRecord | None:
+        await self._loader(app_id, ledger_id)
+        by_ver = self._records.get((app_id, ledger_id, stream_key))
+        return by_ver[max(by_ver)] if by_ver else None
+
+    async def get_halt(
+        self, app_id: str, ledger_id: str, stream_key: str
+    ) -> SecurityIncident | None:
+        await self._loader(app_id, ledger_id)
+        return self._halts.get((app_id, ledger_id, stream_key))
+
+    async def get_cursor(
+        self, app_id: str, ledger_id: str, stream_key: str
+    ) -> tuple[StreamCursor | None, str | None]:
+        await self._loader(app_id, ledger_id)
+        return self._cursor_for((app_id, ledger_id, stream_key)), None
+
+    async def list_stream_cursors(self, app_id: str, ledger_id: str) -> list[StreamCursor]:
+        app_clean = validate_identifier(app_id, field_name="app_id")
+        ledger_clean = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
+        await self._loader(app_clean, ledger_clean)
+        keys = {
+            sid
+            for sid in (*self._records.keys(), *self._halts.keys())
+            if sid[0] == app_clean and sid[1] == ledger_clean
+        }
+        return [cur for sid in sorted(keys) if (cur := self._cursor_for(sid)) is not None]
+
+    async def close(self) -> None:
+        return None
+
+    async def __aenter__(self) -> OfflineWormReader:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.close()

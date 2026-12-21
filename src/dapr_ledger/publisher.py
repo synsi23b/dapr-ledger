@@ -32,13 +32,19 @@ class DaprEventPublisher(_DaprClientMixin):
         ordering_metadata_key: str | None = None,
         client: httpx2.AsyncClient | None = None,
         transport: httpx2.AsyncBaseTransport | None = None,
+        http: DaprHttpClient | None = None,
     ) -> None:
-        self._http = DaprHttpClient(
-            dapr_http_url=dapr_http_url,
-            api_token=api_token,
-            timeout_seconds=timeout_seconds,
-            client=client,
-            transport=transport,
+        self._owns_http = http is None
+        self._http = (
+            http
+            if http is not None
+            else DaprHttpClient(
+                dapr_http_url=dapr_http_url,
+                api_token=api_token,
+                timeout_seconds=timeout_seconds,
+                client=client,
+                transport=transport,
+            )
         )
         self.dapr_http_url = self._http.dapr_http_url
         self.api_token = self._http.api_token

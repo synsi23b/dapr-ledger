@@ -41,7 +41,6 @@ from dapr_ledger.models import (  # noqa: E402
     StoredLedgerEntry,
     StreamCursor,
 )
-from dapr_ledger.reconcile_io import OfflineWormReader  # noqa: E402
 from dapr_ledger.storage import policy_blob_name, validate_append_continuity  # noqa: E402
 from dapr_ledger.testing import (  # noqa: E402
     InMemoryCheckpointStorage,
@@ -49,6 +48,7 @@ from dapr_ledger.testing import (  # noqa: E402
     InMemoryLedgerStorage,
 )
 from dapr_ledger.verification import compute_checkpoint_hash, verify_chain  # noqa: E402
+from dapr_ledger.worm import OfflineWormReader  # noqa: E402
 
 
 class _MutableStorage(InMemoryLedgerStorage):

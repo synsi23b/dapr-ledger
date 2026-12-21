@@ -42,7 +42,7 @@ from dapr_ledger.testing import (  # noqa: E402
     InMemoryLedgerStorage,
 )
 from dapr_ledger.verification import compute_checkpoint_hash  # noqa: E402
-from dapr_ledger.worm import load_worm_azure_blob  # noqa: E402
+from dapr_ledger.worm import _load_worm_azure_blob  # noqa: E402
 
 
 async def _make_checkpoints(
@@ -608,7 +608,7 @@ class TestOfflineWormVerifier(unittest.IsolatedAsyncioTestCase):
             raw_event={},
         )
         await storage.put_incident(halt)
-        batch = await load_worm_azure_blob(
+        batch = await _load_worm_azure_blob(
             blob_service_client=svc,
             app_id="app1",
             ledger_id="orders",
@@ -617,6 +617,11 @@ class TestOfflineWormVerifier(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(len(batch.records), 1)
         self.assertEqual(batch.halts.get(("app1", "orders", "s1")), halt)
+
+        from dapr_ledger.worm import OfflineWormReader
+
+        async with OfflineWormReader.from_azure_blob(blob_service_client=svc) as reader:
+            self.assertIsNotNone(await reader.get_checkpoint("app1", "orders", "s1", 1))
 
 
 if __name__ == "__main__":

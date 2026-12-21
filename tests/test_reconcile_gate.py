@@ -30,16 +30,14 @@ from dapr_ledger import (  # noqa: E402
     LocalSigner,
     Reconciler,
 )
+from dapr_ledger.dapr_http import DaprHttpClient  # noqa: E402
 from dapr_ledger.errors import StorageUnavailableError  # noqa: E402
 from dapr_ledger.models import AllowlistConfig, AppAllowlistEntry  # noqa: E402
+from dapr_ledger.receiver_client import CheckpointReceiverClient  # noqa: E402
 from dapr_ledger.reconcile import async_main, main  # noqa: E402
 from dapr_ledger.reconcile_io import (  # noqa: E402
-    CheckpointReceiverClient,
-    OfflineWormReader,
     ReconcileGateConfig,
     open_gate_resources,
-    shutdown_dapr_sidecar,
-    wait_for_dapr_sidecar,
 )
 from dapr_ledger.storage import checkpoint_blob_name  # noqa: E402
 from dapr_ledger.testing import (  # noqa: E402
@@ -48,6 +46,7 @@ from dapr_ledger.testing import (  # noqa: E402
     InMemoryLedgerStorage,
 )
 from dapr_ledger.verification import compute_checkpoint_hash  # noqa: E402
+from dapr_ledger.worm import OfflineWormReader  # noqa: E402
 
 
 class _ConcurrentConflictStorage(InMemoryLedgerStorage):
@@ -547,38 +546,34 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             return httpx2.Response(404)
 
         transport = httpx2.MockTransport(handler)
-        await wait_for_dapr_sidecar(
-            "http://127.0.0.1:3500",
+        async with DaprHttpClient(
+            dapr_http_url="http://127.0.0.1:3500",
             api_token="tok-1",
-            timeout_seconds=5.0,
-            poll_interval_seconds=0.0,
             transport=transport,
-            sleep=lambda _: self._noop(),
-        )
-        self.assertTrue(
-            await shutdown_dapr_sidecar(
-                "http://127.0.0.1:3500", api_token="tok-1", transport=transport
+        ) as http:
+            await http.wait_for_healthz(
+                timeout_seconds=5.0,
+                poll_interval_seconds=0.0,
+                sleep=lambda _: self._noop(),
             )
-        )
+            self.assertTrue(await http.shutdown())
         self.assertEqual(calls[0], ("GET", "/v1.0/healthz/outbound", "tok-1"))
         self.assertEqual(calls[-1], ("POST", "/v1.0/shutdown", "tok-1"))
 
         async def always_503(request: httpx2.Request) -> httpx2.Response:
             return httpx2.Response(503)
 
-        with self.assertRaises(StorageUnavailableError):
-            await wait_for_dapr_sidecar(
-                "http://127.0.0.1:3500",
-                timeout_seconds=0.001,
-                poll_interval_seconds=0.0,
-                transport=httpx2.MockTransport(always_503),
-                sleep=lambda _: self._noop(),
-            )
-        self.assertFalse(
-            await shutdown_dapr_sidecar(
-                "http://127.0.0.1:3500", transport=httpx2.MockTransport(always_503)
-            )
-        )
+        async with DaprHttpClient(
+            dapr_http_url="http://127.0.0.1:3500",
+            transport=httpx2.MockTransport(always_503),
+        ) as http_503:
+            with self.assertRaises(StorageUnavailableError):
+                await http_503.wait_for_healthz(
+                    timeout_seconds=0.001,
+                    poll_interval_seconds=0.0,
+                    sleep=lambda _: self._noop(),
+                )
+            self.assertFalse(await http_503.shutdown())
 
     async def test_config_open_resources_and_cli_exit_codes(self) -> None:
         # 1. Auto-detect postgres & mongo with runtime-safe auto_create_*=False
@@ -733,10 +728,8 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
     async def test_reconcile_gate_additional_branch_coverage(self) -> None:
         from dapr_ledger._internal import close_resource
         from dapr_ledger.models import SecurityIncident
-        from dapr_ledger.reconcile_io import (
-            _require_async_mongo_client,
-            _require_default_azure_credential,
-        )
+        from dapr_ledger.receiver_client import _require_default_azure_credential
+        from dapr_ledger.reconcile_io import _require_async_mongo_client
         from dapr_ledger.storage import extract_stored_head
 
         # 1. close_resource & ImportError helpers
@@ -900,16 +893,17 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone((await az_halt.get_cursor("app1", "orders", "br1"))[0])
 
         # 6. Dapr sidecar wait timeout <= 0 and shutdown transport error
-        await wait_for_dapr_sidecar("http://127.0.0.1:3500", timeout_seconds=0.0)
+        async with DaprHttpClient(dapr_http_url="http://127.0.0.1:3500") as http_zero:
+            await http_zero.wait_for_healthz(timeout_seconds=0.0)
 
         async def boom(_req: httpx2.Request) -> httpx2.Response:
             raise httpx2.ConnectError("down", request=_req)
 
-        self.assertFalse(
-            await shutdown_dapr_sidecar(
-                "http://127.0.0.1:3500", transport=httpx2.MockTransport(boom)
-            )
-        )
+        async with DaprHttpClient(
+            dapr_http_url="http://127.0.0.1:3500",
+            transport=httpx2.MockTransport(boom),
+        ) as http_boom:
+            self.assertFalse(await http_boom.shutdown())
 
         # 7. Config validation errors, text main(), and open_gate_resources dapr/azure/shutdown
         for bad_env in (
@@ -939,13 +933,16 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             },
         )
         with (
-            patch("dapr_ledger.reconcile_io.wait_for_dapr_sidecar", return_value=None),
-            patch("dapr_ledger.reconcile_io.shutdown_dapr_sidecar", return_value=True) as mock_sd,
+            patch("dapr_ledger.dapr_http.DaprHttpClient.wait_for_healthz", return_value=None),
+            patch("dapr_ledger.dapr_http.DaprHttpClient.shutdown", return_value=True) as mock_sd,
             patch("dapr_ledger.azure.AzureKeyVaultKeyResolver", return_value=self.resolver),
         ):
             async with open_gate_resources(dapr_cfg) as (st, pub, wr, _, pol):
                 self.assertEqual(type(st).__name__, "DaprStateLedgerStorage")
                 self.assertIsNotNone(pub)
+                assert pub is not None
+                self.assertIs(st._http, pub._http)
+                self.assertIsNone(pub.close_nowait())
                 self.assertIsInstance(wr, OfflineWormReader)
                 self.assertIsNotNone(pol)
             mock_sd.assert_awaited_once()
@@ -1294,13 +1291,15 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 raise httpx2.ConnectError("starting", request=request)
             return httpx2.Response(204)
 
-        await wait_for_dapr_sidecar(
-            "http://127.0.0.1:3500",
-            timeout_seconds=5.0,
-            poll_interval_seconds=0.0,
+        async with DaprHttpClient(
+            dapr_http_url="http://127.0.0.1:3500",
             transport=httpx2.MockTransport(flaky_sidecar),
-            sleep=lambda _: self._noop(),
-        )
+        ) as http_flaky:
+            await http_flaky.wait_for_healthz(
+                timeout_seconds=5.0,
+                poll_interval_seconds=0.0,
+                sleep=lambda _: self._noop(),
+            )
 
         # 6. Restore mode when cutover_new_epoch is required (missing pre-worm prefix)
         await self.orders.append({"v": 1}, actor="a", notes="v1", stream_key="cut")
@@ -1445,7 +1444,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 "LOCAL_PUBLIC_KEY_PATH": str(self.pub_dir),
             },
         )
-        with patch("dapr_ledger.reconcile_io.wait_for_dapr_sidecar", _noop_wait):
+        with patch("dapr_ledger.dapr_http.DaprHttpClient.wait_for_healthz", _noop_wait):
             async with open_gate_resources(cfg_jsonl) as (_st, _pub, worm_reader, _kr, _pol):
                 self.assertIsInstance(worm_reader, OfflineWormReader)
 

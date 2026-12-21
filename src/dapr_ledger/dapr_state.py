@@ -171,18 +171,24 @@ class DaprStateLedgerStorage(_DaprClientMixin):
         timeout_seconds: float = 5.0,
         client: httpx2.AsyncClient | None = None,
         transport: httpx2.AsyncBaseTransport | None = None,
+        http: DaprHttpClient | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self.store_name = store_name
         self.key_prefix = key_prefix
         self._known_streams: set[tuple[str, str]] = set()
         self._clock = clock
-        self._http = DaprHttpClient(
-            dapr_http_url=dapr_http_url,
-            api_token=api_token,
-            timeout_seconds=timeout_seconds,
-            client=client,
-            transport=transport,
+        self._owns_http = http is None
+        self._http = (
+            http
+            if http is not None
+            else DaprHttpClient(
+                dapr_http_url=dapr_http_url,
+                api_token=api_token,
+                timeout_seconds=timeout_seconds,
+                client=client,
+                transport=transport,
+            )
         )
 
     def head_key(self, ledger_id: str, stream_key: str) -> str:

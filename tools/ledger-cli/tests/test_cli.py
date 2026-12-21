@@ -740,7 +740,7 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
             SecurityIncident,
             StreamCursor,
         )
-        from dapr_ledger.reconcile_io import CheckpointReceiverClient
+        from dapr_ledger.receiver_client import CheckpointReceiverClient
         from dapr_ledger.testing import InMemoryLedgerStorage
 
         for idx in range(1, 3):

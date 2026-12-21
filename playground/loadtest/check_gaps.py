@@ -43,7 +43,7 @@ from dapr_ledger import (
 from dapr_ledger.azure import AzureBlobCheckpointStorage, AzureKeyVaultKeyResolver
 from dapr_ledger.models import SecurityIncident, StoredLedgerEntry
 from dapr_ledger.mongo import MongoLedgerStorage
-from dapr_ledger.reconcile_io import OfflineWormReader
+from dapr_ledger.worm import OfflineWormReader
 
 
 class _ReadOnlySigner:

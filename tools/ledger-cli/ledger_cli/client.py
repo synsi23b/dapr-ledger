@@ -33,8 +33,9 @@ from dapr_ledger.config import (
 from dapr_ledger.dapr_http import validate_dapr_url, validate_path_segment
 from dapr_ledger.errors import StorageUnavailableError
 from dapr_ledger.models import validate_identifier
-from dapr_ledger.reconcile_io import CheckpointReceiverClient, OfflineWormReader
+from dapr_ledger.receiver_client import CheckpointReceiverClient
 from dapr_ledger.signing import KeyResolver
+from dapr_ledger.worm import OfflineWormReader
 
 
 def _open_receiver(

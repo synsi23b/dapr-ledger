@@ -37,10 +37,9 @@ from dapr_ledger.models import (
     StreamHead,
     StreamSnapshotData,
 )
+from dapr_ledger.receiver_client import CheckpointReceiverClient
 from dapr_ledger.reconcile import Reconciler
 from dapr_ledger.reconcile_io import (
-    CheckpointReceiverClient,
-    OfflineWormReader,
     ReconcileGateConfig,
     open_gate_resources,
 )
@@ -53,6 +52,7 @@ from dapr_ledger.testing import (
     InMemoryLedgerStorage,
 )
 from dapr_ledger.verification import compute_checkpoint_hash
+from dapr_ledger.worm import OfflineWormReader
 
 
 def _make_checkpoints(
@@ -914,8 +914,8 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(cfg_omitted.dapr_api_token)
 
                 with (
-                    patch("dapr_ledger.reconcile_io.wait_for_dapr_sidecar", new=AsyncMock()),
-                    patch("dapr_ledger.reconcile_io.shutdown_dapr_sidecar", new=AsyncMock()),
+                    patch("dapr_ledger.dapr_http.DaprHttpClient.wait_for_healthz", new=AsyncMock()),
+                    patch("dapr_ledger.dapr_http.DaprHttpClient.shutdown", new=AsyncMock()),
                 ):
                     async with open_gate_resources(cfg_cleared) as (
                         storage,
