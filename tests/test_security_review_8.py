@@ -541,6 +541,197 @@ class TestSecurityReview8(unittest.IsolatedAsyncioTestCase):
         got_skip = await store.list_unpublished("orders", limit=5)
         self.assertEqual([_sv(d) for d in got_skip], [("b", 2)])
 
+    async def test_f4_receiver_seal_ignores_phantom_cursor_and_seals_real_worm(self) -> None:
+        from dapr_ledger.policy import ReceiverChainResetSeal
+
+        opt_policy = AllowlistPolicy(
+            AllowlistConfig(
+                apps={
+                    "app1": AppAllowlistEntry(
+                        ledgers=["orders"],
+                        chain_reset_ledgers=["orders"],
+                        key_ids=[self.signer.key_id],
+                    )
+                }
+            )
+        )
+        # 1. Phantom active cursor on a brand-new opted-in ledger must NOT prevent opt_in
+        cp_store = InMemoryCheckpointStorage()
+        await cp_store.put_cursor(
+            StreamCursor(
+                app_id="app1",
+                ledger_id="other",
+                stream_key="other_s",
+                start_version=1,
+                last_version=1,
+                last_entry_hash="other_hash",
+                last_checkpoint_hash="other_cp",
+                status="active",
+                updated_at="2026-01-01T00:00:00Z",
+            ),
+            None,
+        )
+        await cp_store.put_cursor(
+            StreamCursor(
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="phantom",
+                start_version=1,
+                last_version=5,
+                last_entry_hash="phantom_hash",
+                last_checkpoint_hash="phantom_cp",
+                status="active",
+                updated_at="2026-01-01T00:00:00Z",
+            ),
+            None,
+        )
+        seal = ReceiverChainResetSeal(cp_store, opt_policy)
+        prod = InMemoryLedgerStorage()
+        pub = InMemoryEventPublisher()
+        ledger = Ledger(
+            app_id="app1",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=prod,
+            signer=self.signer,
+            publisher=pub,
+            key_resolver=self.resolver,
+            on_tamper="continue",
+        )
+        await ledger.append({"seq": 1}, actor="a", notes="n1", stream_key="s1")
+        await ledger.flush()
+        self.assertTrue(
+            await seal.allows_entry_chain_reset(pub.events[-1].entry, is_empty_stream=True)
+        )
+        self.assertIn("opt_in", await cp_store.get_ledger_policy("app1", "orders"))
+
+        # 2. Real WORM checkpoint on another stream DOES seal an unset ledger
+        class _GateCpStore(InMemoryCheckpointStorage):
+            async def list_stream_cursors(self, _a: str, _l: str) -> list[StreamCursor]:
+                return []
+
+        cp_store2 = _GateCpStore()
+        rx = CheckpointReceiver(storage=cp_store2, key_resolver=self.resolver, policy=self.policy)
+        pub2 = InMemoryEventPublisher()
+        ledger2 = Ledger(
+            app_id="app1",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=InMemoryLedgerStorage(),
+            signer=self.signer,
+            publisher=pub2,
+            key_resolver=self.resolver,
+        )
+        await ledger2.append({"seq": 1}, actor="a", notes="n1", stream_key="existing")
+        await ledger2.flush()
+        await rx.handle_event(pub2.events[-1].model_dump(mode="json"))
+        # Reset policy markers to simulate unset ledger with pre-existing WORM checkpoint
+        cp_store2.policies.clear()
+        seal2 = ReceiverChainResetSeal(cp_store2, opt_policy)
+        self.assertFalse(
+            await seal2.allows_entry_chain_reset(pub2.events[-1].entry, is_empty_stream=True)
+        )
+        self.assertIn("sealed", await cp_store2.get_ledger_policy("app1", "orders"))
+
+    async def test_f4_reconciler_uncorroborated_halt_and_pinned_start_probe(self) -> None:
+        # 1. Uncorroborated mutable cursor.status=="halted" (halt is None) must NOT block restore
+        prod = InMemoryLedgerStorage()
+        pub = InMemoryEventPublisher()
+        ledger = Ledger(
+            app_id="app1",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=prod,
+            signer=self.signer,
+            publisher=pub,
+            key_resolver=self.resolver,
+        )
+        await ledger.append({"seq": 1}, actor="a", notes="n1", stream_key="s1")
+        await ledger.flush()
+        cp_store = InMemoryCheckpointStorage()
+        rx = CheckpointReceiver(storage=cp_store, key_resolver=self.resolver, policy=self.policy)
+        self.assertEqual(
+            (await rx.handle_event(pub.events[0].model_dump(mode="json"))).action, "SUCCESS"
+        )
+        cur, etag = await cp_store.get_cursor("app1", "orders", "s1")
+        assert cur is not None
+        await cp_store.put_cursor(
+            cur.model_copy(update={"status": "halted", "halted_reason": "spoofed"}), etag
+        )
+        prod.docs["orders"].clear()
+        rec = Reconciler(
+            app_id="app1",
+            producer_storage=prod,
+            worm_reader=cp_store,
+            key_resolver=self.resolver,
+            policy=self.policy,
+        )
+        inspected = await rec.inspect("orders", "s1")
+        self.assertEqual(inspected.report.cursor_status, "active")
+        self.assertEqual(inspected.report.recommended_action, "restore_from_worm")
+        restored = await inspected.restore()
+        self.assertEqual(restored.restored_versions, [1])
+
+        # 2. Deleted mutable cursor on pinned expected_start_versions > 1 still recovers WORM v5
+        pin_policy = AllowlistPolicy(
+            AllowlistConfig(
+                apps={
+                    "app1": AppAllowlistEntry(
+                        ledgers=["orders"],
+                        key_ids=[self.signer.key_id],
+                    )
+                },
+                expected_start_versions={"app1/orders/s_pin": 5},
+            )
+        )
+        prod2 = InMemoryLedgerStorage()
+        pub2 = InMemoryEventPublisher()
+        ledger2 = Ledger(
+            app_id="app1",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=prod2,
+            signer=self.signer,
+            publisher=pub2,
+            key_resolver=self.resolver,
+            on_tamper="continue",
+        )
+        for seq in range(1, 6):
+            await ledger2.append({"seq": seq}, actor="a", notes=f"n{seq}", stream_key="s_pin")
+        await ledger2.flush()
+
+        class _GateCpStore(InMemoryCheckpointStorage):
+            async def list_stream_cursors(self, _a: str, _l: str) -> list[StreamCursor]:
+                return []
+
+        cp_store2 = _GateCpStore()
+        rx2 = CheckpointReceiver(storage=cp_store2, key_resolver=self.resolver, policy=pin_policy)
+        self.assertEqual(
+            (await rx2.handle_event(pub2.events[4].model_dump(mode="json"))).action, "SUCCESS"
+        )
+        # Delete mutable cursor and hide get_latest_checkpoint to simulate missing cursor + no list
+        cp_store2.cursors.clear()
+        orig_latest = cp_store2.get_latest_checkpoint
+
+        async def _no_latest(*_a: Any, **_kw: Any) -> Any:
+            return None
+
+        cp_store2.get_latest_checkpoint = _no_latest  # type: ignore[method-assign]
+        prod2.docs["orders"].clear()
+        rec2 = Reconciler(
+            app_id="app1",
+            producer_storage=prod2,
+            worm_reader=cp_store2,
+            key_resolver=self.resolver,
+            policy=pin_policy,
+        )
+        rep2 = await rec2.inspect("orders", "s_pin")
+        self.assertEqual(rep2.report.worm_head_version, 5)
+        gate2 = await rec2.run_gate(["orders"], mode="verify", stream_keys=["s_pin"])
+        self.assertFalse(gate2.ok)
+        self.assertEqual(gate2.ledgers[0].streams[0].status, "rollback_detected")
+        cp_store2.get_latest_checkpoint = orig_latest  # type: ignore[method-assign]
+
 
 if __name__ == "__main__":
     unittest.main()

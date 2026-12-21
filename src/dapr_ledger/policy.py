@@ -29,7 +29,7 @@ from dapr_ledger.verification import (
     verify_stream_snapshot,
 )
 from dapr_ledger.version import __version__
-from dapr_ledger.worm_state import resolve_authoritative_cursors
+from dapr_ledger.worm_state import resolve_authoritative_cursors, resolve_worm_stream
 
 logger = logging.getLogger(__name__)
 
@@ -368,14 +368,21 @@ class ReceiverChainResetSeal:
                 )
                 if current == "sealed":
                     self._sealed.add(pair)
-            eligible = (
-                current == "unset"
-                and is_empty_stream_v1
-                and not any(
-                    c.app_id == app_id and c.ledger_id == ledger_id
-                    for c in await resolve_authoritative_cursors(self._storage)
-                )
-            )
+            eligible = current == "unset" and is_empty_stream_v1
+            if eligible:
+                for c in await resolve_authoritative_cursors(self._storage):
+                    if c.app_id == app_id and c.ledger_id == ledger_id:
+                        st = await resolve_worm_stream(
+                            self._storage,
+                            app_id,
+                            ledger_id,
+                            c.stream_key,
+                            probe_versions=(1, c.start_version, c.last_version),
+                            known_cursor=c,
+                        )
+                        if st.status != "empty":
+                            eligible = False
+                            break
             allow, marker, rejection = _step_policy(
                 current, want_reset=True, eligible=eligible, seal_on_strict=True
             )
