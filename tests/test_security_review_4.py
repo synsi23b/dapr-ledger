@@ -6,12 +6,12 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from _fake_azure import FakeBlobServiceClient as _BlobServiceFake  # noqa: E402
 from _fake_dapr import FakeDaprSidecar  # noqa: E402
 
 import dapr_ledger  # noqa: E402
@@ -52,73 +52,6 @@ class ResourceNotFoundError(Exception):
 
 class ResourceExistsError(Exception):
     pass
-
-
-class _BlobStream:
-    def __init__(self, data: bytes, etag: str) -> None:
-        self._data = data
-        self.properties = SimpleNamespace(etag=etag)
-
-    async def readall(self) -> bytes:
-        return self._data
-
-
-class _BlobClient:
-    def __init__(self, svc: _BlobServiceFake, container: str, name: str) -> None:
-        self._svc = svc
-        self._container = container
-        self._name = name
-
-    async def download_blob(self) -> _BlobStream:
-        bucket = self._svc.containers.get(self._container, {})
-        if self._name not in bucket:
-            raise ResourceNotFoundError(self._name)
-        data, etag = bucket[self._name]
-        return _BlobStream(data, etag)
-
-    async def upload_blob(
-        self,
-        data: bytes,
-        *,
-        overwrite: bool = False,
-        if_none_match: str | None = None,
-        etag: str | None = None,
-        **_: Any,
-    ) -> None:
-        bucket = self._svc.containers.setdefault(self._container, {})
-        if if_none_match == "*" and self._name in bucket:
-            raise ResourceExistsError(self._name)
-        if etag is not None and (self._name not in bucket or bucket[self._name][1] != etag):
-            raise ResourceExistsError(f"etag mismatch: {self._name}")
-        bucket[self._name] = (data, f'"{len(bucket) + 1}"')
-
-
-class _ContainerClient:
-    def __init__(self, svc: _BlobServiceFake, name: str) -> None:
-        self._svc = svc
-        self._name = name
-
-    async def create_container(self) -> None:
-        self._svc.containers.setdefault(self._name, {})
-
-    async def list_blobs(self, *, name_starts_with: str = "") -> Any:
-        for name in sorted(self._svc.containers.get(self._name, {})):
-            if name.startswith(name_starts_with):
-                yield SimpleNamespace(name=name)
-
-
-class _BlobServiceFake:
-    def __init__(self) -> None:
-        self.containers: dict[str, dict[str, tuple[bytes, str]]] = {}
-
-    def get_container_client(self, name: str) -> _ContainerClient:
-        return _ContainerClient(self, name)
-
-    def get_blob_client(self, container: str, name: str) -> _BlobClient:
-        return _BlobClient(self, container, name)
-
-    async def close(self) -> None:
-        return None
 
 
 class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):

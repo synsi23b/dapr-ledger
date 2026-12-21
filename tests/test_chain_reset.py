@@ -682,7 +682,7 @@ class TestLedgerScopedOneWayChainReset(unittest.IsolatedAsyncioTestCase):
                 await dapr_cp.get_ledger_policy("app1", "orders")
 
         # AzureBlobCheckpointStorage
-        from tests.test_azure import _FakeBlobServiceClient
+        from tests._fake_azure import FakeBlobServiceClient as _FakeBlobServiceClient
 
         svc = _FakeBlobServiceClient()
         az_cp = AzureBlobCheckpointStorage(blob_service_client=svc)
@@ -752,8 +752,8 @@ class TestLedgerScopedOneWayChainReset(unittest.IsolatedAsyncioTestCase):
             verify_producer_policy_snapshot,
         )
         from dapr_ledger.worm import verify_stream_checkpoints
+        from tests._fake_azure import FakeBlobServiceClient as _FakeBlobServiceClient
         from tests._fake_dapr import FakeDaprSidecar
-        from tests.test_azure import _FakeBlobServiceClient
 
         # 1. Verification helpers: invalid allow_chain_reset & chain_reset & policy snapshot states
         base_entry = {

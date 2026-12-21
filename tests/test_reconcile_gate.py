@@ -16,6 +16,9 @@ from unittest.mock import patch
 import httpx2
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from _fake_azure import FakeBlobServiceClient as _FakeBlobServiceClient  # noqa: E402
 
 from dapr_ledger import (  # noqa: E402
     AllowlistPolicy,
@@ -81,46 +84,6 @@ class _FakeCredential:
 
     async def close(self) -> None:
         self.closed = True
-
-
-class _FakeBlobStream:
-    def __init__(self, data: bytes) -> None:
-        self._data = data
-
-    async def readall(self) -> bytes:
-        return self._data
-
-
-class _FakeBlobClient:
-    def __init__(self, data: bytes) -> None:
-        self._data = data
-
-    async def download_blob(self) -> _FakeBlobStream:
-        return _FakeBlobStream(self._data)
-
-
-class _FakeContainerClient:
-    def __init__(self, blobs: dict[str, bytes]) -> None:
-        self._blobs = blobs
-
-    async def list_blobs(self, name_starts_with: str = ""):
-        for name in sorted(self._blobs):
-            if name.startswith(name_starts_with):
-                yield types.SimpleNamespace(name=name)
-
-
-class _FakeBlobServiceClient:
-    def __init__(self, containers: dict[str, dict[str, bytes]]) -> None:
-        self._containers = containers
-
-    def get_container_client(self, name: str) -> _FakeContainerClient:
-        return _FakeContainerClient(self._containers.get(name, {}))
-
-    def get_blob_client(self, container: str, blob: str) -> _FakeBlobClient:
-        return _FakeBlobClient(self._containers[container][blob])
-
-    async def close(self) -> None:
-        return None
 
 
 class TestReconcileGate(unittest.IsolatedAsyncioTestCase):

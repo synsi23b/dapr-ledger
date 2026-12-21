@@ -160,7 +160,7 @@ class TestSecurityReview6(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(dropped, [])
 
     async def test_f3_mongo_outbox_reaps_nan_inf_and_future_orphans(self) -> None:
-        from tests.test_mongo import _FakeAsyncDatabase
+        from tests._fake_mongo import FakeAsyncDatabase as _FakeAsyncDatabase
 
         db = _FakeAsyncDatabase()
         now = 1000.0

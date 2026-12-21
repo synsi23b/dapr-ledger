@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import os  # noqa: E402
 from unittest.mock import patch  # noqa: E402
 
+from _fake_azure import FakeBlobServiceClient as _FakeBlobSvc  # noqa: E402
 from _fake_dapr import FakeDaprSidecar  # noqa: E402
 
 import dapr_ledger  # noqa: E402
@@ -50,64 +51,6 @@ from dapr_ledger.testing import (  # noqa: E402
 from dapr_ledger.verification import canonical_attestation_digest, canonical_entry_digest  # noqa: E402
 
 APP, LEDGER, STREAM = "svc", "cfg", "s1"
-
-
-class ResourceNotFoundError(Exception):
-    pass
-
-
-class ResourceExistsError(Exception):
-    pass
-
-
-class _FakeBlobClient:
-    def __init__(self, container: str, name: str, store: dict[tuple[str, str], bytes]) -> None:
-        self._c, self._n, self._store = container, name, store
-
-    async def upload_blob(
-        self, data: bytes, *, if_none_match: str | None = None, **_kw: object
-    ) -> None:
-        if if_none_match == "*" and (self._c, self._n) in self._store:
-            raise ResourceExistsError("BlobAlreadyExists")
-        self._store[(self._c, self._n)] = data
-
-    async def download_blob(self):
-        if (self._c, self._n) not in self._store:
-            raise ResourceNotFoundError("not found")
-        data = self._store[(self._c, self._n)]
-
-        class _Stream:
-            properties = SimpleNamespace(etag="1")
-
-            async def readall(self) -> bytes:
-                return data
-
-        return _Stream()
-
-
-class _FakeBlobSvc:
-    def __init__(self) -> None:
-        self.blobs: dict[tuple[str, str], bytes] = {}
-
-    def get_container_client(self, name: str):
-        blobs = self.blobs
-
-        class _Container:
-            async def create_container(self) -> None:
-                return None
-
-            async def list_blobs(self, *, name_starts_with: str = ""):
-                for c, b in sorted(blobs):
-                    if c == name and b.startswith(name_starts_with):
-                        yield SimpleNamespace(name=b)
-
-        return _Container()
-
-    def get_blob_client(self, container: str, blob: str):
-        return _FakeBlobClient(container, blob, self.blobs)
-
-    async def close(self) -> None:
-        return None
 
 
 class TestSecurityReview3(unittest.IsolatedAsyncioTestCase):
@@ -202,7 +145,9 @@ class TestSecurityReview3(unittest.IsolatedAsyncioTestCase):
                     cur_d["status"] = "active"
                     sidecar.items[ck] = (cur_d, sidecar.items[ck][1])
                 else:
-                    fake_svc.blobs.pop(("receiver-state", f"cursors/{APP}/{LEDGER}/{STREAM}.json"))
+                    fake_svc.containers["receiver-state"].pop(
+                        f"cursors/{APP}/{LEDGER}/{STREAM}.json"
+                    )
 
                 rcv2 = self._receiver(st)
                 res_v2 = await rcv2.handle_event(evs[1])
@@ -253,8 +198,8 @@ class TestSecurityReview3(unittest.IsolatedAsyncioTestCase):
                 elif isinstance(st, DaprStateCheckpointStorage):
                     zero_sidecar.items.pop(st._cursor_key(APP, LEDGER, STREAM), None)
                 else:
-                    st._service.blobs.pop(
-                        ("receiver-state", f"cursors/{APP}/{LEDGER}/{STREAM}.json")
+                    st._service.containers["receiver-state"].pop(
+                        f"cursors/{APP}/{LEDGER}/{STREAM}.json"
                     )
                 rcv_z2 = self._receiver(st)
                 res = await rcv_z2.handle_event(evs[0])

@@ -7,7 +7,6 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 
 import httpx2
 from pydantic import BaseModel
@@ -497,44 +496,17 @@ class TestAuditedBugFixes(unittest.IsolatedAsyncioTestCase):
             await again.publish_head_attestation()
 
     async def test_footgun9_azure_lists_download_concurrently(self) -> None:
+        from _fake_azure import FakeBlobServiceClient
+
         active = 0
         max_active = 0
 
-        class _ConcurrentBlobClient:
-            def __init__(self, data: bytes) -> None:
-                self._data = data
-
-            async def download_blob(self):
-                nonlocal active, max_active
-                active += 1
-                max_active = max(max_active, active)
-                await asyncio.sleep(0.02)
-                active -= 1
-                data = self._data
-
-                class _Stream:
-                    async def readall(self) -> bytes:
-                        return data
-
-                return _Stream()
-
-        class _FakeService:
-            def __init__(self, blobs: dict[str, bytes]) -> None:
-                self._blobs = blobs
-
-            def get_container_client(self, _name: str):
-                blobs = self._blobs
-
-                class _Container:
-                    async def list_blobs(self, *, name_starts_with: str = ""):
-                        for name in sorted(blobs):
-                            if name.startswith(name_starts_with):
-                                yield SimpleNamespace(name=name)
-
-                return _Container()
-
-            def get_blob_client(self, _container: str, blob_name: str):
-                return _ConcurrentBlobClient(self._blobs[blob_name])
+        async def _track_download(_container: str, _name: str) -> None:
+            nonlocal active, max_active
+            active += 1
+            max_active = max(max_active, active)
+            await asyncio.sleep(0.02)
+            active -= 1
 
         blobs: dict[str, bytes] = {}
         for i in range(6):
@@ -557,7 +529,12 @@ class TestAuditedBugFixes(unittest.IsolatedAsyncioTestCase):
             )
             blobs[f"incidents/2026-12-12T00-00-0{i}Z_id-{i}.json"] = inc.model_dump_json().encode()
 
-        az = AzureBlobCheckpointStorage(blob_service_client=_FakeService(blobs))
+        az = AzureBlobCheckpointStorage(
+            blob_service_client=FakeBlobServiceClient(
+                {"receiver-state": blobs, "incidents": blobs},
+                on_download=_track_download,
+            )
+        )
         cursors = await az.list_cursors()
         self.assertGreater(max_active, 1)
         self.assertEqual([c.stream_key for c in cursors], [f"s-{i}" for i in range(6)])

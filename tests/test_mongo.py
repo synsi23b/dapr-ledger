@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import copy
 import json
 import sys
 import tempfile
@@ -17,6 +16,20 @@ except ImportError:  # pragma: no cover
     ReadPreference = None  # type: ignore[assignment,misc]
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from _fake_mongo import (  # noqa: E402
+    FakeAsyncCollection as _FakeAsyncCollection,
+)
+from _fake_mongo import (  # noqa: E402
+    FakeAsyncCursor as _FakeAsyncCursor,
+)
+from _fake_mongo import (  # noqa: E402
+    FakeAsyncDatabase as _FakeAsyncDatabase,
+)
+from _fake_mongo import (  # noqa: E402
+    UpdateResult as _UpdateResult,
+)
 
 from dapr_ledger import (  # noqa: E402
     ConcurrentWriteError,
@@ -33,179 +46,6 @@ from dapr_ledger.testing import InMemoryEventPublisher  # noqa: E402
 class _FailingPublisher(InMemoryEventPublisher):
     async def publish(self, topic: str, event: Any) -> None:
         raise RuntimeError("pubsub unavailable")
-
-
-class _UpdateResult:
-    def __init__(self, matched_count: int) -> None:
-        self.matched_count = matched_count
-
-
-class _FakeAsyncCursor:
-    def __init__(self, docs: list[dict[str, Any]]) -> None:
-        self._docs = docs
-        self._skip = 0
-        self._limit: int | None = None
-
-    def skip(self, n: int) -> _FakeAsyncCursor:
-        self._skip = n
-        return self
-
-    def limit(self, n: int) -> _FakeAsyncCursor:
-        self._limit = n
-        return self
-
-    async def to_list(self, length: int | None = None) -> list[dict[str, Any]]:
-        sliced = self._docs[self._skip :] if self._skip > 0 else self._docs
-        effective = self._limit if length is None else length
-        if effective is None:
-            return [copy.deepcopy(d) for d in sliced]
-        return [copy.deepcopy(d) for d in sliced[:effective]]
-
-
-class _FakeAsyncCollection:
-    def __init__(self) -> None:
-        self.docs: list[dict[str, Any]] = []
-        self.indexes: list[tuple[list[tuple[str, int]], bool]] = []
-        self.create_index_calls = 0
-        self.inject_duplicate_on_next_insert = False
-        self.inject_duplicate_on_next_update = False
-        self.read_preferences_used: list[Any] = []
-        self.find_filters: list[dict[str, Any]] = []
-
-    def with_options(self, *, read_preference: Any = None) -> _FakeAsyncCollection:
-        self.read_preferences_used.append(read_preference)
-        return self
-
-    async def create_index(self, keys: list[tuple[str, int]], unique: bool = False) -> str:
-        self.create_index_calls += 1
-        self.indexes.append((list(keys), unique))
-        return "idx"
-
-    @staticmethod
-    def _matches_field(doc_val: Any, cond: Any) -> bool:
-        if isinstance(cond, dict) and ("$gte" in cond or "$lte" in cond):
-            if not isinstance(doc_val, (int, float)) or isinstance(doc_val, bool):
-                return False
-            if "$gte" in cond and doc_val < cond["$gte"]:
-                return False
-            if "$lte" in cond and doc_val > cond["$lte"]:
-                return False
-            return True
-        return doc_val == cond
-
-    @staticmethod
-    def _get_field(doc: dict[str, Any], key: str) -> Any:
-        cur: Any = doc
-        for part in key.split("."):
-            if not isinstance(cur, dict):
-                return None
-            cur = cur.get(part)
-        return cur
-
-    def _matches(self, doc: dict[str, Any], filt: dict[str, Any]) -> bool:
-        for k, v in filt.items():
-            if k == "$or":
-                if not any(self._matches(doc, sub) for sub in v):
-                    return False
-                continue
-            if not self._matches_field(self._get_field(doc, k), v):
-                return False
-        return True
-
-    async def find_one(
-        self,
-        filt: dict[str, Any],
-        *,
-        projection: dict[str, int] | None = None,
-        sort: list[tuple[str, int]] | None = None,
-    ) -> dict[str, Any] | None:
-        matches = [d for d in self.docs if self._matches(d, filt)]
-        if not matches:
-            return None
-        if sort:
-            for field, direction in reversed(sort):
-                matches.sort(key=lambda d: self._get_field(d, field), reverse=(direction < 0))
-        chosen = copy.deepcopy(matches[0])
-        if projection:
-            chosen = {k: v for k, v in chosen.items() if projection.get(k)}
-        return chosen
-
-    def find(
-        self,
-        filt: dict[str, Any],
-        *,
-        sort: list[tuple[str, int]] | None = None,
-    ) -> _FakeAsyncCursor:
-        self.find_filters.append(copy.deepcopy(filt))
-        matches = [d for d in self.docs if self._matches(d, filt)]
-        if sort:
-            for field, direction in reversed(sort):
-                matches.sort(key=lambda d: d.get(field), reverse=(direction < 0))
-        return _FakeAsyncCursor(matches)
-
-    @staticmethod
-    def _unique_key(doc: dict[str, Any]) -> tuple[Any, ...]:
-        if "snapshot" in doc and isinstance(doc["snapshot"], dict):
-            s = doc["snapshot"]
-            return ("snap", s.get("stream_key"), s.get("version"))
-        if "ledger_id" in doc and "p" not in doc and "payload" not in doc:
-            return ("meta", doc.get("ledger_id"), doc.get("stream_key"))
-        return ("entry", doc.get("sk", doc.get("stream_key")), doc.get("v", doc.get("version")))
-
-    async def insert_one(self, doc: dict[str, Any]) -> None:
-        if self.inject_duplicate_on_next_insert:
-            self.inject_duplicate_on_next_insert = False
-            assert DuplicateKeyError is not None
-            raise DuplicateKeyError("E11000 duplicate key error")
-        doc_key = self._unique_key(doc)
-        for existing in self.docs:
-            if self._unique_key(existing) == doc_key:
-                assert DuplicateKeyError is not None
-                raise DuplicateKeyError("E11000 duplicate key error")
-        stored = copy.deepcopy(doc)
-        stored["_id"] = f"oid-{len(self.docs) + 1}"
-        self.docs.append(stored)
-
-    async def update_one(
-        self,
-        filt: dict[str, Any],
-        update: dict[str, Any],
-        *,
-        upsert: bool = False,
-    ) -> _UpdateResult:
-        if self.inject_duplicate_on_next_update:
-            self.inject_duplicate_on_next_update = False
-            assert DuplicateKeyError is not None
-            raise DuplicateKeyError("E11000 duplicate key error")
-        for doc in self.docs:
-            if self._matches(doc, filt):
-                for k, v in (update.get("$set") or {}).items():
-                    doc[k] = copy.deepcopy(v)
-                for k, v in (update.get("$max") or {}).items():
-                    if k not in doc or v > doc[k]:
-                        doc[k] = copy.deepcopy(v)
-                return _UpdateResult(1)
-        if not upsert:
-            return _UpdateResult(0)
-        new_doc = {k: copy.deepcopy(v) for k, v in filt.items() if k != "$or"}
-        for k, v in (update.get("$set") or {}).items():
-            new_doc[k] = copy.deepcopy(v)
-        for k, v in (update.get("$max") or {}).items():
-            new_doc[k] = copy.deepcopy(v)
-        new_doc["_id"] = f"oid-{len(self.docs) + 1}"
-        self.docs.append(new_doc)
-        return _UpdateResult(0)
-
-    async def distinct(self, field: str) -> list[Any]:
-        return list({d[field] for d in self.docs if field in d})
-
-
-class _FakeAsyncDatabase:
-    def __init__(self) -> None:
-        self.collections: dict[str, _FakeAsyncCollection] = {}
-
-    def __getitem__(self, name: str) -> _FakeAsyncCollection:
-        return self.collections.setdefault(name, _FakeAsyncCollection())
 
 
 class _RestrictedCollection:

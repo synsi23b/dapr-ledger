@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import copy
 import json
 import sys
 import tempfile
@@ -11,7 +10,6 @@ from typing import Any
 import httpx2
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
-from pymongo.errors import DuplicateKeyError
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -23,168 +21,8 @@ from dapr_ledger.signing import SignerKeyResolver  # noqa: E402
 from dapr_ledger.verification import verify_chain  # noqa: E402
 from playground.benchmark.bare_append import bare_append_and_publish  # noqa: E402
 from playground.benchmark.benchmark import format_report, run_benchmark  # noqa: E402
+from tests._fake_mongo import FakeAsyncDatabase as _FakeDatabase  # noqa: E402
 from tests.test_sloc import count_sloc  # noqa: E402
-
-
-class _FakeAsyncCursor:
-    def __init__(self, docs: list[dict[str, Any]]) -> None:
-        self._docs = docs
-        self._skip = 0
-        self._limit: int | None = None
-
-    def skip(self, n: int) -> _FakeAsyncCursor:
-        self._skip = n
-        return self
-
-    def limit(self, n: int) -> _FakeAsyncCursor:
-        self._limit = n
-        return self
-
-    async def to_list(self, length: int | None = None) -> list[dict[str, Any]]:
-        sliced = self._docs[self._skip :] if self._skip > 0 else self._docs
-        effective = self._limit if length is None else length
-        if effective is None:
-            return [copy.deepcopy(d) for d in sliced]
-        return [copy.deepcopy(d) for d in sliced[:effective]]
-
-
-class _FakeAsyncCollection:
-    def __init__(self) -> None:
-        self.docs: list[dict[str, Any]] = []
-        self.indexes: list[tuple[list[tuple[str, int]], bool]] = []
-
-    def with_options(self, *, read_preference: Any = None) -> _FakeAsyncCollection:
-        return self
-
-    async def create_index(self, keys: list[tuple[str, int]], unique: bool = False) -> str:
-        self.indexes.append((list(keys), unique))
-        return "idx"
-
-    @staticmethod
-    def _get_field(doc: dict[str, Any], key: str) -> Any:
-        cur: Any = doc
-        for part in key.split("."):
-            if not isinstance(cur, dict):
-                return None
-            cur = cur.get(part)
-        return cur
-
-    @staticmethod
-    def _matches_field(doc_val: Any, cond: Any) -> bool:
-        if isinstance(cond, dict) and ("$gte" in cond or "$lte" in cond):
-            if not isinstance(doc_val, (int, float)) or isinstance(doc_val, bool):
-                return False
-            if "$gte" in cond and doc_val < cond["$gte"]:
-                return False
-            if "$lte" in cond and doc_val > cond["$lte"]:
-                return False
-            return True
-        return doc_val == cond
-
-    def _matches(self, doc: dict[str, Any], filt: dict[str, Any]) -> bool:
-        for k, v in filt.items():
-            if k == "$or":
-                if not any(self._matches(doc, sub) for sub in v):
-                    return False
-                continue
-            if not self._matches_field(self._get_field(doc, k), v):
-                return False
-        return True
-
-    async def find_one(
-        self,
-        filt: dict[str, Any],
-        *,
-        projection: dict[str, int] | None = None,
-        sort: list[tuple[str, int]] | None = None,
-    ) -> dict[str, Any] | None:
-        matches = [d for d in self.docs if self._matches(d, filt)]
-        if not matches:
-            return None
-        if sort:
-            for field, direction in reversed(sort):
-                matches.sort(key=lambda d: self._get_field(d, field), reverse=(direction < 0))
-        chosen = copy.deepcopy(matches[0])
-        if projection:
-            chosen = {k: v for k, v in chosen.items() if projection.get(k)}
-        return chosen
-
-    def find(
-        self,
-        filt: dict[str, Any],
-        *,
-        sort: list[tuple[str, int]] | None = None,
-    ) -> _FakeAsyncCursor:
-        matches = [d for d in self.docs if self._matches(d, filt)]
-        if sort:
-            for field, direction in reversed(sort):
-                matches.sort(key=lambda d: self._get_field(d, field), reverse=(direction < 0))
-        return _FakeAsyncCursor(matches)
-
-    async def insert_one(self, doc: dict[str, Any]) -> Any:
-        for keys, unique in self.indexes:
-            if not unique:
-                continue
-            key_tuple = tuple(self._get_field(doc, k) for k, _ in keys)
-            if any(
-                tuple(self._get_field(existing, k) for k, _ in keys) == key_tuple
-                for existing in self.docs
-            ):
-                raise DuplicateKeyError("duplicate key")
-        stored = copy.deepcopy(doc)
-        stored.setdefault("_id", f"id-{len(self.docs) + 1}")
-        doc["_id"] = stored["_id"]
-        self.docs.append(stored)
-        return stored["_id"]
-
-    async def update_one(
-        self,
-        filt: dict[str, Any],
-        update: dict[str, Any],
-        *,
-        upsert: bool = False,
-    ) -> Any:
-        from types import SimpleNamespace
-
-        for doc in self.docs:
-            if self._matches(doc, filt):
-                for k, v in (update.get("$set") or {}).items():
-                    doc[k] = copy.deepcopy(v)
-                for k, v in (update.get("$max") or {}).items():
-                    if k not in doc or v > doc[k]:
-                        doc[k] = copy.deepcopy(v)
-                return SimpleNamespace(matched_count=1)
-        if not upsert:
-            return SimpleNamespace(matched_count=0)
-        new_doc = {k: copy.deepcopy(v) for k, v in filt.items() if k != "$or"}
-        for k, v in (update.get("$set") or {}).items():
-            new_doc[k] = copy.deepcopy(v)
-        for k, v in (update.get("$max") or {}).items():
-            new_doc[k] = copy.deepcopy(v)
-        new_doc["_id"] = f"id-{len(self.docs) + 1}"
-        self.docs.append(new_doc)
-        return SimpleNamespace(matched_count=0)
-
-    async def delete_one(self, filt: dict[str, Any]) -> None:
-        for idx, doc in enumerate(self.docs):
-            if self._matches(doc, filt):
-                self.docs.pop(idx)
-                return
-
-    async def delete_many(self, filt: dict[str, Any]) -> None:
-        self.docs = [d for d in self.docs if not self._matches(d, filt)]
-
-
-class _FakeDatabase:
-    def __init__(self) -> None:
-        self.collections: dict[str, _FakeAsyncCollection] = {}
-
-    def __getitem__(self, name: str) -> _FakeAsyncCollection:
-        col = self.collections.get(name)
-        if col is None:
-            col = _FakeAsyncCollection()
-            self.collections[name] = col
-        return col
 
 
 class TestPlaygroundBenchmark(unittest.IsolatedAsyncioTestCase):

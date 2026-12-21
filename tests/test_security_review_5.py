@@ -711,7 +711,7 @@ class TestSecurityReview5ReconcileAndWorm(unittest.IsolatedAsyncioTestCase):
 class TestSecurityReview5Medium(unittest.IsolatedAsyncioTestCase):
     async def test_f6_mongo_outbox_pagination_and_malformed_reap(self) -> None:
         from dapr_ledger.mongo import MongoLedgerStorage
-        from tests.test_mongo import _FakeAsyncDatabase
+        from tests._fake_mongo import FakeAsyncDatabase as _FakeAsyncDatabase
 
         with tempfile.TemporaryDirectory() as tmp:
             pub_path = Path(tmp) / "k.pub.pem"

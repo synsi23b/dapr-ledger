@@ -16,6 +16,7 @@ from cryptography.hazmat.primitives.asymmetric import ec, rsa
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from _fake_azure import FakeBlobServiceClient  # noqa: E402
 from _fake_dapr import FakeDaprSidecar  # noqa: E402
 
 import dapr_ledger  # noqa: E402
@@ -305,53 +306,10 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
         created_containers: list[str] = []
         closed_cred = False
 
-        class _FakeBlob:
-            def __init__(
-                self, container: str, name: str, store: dict[tuple[str, str], bytes]
-            ) -> None:
-                self._c, self._n, self._store = container, name, store
-
-            async def upload_blob(self, data: bytes, **_kw: object) -> None:
-                written_containers.append(self._c)
-                self._store[(self._c, self._n)] = data
-
-            async def download_blob(self):
-                data = self._store[(self._c, self._n)]
-
-                class _S:
-                    properties = SimpleNamespace(etag="1")
-
-                    async def readall(self) -> bytes:
-                        return data
-
-                return _S()
-
-        class _FakeSvc:
-            def __init__(self) -> None:
-                self.blobs: dict[tuple[str, str], bytes] = {}
-                self.closed = False
-
-            def get_container_client(self, name: str):
-                blobs = self.blobs
-
-                class _C:
-                    async def create_container(self) -> None:
-                        created_containers.append(name)
-
-                    async def list_blobs(self, *, name_starts_with: str = ""):
-                        for c, b in sorted(blobs):
-                            if c == name and b.startswith(name_starts_with):
-                                yield SimpleNamespace(name=b)
-
-                return _C()
-
-            def get_blob_client(self, container: str, blob: str):
-                return _FakeBlob(container, blob, self.blobs)
-
-            async def close(self) -> None:
-                self.closed = True
-
-        svc = _FakeSvc()
+        svc = FakeBlobServiceClient(
+            on_create_container=created_containers.append,
+            on_upload=lambda c, _n, _d: written_containers.append(c),
+        )
         az = AzureBlobCheckpointStorage(
             blob_service_client=svc,
             checkpoints_container="cp",
@@ -368,10 +326,10 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await az.list_incidents(), [inc])
 
         # Corrupted single blob -> StorageUnavailableError; corrupted listing item isolated
-        svc.blobs[("cp", checkpoint_blob_name(APP, LEDGER, STREAM, 1))] = b"{corrupt"
+        svc.containers["cp"][checkpoint_blob_name(APP, LEDGER, STREAM, 1)] = b"{corrupt"
         with self.assertRaises(StorageUnavailableError):
             await az.get_checkpoint(APP, LEDGER, STREAM, 1)
-        svc.blobs[("inc-worm", "incidents/2026-12-12T00-00-01Z_bad.json")] = b"{corrupt"
+        svc.containers["inc-worm"]["incidents/2026-12-12T00-00-01Z_bad.json"] = b"{corrupt"
         self.assertEqual(await az.list_incidents(), [inc])
 
         class _FakeCred:

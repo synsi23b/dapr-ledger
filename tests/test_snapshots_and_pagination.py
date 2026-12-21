@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import copy
 import importlib.util
 import sys
 import tempfile
@@ -23,6 +22,7 @@ from dapr_ledger import (  # noqa: E402
 )
 from dapr_ledger.mongo import MongoLedgerStorage  # noqa: E402
 from dapr_ledger.testing import InMemoryEventPublisher, InMemoryLedgerStorage  # noqa: E402
+from tests._fake_mongo import FakeAsyncDatabase as _MongoDB  # noqa: E402
 from tests.test_dapr_state import FakeDaprSidecar  # noqa: E402
 
 
@@ -44,141 +44,6 @@ class _SpyInMemoryStorage(InMemoryLedgerStorage):
         return await super().get_history(
             ledger_id, stream_key, min_version=min_version, max_version=max_version, limit=limit
         )
-
-
-class _MongoCursor:
-    def __init__(self, docs: list[dict[str, Any]]) -> None:
-        self._docs = docs
-        self._limit: int | None = None
-
-    def limit(self, n: int) -> _MongoCursor:
-        self._limit = n
-        return self
-
-    async def to_list(self, length: int | None = None) -> list[dict[str, Any]]:
-        effective = self._limit if length is None else length
-        if effective is None:
-            return [copy.deepcopy(d) for d in self._docs]
-        return [copy.deepcopy(d) for d in self._docs[:effective]]
-
-
-class _MongoCollection:
-    def __init__(self) -> None:
-        self.docs: list[dict[str, Any]] = []
-        self.limits_seen: list[int | None] = []
-
-    def with_options(self, *, read_preference: Any = None) -> _MongoCollection:
-        return self
-
-    async def create_index(self, keys: list[tuple[str, int]], unique: bool = False) -> str:
-        return "idx"
-
-    @staticmethod
-    def _get_nested(doc: dict[str, Any], path: str) -> Any:
-        cur: Any = doc
-        for part in path.split("."):
-            if not isinstance(cur, dict):
-                return None
-            cur = cur.get(part)
-        return cur
-
-    @staticmethod
-    def _matches_field(val: Any, cond: Any) -> bool:
-        if isinstance(cond, dict):
-            if "$gte" in cond and (not isinstance(val, int) or val < cond["$gte"]):
-                return False
-            if "$lte" in cond and (not isinstance(val, int) or val > cond["$lte"]):
-                return False
-            return True
-        return val == cond
-
-    def _matches(self, doc: dict[str, Any], filt: dict[str, Any]) -> bool:
-        return all(self._matches_field(self._get_nested(doc, k), v) for k, v in filt.items())
-
-    async def find_one(
-        self,
-        filt: dict[str, Any],
-        *,
-        projection: dict[str, int] | None = None,
-        sort: list[tuple[str, int]] | None = None,
-    ) -> dict[str, Any] | None:
-        matches = [d for d in self.docs if self._matches(d, filt)]
-        if not matches:
-            return None
-        if sort:
-            for field, direction in reversed(sort):
-                matches.sort(key=lambda d: self._get_nested(d, field), reverse=(direction < 0))
-        chosen = copy.deepcopy(matches[0])
-        if projection:
-            chosen = {k: v for k, v in chosen.items() if projection.get(k)}
-        return chosen
-
-    def find(
-        self, filt: dict[str, Any], *, sort: list[tuple[str, int]] | None = None
-    ) -> _MongoCursor:
-        matches = [d for d in self.docs if self._matches(d, filt)]
-        if sort:
-            for field, direction in reversed(sort):
-                matches.sort(key=lambda d: self._get_nested(d, field), reverse=(direction < 0))
-        cur = _MongoCursor(matches)
-        orig_limit = cur.limit
-
-        def _tracked_limit(n: int) -> _MongoCursor:
-            self.limits_seen.append(n)
-            return orig_limit(n)
-
-        cur.limit = _tracked_limit  # type: ignore[method-assign]
-        return cur
-
-    async def insert_one(self, doc: dict[str, Any]) -> None:
-        self.docs.append(copy.deepcopy(doc))
-
-    async def update_one(
-        self,
-        filt: dict[str, Any],
-        update: dict[str, Any],
-        *,
-        upsert: bool = False,
-    ) -> Any:
-        from types import SimpleNamespace
-
-        for doc in self.docs:
-            if self._matches(doc, filt):
-                for k, v in (update.get("$set") or {}).items():
-                    doc[k] = copy.deepcopy(v)
-                for k, v in (update.get("$max") or {}).items():
-                    if k not in doc or v > doc[k]:
-                        doc[k] = copy.deepcopy(v)
-                return SimpleNamespace(matched_count=1)
-        if not upsert:
-            return SimpleNamespace(matched_count=0)
-        new_doc = {k: copy.deepcopy(v) for k, v in filt.items() if k != "$or"}
-        for k, v in (update.get("$set") or {}).items():
-            new_doc[k] = copy.deepcopy(v)
-        for k, v in (update.get("$max") or {}).items():
-            new_doc[k] = copy.deepcopy(v)
-        self.docs.append(new_doc)
-        return SimpleNamespace(matched_count=0)
-
-    async def delete_one(self, filt: dict[str, Any]) -> None:
-        for idx, doc in enumerate(self.docs):
-            if self._matches(doc, filt):
-                self.docs.pop(idx)
-                return
-
-    async def delete_many(self, filt: dict[str, Any]) -> None:
-        self.docs = [doc for doc in self.docs if not self._matches(doc, filt)]
-
-    async def distinct(self, field: str) -> list[Any]:
-        return list({d[field] for d in self.docs if field in d})
-
-
-class _MongoDB:
-    def __init__(self) -> None:
-        self.cols: dict[str, _MongoCollection] = {}
-
-    def __getitem__(self, name: str) -> _MongoCollection:
-        return self.cols.setdefault(name, _MongoCollection())
 
 
 class TestSnapshotsAndPagination(unittest.IsolatedAsyncioTestCase):

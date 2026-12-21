@@ -7,11 +7,14 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import ModuleType
 from typing import Any
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from _fake_azure import FakeBlobServiceClient as _FakeBlobService  # noqa: E402
 
 from dapr_ledger import (  # noqa: E402
     AllowlistPolicy,
@@ -40,73 +43,6 @@ from dapr_ledger.testing import (  # noqa: E402
 )
 from dapr_ledger.verification import compute_checkpoint_hash  # noqa: E402
 from dapr_ledger.worm import load_worm_azure_blob  # noqa: E402
-
-
-class _ResourceNotFoundError(Exception):
-    pass
-
-
-class _ResourceExistsError(Exception):
-    pass
-
-
-class _FakeStream:
-    def __init__(self, data: bytes, etag: str) -> None:
-        self._data = data
-        self.properties = SimpleNamespace(etag=etag)
-
-    async def readall(self) -> bytes:
-        return self._data
-
-
-class _FakeBlobClient:
-    def __init__(self, service: _FakeBlobService, container: str, name: str) -> None:
-        self._service = service
-        self._container = container
-        self._name = name
-
-    async def download_blob(self) -> _FakeStream:
-        bucket = self._service.containers.get(self._container, {})
-        if self._name not in bucket:
-            raise _ResourceNotFoundError(self._name)
-        data, etag = bucket[self._name]
-        return _FakeStream(data, etag)
-
-    async def upload_blob(
-        self, data: bytes, *, overwrite: bool = False, if_none_match: str | None = None, **_: Any
-    ) -> None:
-        bucket = self._service.containers.setdefault(self._container, {})
-        if if_none_match == "*" and self._name in bucket:
-            raise _ResourceExistsError(self._name)
-        bucket[self._name] = (data, f'"{len(bucket) + 1}"')
-
-
-class _FakeContainerClient:
-    def __init__(self, service: _FakeBlobService, name: str) -> None:
-        self._service = service
-        self._name = name
-
-    async def create_container(self) -> None:
-        self._service.containers.setdefault(self._name, {})
-
-    async def list_blobs(self, *, name_starts_with: str = "") -> Any:
-        for blob_name in sorted(self._service.containers.get(self._name, {})):
-            if blob_name.startswith(name_starts_with):
-                yield SimpleNamespace(name=blob_name)
-
-
-class _FakeBlobService:
-    def __init__(self) -> None:
-        self.containers: dict[str, dict[str, tuple[bytes, str]]] = {}
-
-    def get_container_client(self, name: str) -> _FakeContainerClient:
-        return _FakeContainerClient(self, name)
-
-    def get_blob_client(self, container: str, name: str) -> _FakeBlobClient:
-        return _FakeBlobClient(self, container, name)
-
-    async def close(self) -> None:
-        return None
 
 
 async def _make_checkpoints(

@@ -1,13 +1,11 @@
 from __future__ import annotations
 
 import asyncio
-import copy
-import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote
 
 import httpx2
 from dapr_ledger import (
@@ -20,8 +18,14 @@ from dapr_ledger import (
 from dapr_ledger.models import AllowlistConfig, AppAllowlistEntry
 from dapr_ledger.testing import InMemoryCheckpointStorage
 
-from ledger_cli import cli
-from ledger_cli.attacks import (
+_REPO_TESTS_DIR = str(Path(__file__).resolve().parents[3] / "tests")
+if _REPO_TESTS_DIR not in sys.path:
+    sys.path.insert(0, _REPO_TESTS_DIR)
+
+from _fake_dapr import FakeDaprSidecar  # noqa: E402
+
+from ledger_cli import cli  # noqa: E402
+from ledger_cli.attacks import (  # noqa: E402
     attack_bad_signature,
     attack_fork,
     attack_malformed,
@@ -33,7 +37,7 @@ from ledger_cli.attacks import (
     attack_untrusted_key,
     attack_version_gap,
 )
-from ledger_cli.client import (
+from ledger_cli.client import (  # noqa: E402
     CliConfig,
     op_append,
     op_attest,
@@ -48,8 +52,8 @@ from ledger_cli.client import (
 )
 
 
-class _EndToEndFakeDapr:
-    """In-memory Dapr sidecar (State + Pub/Sub) forwarding events to a real CheckpointReceiver."""
+class _EndToEndFakeDapr(FakeDaprSidecar):
+    """FakeDaprSidecar forwarding published events to a real CheckpointReceiver."""
 
     def __init__(
         self,
@@ -57,110 +61,15 @@ class _EndToEndFakeDapr:
         store_name: str = "statestore",
         receiver: CheckpointReceiver | None = None,
     ) -> None:
-        self.store_name = store_name
+        super().__init__(store_name=store_name)
         self.receiver = receiver
-        self.items: dict[str, tuple[Any, int]] = {}
-        self.partitions: dict[str, str] = {}
-        self.published: list[tuple[str, str, dict[str, Any]]] = []
         self.receiver_results: list[tuple[str, str]] = []
-        self.drop_next_publish: bool = False
+        self.on_publish = self._forward_to_receiver
 
-    def transport(self) -> httpx2.AsyncBaseTransport:
-        return httpx2.MockTransport(self._handle)
-
-    def _apply_upsert(
-        self,
-        req: dict[str, Any],
-        staging: dict[str, tuple[Any, int]],
-        staging_parts: dict[str, str],
-        pk: str,
-    ) -> bool:
-        key = req["key"]
-        val = copy.deepcopy(req["value"])
-        opts = req.get("options") or {}
-        concurrency = opts.get("concurrency")
-        etag = req.get("etag")
-        current = staging.get(key) if staging_parts.get(key, pk) == pk else None
-        if etag is not None:
-            if current is None or str(current[1]) != str(etag):
-                return False
-        elif concurrency == "first-write":
-            if current is not None:
-                return False
-        next_ver = (current[1] + 1) if current is not None else 1
-        staging[key] = (val, next_ver)
-        staging_parts[key] = pk
-        return True
-
-    async def _handle(self, request: httpx2.Request) -> httpx2.Response:
-        body: Any = None
-        if request.content:
-            body = json.loads(request.content.decode("utf-8"))
-        path = request.url.path
-
-        if request.method == "POST" and path.startswith("/v1.0/publish/"):
-            if self.drop_next_publish:
-                self.drop_next_publish = False
-                return httpx2.Response(503, json={"error": "simulated_pubsub_outage"})
-            parts = path[len("/v1.0/publish/") :].split("/", 1)
-            if len(parts) == 2:
-                self.published.append((parts[0], parts[1], body))
-                if self.receiver is not None:
-                    res = await self.receiver.handle_event(body)
-                    self.receiver_results.append((res.action, res.detail))
-                return httpx2.Response(204)
-
-        prefix = f"/v1.0/state/{self.store_name}"
-        if not path.startswith(prefix):
-            return httpx2.Response(404)
-        tail = path[len(prefix) :]
-        pk = request.url.params.get("metadata.partitionKey", "")
-
-        if request.method == "GET" and tail.startswith("/"):
-            key = unquote(tail[1:])
-            if key not in self.items or self.partitions.get(key, "") != pk:
-                return httpx2.Response(204)
-            val, ver = self.items[key]
-            return httpx2.Response(200, json=val, headers={"ETag": str(ver)})
-
-        if request.method == "DELETE" and tail.startswith("/"):
-            key = unquote(tail[1:])
-            if key in self.items and self.partitions.get(key, "") == pk:
-                del self.items[key]
-                del self.partitions[key]
-            return httpx2.Response(204)
-
-        if request.method == "POST" and tail == "":
-            staging = copy.deepcopy(self.items)
-            staging_parts = dict(self.partitions)
-            for item in body:
-                if not self._apply_upsert(item, staging, staging_parts, pk):
-                    return httpx2.Response(409, json={"error": "etag_conflict"})
-            self.items = staging
-            self.partitions = staging_parts
-            return httpx2.Response(204)
-
-        if request.method == "POST" and tail == "/transaction":
-            tx_pk = (body.get("metadata") or {}).get("partitionKey") or pk
-            staging = copy.deepcopy(self.items)
-            staging_parts = dict(self.partitions)
-            for op in body.get("operations", []):
-                if op.get("operation") == "upsert":
-                    if not self._apply_upsert(op["request"], staging, staging_parts, tx_pk):
-                        return httpx2.Response(409, json={"error": "tx_etag_conflict"})
-            self.items = staging
-            self.partitions = staging_parts
-            return httpx2.Response(204)
-
-        if request.method == "POST" and tail == "/bulk":
-            result = []
-            for key in body.get("keys", []):
-                if key in self.items and self.partitions.get(key, "") == pk:
-                    val, ver = self.items[key]
-                    result.append({"key": key, "data": val, "etag": str(ver)})
-            return httpx2.Response(200, json=result)
-
-        return httpx2.Response(404)
+    async def _forward_to_receiver(self, _pubsub: str, _topic: str, body: dict[str, Any]) -> None:
+        if self.receiver is not None:
+            res = await self.receiver.handle_event(body)
+            self.receiver_results.append((res.action, res.detail))
 
 
 class TestLedgerCli(unittest.IsolatedAsyncioTestCase):

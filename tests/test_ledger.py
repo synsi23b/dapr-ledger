@@ -26,6 +26,7 @@ from dapr_ledger import (  # noqa: E402
     LocalPemKeyResolver,
     LocalSigner,
 )
+from dapr_ledger._internal import KeyedAsyncLock  # noqa: E402
 from dapr_ledger.errors import KeyResolutionTransientError, StorageUnavailableError  # noqa: E402
 from dapr_ledger.models import (  # noqa: E402
     LedgerEntryAppendedEvent,
@@ -743,9 +744,21 @@ class TestLedgerEdgeCasesAndFallbacks(unittest.IsolatedAsyncioTestCase):
         )
         await snap_fork_ledger.append({"n": 1}, actor="a", notes="v1", stream_key="sf")
         sf2 = await snap_fork_ledger.append({"n": 2}, actor="a", notes="v2", stream_key="sf")
+        alt_snap_store = _TamperableInMemoryLedgerStorage()
+        alt_snap_ledger = Ledger(
+            app_id="app",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=alt_snap_store,
+            signer=self.signer,
+            publisher=pub,
+            key_resolver=self.resolver,
+            snapshot_interval=2,
+        )
+        await alt_snap_ledger.append({"n": 1}, actor="a", notes="alt-v1", stream_key="sf")
+        await alt_snap_ledger.append({"n": 2}, actor="a", notes="alt-v2", stream_key="sf")
+        snap_fork_store.snapshots[("orders", "sf")] = alt_snap_store.snapshots[("orders", "sf")]
         snap_fork_ledger._verified_heads.clear()
-        forged_snap = await snap_fork_ledger._sign_snapshot("sf", 2, "a" * 64)
-        snap_fork_store.snapshots[("orders", "sf")] = forged_snap
         with self.assertRaisesRegex(LedgerRollbackError, "fork:known_v2_hash_changed"):
             await snap_fork_ledger.get_latest("sf")
         self.assertEqual(sf2.version, 2)
@@ -764,30 +777,31 @@ class TestLedgerEdgeCasesAndFallbacks(unittest.IsolatedAsyncioTestCase):
         )
 
         # Concurrent KeyedAsyncLock.acquire keeps lock alive while waiter is queued
+        stream_locks: KeyedAsyncLock[str] = KeyedAsyncLock()
         entered_first = asyncio.Event()
         allow_first_exit = asyncio.Event()
 
         async def _hold_first() -> None:
-            async with ledger._stream_locks.acquire("s-lock"):
+            async with stream_locks.acquire("s-lock"):
                 entered_first.set()
                 await allow_first_exit.wait()
 
         async def _wait_second() -> None:
             await entered_first.wait()
-            async with ledger._stream_locks.acquire("s-lock"):
+            async with stream_locks.acquire("s-lock"):
                 pass
 
         t1 = asyncio.create_task(_hold_first())
         t2 = asyncio.create_task(_wait_second())
         await entered_first.wait()
         await asyncio.sleep(0)
-        self.assertIn("s-lock", ledger._stream_locks)
-        self.assertGreaterEqual(ledger._stream_locks.active_users("s-lock"), 1)
+        self.assertIn("s-lock", stream_locks)
+        self.assertGreaterEqual(stream_locks.active_users("s-lock"), 1)
         allow_first_exit.set()
         await asyncio.gather(t1, t2)
-        self.assertNotIn("s-lock", ledger._stream_locks)
-        self.assertEqual(ledger._stream_locks.active_users("s-lock"), 0)
-        self.assertEqual(len(ledger._stream_locks), 0)
+        self.assertNotIn("s-lock", stream_locks)
+        self.assertEqual(stream_locks.active_users("s-lock"), 0)
+        self.assertEqual(len(stream_locks), 0)
 
         # _guard_head error paths: corrupted get_latest, regression in fresh_docs, fork
         ledger._known_heads["s1"] = (2, "h2")
@@ -986,6 +1000,21 @@ class TestLedgerEdgeCasesAndFallbacks(unittest.IsolatedAsyncioTestCase):
 
         # snap_target rollback when snapshot is at v3 while storage only has v1..v2
         rb_store = _TamperableInMemoryLedgerStorage()
+        ahead_store = _TamperableInMemoryLedgerStorage()
+        ahead_ledger = Ledger(
+            app_id="app",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=ahead_store,
+            signer=self.signer,
+            publisher=pub,
+            key_resolver=self.resolver,
+            snapshot_interval=1,
+        )
+        for v in (1, 2, 3):
+            await ahead_ledger.append({"n": v}, actor="a", notes=f"v{v}", stream_key="s")
+        # Warm reader observes v1 through the public interface (known_before = v1)
+        rb_store.docs["orders"] = [dict(ahead_store.docs["orders"][0])]
         rb_ledger = Ledger(
             app_id="app",
             ledger_id="orders",
@@ -996,16 +1025,28 @@ class TestLedgerEdgeCasesAndFallbacks(unittest.IsolatedAsyncioTestCase):
             key_resolver=self.resolver,
             snapshot_interval=1,
         )
-        re1 = await rb_ledger.append({"n": 1}, actor="a", notes="v1", stream_key="s")
-        await rb_ledger.append({"n": 2}, actor="a", notes="v2", stream_key="s")
-        rb_ledger._known_heads["s"] = (1, re1.entry_hash)
+        self.assertEqual((await rb_ledger.get_latest("s")).version, 1)  # type: ignore[union-attr]
         rb_ledger._verified_heads.clear()
-        rb_store.snapshots[("orders", "s")] = await rb_ledger._sign_snapshot("s", 3, "a" * 64)
+        rb_store.docs["orders"] = [dict(d) for d in ahead_store.docs["orders"][:2]]
+        rb_store.snapshots[("orders", "s")] = ahead_store.snapshots[("orders", "s")]
         with self.assertRaisesRegex(LedgerRollbackError, "rollback:known_v3_got_v2"):
             await rb_ledger.get_latest("s")
 
         # snap_target fork when snapshot at v2 (> known v1) has mismatched entry_hash
-        rb_store.snapshots[("orders", "s")] = await rb_ledger._sign_snapshot("s", 2, "b" * 64)
+        fork_store = _TamperableInMemoryLedgerStorage()
+        fork_ledger = Ledger(
+            app_id="app",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=fork_store,
+            signer=self.signer,
+            publisher=pub,
+            key_resolver=self.resolver,
+            snapshot_interval=1,
+        )
+        await fork_ledger.append({"n": 1}, actor="a", notes="fork-v1", stream_key="s")
+        await fork_ledger.append({"n": 2}, actor="a", notes="fork-v2", stream_key="s")
+        rb_store.snapshots[("orders", "s")] = fork_store.snapshots[("orders", "s")]
         with self.assertRaisesRegex(LedgerRollbackError, "fork:known_v2_hash_changed"):
             await rb_ledger.get_latest("s")
 
