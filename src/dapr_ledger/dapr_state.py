@@ -44,7 +44,6 @@ from dapr_ledger.storage import (
     parse_incident_records,
     parse_ledger_policy_markers,
     resolve_unpublished_filter,
-    select_unpublished_versions,
     serialize_stored_entry,
     validate_append_continuity,
     validate_incident_limit,
@@ -379,25 +378,79 @@ class DaprStateLedgerStorage(_DaprClientMixin):
                 behind.append((sk, head_ver, cursor))
         if not behind:
             return []
-        pairs = select_unpublished_versions(behind, limit=limit)
-        if not pairs:
-            return []
-        keys = [self.entry_key(ledger_id, sk, ver) for sk, ver in pairs]
-        chunk_size = (
-            min(_BULK_GET_CHUNK_SIZE, max(limit, 64)) if limit is not None else _BULK_GET_CHUNK_SIZE
-        )
+        active: list[list[Any]] = [
+            [sk, head_ver, cursor.published_through + 1, cursor.extra]
+            for sk, head_ver, cursor in behind
+        ]
         entries: list[StoredEntry] = []
-        for start in range(0, len(keys), chunk_size):
-            batch_keys = keys[start : start + chunk_size]
-            fetched = await _chunked_bulk_get(
-                self._http, self.store_name, batch_keys, metadata=meta
+        by_stream: dict[str, list[StoredEntry]] = {}
+        while active and (limit is None or len(entries) < limit):
+            wave_size = (
+                min(_BULK_GET_CHUNK_SIZE, max(limit - len(entries), 64))
+                if limit is not None
+                else _BULK_GET_CHUNK_SIZE
             )
-            for k in batch_keys:
-                doc = fetched.get(k)
-                if isinstance(doc, dict):
-                    entries.append(deserialize_stored_entry(doc))
-                    if limit is not None and len(entries) >= limit:
-                        return entries
+            wave_keys: list[str] = []
+            wave_spans: list[tuple[list[Any], list[str]]] = []
+            for st in active:
+                sk, head_ver, cur_v, extra = st
+                skeys: list[str] = []
+                while cur_v <= head_ver and len(skeys) < wave_size:
+                    if cur_v not in extra:
+                        skeys.append(self.entry_key(ledger_id, sk, cur_v))
+                    cur_v += 1
+                st[2] = cur_v
+                if skeys:
+                    wave_keys.extend(skeys)
+                    wave_spans.append((st, skeys))
+            if not wave_keys:
+                break
+            fetched = await _chunked_bulk_get(self._http, self.store_name, wave_keys, metadata=meta)
+            empty_streams: list[list[Any]] = []
+            found_by_stream: list[list[StoredEntry]] = []
+            next_active: list[list[Any]] = []
+            for st, skeys in wave_spans:
+                sk, head_ver, cur_v, _extra = st
+                found_docs = [
+                    deserialize_stored_entry(doc)
+                    for k in skeys
+                    if isinstance((doc := fetched.get(k)), dict)
+                ]
+                if found_docs:
+                    if limit is None:
+                        by_stream.setdefault(sk, []).extend(found_docs)
+                    else:
+                        found_by_stream.append(found_docs)
+                    if cur_v <= head_ver:
+                        next_active.append(st)
+                elif cur_v <= head_ver:
+                    empty_streams.append(st)
+            if empty_streams:
+                probe_keys = [self.entry_key(ledger_id, st[0], st[1]) for st in empty_streams]
+                probed = await _chunked_bulk_get(
+                    self._http, self.store_name, probe_keys, metadata=meta
+                )
+                for st, pkey in zip(empty_streams, probe_keys, strict=True):
+                    if isinstance(probed.get(pkey), dict):
+                        st[2] = max(st[2], st[1] - _BULK_GET_CHUNK_SIZE + 1)
+                        next_active.append(st)
+            if limit is not None and found_by_stream:
+                round_idx = 0
+                while len(entries) < limit:
+                    added = False
+                    for items in found_by_stream:
+                        if round_idx < len(items):
+                            entries.append(items[round_idx])
+                            added = True
+                            if len(entries) >= limit:
+                                return entries
+                    if not added:
+                        break
+                    round_idx += 1
+            active = next_active
+        if limit is None:
+            for sk, _, _ in behind:
+                entries.extend(by_stream.get(sk, ()))
         return entries
 
     async def get_latest(self, ledger_id: str, stream_key: str) -> StoredEntry | None:

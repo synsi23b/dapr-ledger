@@ -42,16 +42,16 @@ MAX_CORE_SLOC = 7011
 ADAPTER_SLOC_BUDGET: dict[str, int] = {
     "azure.py": 618,
     "config.py": 88,
-    "dapr_state.py": 659,
+    "dapr_state.py": 714,
     "fastapi.py": 128,
     "file_storage.py": 537,
     "mongo.py": 404,
-    "postgres.py": 533,
+    "postgres.py": 547,
     "receiver_client.py": 304,
     "reconcile.py": 1168,
     "reconcile_io.py": 603,
     "subscriber.py": 179,
-    "testing.py": 292,
+    "testing.py": 309,
     "worm.py": 710,
 }
 

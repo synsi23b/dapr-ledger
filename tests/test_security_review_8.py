@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.util
 import sys
 import tempfile
 import unittest
@@ -330,6 +331,215 @@ class TestSecurityReview8(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(rep_missing.ok)
         self.assertEqual(rep_missing.ledgers[0].streams[0].status, "tampered")
         self.assertEqual(rep_missing.ledgers[0].streams[0].reasons, ["missing_version:v1"])
+
+    async def test_f3_in_memory_list_unpublished_missing_prefix_and_round_robin(self) -> None:
+        def _sv(e: Any) -> tuple[str, int]:
+            return (
+                (e["stream_key"], e["version"])
+                if isinstance(e, dict)
+                else (e.stream_key, e.version)
+            )
+
+        store = InMemoryLedgerStorage()
+        ledger = Ledger(
+            app_id="app1",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=store,
+            signer=self.signer,
+            publisher=InMemoryEventPublisher(),
+            key_resolver=self.resolver,
+        )
+        await ledger.append({"seq": 1}, actor="a", notes="n1", stream_key="gap")
+        await ledger.append({"seq": 1}, actor="a", notes="b1", stream_key="b")
+        await ledger.append({"seq": 2}, actor="a", notes="b2", stream_key="b")
+        doc = dict(store.docs["orders"][0])
+        doc["version"] = 51
+        store.docs["orders"] = [doc, store.docs["orders"][1], store.docs["orders"][2]]
+        got = await store.list_unpublished("orders", limit=2)
+        self.assertEqual([_sv(d) for d in got], [("b", 1), ("gap", 51)])
+        got_all = await store.list_unpublished("orders", limit=None)
+        self.assertEqual([_sv(d) for d in got_all], [("b", 1), ("b", 2), ("gap", 51)])
+
+    async def test_f3_dapr_state_list_unpublished_phantoms_gap_and_inflated_head(self) -> None:
+        from dapr_ledger.dapr_state import DaprStateLedgerStorage
+
+        def _sv(e: Any) -> tuple[str, int]:
+            return (
+                (e["stream_key"], e["version"])
+                if isinstance(e, dict)
+                else (e.stream_key, e.version)
+            )
+
+        class _FakeStateHttp:
+            def __init__(self) -> None:
+                self.data: dict[str, Any] = {}
+
+            async def state_get(self, _store: str, key: str, **_kw: Any) -> tuple[Any, str]:
+                return self.data.get(key), "e1"
+
+            async def state_bulk_get(
+                self, _store: str, keys: list[str], **_kw: Any
+            ) -> dict[str, Any]:
+                return {k: self.data[k] for k in keys if k in self.data}
+
+        http = _FakeStateHttp()
+        store = DaprStateLedgerStorage(store_name="statestore", http=http)  # type: ignore[arg-type]
+        http.data["dapr-ledger:streams:orders"] = [
+            "a_phantom",
+            "b_phantom",
+            "c_gap",
+            "d_huge",
+            "e_far_gap",
+            "z",
+        ]
+        http.data[store.head_key("orders", "a_phantom")] = {"version": 10}
+        http.data[store.head_key("orders", "b_phantom")] = {"version": 10}
+        http.data[store.head_key("orders", "c_gap")] = {"version": 70}
+        http.data[store.entry_key("orders", "c_gap", 51)] = {
+            "stream_key": "c_gap",
+            "version": 51,
+            "entry_hash": "h51",
+        }
+        http.data[store.entry_key("orders", "c_gap", 70)] = {
+            "stream_key": "c_gap",
+            "version": 70,
+            "entry_hash": "h70",
+        }
+        http.data[store.head_key("orders", "d_huge")] = {"version": 2_000_000_000}
+        http.data[store.head_key("orders", "e_far_gap")] = {"version": 600}
+        http.data[store.entry_key("orders", "e_far_gap", 600)] = {
+            "stream_key": "e_far_gap",
+            "version": 600,
+            "entry_hash": "h600",
+        }
+        http.data[store.head_key("orders", "z")] = {"version": 1}
+        http.data[store.entry_key("orders", "z", 1)] = {
+            "stream_key": "z",
+            "version": 1,
+            "entry_hash": "hz1",
+        }
+        got = await store.list_unpublished("orders", limit=2)
+        self.assertEqual([_sv(d) for d in got], [("c_gap", 51), ("z", 1)])
+        got_many = await store.list_unpublished("orders", limit=10)
+        self.assertEqual(
+            [_sv(d) for d in got_many],
+            [("c_gap", 51), ("z", 1), ("c_gap", 70), ("e_far_gap", 600)],
+        )
+        got_all = await store.list_unpublished("orders", limit=None)
+        self.assertEqual(
+            [_sv(d) for d in got_all],
+            [("c_gap", 51), ("c_gap", 70), ("e_far_gap", 600), ("z", 1)],
+        )
+
+    @unittest.skipIf(importlib.util.find_spec("psycopg") is None, "psycopg not installed")
+    async def test_f3_postgres_list_unpublished_phantom_heads_and_gap(self) -> None:
+        from dapr_ledger.postgres import PostgresLedgerStorage
+        from tests.test_postgres import _FakePool
+
+        def _sv(e: Any) -> tuple[str, int]:
+            return (
+                (e["stream_key"], e["version"])
+                if isinstance(e, dict)
+                else (e.stream_key, e.version)
+            )
+
+        pool = _FakePool()
+        store = PostgresLedgerStorage(pool=pool)  # type: ignore[arg-type]
+        pool.heads[("orders", "a_phantom")] = (5, "hp1")
+        pool.heads[("orders", "b_phantom")] = (5, "hp2")
+        pool.heads[("orders", "c_gap")] = (51, "hg51")
+        pool.heads[("orders", "z")] = (1, "hz1")
+        pool.entries.append(
+            {
+                "app_id": "app1",
+                "ledger_id": "orders",
+                "ledger_module_version": "0.3.0",
+                "stream_key": "c_gap",
+                "version": 51,
+                "schema_version": 1,
+                "allow_chain_reset": False,
+                "actor": "a",
+                "notes": "n51",
+                "timestamp": "2026-01-01T00:00:00Z",
+                "prev_hash": None,
+                "payload": {},
+                "entry_hash": "hg51",
+                "key_id": "k1",
+                "algorithm": "ES256",
+                "signature": "sig",
+            }
+        )
+        pool.entries.append(
+            {
+                "app_id": "app1",
+                "ledger_id": "orders",
+                "ledger_module_version": "0.3.0",
+                "stream_key": "z",
+                "version": 1,
+                "schema_version": 1,
+                "allow_chain_reset": False,
+                "actor": "a",
+                "notes": "n1",
+                "timestamp": "2026-01-01T00:00:00Z",
+                "prev_hash": None,
+                "payload": {},
+                "entry_hash": "hz1",
+                "key_id": "k1",
+                "algorithm": "ES256",
+                "signature": "sig",
+            }
+        )
+        got = await store.list_unpublished("orders", limit=2)
+        self.assertEqual([_sv(d) for d in got], [("c_gap", 51), ("z", 1)])
+        got_all = await store.list_unpublished("orders", limit=None)
+        self.assertEqual([_sv(d) for d in got_all], [("c_gap", 51), ("z", 1)])
+
+    @unittest.skipIf(importlib.util.find_spec("pymongo") is None, "pymongo not installed")
+    async def test_f3_mongo_list_unpublished_no_duplicates_and_inflated_head(self) -> None:
+        from dapr_ledger.mongo import MongoLedgerStorage
+        from tests._fake_mongo import FakeAsyncDatabase
+
+        def _sv(e: Any) -> tuple[str, int]:
+            return (
+                (e["stream_key"], e["version"])
+                if isinstance(e, dict)
+                else (e.stream_key, e.version)
+            )
+
+        db = FakeAsyncDatabase()
+        store = MongoLedgerStorage(db, orphan_grace_seconds=0.0)
+        await store.ensure_indexes("orders")
+        await db[store.heads_collection].insert_one(
+            {"ledger_id": "orders", "stream_key": "a", "head_version": 2_000_000_000}
+        )
+        await db[store.heads_collection].insert_one(
+            {"ledger_id": "orders", "stream_key": "b", "head_version": 2}
+        )
+        await db["orders"].insert_one(
+            {"sk": "b", "v": 1, "app_id": "app1", "ledger_id": "orders", "eh": "hb1"}
+        )
+        await db["orders"].insert_one(
+            {"sk": "b", "v": 2, "app_id": "app1", "ledger_id": "orders", "eh": "hb2"}
+        )
+        got = await store.list_unpublished("orders", limit=2)
+        self.assertEqual([_sv(d) for d in got], [("b", 1), ("b", 2)])
+        got_many = await store.list_unpublished("orders", limit=5)
+        self.assertEqual([_sv(d) for d in got_many], [("b", 1), ("b", 2)])
+        # Re-insert inflated head and verify limit=None does not OOM
+        await db[store.heads_collection].update_one(
+            {"ledger_id": "orders", "stream_key": "a"},
+            {"$set": {"head_version": 2_000_000_000}},
+        )
+        got_all = await store.list_unpublished("orders", limit=None)
+        self.assertEqual([_sv(d) for d in got_all], [("b", 1), ("b", 2)])
+        await db[store.cursors_collection].update_one(
+            {"ledger_id": "orders", "stream_key": "b"},
+            {"$set": {"published_through": 0, "extra": [1]}},
+            upsert=True,
+        )
+        got_skip = await store.list_unpublished("orders", limit=5)
+        self.assertEqual([_sv(d) for d in got_skip], [("b", 2)])
 
 
 if __name__ == "__main__":

@@ -40,7 +40,6 @@ from dapr_ledger.storage import (
     parse_ledger_policy_markers,
     policy_blob_name,
     resolve_unpublished_filter,
-    select_unpublished_versions,
     validate_append_continuity,
     validate_incident_limit,
     validate_lease_request,
@@ -164,8 +163,8 @@ class InMemoryLedgerStorage:
         if included is not None and not included:
             return []
         allowed = set(included) if included is not None else None
-        heads: dict[str, int] = {}
-        by_key: dict[tuple[str, int], dict[str, Any]] = {}
+        per_stream: list[list[StoredEntry]] = []
+        by_stream_docs: dict[str, list[tuple[int, dict[str, Any]]]] = {}
         for doc in self.docs.get(ledger_id, []):
             sk = doc.get("stream_key")
             ver = doc.get("version")
@@ -176,16 +175,34 @@ class InMemoryLedgerStorage:
             ):
                 continue
             if isinstance(ver, int) and not isinstance(ver, bool) and ver >= 1:
-                by_key[(sk, ver)] = doc
-                if ver > heads.get(sk, 0):
-                    heads[sk] = ver
-        behind: list[tuple[str, int, PublishCursor]] = []
-        for sk in sorted(heads):
+                by_stream_docs.setdefault(sk, []).append((ver, doc))
+        for sk in sorted(by_stream_docs):
             cursor = PublishCursor.from_raw(self.pub_cursors.get((ledger_id, sk)))
-            if cursor.published_through < heads[sk]:
-                behind.append((sk, heads[sk], cursor))
-        pairs = select_unpublished_versions(behind, limit=limit)
-        return [deserialize_stored_entry(by_key[p]) for p in pairs if p in by_key]
+            items = [
+                deserialize_stored_entry(doc)
+                for ver, doc in sorted(by_stream_docs[sk], key=lambda p: p[0])
+                if ver > cursor.published_through and ver not in cursor.extra
+            ]
+            if items:
+                per_stream.append(items)
+        if not per_stream:
+            return []
+        if limit is None:
+            return [entry for items in per_stream for entry in items]
+        results: list[StoredEntry] = []
+        round_idx = 0
+        while len(results) < limit:
+            added = False
+            for items in per_stream:
+                if round_idx < len(items):
+                    results.append(items[round_idx])
+                    added = True
+                    if len(results) >= limit:
+                        return results
+            if not added:
+                break
+            round_idx += 1
+        return results
 
     async def get_latest(self, ledger_id: str, stream_key: str) -> StoredEntry | None:
         stream_docs = [d for d in self.docs.get(ledger_id, []) if d.get("stream_key") == stream_key]

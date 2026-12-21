@@ -208,18 +208,21 @@ class _FakeConn:
             keys = sorted(sk for (lid, sk) in self._pool.heads if lid == ledger_id)
             return _FakeCursor([(k,) for k in keys])
 
-        if "SELECT h.stream_key, h.head_version" in sql_text and "_stream_heads" in sql_text:
+        if "WITH behind AS (" in sql_text and "_stream_heads" in sql_text:
             ledger_id = params[0]
             idx = 1
             include: set[str] | None = None
             exclude: set[str] | None = None
-            if "h.stream_key = ANY(%s)" in sql_text and "NOT (" not in sql_text:
+            if "AND h.stream_key = ANY(%s)" in sql_text:
                 include = set(params[idx])
                 idx += 1
-            elif "NOT (h.stream_key = ANY(%s))" in sql_text:
+            elif "AND NOT (h.stream_key = ANY(%s))" in sql_text:
                 exclude = set(params[idx])
                 idx += 1
-            meta_rows: list[tuple[Any, ...]] = []
+            entries_ledger_id = params[idx]
+            idx += 1
+            row_limit = params[idx] if "LIMIT %s" in sql_text else None
+            behind_map: dict[str, tuple[int, set[int]]] = {}
             for (lid, sk), (head_ver, _hash) in sorted(self._pool.heads.items()):
                 if lid != ledger_id:
                     continue
@@ -229,20 +232,39 @@ class _FakeConn:
                     continue
                 cur_doc = self._pool.cursors.get((lid, sk))
                 pt = cur_doc["published_through"] if cur_doc else 0
-                extra = cur_doc["extra"] if cur_doc else []
+                raw_extra = cur_doc["extra"] if cur_doc else []
+                extra_set = (
+                    {v for v in raw_extra if isinstance(v, int) and not isinstance(v, bool)}
+                    if isinstance(raw_extra, list)
+                    else set()
+                )
                 if head_ver > pt:
-                    meta_rows.append((sk, head_ver, pt, extra))
-            return _FakeCursor(meta_rows)
-
-        if "JOIN unnest(" in sql_text:
-            want_streams, want_vers, ledger_id = params
-            want_set = set(zip(want_streams, want_vers, strict=True))
-            rows = [
-                r
-                for r in self._pool.entries
-                if r["ledger_id"] == ledger_id and (r["stream_key"], r["version"]) in want_set
-            ]
-            return _FakeCursor([self._entry_row(r) for r in rows])
+                    behind_map[sk] = (pt, extra_set)
+            per_stream: dict[str, list[dict[str, Any]]] = {}
+            for r in self._pool.entries:
+                if r["ledger_id"] != entries_ledger_id:
+                    continue
+                info = behind_map.get(r["stream_key"])
+                if info is None:
+                    continue
+                pt, extra_set = info
+                if r["version"] > pt and r["version"] not in extra_set:
+                    per_stream.setdefault(r["stream_key"], []).append(r)
+            for sk in per_stream:
+                per_stream[sk].sort(key=lambda x: x["version"])
+            if row_limit is not None:
+                ranked: list[tuple[int, str, dict[str, Any]]] = []
+                for sk, rows_for_sk in per_stream.items():
+                    for rn, r in enumerate(rows_for_sk, start=1):
+                        ranked.append((rn, sk, r))
+                ranked.sort(key=lambda item: (item[0], item[1]))
+                out = [self._entry_row(r) for _, _, r in ranked[:row_limit]]
+            else:
+                ordered: list[dict[str, Any]] = []
+                for sk in sorted(per_stream):
+                    ordered.extend(per_stream[sk])
+                out = [self._entry_row(r) for r in ordered]
+            return _FakeCursor(out)
 
         if "FROM" in sql_text:
             if "ORDER BY e.version DESC LIMIT 1" in sql_text:
