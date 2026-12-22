@@ -312,7 +312,7 @@ These environment variables control the FastAPI server:
 | `ALLOWLIST_JSON` / `ALLOWLIST_PATH` | Required |
 | `DAPR_PUBSUB_NAME` | Dapr pub/sub component name returned by `/dapr/subscribe` (default `pubsub`) |
 | `LEDGER_TOPIC` | Dapr pub/sub topic name returned by `/dapr/subscribe` (default `ledger-entries`) |
-| `READ_ROLE` | If set, the read API (`/metrics`, `/metrics/prometheus`, `/checkpoints`, `/incidents`) requires this role |
+| `READ_ROLE` | If set, the read API (`/metrics`, `/metrics/live`, `/metrics/prometheus`, `/checkpoints`, `/incidents`) requires this role |
 | `INCIDENTS_CONTAINER` | Dedicated WORM container for `AzureBlobCheckpointStorage` security incidents (default `incidents`) |
 | `KEY_VAULT_ALLOWED_HOSTS` | Required when `KEY_RESOLVER_BACKEND=azure`, comma-separated. Limits the Key Vault hosts the resolver contacts |
 | `KEY_VAULT_ALLOWED_KEY_NAMES` | Comma-separated list of permitted Key Vault key names inside a shared vault |

@@ -29,6 +29,11 @@ from dapr_ledger.models import (
 from dapr_ledger.reference.auth import AuthenticatedActor, Authenticator, get_current_actor
 from dapr_ledger.reference.config import INSECURE_DEV_ENV, ReferenceConfig, insecure_settings
 from dapr_ledger.reference.dashboard import render_dashboard_response
+from dapr_ledger.reference.stats import (
+    LiveStatsCollector,
+    LiveStatsSnapshot,
+    ObservedBytesHandler,
+)
 from dapr_ledger.signing import KeyResolver
 from dapr_ledger.storage import CheckpointStorage
 from dapr_ledger.version import __version__
@@ -170,6 +175,7 @@ def create_app(
     read_role: str | None = None,
     readyz_fail_on_halted: bool | None = None,
     dashboard_enabled: bool | None = None,
+    live_stats: LiveStatsCollector | None = None,
     config: ReferenceConfig | None = None,
 ) -> FastAPI:
     """Create the reference FastAPI Checkpoint Receiver application.
@@ -253,6 +259,7 @@ def create_app(
     app.state.readyz_fail_on_halted = (
         cfg.readyz_fail_on_halted if readyz_fail_on_halted is None else readyz_fail_on_halted
     )
+    app.state.live_stats = live_stats or LiveStatsCollector()
 
     @app.exception_handler(StorageUnavailableError)
     async def _storage_unavailable_handler(_request: Request, _exc: StorageUnavailableError):
@@ -312,7 +319,10 @@ def create_app(
     mount_dapr_pubsub(
         app,
         DaprPubSubRoute(
-            handler=lambda request: request.app.state.receiver,
+            handler=lambda request: ObservedBytesHandler(
+                request.app.state.receiver,
+                request.app.state.live_stats,
+            ),
             pubsub_name=pubsub_name or cfg.pubsub_name,
             topic=ledger_topic or cfg.ledger_topic,
             route="/events/ledger-entries",
@@ -328,6 +338,16 @@ def create_app(
     ):
         receiver: CheckpointReceiver = request.app.state.receiver
         return await receiver.get_metrics()
+
+    @app.get("/metrics/live", response_model=LiveStatsSnapshot)
+    async def get_live_metrics(
+        request: Request,
+        granularity: Literal["1m", "5m", "1h"] = Query(default="5m"),
+        max_points: int = Query(default=12, ge=1, le=1440),
+        _actor: AuthenticatedActor = Depends(get_current_actor),
+    ):
+        stats: LiveStatsCollector = request.app.state.live_stats
+        return stats.snapshot(granularity=granularity, max_points=max_points)
 
     @app.get("/metrics/prometheus")
     async def get_prometheus_metrics(
