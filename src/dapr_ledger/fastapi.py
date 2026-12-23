@@ -95,13 +95,15 @@ def mount_dapr_pubsub(
     app: Any,
     routes: BytesHandler | DaprPubSubRoute | Sequence[BytesHandler | DaprPubSubRoute],
     *,
-    app_api_token: str | Callable[[Any], str | None] | None = None,
+    app_api_token: str | Callable[[Any], str | None],
     max_event_bytes: int = DEFAULT_MAX_EVENT_BYTES,
     register_subscribe_route: bool = True,
 ) -> list[dict[str, str]]:
     """Mount 1..N Dapr pub/sub routes and an optional aggregated /dapr/subscribe endpoint."""
     if isinstance(max_event_bytes, bool) or max_event_bytes < 1:
         raise ValueError("max_event_bytes must be >= 1")
+    if not (callable(app_api_token) or (isinstance(app_api_token, str) and app_api_token.strip())):
+        raise ValueError("app_api_token is required and must be a non-empty string or callable")
     normalized = _normalize_routes(routes)
 
     try:
@@ -113,11 +115,9 @@ def mount_dapr_pubsub(
 
     def _verify_token(request: Request) -> None:
         raw_token = app_api_token(request) if callable(app_api_token) else app_api_token
-        expected = raw_token.strip() or None if raw_token is not None else None
-        if not expected:
-            return
+        expected = raw_token.strip() if isinstance(raw_token, str) else ""
         provided = request.headers.get("dapr-api-token", "")
-        if not hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
+        if not expected or not hmac.compare_digest(provided.encode(), expected.encode()):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid or missing dapr-api-token header",

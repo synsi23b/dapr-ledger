@@ -1002,6 +1002,7 @@ class TestSecurityReview5Medium(unittest.IsolatedAsyncioTestCase):
                     "ALLOWLIST_PATH": str(allow_p),
                     "AUTH_MODE": "insecure-headers",
                     "DAPR_LEDGER_INSECURE_DEV": "1",
+                    "APP_API_TOKEN": "dev-tok",
                     "STARTUP_RETRY_ATTEMPTS": "1",
                 }
             )

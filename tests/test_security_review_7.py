@@ -862,6 +862,7 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
                 cfg = ReferenceConfig(
                     insecure_dev=True,
                     auth_mode="insecure-headers",
+                    app_api_token="dev-tok",
                 )
                 app = create_app(
                     storage=InMemoryCheckpointStorage(),

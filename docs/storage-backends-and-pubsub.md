@@ -40,7 +40,7 @@ Pub cursor (updated only by background worker): pub_cursors / pub-cursor -> (pub
 - The attestation loop calls `Ledger.publish_head_attestation(max_streams_per_event=500)` directly to Pub/Sub (fire-and-forget; bypasses the **Outbox**).
 
 ### Consumer Ingress & Delivery Semantics (`fastapi.py`, `subscriber.py`, `checkpoint.py`)
-- `mount_dapr_pubsub` ([`src/dapr_ledger/fastapi.py`](../src/dapr_ledger/fastapi.py)) registers `GET /dapr/subscribe` and `POST {route}` with optional `dapr-api-token` HMAC verification and `DEFAULT_MAX_EVENT_BYTES` (`1024 * 1024`, 1 MiB) request body limit.
+- `mount_dapr_pubsub` ([`src/dapr_ledger/fastapi.py`](../src/dapr_ledger/fastapi.py)) registers `GET /dapr/subscribe` and `POST {route}` with mandatory `dapr-api-token` HMAC verification and `DEFAULT_MAX_EVENT_BYTES` (`1024 * 1024`, 1 MiB) request body limit.
 - Both `LedgerSubscriber` ([`src/dapr_ledger/subscriber.py`](../src/dapr_ledger/subscriber.py)) and `CheckpointReceiver` ([`src/dapr_ledger/checkpoint.py`](../src/dapr_ledger/checkpoint.py)) return a `action` mapped to `{"status": "SUCCESS" | "RETRY" | "DROP"}`:
   - `SUCCESS`: verified and accepted (or idempotent duplicate **Checkpoint**, or ignored **Head Attestation** on `LedgerSubscriber`).
   - `RETRY`: transient errors (`StorageUnavailableError`, `PreconditionFailedError`, `KeyResolutionTransientError`) or out-of-order version gap deferral in `CheckpointReceiver` — tells Dapr to redeliver.

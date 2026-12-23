@@ -5,7 +5,7 @@
     "core": {
       "source": "src/dapr_ledger",
       "test_dir": "tests",
-      "total_min": 99.3,
+      "total_min": 99.4,
       "files": {
         "src/dapr_ledger/__init__.py": 100.0,
         "src/dapr_ledger/_internal.py": 100.0,
@@ -16,7 +16,7 @@
         "src/dapr_ledger/checkpoint.py": 99.5,
         "src/dapr_ledger/config.py": 100.0,
         "src/dapr_ledger/dapr_http.py": 100.0,
-        "src/dapr_ledger/dapr_state.py": 98.0,
+        "src/dapr_ledger/dapr_state.py": 98.1,
         "src/dapr_ledger/errors.py": 100.0,
         "src/dapr_ledger/fastapi.py": 100.0,
         "src/dapr_ledger/file_storage.py": 98.6,
@@ -24,7 +24,7 @@
         "src/dapr_ledger/jcs.py": 100.0,
         "src/dapr_ledger/ledger.py": 100.0,
         "src/dapr_ledger/models.py": 100.0,
-        "src/dapr_ledger/mongo.py": 98.4,
+        "src/dapr_ledger/mongo.py": 98.5,
         "src/dapr_ledger/outbox.py": 100.0,
         "src/dapr_ledger/policy.py": 100.0,
         "src/dapr_ledger/postgres.py": 100.0,
@@ -37,27 +37,28 @@
         "src/dapr_ledger/reference/auth.py": 99.3,
         "src/dapr_ledger/reference/config.py": 100.0,
         "src/dapr_ledger/reference/dashboard.py": 100.0,
+        "src/dapr_ledger/reference/stats.py": 100.0,
         "src/dapr_ledger/registry.py": 99.0,
         "src/dapr_ledger/schema.py": 100.0,
         "src/dapr_ledger/signing.py": 96.7,
         "src/dapr_ledger/storage.py": 100.0,
         "src/dapr_ledger/stream_verifier.py": 99.6,
         "src/dapr_ledger/subscriber.py": 100.0,
-        "src/dapr_ledger/testing.py": 95.2,
+        "src/dapr_ledger/testing.py": 95.7,
         "src/dapr_ledger/verification.py": 100.0,
         "src/dapr_ledger/version.py": 100.0,
         "src/dapr_ledger/worm.py": 99.3,
-        "src/dapr_ledger/worm_state.py": 99.5
+        "src/dapr_ledger/worm_state.py": 99.6
       }
     },
     "cli": {
       "source": "tools/ledger-cli/ledger_cli",
       "test_dir": "tools/ledger-cli/tests",
-      "total_min": 78.7,
+      "total_min": 79.5,
       "files": {
         "tools/ledger-cli/ledger_cli/__init__.py": 100.0,
-        "tools/ledger-cli/ledger_cli/attacks.py": 89.5,
-        "tools/ledger-cli/ledger_cli/cli.py": 57.5,
+        "tools/ledger-cli/ledger_cli/attacks.py": 90.2,
+        "tools/ledger-cli/ledger_cli/cli.py": 58.0,
         "tools/ledger-cli/ledger_cli/client.py": 99.2
       }
     }

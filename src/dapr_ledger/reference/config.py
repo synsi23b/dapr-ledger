@@ -37,7 +37,6 @@ def insecure_settings(
     storage: CheckpointStorage | None,
     storage_backend: str,
     auth_mode: str,
-    app_api_token: str | None,
     key_resolver: KeyResolver | None = None,
     key_resolver_backend: str = "local",
     allowed_vault_hosts: tuple[str, ...] = (),
@@ -53,8 +52,6 @@ def insecure_settings(
         )
     if auth_mode not in PRODUCTION_AUTH_MODES:
         problems.append(f"AUTH_MODE={auth_mode} (use entra or easyauth)")
-    if not app_api_token:
-        problems.append("no APP_API_TOKEN (event route would accept events from anyone)")
     if key_resolver is None and key_resolver_backend == "azure" and not allowed_vault_hosts:
         problems.append("no KEY_VAULT_ALLOWED_HOSTS (required when KEY_RESOLVER_BACKEND=azure)")
     if key_resolver is not None and getattr(key_resolver, "allowed_vault_hosts", "ok") is None:

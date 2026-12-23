@@ -1,0 +1,72 @@
+# yaml-language-server: $schema=https://coderabbit.ai
+language: "en-US"
+
+reviews:
+  # "chill" = balanced feedback; change to "assertive" for stricter nitpicks
+  profile: "chill"
+  request_changes_workflow: false
+  high_level_summary: true
+  poem: false
+  review_status: true
+  collapse_walkthrough: false
+
+  # Exclude playground, lockfiles, and build artifacts
+  path_filters:
+    - "!playground/**"
+    - "!**/__pycache__/**"
+    - "!**/*.egg-info/**"
+    - "!dist/**"
+    - "!build/**"
+    - "!uv.lock"
+    - "!poetry.lock"
+
+  # Tailored review rules for Python, FastAPI, tests, and Docker
+  path_instructions:
+    - path: "**/*.py"
+      instructions: |
+        Review Python and FastAPI code with focus on:
+        - Never blocking the event loop inside `async def` endpoints/services (flag synchronous I/O, `time.sleep`, or blocking HTTP/DB clients in async routes)
+        - Proper Pydantic models for request/response validation and explicit `response_model` or status codes
+        - Clean FastAPI `Depends()` dependency injection and lifecycle management (using `lifespan` instead of deprecated `@app.on_event`)
+        - Clear type hints, specific exception handling (`HTTPException` vs domain exceptions), and context managers for connections/sessions
+    - path: "**/tests/**/*.py"
+      instructions: |
+        Review pytest test files with focus on:
+        - Proper async test handling (`pytest-asyncio` / `httpx.AsyncClient`) without event loop conflicts
+        - Clean fixture isolation (no shared mutable state or uncleaned overrides on `app.dependency_overrides`)
+        - Mocking external network, database, or storage calls
+    - path: "**/*Dockerfile*"
+      instructions: |
+        Review Dockerfiles with focus on:
+        - Security: running as a non-root `USER`, avoiding hardcoded secrets/tokens in `ENV` or `ARG`, and pinning base image tags
+        - Build efficiency: multi-stage builds, ordering `COPY` commands for layer caching (dependencies before source code), and cleaning up package caches
+        - Runtime signal handling: using `exec` form for `ENTRYPOINT`/`CMD` so PID 1 receives `SIGTERM` cleanly
+    - path: "**/*compose*.y*ml"
+      instructions: |
+        Review Docker Compose files with focus on:
+        - Avoiding hardcoded credentials (use `.env` or environment variable interpolation)
+        - Proper `healthcheck` definitions, `depends_on` conditions, and named volumes for persistent data
+
+  auto_review:
+    enabled: true
+    drafts: false
+    base_branches:
+      - "main"
+
+  tools:
+    # Automatically picks up your pyproject.toml or ruff.toml rules
+    ruff:
+      enabled: true
+    flake8:
+      enabled: false
+    # Lints Dockerfiles automatically
+    hadolint:
+      enabled: true
+    yamllint:
+      enabled: true
+    # Scans for accidental secrets/API keys in commits
+    gitleaks:
+      enabled: true
+
+chat:
+  auto_reply: true

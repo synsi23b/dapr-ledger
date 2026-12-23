@@ -91,7 +91,9 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 key_resolver=LocalPemKeyResolver(key_path=pub_path),
                 policy=AllowlistPolicy(AllowlistConfig(allow_all_local=True)),
                 authenticator=Authenticator(mode="local", dev_secret=secret),
-                config=ReferenceConfig.from_env({"DAPR_LEDGER_INSECURE_DEV": "1"}),
+                config=ReferenceConfig.from_env(
+                    {"DAPR_LEDGER_INSECURE_DEV": "1", "APP_API_TOKEN": "dev-token"}
+                ),
             )
             self.assertEqual(app.version, dapr_ledger.__version__)
 
@@ -111,7 +113,9 @@ class TestReferenceFastApiApp(unittest.TestCase):
 
             with TestClient(app) as client:
                 self.assertEqual(client.get("/health").status_code, 200)
-                sub = client.get("/dapr/subscribe")
+                self.assertEqual(client.get("/dapr/subscribe").status_code, 401)
+                dapr_headers = {"dapr-api-token": "dev-token"}
+                sub = client.get("/dapr/subscribe", headers=dapr_headers)
                 self.assertEqual(sub.status_code, 200)
                 self.assertEqual(sub.json()[0]["topic"], "ledger-entries")
 
@@ -121,7 +125,9 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 self.assertEqual(bad_bearer.status_code, 401)
                 self.assertEqual(bad_bearer.headers.get("www-authenticate"), "Bearer")
 
-                r = client.post("/events/ledger-entries", json=_cloudevent(ev1))
+                r = client.post(
+                    "/events/ledger-entries", json=_cloudevent(ev1), headers=dapr_headers
+                )
                 self.assertEqual(r.json(), {"status": "SUCCESS"})
 
                 headers = {"Authorization": f"Bearer {token}"}
@@ -137,6 +143,10 @@ class TestReferenceFastApiApp(unittest.TestCase):
 
             # Caller-injected storage is NOT closed by lifespan shutdown
             self.assertFalse(storage.closed)
+
+    def test_direct_config_requires_nonblank_app_api_token(self) -> None:
+        with self.assertRaisesRegex(ValueError, "APP_API_TOKEN"):
+            create_app(config=ReferenceConfig(app_api_token=" \t ", insecure_dev=True))
 
     def test_app_api_token_enforced_on_dapr_routes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -158,8 +168,29 @@ class TestReferenceFastApiApp(unittest.TestCase):
             asyncio.run(runtime.flush())
             ev1 = pub.events[0].model_dump(mode="json")
 
+            for bad_dev_env in (
+                {"DAPR_LEDGER_INSECURE_DEV": "1"},
+                {"DAPR_LEDGER_INSECURE_DEV": "1", "APP_API_TOKEN": "   "},
+            ):
+                with self.assertRaisesRegex(ValueError, "APP_API_TOKEN"):
+                    create_app(
+                        storage=InMemoryCheckpointStorage(),
+                        key_resolver=LocalPemKeyResolver(key_path=pub_path),
+                        policy=AllowlistPolicy(AllowlistConfig(allow_all_local=True)),
+                        authenticator=Authenticator(mode="local", dev_secret="x" * 32),
+                        config=ReferenceConfig.from_env(bad_dev_env),
+                    )
+
             dev_env = {"APP_API_TOKEN": "env-app-secret", "DAPR_LEDGER_INSECURE_DEV": "1"}
             with patch.dict(os.environ, dev_env):
+                with self.assertRaisesRegex(ValueError, "APP_API_TOKEN"):
+                    create_app(
+                        storage=InMemoryCheckpointStorage(),
+                        key_resolver=LocalPemKeyResolver(key_path=pub_path),
+                        policy=AllowlistPolicy(AllowlistConfig(allow_all_local=True)),
+                        authenticator=Authenticator(mode="local", dev_secret="x" * 32),
+                        app_api_token="",
+                    )
                 app_env = create_app(
                     storage=InMemoryCheckpointStorage(),
                     key_resolver=LocalPemKeyResolver(key_path=pub_path),
@@ -184,6 +215,16 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 res = client.post("/events/ledger-entries", json=_cloudevent(ev1), headers=good)
                 self.assertEqual(res.status_code, 200)
                 self.assertEqual(res.json(), {"status": "SUCCESS"})
+
+                # Clearing app_api_token at runtime fails closed with 401
+                app_env.state.app_api_token = None
+                self.assertEqual(client.get("/dapr/subscribe", headers=good).status_code, 401)
+                self.assertEqual(
+                    client.post(
+                        "/events/ledger-entries", json=_cloudevent(ev1), headers=good
+                    ).status_code,
+                    401,
+                )
 
             with patch.dict(os.environ, dev_env):
                 app_arg = create_app(
@@ -376,10 +417,19 @@ class TestReferenceFastApiApp(unittest.TestCase):
             )
             resolver = LocalPemKeyResolver(key_path=pub_path)
 
-            # Defaults refuse to start and say why
+            # APP_API_TOKEN is required even when DAPR_LEDGER_INSECURE_DEV=1
+            for cfg_missing_tok in (
+                ReferenceConfig.from_env({}),
+                ReferenceConfig.from_env({"DAPR_LEDGER_INSECURE_DEV": "1"}),
+            ):
+                with self.assertRaises(ValueError) as ctx_tok:
+                    create_app(config=cfg_missing_tok)
+                self.assertIn("APP_API_TOKEN", str(ctx_tok.exception))
+
+            # Other insecure defaults refuse to start and say why
             with self.assertRaises(ValueError) as ctx:
-                create_app(config=ReferenceConfig.from_env({}))
-            for needle in ("in-memory", "AUTH_MODE=local", "APP_API_TOKEN"):
+                create_app(config=ReferenceConfig.from_env({"APP_API_TOKEN": "app-secret"}))
+            for needle in ("in-memory", "AUTH_MODE=local"):
                 self.assertIn(needle, str(ctx.exception))
 
             class _DurableStorage:
@@ -514,7 +564,11 @@ class TestReferenceFastApiApp(unittest.TestCase):
             policy=AllowlistPolicy(AllowlistConfig(allow_all_local=True)),
             authenticator=Authenticator(mode="local", dev_secret="x" * 32),
             config=ReferenceConfig.from_env(
-                {"DAPR_LEDGER_INSECURE_DEV": "1", "ATTESTATION_CLOCK_SKEW_SECONDS": "5"}
+                {
+                    "DAPR_LEDGER_INSECURE_DEV": "1",
+                    "APP_API_TOKEN": "dev-tok",
+                    "ATTESTATION_CLOCK_SKEW_SECONDS": "5",
+                }
             ),
         )
         with TestClient(skew_app):
@@ -814,6 +868,7 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 "AZURE_STORAGE_CONNECTION_STRING": "UseDevelopmentStorage=true",
                 "INCIDENTS_CONTAINER": "worm-incidents",
                 "KEY_RESOLVER_BACKEND": "azure",
+                "APP_API_TOKEN": "az-tok",
             }
         )
         self.assertEqual(cfg_az.incidents_container, "worm-incidents")
@@ -837,7 +892,9 @@ class TestReferenceFastApiApp(unittest.TestCase):
             key_resolver=LocalPemKeyResolver(inline_pems={}),
             policy=AllowlistPolicy(AllowlistConfig(allow_all_local=True)),
             authenticator=Authenticator(mode="insecure-headers"),
-            config=ReferenceConfig.from_env({"DAPR_LEDGER_INSECURE_DEV": "1"}),
+            config=ReferenceConfig.from_env(
+                {"DAPR_LEDGER_INSECURE_DEV": "1", "APP_API_TOKEN": "dev-tok"}
+            ),
         )
         import httpx2
 
@@ -856,7 +913,10 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 resp = await aclient.post(
                     "/events/ledger-entries",
                     content=_agen(),
-                    headers={"content-type": "application/json"},
+                    headers={
+                        "content-type": "application/json",
+                        "dapr-api-token": "dev-tok",
+                    },
                 )
             return resp.status_code, yielded
 
@@ -870,7 +930,10 @@ class TestReferenceFastApiApp(unittest.TestCase):
             r_bad_json = client.post(
                 "/events/ledger-entries",
                 content=b"{not-json",
-                headers={"content-type": "application/json"},
+                headers={
+                    "content-type": "application/json",
+                    "dapr-api-token": "dev-tok",
+                },
             )
             self.assertEqual(r_bad_json.status_code, 200)
             self.assertEqual(r_bad_json.json(), {"status": "DROP"})
@@ -1005,7 +1068,9 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 storage=InMemoryCheckpointStorage(),
                 policy=AllowlistPolicy(AllowlistConfig(allow_all_local=True)),
                 authenticator=Authenticator(mode="insecure-headers"),
-                config=ReferenceConfig.from_env({"DAPR_LEDGER_INSECURE_DEV": "1"}),
+                config=ReferenceConfig.from_env(
+                    {"DAPR_LEDGER_INSECURE_DEV": "1", "APP_API_TOKEN": "dev-tok"}
+                ),
             )
             with TestClient(owned_app):
                 pass
@@ -1182,6 +1247,7 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 "ALLOWLIST_PATH": str(allow_p),
                 "AUTH_MODE": "insecure-headers",
                 "DAPR_LEDGER_INSECURE_DEV": "1",
+                "APP_API_TOKEN": "dev-tok",
             }
             for fmt, expect_log_cfg in (("json", True), ("text", False)):
                 cfg = ReferenceConfig.from_env({**base_env, "LOG_FORMAT": fmt})
@@ -1212,6 +1278,7 @@ class TestReferenceFastApiApp(unittest.TestCase):
                         "ALLOWLIST_PATH": str(allow_p),
                         "AUTH_MODE": "insecure-headers",
                         "DAPR_LEDGER_INSECURE_DEV": "1",
+                        "APP_API_TOKEN": "dev-tok",
                         "STARTUP_RETRY_ATTEMPTS": "2",
                         "STARTUP_RETRY_DELAY_SECONDS": "0",
                     }
@@ -1399,6 +1466,7 @@ class TestReferenceFastApiApp(unittest.TestCase):
         cfg = ReferenceConfig.from_env(
             {
                 "DAPR_LEDGER_INSECURE_DEV": "1",
+                "APP_API_TOKEN": "dev-tok",
                 "AUTH_MODE": "insecure-headers",
                 "DAPR_PUBSUB_NAME": "custom-pubsub",
                 "LEDGER_TOPIC": "custom-ledger-topic",
@@ -1410,7 +1478,7 @@ class TestReferenceFastApiApp(unittest.TestCase):
             config=cfg,
         )
         with TestClient(app) as client:
-            sub = client.get("/dapr/subscribe")
+            sub = client.get("/dapr/subscribe", headers={"dapr-api-token": "dev-tok"})
             self.assertEqual(sub.status_code, 200)
             self.assertEqual(
                 sub.json(),
@@ -1441,7 +1509,11 @@ class TestReferenceFastApiApp(unittest.TestCase):
             storage=InMemoryCheckpointStorage(),
             policy=AllowlistPolicy(AllowlistConfig(allow_all_local=True)),
             config=ReferenceConfig.from_env(
-                {"DAPR_LEDGER_INSECURE_DEV": "1", "AUTH_MODE": "insecure-headers"}
+                {
+                    "DAPR_LEDGER_INSECURE_DEV": "1",
+                    "APP_API_TOKEN": "dev-tok",
+                    "AUTH_MODE": "insecure-headers",
+                }
             ),
         )
         with TestClient(default_app) as client:
@@ -1456,6 +1528,7 @@ class TestReferenceFastApiApp(unittest.TestCase):
             config=ReferenceConfig.from_env(
                 {
                     "DAPR_LEDGER_INSECURE_DEV": "1",
+                    "APP_API_TOKEN": "dev-tok",
                     "AUTH_MODE": "insecure-headers",
                     "DASHBOARD_ENABLED": "true",
                 }
@@ -1492,7 +1565,7 @@ class TestReferenceFastApiApp(unittest.TestCase):
             self.assertTrue(r1.headers["content-type"].startswith("text/html"))
 
             # Protected data endpoints remain authenticated even when dashboard is enabled
-            for protected in ("/metrics", "/checkpoints", "/incidents"):
+            for protected in ("/metrics", "/metrics/live", "/checkpoints", "/incidents"):
                 self.assertEqual(client.get(protected).status_code, 401)
 
             # /openapi.json excludes /dashboard
@@ -1533,8 +1606,282 @@ class TestReferenceFastApiApp(unittest.TestCase):
             self.assertIsNone(re.search(r"\sstyle\s*=", html, re.IGNORECASE))
             for write_method in ('"POST"', '"PUT"', '"PATCH"', '"DELETE"'):
                 self.assertNotIn(write_method, html)
-            for endpoint in ("/readyz", "/metrics", "/checkpoints", "/incidents"):
+            for endpoint in ("/readyz", "/metrics", "/metrics/live", "/checkpoints", "/incidents"):
                 self.assertIn(endpoint, html)
+
+    def test_live_stats_collector_windows_latency_and_filtering(self) -> None:
+        from dapr_ledger.reference.stats import LiveStatsCollector
+
+        with self.assertRaisesRegex(ValueError, "rolling_window_size"):
+            LiveStatsCollector(rolling_window_size=0)
+
+        mono = [1000.0]
+        wall = [datetime(2026, 12, 22, 1, 0, 0, tzinfo=UTC)]
+        stats = LiveStatsCollector(
+            rolling_window_size=2,
+            monotonic_clock=lambda: mono[0],
+            wall_clock=lambda: wall[0],
+        )
+
+        with self.assertRaisesRegex(ValueError, "Unsupported granularity"):
+            stats.snapshot(granularity="2m")  # type: ignore[arg-type]
+        with self.assertRaisesRegex(ValueError, "max_points"):
+            stats.snapshot(max_points=0)
+
+        # Cold start snapshot uses defaults (5m, 12 points)
+        empty = stats.snapshot()
+        self.assertEqual(empty.checkpoints.total_since_start, 0)
+        self.assertEqual(empty.checkpoints.last_5m, 0)
+        self.assertEqual(empty.checkpoints.last_1h, 0)
+        self.assertEqual(empty.checkpoints.last_24h, 0)
+        self.assertIsNone(empty.latency.rolling_avg_ms)
+        self.assertEqual(empty.latency.rolling_window_samples, 0)
+        self.assertEqual(empty.latency.rolling_window_size, 2)
+        self.assertIsNone(empty.latency.last_ms)
+        self.assertIsNone(empty.latency.worst_ms)
+        self.assertIsNone(empty.latency.worst_at)
+        self.assertEqual(empty.latency.history_granularity, "5m")
+        self.assertEqual(empty.latency.history_max_points, 12)
+        self.assertEqual(empty.latency.avg_history, [])
+
+        # observe_result filtering
+        self.assertFalse(stats.observe_result(SimpleNamespace(action="DROP", detail="bad"), 10.0))
+        self.assertFalse(stats.observe_result(SimpleNamespace(action="RETRY", detail="gap"), 10.0))
+        self.assertFalse(
+            stats.observe_result(
+                SimpleNamespace(action="SUCCESS", detail="attestation_checked:ok"), 10.0
+            )
+        )
+        self.assertEqual(stats.snapshot().checkpoints.total_since_start, 0)
+
+        # Two events in the same second/minute: increasing then decreasing latency
+        self.assertTrue(
+            stats.observe_result(
+                SimpleNamespace(action="SUCCESS", detail="checkpoint_created"), 12.0
+            )
+        )
+        self.assertTrue(stats.observe_result(SimpleNamespace(action="SUCCESS", detail=None), 4.0))
+        snap = stats.snapshot(granularity="1m")
+        self.assertEqual(snap.checkpoints.total_since_start, 2)
+        self.assertEqual(snap.checkpoints.last_5m, 2)
+        self.assertEqual(snap.checkpoints.last_1h, 2)
+        self.assertEqual(snap.checkpoints.last_24h, 2)
+        self.assertEqual(snap.latency.rolling_avg_ms, 8.0)
+        self.assertEqual(snap.latency.rolling_window_samples, 2)
+        self.assertEqual(snap.latency.last_ms, 4.0)
+        self.assertEqual(snap.latency.worst_ms, 12.0)
+        self.assertEqual(snap.latency.worst_at, "2026-12-22T01:00:00.000Z")
+        self.assertEqual(len(snap.latency.avg_history), 1)
+        self.assertEqual(snap.latency.avg_history[0].avg_ms, 8.0)
+        self.assertEqual(snap.latency.avg_history[0].max_ms, 12.0)
+        self.assertEqual(snap.latency.avg_history[0].count, 2)
+        self.assertEqual(snap.latency.avg_history[0].timestamp, "2026-12-22T01:00:00Z")
+
+        # 5m boundary: +299s still included, +300s expires from last_5m only
+        mono[0] = 1299.0
+        wall[0] = datetime(2026, 12, 22, 1, 4, 59, tzinfo=UTC)
+        self.assertEqual(stats.snapshot().checkpoints.last_5m, 2)
+        mono[0] = 1300.0
+        wall[0] = datetime(2026, 12, 22, 1, 5, 0, tzinfo=UTC)
+        snap_5m = stats.snapshot()
+        self.assertEqual(snap_5m.checkpoints.last_5m, 0)
+        self.assertEqual(snap_5m.checkpoints.last_1h, 2)
+        self.assertEqual(snap_5m.checkpoints.last_24h, 2)
+
+        # Record new worst latency and evict oldest from rolling_window_size=2
+        stats.record(20.0)
+        snap_worst = stats.snapshot()
+        self.assertEqual(snap_worst.latency.rolling_avg_ms, 12.0)
+        self.assertEqual(snap_worst.latency.worst_ms, 20.0)
+        self.assertEqual(snap_worst.latency.worst_at, "2026-12-22T01:05:00.000Z")
+
+        # Add more minutes to verify 1m/5m/1h roll-ups and max_points truncation
+        for offset_min, latency_ms in ((10, 6.0), (11, 8.0)):
+            mono[0] = 1000.0 + offset_min * 60.0
+            wall[0] = datetime(2026, 12, 22, 1, offset_min, 0, tzinfo=UTC)
+            stats.record(latency_ms)
+
+        snap_1m = stats.snapshot(granularity="1m", max_points=3)
+        self.assertEqual(
+            [p.timestamp for p in snap_1m.latency.avg_history],
+            ["2026-12-22T01:05:00Z", "2026-12-22T01:10:00Z", "2026-12-22T01:11:00Z"],
+        )
+
+        # 5m roll-up merges 01:10 (6ms, n=1) and 01:11 (8ms, n=1) -> avg 7.0, max 8.0, count 2
+        snap_5m_roll = stats.snapshot(granularity="5m", max_points=12)
+        self.assertEqual(
+            [(p.timestamp, p.avg_ms, p.max_ms, p.count) for p in snap_5m_roll.latency.avg_history],
+            [
+                ("2026-12-22T01:00:00Z", 8.0, 12.0, 2),
+                ("2026-12-22T01:05:00Z", 20.0, 20.0, 1),
+                ("2026-12-22T01:10:00Z", 7.0, 8.0, 2),
+            ],
+        )
+
+        # 1h roll-up merges all 5 writes (12+4+20+6+8 = 50 / 5 = 10.0)
+        snap_1h_roll = stats.snapshot(granularity="1h", max_points=12)
+        self.assertEqual(
+            [(p.timestamp, p.avg_ms, p.max_ms, p.count) for p in snap_1h_roll.latency.avg_history],
+            [("2026-12-22T01:00:00Z", 10.0, 20.0, 5)],
+        )
+
+        # 1h boundary: minute 0 (at mono=1000 -> min_idx=16) expires when now_min=76 (mono=4600)
+        mono[0] = 4600.0
+        wall[0] = datetime(2026, 12, 22, 2, 0, 0, tzinfo=UTC)
+        snap_1h = stats.snapshot()
+        self.assertEqual(snap_1h.checkpoints.last_1h, 3)
+        self.assertEqual(snap_1h.checkpoints.last_24h, 5)
+
+        # 24h boundary and ring-buffer slot reuse after wraparound (exact same modulo slot)
+        mono[0] = 1000.0 + 1440.0 * 60.0
+        wall[0] = datetime(2026, 12, 23, 1, 0, 0, tzinfo=UTC)
+        snap_24h = stats.snapshot()
+        self.assertEqual(snap_24h.checkpoints.last_24h, 3)
+        self.assertEqual(snap_24h.checkpoints.total_since_start, 5)
+        # Reuses sec_idx % 300 and min_idx % 1440 slots previously written at mono=1000.0
+        stats.record(2.0)
+        snap_wrap = stats.snapshot()
+        self.assertEqual(snap_wrap.checkpoints.total_since_start, 6)
+        self.assertEqual(snap_wrap.checkpoints.last_5m, 1)
+        self.assertEqual(snap_wrap.checkpoints.last_1h, 1)
+        self.assertEqual(snap_wrap.checkpoints.last_24h, 4)
+
+    def test_live_metrics_endpoint_passive_router_collection_and_auth(self) -> None:
+        from dapr_ledger.reference.stats import LiveStatsCollector
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pub_path = Path(tmp) / "local.pub.pem"
+            signer = LocalSigner(Path(tmp) / "local.pem", public_key_export_path=pub_path)
+            pub = InMemoryEventPublisher()
+            runtime = LedgerRuntime.create(
+                app_id="config-ledger",
+                storage=InMemoryLedgerStorage(),
+                signer=signer,
+                publisher=pub,
+                background_worker=False,
+            )
+            ledger = runtime.get_ledger("app_config_ledger", stream_key="stream_key")
+            asyncio.run(
+                ledger.append(
+                    {"rps": 100}, actor="alice@example.com", notes="v1", stream_key="rate-limits"
+                )
+            )
+            asyncio.run(
+                ledger.append(
+                    {"rps": 200}, actor="alice@example.com", notes="v2", stream_key="rate-limits"
+                )
+            )
+            asyncio.run(runtime.flush())
+            ev1 = pub.events[0].model_dump(mode="json")
+            ev2 = pub.events[1].model_dump(mode="json")
+
+            mono = [100.0]
+
+            def _tick() -> float:
+                mono[0] += 0.005
+                return mono[0]
+
+            collector = LiveStatsCollector(
+                monotonic_clock=_tick,
+                wall_clock=lambda: datetime(2026, 12, 22, 1, 30, 0, tzinfo=UTC),
+            )
+            app = create_app(
+                storage=InMemoryCheckpointStorage(),
+                key_resolver=LocalPemKeyResolver(key_path=pub_path),
+                policy=AllowlistPolicy(AllowlistConfig(allow_all_local=True)),
+                authenticator=Authenticator(mode="insecure-headers"),
+                app_api_token="tok",
+                read_role="Ledger.Reader",
+                live_stats=collector,
+                config=ReferenceConfig.from_env({"DAPR_LEDGER_INSECURE_DEV": "1"}),
+            )
+
+            with TestClient(app) as client:
+                # Auth and READ_ROLE enforcement
+                self.assertEqual(client.get("/metrics/live").status_code, 401)
+                self.assertEqual(
+                    client.get("/metrics/live", headers={"X-Actor": "bob"}).status_code, 403
+                )
+                read_hdrs = {"X-Actor": "auditor", "X-Roles": "Ledger.Reader"}
+                dapr_hdrs = {"dapr-api-token": "tok"}
+
+                # Initial snapshot is empty and defaults to 5m / 12 points
+                initial = client.get("/metrics/live", headers=read_hdrs)
+                self.assertEqual(initial.status_code, 200)
+                self.assertEqual(initial.json()["checkpoints"]["total_since_start"], 0)
+                self.assertEqual(initial.json()["latency"]["history_granularity"], "5m")
+                self.assertEqual(initial.json()["latency"]["history_max_points"], 12)
+
+                # Explicit granularity / max_points query params and validation errors
+                r_1m = client.get(
+                    "/metrics/live",
+                    params={"granularity": "1m", "max_points": 5},
+                    headers=read_hdrs,
+                )
+                self.assertEqual(r_1m.status_code, 200)
+                self.assertEqual(r_1m.json()["latency"]["history_granularity"], "1m")
+                self.assertEqual(r_1m.json()["latency"]["history_max_points"], 5)
+
+                r_1h = client.get(
+                    "/metrics/live",
+                    params={"granularity": "1h", "max_points": 24},
+                    headers=read_hdrs,
+                )
+                self.assertEqual(r_1h.status_code, 200)
+                self.assertEqual(r_1h.json()["latency"]["history_granularity"], "1h")
+                self.assertEqual(r_1h.json()["latency"]["history_max_points"], 24)
+
+                for bad_params in (
+                    {"granularity": "2m"},
+                    {"max_points": 0},
+                    {"max_points": 1441},
+                ):
+                    self.assertEqual(
+                        client.get(
+                            "/metrics/live", params=bad_params, headers=read_hdrs
+                        ).status_code,
+                        422,
+                    )
+
+                # Malformed JSON (DROP) and out-of-order version gap (RETRY) do not count
+                self.assertEqual(
+                    client.post(
+                        "/events/ledger-entries",
+                        content=b"{not-json",
+                        headers={**dapr_hdrs, "content-type": "application/json"},
+                    ).json(),
+                    {"status": "DROP"},
+                )
+                self.assertEqual(
+                    client.post(
+                        "/events/ledger-entries", json=_cloudevent(ev2), headers=dapr_hdrs
+                    ).json(),
+                    {"status": "RETRY"},
+                )
+                after_ignored = client.get("/metrics/live", headers=read_hdrs).json()
+                self.assertEqual(after_ignored["checkpoints"]["total_since_start"], 0)
+                self.assertIsNone(after_ignored["latency"]["rolling_avg_ms"])
+
+                # Valid checkpoint write increments windows and records latency
+                self.assertEqual(
+                    client.post(
+                        "/events/ledger-entries", json=_cloudevent(ev1), headers=dapr_hdrs
+                    ).json(),
+                    {"status": "SUCCESS"},
+                )
+                snap = client.get("/metrics/live", headers=read_hdrs).json()
+                self.assertEqual(snap["checkpoints"]["total_since_start"], 1)
+                self.assertEqual(snap["checkpoints"]["last_5m"], 1)
+                self.assertEqual(snap["checkpoints"]["last_1h"], 1)
+                self.assertEqual(snap["checkpoints"]["last_24h"], 1)
+                self.assertGreater(snap["latency"]["rolling_avg_ms"], 0.0)
+                self.assertEqual(snap["latency"]["last_ms"], snap["latency"]["worst_ms"])
+                self.assertEqual(snap["latency"]["worst_at"], "2026-12-22T01:30:00.000Z")
+                self.assertEqual(len(snap["latency"]["avg_history"]), 1)
+                self.assertEqual(snap["latency"]["avg_history"][0]["count"], 1)
+
+                # Core receiver stays unwrapped on app.state
+                self.assertIsInstance(app.state.receiver, CheckpointReceiver)
 
 
 if __name__ == "__main__":
