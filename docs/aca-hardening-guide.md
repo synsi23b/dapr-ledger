@@ -87,7 +87,7 @@ Giving `ca-nginx` a Dapr sidecar and proxying through `/v1.0/invoke/<app>/method
 
 ### Protecting custom Dapr subscribers too
 
-If another backend (for example `ca-worktype-mirror`) mounts pub/sub routes using `mount_dapr_pubsub` from `dapr_ledger.fastapi`, pass ACA's auto-injected token so it gets the exact same `401` guard as `ca-checkpoint-receiver`:
+If another backend (for example `ca-worktype-mirror`) mounts pub/sub routes using `mount_dapr_pubsub` from `dapr_ledger.fastapi`, pass ACA's auto-injected token so it gets the exact same `401` guard as `ca-checkpoint-receiver` (`mount_dapr_pubsub` requires a non-empty token and fails fast if unset):
 
 ```python
 import os
@@ -96,7 +96,7 @@ from dapr_ledger.fastapi import DaprPubSubRoute, mount_dapr_pubsub
 mount_dapr_pubsub(
     app,
     DaprPubSubRoute(handler=subscriber, pubsub_name="pubsub", topic="ledger-entries"),
-    app_api_token=os.environ.get("APP_API_TOKEN"),
+    app_api_token=os.environ["APP_API_TOKEN"],
 )
 ```
 

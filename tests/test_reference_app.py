@@ -91,7 +91,9 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 key_resolver=LocalPemKeyResolver(key_path=pub_path),
                 policy=AllowlistPolicy(AllowlistConfig(allow_all_local=True)),
                 authenticator=Authenticator(mode="local", dev_secret=secret),
-                config=ReferenceConfig.from_env({"DAPR_LEDGER_INSECURE_DEV": "1"}),
+                config=ReferenceConfig.from_env(
+                    {"DAPR_LEDGER_INSECURE_DEV": "1", "APP_API_TOKEN": "dev-token"}
+                ),
             )
             self.assertEqual(app.version, dapr_ledger.__version__)
 
@@ -111,7 +113,9 @@ class TestReferenceFastApiApp(unittest.TestCase):
 
             with TestClient(app) as client:
                 self.assertEqual(client.get("/health").status_code, 200)
-                sub = client.get("/dapr/subscribe")
+                self.assertEqual(client.get("/dapr/subscribe").status_code, 401)
+                dapr_headers = {"dapr-api-token": "dev-token"}
+                sub = client.get("/dapr/subscribe", headers=dapr_headers)
                 self.assertEqual(sub.status_code, 200)
                 self.assertEqual(sub.json()[0]["topic"], "ledger-entries")
 
@@ -121,7 +125,9 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 self.assertEqual(bad_bearer.status_code, 401)
                 self.assertEqual(bad_bearer.headers.get("www-authenticate"), "Bearer")
 
-                r = client.post("/events/ledger-entries", json=_cloudevent(ev1))
+                r = client.post(
+                    "/events/ledger-entries", json=_cloudevent(ev1), headers=dapr_headers
+                )
                 self.assertEqual(r.json(), {"status": "SUCCESS"})
 
                 headers = {"Authorization": f"Bearer {token}"}
@@ -158,8 +164,29 @@ class TestReferenceFastApiApp(unittest.TestCase):
             asyncio.run(runtime.flush())
             ev1 = pub.events[0].model_dump(mode="json")
 
+            for bad_dev_env in (
+                {"DAPR_LEDGER_INSECURE_DEV": "1"},
+                {"DAPR_LEDGER_INSECURE_DEV": "1", "APP_API_TOKEN": "   "},
+            ):
+                with self.assertRaisesRegex(ValueError, "APP_API_TOKEN"):
+                    create_app(
+                        storage=InMemoryCheckpointStorage(),
+                        key_resolver=LocalPemKeyResolver(key_path=pub_path),
+                        policy=AllowlistPolicy(AllowlistConfig(allow_all_local=True)),
+                        authenticator=Authenticator(mode="local", dev_secret="x" * 32),
+                        config=ReferenceConfig.from_env(bad_dev_env),
+                    )
+
             dev_env = {"APP_API_TOKEN": "env-app-secret", "DAPR_LEDGER_INSECURE_DEV": "1"}
             with patch.dict(os.environ, dev_env):
+                with self.assertRaisesRegex(ValueError, "APP_API_TOKEN"):
+                    create_app(
+                        storage=InMemoryCheckpointStorage(),
+                        key_resolver=LocalPemKeyResolver(key_path=pub_path),
+                        policy=AllowlistPolicy(AllowlistConfig(allow_all_local=True)),
+                        authenticator=Authenticator(mode="local", dev_secret="x" * 32),
+                        app_api_token="",
+                    )
                 app_env = create_app(
                     storage=InMemoryCheckpointStorage(),
                     key_resolver=LocalPemKeyResolver(key_path=pub_path),
@@ -184,6 +211,16 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 res = client.post("/events/ledger-entries", json=_cloudevent(ev1), headers=good)
                 self.assertEqual(res.status_code, 200)
                 self.assertEqual(res.json(), {"status": "SUCCESS"})
+
+                # Clearing app_api_token at runtime fails closed with 401
+                app_env.state.app_api_token = None
+                self.assertEqual(client.get("/dapr/subscribe", headers=good).status_code, 401)
+                self.assertEqual(
+                    client.post(
+                        "/events/ledger-entries", json=_cloudevent(ev1), headers=good
+                    ).status_code,
+                    401,
+                )
 
             with patch.dict(os.environ, dev_env):
                 app_arg = create_app(
@@ -376,10 +413,19 @@ class TestReferenceFastApiApp(unittest.TestCase):
             )
             resolver = LocalPemKeyResolver(key_path=pub_path)
 
-            # Defaults refuse to start and say why
+            # APP_API_TOKEN is required even when DAPR_LEDGER_INSECURE_DEV=1
+            for cfg_missing_tok in (
+                ReferenceConfig.from_env({}),
+                ReferenceConfig.from_env({"DAPR_LEDGER_INSECURE_DEV": "1"}),
+            ):
+                with self.assertRaises(ValueError) as ctx_tok:
+                    create_app(config=cfg_missing_tok)
+                self.assertIn("APP_API_TOKEN", str(ctx_tok.exception))
+
+            # Other insecure defaults refuse to start and say why
             with self.assertRaises(ValueError) as ctx:
-                create_app(config=ReferenceConfig.from_env({}))
-            for needle in ("in-memory", "AUTH_MODE=local", "APP_API_TOKEN"):
+                create_app(config=ReferenceConfig.from_env({"APP_API_TOKEN": "app-secret"}))
+            for needle in ("in-memory", "AUTH_MODE=local"):
                 self.assertIn(needle, str(ctx.exception))
 
             class _DurableStorage:
@@ -514,7 +560,11 @@ class TestReferenceFastApiApp(unittest.TestCase):
             policy=AllowlistPolicy(AllowlistConfig(allow_all_local=True)),
             authenticator=Authenticator(mode="local", dev_secret="x" * 32),
             config=ReferenceConfig.from_env(
-                {"DAPR_LEDGER_INSECURE_DEV": "1", "ATTESTATION_CLOCK_SKEW_SECONDS": "5"}
+                {
+                    "DAPR_LEDGER_INSECURE_DEV": "1",
+                    "APP_API_TOKEN": "dev-tok",
+                    "ATTESTATION_CLOCK_SKEW_SECONDS": "5",
+                }
             ),
         )
         with TestClient(skew_app):
@@ -814,6 +864,7 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 "AZURE_STORAGE_CONNECTION_STRING": "UseDevelopmentStorage=true",
                 "INCIDENTS_CONTAINER": "worm-incidents",
                 "KEY_RESOLVER_BACKEND": "azure",
+                "APP_API_TOKEN": "az-tok",
             }
         )
         self.assertEqual(cfg_az.incidents_container, "worm-incidents")
@@ -837,7 +888,9 @@ class TestReferenceFastApiApp(unittest.TestCase):
             key_resolver=LocalPemKeyResolver(inline_pems={}),
             policy=AllowlistPolicy(AllowlistConfig(allow_all_local=True)),
             authenticator=Authenticator(mode="insecure-headers"),
-            config=ReferenceConfig.from_env({"DAPR_LEDGER_INSECURE_DEV": "1"}),
+            config=ReferenceConfig.from_env(
+                {"DAPR_LEDGER_INSECURE_DEV": "1", "APP_API_TOKEN": "dev-tok"}
+            ),
         )
         import httpx2
 
@@ -856,7 +909,10 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 resp = await aclient.post(
                     "/events/ledger-entries",
                     content=_agen(),
-                    headers={"content-type": "application/json"},
+                    headers={
+                        "content-type": "application/json",
+                        "dapr-api-token": "dev-tok",
+                    },
                 )
             return resp.status_code, yielded
 
@@ -870,7 +926,10 @@ class TestReferenceFastApiApp(unittest.TestCase):
             r_bad_json = client.post(
                 "/events/ledger-entries",
                 content=b"{not-json",
-                headers={"content-type": "application/json"},
+                headers={
+                    "content-type": "application/json",
+                    "dapr-api-token": "dev-tok",
+                },
             )
             self.assertEqual(r_bad_json.status_code, 200)
             self.assertEqual(r_bad_json.json(), {"status": "DROP"})
@@ -1005,7 +1064,9 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 storage=InMemoryCheckpointStorage(),
                 policy=AllowlistPolicy(AllowlistConfig(allow_all_local=True)),
                 authenticator=Authenticator(mode="insecure-headers"),
-                config=ReferenceConfig.from_env({"DAPR_LEDGER_INSECURE_DEV": "1"}),
+                config=ReferenceConfig.from_env(
+                    {"DAPR_LEDGER_INSECURE_DEV": "1", "APP_API_TOKEN": "dev-tok"}
+                ),
             )
             with TestClient(owned_app):
                 pass
@@ -1182,6 +1243,7 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 "ALLOWLIST_PATH": str(allow_p),
                 "AUTH_MODE": "insecure-headers",
                 "DAPR_LEDGER_INSECURE_DEV": "1",
+                "APP_API_TOKEN": "dev-tok",
             }
             for fmt, expect_log_cfg in (("json", True), ("text", False)):
                 cfg = ReferenceConfig.from_env({**base_env, "LOG_FORMAT": fmt})
@@ -1212,6 +1274,7 @@ class TestReferenceFastApiApp(unittest.TestCase):
                         "ALLOWLIST_PATH": str(allow_p),
                         "AUTH_MODE": "insecure-headers",
                         "DAPR_LEDGER_INSECURE_DEV": "1",
+                        "APP_API_TOKEN": "dev-tok",
                         "STARTUP_RETRY_ATTEMPTS": "2",
                         "STARTUP_RETRY_DELAY_SECONDS": "0",
                     }
@@ -1399,6 +1462,7 @@ class TestReferenceFastApiApp(unittest.TestCase):
         cfg = ReferenceConfig.from_env(
             {
                 "DAPR_LEDGER_INSECURE_DEV": "1",
+                "APP_API_TOKEN": "dev-tok",
                 "AUTH_MODE": "insecure-headers",
                 "DAPR_PUBSUB_NAME": "custom-pubsub",
                 "LEDGER_TOPIC": "custom-ledger-topic",
@@ -1410,7 +1474,7 @@ class TestReferenceFastApiApp(unittest.TestCase):
             config=cfg,
         )
         with TestClient(app) as client:
-            sub = client.get("/dapr/subscribe")
+            sub = client.get("/dapr/subscribe", headers={"dapr-api-token": "dev-tok"})
             self.assertEqual(sub.status_code, 200)
             self.assertEqual(
                 sub.json(),
@@ -1441,7 +1505,11 @@ class TestReferenceFastApiApp(unittest.TestCase):
             storage=InMemoryCheckpointStorage(),
             policy=AllowlistPolicy(AllowlistConfig(allow_all_local=True)),
             config=ReferenceConfig.from_env(
-                {"DAPR_LEDGER_INSECURE_DEV": "1", "AUTH_MODE": "insecure-headers"}
+                {
+                    "DAPR_LEDGER_INSECURE_DEV": "1",
+                    "APP_API_TOKEN": "dev-tok",
+                    "AUTH_MODE": "insecure-headers",
+                }
             ),
         )
         with TestClient(default_app) as client:
@@ -1456,6 +1524,7 @@ class TestReferenceFastApiApp(unittest.TestCase):
             config=ReferenceConfig.from_env(
                 {
                     "DAPR_LEDGER_INSECURE_DEV": "1",
+                    "APP_API_TOKEN": "dev-tok",
                     "AUTH_MODE": "insecure-headers",
                     "DASHBOARD_ENABLED": "true",
                 }

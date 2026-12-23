@@ -83,16 +83,21 @@ class TestFastApiIngress(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(TypeError):
                 DaprPubSubRoute(handler="not-a-handler")  # type: ignore[arg-type]
 
-            with self.assertRaises(ValueError):
-                mount_dapr_pubsub(FastAPI(), sub, max_event_bytes=0)
-            with self.assertRaises(ValueError):
-                mount_dapr_pubsub(FastAPI(), sub, max_event_bytes=True)
-            with self.assertRaises(ValueError):
-                mount_dapr_pubsub(FastAPI(), [])
             with self.assertRaises(TypeError):
-                mount_dapr_pubsub(FastAPI(), "bad-route")  # type: ignore[arg-type]
+                mount_dapr_pubsub(FastAPI(), sub)  # type: ignore[call-arg]
+            for bad_token in (None, "", "   ", 123):
+                with self.assertRaises(ValueError):
+                    mount_dapr_pubsub(FastAPI(), sub, app_api_token=bad_token)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                mount_dapr_pubsub(FastAPI(), sub, app_api_token="tok", max_event_bytes=0)
+            with self.assertRaises(ValueError):
+                mount_dapr_pubsub(FastAPI(), sub, app_api_token="tok", max_event_bytes=True)
+            with self.assertRaises(ValueError):
+                mount_dapr_pubsub(FastAPI(), [], app_api_token="tok")
             with self.assertRaises(TypeError):
-                mount_dapr_pubsub(FastAPI(), ["bad-item"])  # type: ignore[list-item]
+                mount_dapr_pubsub(FastAPI(), "bad-route", app_api_token="tok")  # type: ignore[arg-type]
+            with self.assertRaises(TypeError):
+                mount_dapr_pubsub(FastAPI(), ["bad-item"], app_api_token="tok")  # type: ignore[list-item]
             with self.assertRaises(ValueError):
                 mount_dapr_pubsub(
                     FastAPI(),
@@ -100,6 +105,7 @@ class TestFastApiIngress(unittest.IsolatedAsyncioTestCase):
                         DaprPubSubRoute(handler=sub, topic="t1", route="/events/same"),
                         DaprPubSubRoute(handler=sub, topic="t2", route="/events/same"),
                     ],
+                    app_api_token="tok",
                 )
             with self.assertRaises(ValueError):
                 mount_dapr_pubsub(
@@ -108,6 +114,7 @@ class TestFastApiIngress(unittest.IsolatedAsyncioTestCase):
                         DaprPubSubRoute(handler=sub, topic="same-topic", route="/events/a"),
                         DaprPubSubRoute(handler=sub, topic="same-topic", route="/events/b"),
                     ],
+                    app_api_token="tok",
                 )
 
             real_import = builtins.__import__
@@ -119,7 +126,7 @@ class TestFastApiIngress(unittest.IsolatedAsyncioTestCase):
 
             with patch("builtins.__import__", side_effect=_block_fastapi):
                 with self.assertRaisesRegex(ImportError, "dapr-ledger\\[fastapi\\]"):
-                    mount_dapr_pubsub(FastAPI(), sub)
+                    mount_dapr_pubsub(FastAPI(), sub, app_api_token="tok")
 
     async def test_single_multi_route_lifespan_token_and_size_limits(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -237,7 +244,12 @@ class TestFastApiIngress(unittest.IsolatedAsyncioTestCase):
 
             # Single subscriber shorthand (and list of bare subscribers) without /dapr/subscribe
             app_no_sub = FastAPI()
-            ret = mount_dapr_pubsub(app_no_sub, [sub_wt], register_subscribe_route=False)
+            ret = mount_dapr_pubsub(
+                app_no_sub,
+                [sub_wt],
+                app_api_token="no-sub-tok",
+                register_subscribe_route=False,
+            )
             self.assertEqual(
                 ret,
                 [
@@ -250,7 +262,12 @@ class TestFastApiIngress(unittest.IsolatedAsyncioTestCase):
             )
             with TestClient(app_no_sub) as client:
                 self.assertEqual(client.get("/dapr/subscribe").status_code, 404)
-                ok2 = client.post("/events/ledger-entries", json=ev_wt)
+                self.assertEqual(client.post("/events/ledger-entries", json=ev_wt).status_code, 401)
+                ok2 = client.post(
+                    "/events/ledger-entries",
+                    headers={"dapr-api-token": "no-sub-tok"},
+                    json=ev_wt,
+                )
                 self.assertEqual(ok2.status_code, 200)
                 self.assertEqual(ok2.json(), {"status": "SUCCESS"})
 
@@ -277,6 +294,19 @@ class TestFastApiIngress(unittest.IsolatedAsyncioTestCase):
                     ).json(),
                     {"status": "SUCCESS"},
                 )
+                for missing in (None, ""):
+                    app_lazy.state.token = missing
+                    self.assertEqual(
+                        client.post("/events/ledger-entries", json=ev_wt).status_code, 401
+                    )
+                    self.assertEqual(
+                        client.post(
+                            "/events/ledger-entries",
+                            headers={"dapr-api-token": "dyn-tok"},
+                            json=ev_wt,
+                        ).status_code,
+                        401,
+                    )
 
 
 if __name__ == "__main__":

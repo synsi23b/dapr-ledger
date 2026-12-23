@@ -308,7 +308,7 @@ These environment variables control the FastAPI server:
 | `CHECKPOINT_DIR` | Directory for `FileCheckpointStorage` state and logs (default `/data/checkpoint-store`) |
 | `CHECKPOINT_WORM_FILE` / `CHECKPOINT_INCIDENTS_FILE` | Separate append-only `.jsonl` paths, such as a `chattr +a` mount |
 | `AUTH_MODE` | `entra` or `easyauth` (`local` uses HS256 with a 32-byte `DEV_JWT_SECRET`, and `insecure-headers` trusts `X-Actor` for development only) |
-| `APP_API_TOKEN` | Required. Dapr must send it as `dapr-api-token` on the event route. On Azure Container Apps with managed Dapr, leave this unset in your container env config—ACA [automatically injects `APP_API_TOKEN` per revision](https://learn.microsoft.com/en-us/azure/container-apps/dapr-authentication-token), and setting it manually will mismatch the sidecar header |
+| `APP_API_TOKEN` | Required in all modes (including `DAPR_LEDGER_INSECURE_DEV=1`). Dapr must send it as `dapr-api-token` on the event route. On Azure Container Apps with managed Dapr, leave this unset in your container env config—ACA [automatically injects `APP_API_TOKEN` per revision](https://learn.microsoft.com/en-us/azure/container-apps/dapr-authentication-token), and setting it manually will mismatch the sidecar header |
 | `ALLOWLIST_JSON` / `ALLOWLIST_PATH` | Required |
 | `DAPR_PUBSUB_NAME` | Dapr pub/sub component name returned by `/dapr/subscribe` (default `pubsub`) |
 | `LEDGER_TOPIC` | Dapr pub/sub topic name returned by `/dapr/subscribe` (default `ledger-entries`) |
@@ -337,7 +337,7 @@ docker build -t dapr-ledger-checkpoint .
 docker build --build-arg EXTRAS=fastapi -t dapr-ledger-checkpoint .
 docker run -p 8000:8000 --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --env-file checkpoint.env dapr-ledger-checkpoint
 # local try-out only:
-docker run -p 8000:8000 -e DAPR_LEDGER_INSECURE_DEV=1 -e AUTH_MODE=insecure-headers dapr-ledger-checkpoint
+docker run -p 8000:8000 -e DAPR_LEDGER_INSECURE_DEV=1 -e AUTH_MODE=insecure-headers -e APP_API_TOKEN=dev-app-token dapr-ledger-checkpoint
 ```
 
 ### Offline auditing and reconciliation

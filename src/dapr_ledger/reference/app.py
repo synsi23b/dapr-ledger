@@ -180,18 +180,23 @@ def create_app(
 ) -> FastAPI:
     """Create the reference FastAPI Checkpoint Receiver application.
 
-    Refuses insecure settings (in-memory storage, dev auth modes, no APP_API_TOKEN) unless
-    DAPR_LEDGER_INSECURE_DEV=1 is set.
+    Requires APP_API_TOKEN (or an explicit non-empty app_api_token argument) in all modes,
+    including DAPR_LEDGER_INSECURE_DEV=1. Refuses other insecure settings (in-memory storage,
+    dev auth modes) unless DAPR_LEDGER_INSECURE_DEV=1 is set.
     """
     cfg = config or ReferenceConfig.from_env()
     resolved_app_api_token = (
         app_api_token.strip() or None if app_api_token is not None else cfg.app_api_token
     )
+    if not resolved_app_api_token:
+        raise ValueError(
+            "APP_API_TOKEN is required (even with DAPR_LEDGER_INSECURE_DEV=1): "
+            "set APP_API_TOKEN or pass app_api_token to create_app()."
+        )
     problems = insecure_settings(
         storage=storage,
         storage_backend=cfg.storage_backend,
         auth_mode=authenticator.mode if authenticator is not None else cfg.auth_mode,
-        app_api_token=resolved_app_api_token,
         key_resolver=key_resolver,
         key_resolver_backend=cfg.key_resolver_backend,
         allowed_vault_hosts=cfg.allowed_vault_hosts,
