@@ -38,7 +38,22 @@ from dapr_ledger.signing import KeyResolver
 from dapr_ledger.storage import LedgerStorage
 from dapr_ledger.storage import WormLedgerReader as WormLedgerReader
 from dapr_ledger.storage import WormStreamReader as WormStreamReader
+from dapr_ledger.watermark import (
+    DEFAULT_WATERMARK_KEY_PREFIX,
+    AzureBlobWatermarkStore,
+    DaprStateWatermarkStore,
+    FileWatermarkStore,
+    WatermarkStore,
+)
 from dapr_ledger.worm import OfflineWormReader
+from dapr_ledger.worm_publisher import (
+    DEFAULT_WORM_KEY_PREFIX,
+    AzureBlobWormPublisher,
+    AzureBlobWormReader,
+    DaprStateWormPublisher,
+    DaprStateWormReader,
+    FileWormPublisher,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -136,8 +151,60 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--worm-source",
-        choices=("receiver", "azure", "jsonl"),
+        choices=("receiver", "azure", "jsonl", "dapr"),
         help="Authoritative WORM source (default: WORM_SOURCE or receiver)",
+    )
+    parser.add_argument(
+        "--worm-statestore",
+        help="Dapr state store name for direct-WORM events (default: worm-statestore)",
+    )
+    parser.add_argument(
+        "--worm-key-prefix",
+        help=f"Dapr state key prefix for direct-WORM events (default: {DEFAULT_WORM_KEY_PREFIX})",
+    )
+    parser.add_argument(
+        "--publisher-backend",
+        choices=("auto", "pubsub", "azure-blob", "dapr-state", "file", "none"),
+        help="Publisher backend for producer_ahead replay (default: auto)",
+    )
+    parser.add_argument(
+        "--fail-on-ahead",
+        action="store_true",
+        default=None,
+        help="Exit non-zero when producer is ahead of WORM and entries are not replayed",
+    )
+    parser.add_argument(
+        "--max-ahead-age",
+        type=float,
+        help="Fail when oldest un-checkpointed producer entry exceeds this age in seconds",
+    )
+    parser.add_argument(
+        "--full-verify",
+        action="store_true",
+        default=None,
+        help="Verify all WORM records instead of fast cursor-tip checks",
+    )
+    parser.add_argument(
+        "--watermark-backend",
+        choices=("none", "azure", "file", "dapr"),
+        help="Incremental verification watermark backend (default: auto-detect or none)",
+    )
+    parser.add_argument(
+        "--watermark-container",
+        help="Azure Blob container for verification watermarks (default: reconcile-state)",
+    )
+    parser.add_argument(
+        "--watermark-file",
+        type=Path,
+        help="Local JSON file path for verification watermarks",
+    )
+    parser.add_argument(
+        "--watermark-statestore",
+        help="Dapr state store name for verification watermarks (default: statestore)",
+    )
+    parser.add_argument(
+        "--watermark-key-prefix",
+        help=f"Dapr state key prefix for watermarks (default: {DEFAULT_WATERMARK_KEY_PREFIX})",
     )
     parser.add_argument(
         "--receiver-url", help="CheckpointReceiver HTTP URL (default: RECEIVER_URL)"
@@ -203,7 +270,18 @@ class ReconcileGateConfig:
     mongo_heads_collection: str
     mongo_cursors_collection: str
     mongo_auto_create_indexes: bool
-    worm_source: Literal["receiver", "azure", "jsonl"]
+    worm_source: Literal["receiver", "azure", "jsonl", "dapr"]
+    worm_statestore: str
+    worm_key_prefix: str
+    publisher_backend: Literal["auto", "pubsub", "azure-blob", "dapr-state", "file", "none"]
+    fail_on_ahead: bool
+    max_ahead_age_seconds: float | None
+    full_verify: bool
+    watermark_backend: Literal["none", "azure", "file", "dapr"]
+    watermark_container: str
+    watermark_file: Path | None
+    watermark_statestore: str
+    watermark_key_prefix: str
     receiver_url: str | None
     receiver_bearer_token: str | None
     receiver_entra_scope: str | None
@@ -321,10 +399,6 @@ class ReconcileGateConfig:
             or env.get("DAPR_HTTP_PORT", "").strip()
             or shutdown_dapr
         )
-        has_dapr_sidecar = storage_backend == "dapr" or dapr_env_present
-        dapr_http_url = (
-            resolve_dapr_http_url(args.dapr_url, environ=env) if has_dapr_sidecar else None
-        )
         dapr_api_token = resolve_dapr_api_token(
             args.dapr_api_token if args.dapr_api_token is not None else ENV_API_TOKEN,
             environ=env,
@@ -339,9 +413,101 @@ class ReconcileGateConfig:
             raise ValueError("dapr_wait_timeout must be finite and >= 0")
 
         worm_raw = args.worm_source or env.get("WORM_SOURCE", "receiver").strip().lower()
-        if worm_raw not in ("receiver", "azure", "jsonl"):
+        if worm_raw not in ("receiver", "azure", "jsonl", "dapr"):
             raise ValueError(f"Unsupported WORM_SOURCE: {worm_raw!r}")
-        worm_source: Literal["receiver", "azure", "jsonl"] = worm_raw  # type: ignore[assignment]
+        worm_source: Literal["receiver", "azure", "jsonl", "dapr"] = worm_raw  # type: ignore[assignment]
+
+        pub_raw = (
+            args.publisher_backend or env.get("RECONCILE_PUBLISHER_BACKEND", "auto").strip().lower()
+        )
+        if pub_raw not in ("auto", "pubsub", "azure-blob", "dapr-state", "file", "none"):
+            raise ValueError(f"Unsupported RECONCILE_PUBLISHER_BACKEND: {pub_raw!r}")
+        publisher_backend: Literal["auto", "pubsub", "azure-blob", "dapr-state", "file", "none"] = (
+            pub_raw  # type: ignore[assignment]
+        )
+
+        fail_on_ahead = (
+            args.fail_on_ahead
+            if args.fail_on_ahead is not None
+            else parse_env_bool(env.get("RECONCILE_FAIL_ON_AHEAD"), default=False)
+        )
+        raw_max_age = (
+            args.max_ahead_age
+            if args.max_ahead_age is not None
+            else (
+                float(val)
+                if (val := env.get("RECONCILE_MAX_AHEAD_AGE_SECONDS", "").strip())
+                else None
+            )
+        )
+        if raw_max_age is not None and (
+            isinstance(raw_max_age, bool) or not math.isfinite(raw_max_age) or raw_max_age < 0
+        ):
+            raise ValueError("max_ahead_age must be finite and >= 0")
+        full_verify = (
+            args.full_verify
+            if args.full_verify is not None
+            else parse_env_bool(env.get("RECONCILE_FULL_VERIFY"), default=False)
+        )
+        watermark_file = args.watermark_file or (
+            Path(raw) if (raw := env.get("RECONCILE_WATERMARK_FILE", "").strip()) else None
+        )
+        env_wm_container = env.get("WATERMARK_CONTAINER", "").strip()
+        env_wm_statestore = env.get("WATERMARK_STATESTORE_NAME", "").strip()
+        wm_raw = (
+            args.watermark_backend or env.get("RECONCILE_WATERMARK_BACKEND", "").strip().lower()
+        )
+        if not wm_raw:
+            if watermark_file is not None:
+                wm_raw = "file"
+            elif args.watermark_container or env_wm_container:
+                wm_raw = "azure"
+            elif args.watermark_statestore or env_wm_statestore:
+                wm_raw = "dapr"
+            else:
+                wm_raw = "none"
+        if wm_raw not in ("none", "azure", "file", "dapr"):
+            raise ValueError(f"Unsupported RECONCILE_WATERMARK_BACKEND: {wm_raw!r}")
+        watermark_backend: Literal["none", "azure", "file", "dapr"] = wm_raw  # type: ignore[assignment]
+        watermark_container = (
+            args.watermark_container or env_wm_container or "reconcile-state"
+        ).strip()
+        if not watermark_container:
+            raise ValueError("watermark_container is required")
+        watermark_statestore = validate_path_segment(
+            args.watermark_statestore or env_wm_statestore or "statestore",
+            "watermark_statestore",
+        )
+        if args.watermark_key_prefix is not None:
+            watermark_key_prefix = args.watermark_key_prefix
+        elif "WATERMARK_KEY_PREFIX" in env:
+            watermark_key_prefix = env["WATERMARK_KEY_PREFIX"].strip()
+        else:
+            watermark_key_prefix = DEFAULT_WATERMARK_KEY_PREFIX
+
+        worm_statestore = validate_path_segment(
+            args.worm_statestore
+            or env.get("WORM_STATESTORE_NAME", "").strip()
+            or "worm-statestore",
+            "worm_statestore",
+        )
+        if args.worm_key_prefix is not None:
+            worm_key_prefix = args.worm_key_prefix
+        elif "WORM_KEY_PREFIX" in env:
+            worm_key_prefix = env["WORM_KEY_PREFIX"].strip()
+        else:
+            worm_key_prefix = DEFAULT_WORM_KEY_PREFIX
+
+        has_dapr_sidecar = (
+            storage_backend == "dapr"
+            or worm_source == "dapr"
+            or publisher_backend in ("pubsub", "dapr-state")
+            or watermark_backend == "dapr"
+            or dapr_env_present
+        )
+        dapr_http_url = (
+            resolve_dapr_http_url(args.dapr_url, environ=env) if has_dapr_sidecar else None
+        )
 
         receiver_url = (
             validate_dapr_url(args.receiver_url)
@@ -472,6 +638,17 @@ class ReconcileGateConfig:
                 else parse_env_bool(env.get("MONGO_AUTO_CREATE_INDEXES"), default=False)
             ),
             worm_source=worm_source,
+            worm_statestore=worm_statestore,
+            worm_key_prefix=worm_key_prefix,
+            publisher_backend=publisher_backend,
+            fail_on_ahead=fail_on_ahead,
+            max_ahead_age_seconds=raw_max_age,
+            full_verify=full_verify,
+            watermark_backend=watermark_backend,
+            watermark_container=watermark_container,
+            watermark_file=watermark_file,
+            watermark_statestore=watermark_statestore,
+            watermark_key_prefix=watermark_key_prefix,
             receiver_url=receiver_url,
             receiver_bearer_token=(
                 args.receiver_bearer_token or env.get("RECEIVER_BEARER_TOKEN", "").strip() or None
@@ -577,14 +754,50 @@ async def open_gate_resources(
                 storage = dapr_storage
 
             publisher: EventPublisher | None = None
-            if dapr_http is not None:
-                dapr_pub = DaprEventPublisher(
+            eff_pub = (
+                (
+                    "dapr-state"
+                    if cfg.worm_source == "dapr"
+                    else ("pubsub" if dapr_http is not None else "none")
+                )
+                if cfg.publisher_backend == "auto"
+                else cfg.publisher_backend
+            )
+            if eff_pub == "pubsub":
+                if dapr_http is None:
+                    raise ValueError("publisher_backend=pubsub requires a Dapr sidecar")
+                publisher = DaprEventPublisher(
                     pubsub_name=cfg.pubsub,
                     ordering_metadata_key=cfg.ordering_metadata_key,
                     http=dapr_http,
                 )
-                stack.push_async_callback(close_resource, dapr_pub)
-                publisher = dapr_pub
+            elif eff_pub == "azure-blob":
+                if not cfg.azure_account_url and not cfg.azure_connection_string:
+                    raise ValueError(
+                        "publisher_backend=azure-blob requires AZURE_STORAGE_ACCOUNT_URL or "
+                        "AZURE_STORAGE_CONNECTION_STRING"
+                    )
+                publisher = AzureBlobWormPublisher(
+                    connection_string=cfg.azure_connection_string,
+                    account_url=cfg.azure_account_url,
+                    container_name=cfg.checkpoints_container,
+                )
+            elif eff_pub == "dapr-state":
+                if dapr_http is None:
+                    raise ValueError("publisher_backend=dapr-state requires a Dapr sidecar")
+                publisher = DaprStateWormPublisher(
+                    store_name=cfg.worm_statestore,
+                    key_prefix=cfg.worm_key_prefix,
+                    http=dapr_http,
+                )
+            elif eff_pub == "file":
+                if cfg.worm_jsonl is None:
+                    raise ValueError(
+                        "publisher_backend=file requires --worm-jsonl or CHECKPOINT_WORM_FILE"
+                    )
+                publisher = FileWormPublisher(cfg.worm_jsonl)
+            if publisher is not None:
+                stack.push_async_callback(close_resource, publisher)
 
             worm_reader: WormLedgerReader
             if cfg.worm_source == "jsonl":
@@ -601,11 +814,25 @@ async def open_gate_resources(
                         "WORM_SOURCE=azure requires AZURE_STORAGE_ACCOUNT_URL or "
                         "AZURE_STORAGE_CONNECTION_STRING"
                     )
-                worm_reader = OfflineWormReader.from_azure_blob(
-                    connection_string=cfg.azure_connection_string,
-                    account_url=cfg.azure_account_url,
-                    checkpoints_container=cfg.checkpoints_container,
-                    incidents_container=cfg.incidents_container,
+                if cfg.watermark_backend != "none" and cfg.mode == "verify" and not cfg.full_verify:
+                    worm_reader = AzureBlobWormReader(
+                        connection_string=cfg.azure_connection_string,
+                        account_url=cfg.azure_account_url,
+                        checkpoints_container=cfg.checkpoints_container,
+                        incidents_container=cfg.incidents_container,
+                    )
+                else:
+                    worm_reader = OfflineWormReader.from_azure_blob(
+                        connection_string=cfg.azure_connection_string,
+                        account_url=cfg.azure_account_url,
+                        checkpoints_container=cfg.checkpoints_container,
+                        incidents_container=cfg.incidents_container,
+                    )
+            elif cfg.worm_source == "dapr":
+                worm_reader = DaprStateWormReader(
+                    store_name=cfg.worm_statestore,
+                    key_prefix=cfg.worm_key_prefix,
+                    http=dapr_http,
                 )
             else:
                 if not cfg.receiver_url:
@@ -639,3 +866,42 @@ async def open_gate_resources(
         finally:
             if cfg.shutdown_dapr_sidecar and dapr_http is not None:
                 await dapr_http.shutdown()
+
+
+@asynccontextmanager
+async def open_watermark_store(
+    cfg: ReconcileGateConfig,
+) -> AsyncIterator[WatermarkStore | None]:
+    """Open the configured verification WatermarkStore (or yield None when disabled)."""
+    if cfg.watermark_backend == "none":
+        yield None
+        return
+    store: WatermarkStore
+    if cfg.watermark_backend == "azure":
+        if not cfg.azure_account_url and not cfg.azure_connection_string:
+            raise ValueError(
+                "watermark_backend=azure requires AZURE_STORAGE_ACCOUNT_URL or "
+                "AZURE_STORAGE_CONNECTION_STRING"
+            )
+        store = AzureBlobWatermarkStore(
+            connection_string=cfg.azure_connection_string,
+            account_url=cfg.azure_account_url,
+            container_name=cfg.watermark_container,
+        )
+    elif cfg.watermark_backend == "file":
+        if cfg.watermark_file is None:
+            raise ValueError(
+                "watermark_backend=file requires --watermark-file or RECONCILE_WATERMARK_FILE"
+            )
+        store = FileWatermarkStore(cfg.watermark_file)
+    else:
+        store = DaprStateWatermarkStore(
+            store_name=cfg.watermark_statestore,
+            dapr_http_url=cfg.dapr_http_url,
+            api_token=cfg.dapr_api_token,
+            key_prefix=cfg.watermark_key_prefix,
+        )
+    try:
+        yield store
+    finally:
+        await close_resource(store)

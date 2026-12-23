@@ -72,7 +72,8 @@ RUN rm -rf \
         /python/cpython-*/lib/python*/lib-dynload/_remote_debugging*.so \
         /python/cpython-*/lib/python*/site-packages/pip* \
     && find /app/.venv/bin -maxdepth 1 -mindepth 1 \
-        ! -name 'python' ! -name 'python3' ! -name 'python3.*' ! -name 'dapr-ledger-checkpoint' \
+        ! -name 'python' ! -name 'python3' ! -name 'python3.*' \
+        ! -name 'dapr-ledger-checkpoint' ! -name 'dapr-ledger-reconcile' \
         -delete \
     && chmod -R a+rX,go-w /python /app/.venv
 

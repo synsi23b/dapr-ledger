@@ -379,10 +379,76 @@ async def put_checkpoint_if_absent(record):
     if state_get(cp_key) is not None: raise BlobAlreadyExistsError(...)
     state_save(cp_key, record, concurrency="first-write", etag=None)
     cas_advance_anchor_if_higher(cp_anchor_key, record.entry.version)
+```
 
-async def put_cursor(cursor, etag):
-    if etag is None and state_get(cursor_key) is not None:
-        raise PreconditionFailedError(...)
-    _update_index_list(cursors_index_key, add_if_missing=cursor_key)  # single-key CAS
-    state_save(cursor_key, cursor, concurrency="first-write", etag=etag)
+---
+
+## 6. Direct-to-WORM Publishing & Scheduled Cron Verification (No Service Bus)
+
+For small or cost-sensitive deployments that do not want to run Azure Service Bus or an always-on `CheckpointReceiver`, producers can swap `EventPublisher` to write signed `LedgerEntryAppendedEvent` records directly to WORM storage using the existing `Outbox`, per-stream leases, and `BackgroundWorker`:
+
+- **`AzureBlobWormPublisher`**: writes write-once Block Blobs to `{app_id}/{ledger_id}/{stream_key}/{version:010d}.json` with `overwrite=False, if_none_match="*"`. Recommended with a **locked time-based WORM immutability policy** and one container per app.
+- **`DaprStateWormPublisher`**: writes strictly write-once keys (`{key_prefix}:{app_id}:{ledger_id}:{stream_key}:{version:010d}`) to any Dapr State Store with `concurrency="first-write"` and a pre-check for stores like Redis that ignore `first-write` without an ETag. Writes **zero** mutable keys (`cp-anchor`, cursors, or indexes), so it is compatible with locked WORM containers such as `state.azure.blobstorage` v2.
+- **`FileWormPublisher`**: appends events to a local JSONL log using `O_APPEND`, `flock`, and `fsync` (compatible with `chattr +a`).
+
+Configure `attest_interval=None` on producers since integrity is checked out-of-band by comparing producer storage directly against WORM:
+
+```python
+import dapr_ledger
+from dapr_ledger.worm_publisher import AzureBlobWormPublisher
+
+dapr_ledger.configure(
+    storage=storage,
+    signer=signer,
+    publisher=AzureBlobWormPublisher(account_url="https://<acct>.blob.core.windows.net"),
+    attest_interval=None,
+)
+```
+
+On conflict (for example during a lease handover), all direct-WORM publishers read back the existing record: identical signed content is accepted idempotently, while any difference raises `LedgerTamperedError` without advancing `mark_published`.
+
+### Cron Verifier Container (`dapr-ledger-checkpoint` image)
+
+The hardened distroless `dapr-ledger-checkpoint` image preserves `/app/.venv/bin/dapr-ledger-reconcile` as a second entrypoint for scheduled Azure Container Apps Jobs:
+
+```bash
+# Direct-WORM Azure Blob cron verification (no replay; alert if producer is ahead > 10 min)
+/app/.venv/bin/dapr-ledger-reconcile \
+  --mode verify \
+  --no-replay-ahead \
+  --worm-source azure \
+  --max-ahead-age 600 \
+  --json
+```
+
+Use `--worm-source dapr` (with `--worm-statestore` / `--worm-key-prefix`) or `--worm-source jsonl` for the other direct-WORM backends. Direct-WORM streams automatically run full signature, hash-chain, allowlist, and per-version diff verification; pass `--full-verify` to force the same check on traditional `CheckpointRecord` streams. Pass `--publisher-backend azure-blob|dapr-state|file|pubsub|none` to control `producer_ahead` replay. When reconciling PostgreSQL or MongoDB directly inside the container, build with `--build-arg EXTRAS=azure,fastapi,postgres` (or `mongo`).
+
+### Incremental Watermarked Verification (High-Volume Cron Jobs)
+
+For deployments with hundreds of thousands of entries per year, enable a persistent verification watermark so frequent cron runs only fetch and verify new entries (`version > watermark`) plus a `prod_head + 1` rollback probe, instead of scanning the full WORM store every tick:
+
+- **Azure Blob state container (recommended on Azure):** set `RECONCILE_WATERMARK_BACKEND=azure` and `WATERMARK_CONTAINER=reconcile-state` (a separate, non-WORM container writable only by the cron job's identity). When combined with `--worm-source azure` and `--mode verify`, the reconciler uses `AzureBlobWormReader` (`walk_blobs` + targeted `get_record` fetches) with zero historical blob downloads.
+- **Local JSON file:** set `RECONCILE_WATERMARK_BACKEND=file` and `RECONCILE_WATERMARK_FILE=/var/lib/dapr-ledger/watermarks.json`.
+- **Dapr State Store:** set `RECONCILE_WATERMARK_BACKEND=dapr` and `WATERMARK_STATESTORE_NAME=statestore` (optional `WATERMARK_KEY_PREFIX`, default `dapr-ledger-wm`).
+
+```bash
+# Frequent incremental run (e.g. every 10 minutes — O(new entries))
+/app/.venv/bin/dapr-ledger-reconcile \
+  --mode verify \
+  --no-replay-ahead \
+  --worm-source azure \
+  --watermark-backend azure \
+  --watermark-container reconcile-state \
+  --max-ahead-age 600 \
+  --json
+
+# Periodic deep sweep (e.g. monthly — bypasses incremental path and cross-checks watermark)
+/app/.venv/bin/dapr-ledger-reconcile \
+  --mode verify \
+  --no-replay-ahead \
+  --worm-source azure \
+  --watermark-backend azure \
+  --watermark-container reconcile-state \
+  --full-verify \
+  --json
 ```

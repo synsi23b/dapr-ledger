@@ -1,0 +1,1600 @@
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from _fake_azure import (  # noqa: E402
+    FakeBlobServiceClient,
+    ResourceModifiedError,
+    ResourceNotFoundError,
+)
+from _fake_dapr import FakeDaprSidecar  # noqa: E402
+
+from dapr_ledger import (  # noqa: E402
+    AllowlistPolicy,
+    CheckpointReceiver,
+    Ledger,
+    LedgerTamperedError,
+    LocalPemKeyResolver,
+    LocalSigner,
+    Reconciler,
+    verify_stream_checkpoints,
+)
+from dapr_ledger.dapr_http import DaprHttpClient  # noqa: E402
+from dapr_ledger.errors import PreconditionFailedError, StorageUnavailableError  # noqa: E402
+from dapr_ledger.models import (  # noqa: E402
+    AllowlistConfig,
+    AppAllowlistEntry,
+    SecurityIncident,
+)
+from dapr_ledger.reconcile import async_main  # noqa: E402
+from dapr_ledger.reconcile_io import (  # noqa: E402
+    ReconcileGateConfig,
+    open_gate_resources,
+    open_watermark_store,
+)
+from dapr_ledger.storage import (  # noqa: E402
+    checkpoint_blob_name,
+    halt_blob_name,
+    stream_blob_prefix,
+)
+from dapr_ledger.testing import (  # noqa: E402
+    InMemoryCheckpointStorage,
+    InMemoryEventPublisher,
+    InMemoryLedgerStorage,
+)
+from dapr_ledger.watermark import (  # noqa: E402
+    AzureBlobWatermarkStore,
+    DaprStateWatermarkStore,
+    FileWatermarkStore,
+    InMemoryWatermarkStore,
+    VerificationWatermark,
+    validate_watermark_advance,
+    validate_watermark_identity,
+)
+from dapr_ledger.worm import OfflineWormReader  # noqa: E402
+from dapr_ledger.worm_publisher import (  # noqa: E402
+    AzureBlobWormPublisher,
+    AzureBlobWormReader,
+    DaprStateWormPublisher,
+    DaprStateWormReader,
+    InMemoryWormPublisher,
+)
+
+
+class HttpResponseError(Exception):
+    def __init__(self, message: str, *, status_code: int) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _wm(
+    version: int = 1,
+    entry_hash: str = "h1",
+    *,
+    app_id: str = "app1",
+    ledger_id: str = "orders",
+    stream_key: str = "s1",
+    cp_hash: str | None = None,
+) -> VerificationWatermark:
+    return VerificationWatermark(
+        app_id=app_id,
+        ledger_id=ledger_id,
+        stream_key=stream_key,
+        verified_version=version,
+        verified_entry_hash=entry_hash,
+        verified_at="2026-12-24T00:00:00Z",
+        verified_checkpoint_hash=cp_hash,
+    )
+
+
+async def _append_n(
+    ledger: Ledger[Any],
+    stream_key: str,
+    start: int,
+    count: int,
+) -> None:
+    for i in range(start, start + count):
+        await ledger.append(
+            {"stream_key": stream_key, "seq": i},
+            actor="alice",
+            notes=f"entry {i}",
+            stream_key=stream_key,
+        )
+
+
+def _make_allowlist(*, allow_reset: bool = False, key_id: str | None = None) -> AllowlistPolicy:
+    return AllowlistPolicy(
+        AllowlistConfig(
+            apps={
+                "app1": AppAllowlistEntry(
+                    ledgers=["orders"],
+                    key_ids=[key_id] if key_id else None,
+                    allow_chain_reset_ledgers=["orders"] if allow_reset else [],
+                )
+            }
+        )
+    )
+
+
+def _make_halt(
+    app_id: str = "app1",
+    ledger_id: str = "orders",
+    stream_key: str = "s1",
+    version: int = 2,
+) -> SecurityIncident:
+    return SecurityIncident(
+        incident_id="inc-1",
+        detected_at="2026-12-24T00:00:00Z",
+        incident_type="tamper_detected",
+        reason="manual_halt",
+        halted=True,
+        app_id=app_id,
+        ledger_id=ledger_id,
+        stream_key=stream_key,
+        version=version,
+        raw_event={},
+    )
+
+
+class TestWatermarkStores(unittest.IsolatedAsyncioTestCase):
+    async def test_validation_and_in_memory_store(self) -> None:
+        w1 = _wm(1, "h1")
+        self.assertIs(validate_watermark_identity(w1, "app1", "orders", "s1"), w1)
+        with self.assertRaises(LedgerTamperedError):
+            validate_watermark_identity(w1, "other", "orders", "s1")
+
+        self.assertTrue(validate_watermark_advance(None, w1))
+        self.assertFalse(validate_watermark_advance(w1, _wm(1, "h1")))
+        self.assertTrue(validate_watermark_advance(w1, _wm(2, "h2")))
+        with self.assertRaises(LedgerTamperedError):
+            validate_watermark_advance(_wm(2, "h2"), w1)
+        with self.assertRaises(LedgerTamperedError):
+            validate_watermark_advance(w1, _wm(1, "h-fork"))
+        with self.assertRaises(LedgerTamperedError):
+            validate_watermark_advance(_wm(1, "h1", cp_hash="c1"), _wm(1, "h1", cp_hash="c2"))
+
+        async with InMemoryWatermarkStore() as store:
+            self.assertIsNone(await store.get_watermark("app1", "orders", "s1"))
+            await store.put_watermark(w1)
+            await store.put_watermark(_wm(1, "h1"))  # no-op
+            await store.put_watermark(_wm(2, "h2"))
+            got = await store.get_watermark("app1", "orders", "s1")
+            assert got is not None
+            self.assertEqual(got.verified_version, 2)
+            listed = await store.list_watermarks("app1", "orders")
+            self.assertEqual(list(listed.keys()), ["s1"])
+
+    async def test_file_watermark_store(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sub" / "wm.json"
+            async with FileWatermarkStore(path) as store:
+                self.assertIsNone(await store.get_watermark("app1", "orders", "s1"))
+                self.assertEqual(await store.list_watermarks("app1", "orders"), {})
+                await store.put_watermark(_wm(2, "h2", stream_key="s1"))
+                await store.put_watermark(_wm(2, "h2", stream_key="s1"))  # no-op
+                await store.put_watermark(_wm(1, "h1", stream_key="s2"))
+                await store.put_watermark(_wm(1, "h1", ledger_id="other", stream_key="s9"))
+
+            async with FileWatermarkStore(path) as store2:
+                listed = await store2.list_watermarks("app1", "orders")
+                self.assertEqual(sorted(listed.keys()), ["s1", "s2"])
+                self.assertEqual(listed["s1"].verified_version, 2)
+
+            # Corrupt file fails closed
+            path.write_text("{bad json", encoding="utf-8")
+            with self.assertRaises(LedgerTamperedError):
+                await FileWatermarkStore(path).get_watermark("app1", "orders", "s1")
+
+            path.write_text(json.dumps({"format_version": 99, "watermarks": {}}), encoding="utf-8")
+            with self.assertRaises(LedgerTamperedError):
+                await FileWatermarkStore(path).list_watermarks("app1", "orders")
+
+            path.write_text(json.dumps({"format_version": 1, "watermarks": []}), encoding="utf-8")
+            with self.assertRaises(LedgerTamperedError):
+                await FileWatermarkStore(path).list_watermarks("app1", "orders")
+
+            # Mismatched entry shapes inside watermarks dict
+            path.write_text(
+                json.dumps({"format_version": 1, "watermarks": {"app1:orders:s1": "bad"}}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(LedgerTamperedError):
+                await FileWatermarkStore(path).list_watermarks("app1", "orders")
+
+            path.write_text(
+                json.dumps(
+                    {"format_version": 1, "watermarks": {"app1:orders:s1": {"app_id": "a"}}}
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(LedgerTamperedError):
+                await FileWatermarkStore(path).list_watermarks("app1", "orders")
+
+            bad_wm = _wm(1, "h1", stream_key="wrong").model_dump(mode="json")
+            path.write_text(
+                json.dumps({"format_version": 1, "watermarks": {"app1:orders:s1": bad_wm}}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(LedgerTamperedError):
+                await FileWatermarkStore(path).list_watermarks("app1", "orders")
+
+            # Corrupt schema for get_watermark
+            path.write_text(
+                json.dumps({"format_version": 1, "watermarks": {"app1:orders:s1": {"bad": 1}}}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(LedgerTamperedError):
+                await FileWatermarkStore(path).get_watermark("app1", "orders", "s1")
+
+    async def test_azure_blob_watermark_store(self) -> None:
+        with self.assertRaises(ValueError):
+            AzureBlobWatermarkStore(
+                container_name="  ", blob_service_client=FakeBlobServiceClient()
+            )
+        with self.assertRaises(ValueError):
+            AzureBlobWatermarkStore(concurrency=0, blob_service_client=FakeBlobServiceClient())
+
+        svc = FakeBlobServiceClient()
+        async with AzureBlobWatermarkStore(blob_service_client=svc) as store:
+            await store.ensure_container()
+            await store.ensure_container()  # idempotent ResourceExistsError
+            self.assertIsNone(await store.get_watermark("app1", "orders", "s1"))
+            self.assertEqual(await store.list_watermarks("app1", "orders"), {})
+
+            await store.put_watermark(_wm(1, "h1"))
+            await store.put_watermark(_wm(1, "h1"))  # no-op
+
+            # Simulate ETag conflict once on update, retry succeeds
+            svc.fail_next = None
+            conflict_once = {"done": False}
+
+            async def _on_upload(container: str, name: str, data: bytes) -> None:
+                if not conflict_once["done"]:
+                    conflict_once["done"] = True
+                    raise ResourceModifiedError("conflict")
+
+            svc.on_upload = _on_upload
+            await store.put_watermark(_wm(2, "h2"))
+            svc.on_upload = None
+
+            got = await store.get_watermark("app1", "orders", "s1")
+            assert got is not None
+            self.assertEqual(got.verified_version, 2)
+            listed = await store.list_watermarks("app1", "orders")
+            self.assertEqual(list(listed.keys()), ["s1"])
+
+            # Non-conflict upload failure -> StorageUnavailableError
+            async def _on_upload_fail(container: str, name: str, data: bytes) -> None:
+                raise RuntimeError("boom")
+
+            svc.on_upload = _on_upload_fail
+            with self.assertRaises(StorageUnavailableError):
+                await store.put_watermark(_wm(3, "h3"))
+            svc.on_upload = None
+
+            # Read error -> StorageUnavailableError
+            svc.fail_next = RuntimeError("read boom")
+            with self.assertRaises(StorageUnavailableError):
+                await store.get_watermark("app1", "orders", "s1")
+
+            # Ensure container non-exists error
+            async def _on_create_fail(name: str) -> None:
+                raise RuntimeError("create boom")
+
+            svc.on_create_container = _on_create_fail
+            with self.assertRaises(StorageUnavailableError):
+                await store.ensure_container()
+            svc.on_create_container = None
+
+            # Corrupt blob fails closed on list_watermarks
+            bad_name = stream_blob_prefix("app1", "orders", "s2", namespace="watermarks", leaf=True)
+            svc.containers["reconcile-state"][bad_name] = b"not json"
+            with self.assertRaises(LedgerTamperedError):
+                await store.list_watermarks("app1", "orders")
+
+            # Path mismatch fails closed on list_watermarks
+            svc.containers["reconcile-state"][bad_name] = (
+                _wm(1, "h1", stream_key="s3").model_dump_json().encode()
+            )
+            with self.assertRaises(LedgerTamperedError):
+                await store.list_watermarks("app1", "orders")
+
+            # Download failure on list_watermarks -> StorageUnavailableError
+            del svc.containers["reconcile-state"][bad_name]
+            svc.fail_next = RuntimeError("dl boom")
+            with self.assertRaises(StorageUnavailableError):
+                await store.list_watermarks("app1", "orders")
+
+        # list_watermarks on missing container returning ResourceNotFoundError -> {}
+        class _MissingContainerService:
+            def get_container_client(self, name: str) -> Any:
+                class _C:
+                    async def list_blobs(self, *, name_starts_with: str = ""):
+                        raise ResourceNotFoundError(name)
+                        yield  # pragma: no cover
+
+                return _C()
+
+        missing_store = AzureBlobWatermarkStore(blob_service_client=_MissingContainerService())
+        self.assertEqual(await missing_store.list_watermarks("app1", "orders"), {})
+
+        class _ErrContainerService:
+            def get_container_client(self, name: str) -> Any:
+                class _C:
+                    async def list_blobs(self, *, name_starts_with: str = ""):
+                        raise RuntimeError("list boom")
+                        yield  # pragma: no cover
+
+                return _C()
+
+        err_store = AzureBlobWatermarkStore(blob_service_client=_ErrContainerService())
+        with self.assertRaises(StorageUnavailableError):
+            await err_store.list_watermarks("app1", "orders")
+
+    async def test_dapr_state_watermark_store(self) -> None:
+        sidecar = FakeDaprSidecar("statestore")
+        async with DaprStateWatermarkStore(
+            store_name="statestore",
+            dapr_http_url="http://dapr.local",
+            api_token=None,
+            transport=sidecar.transport(),
+        ) as store:
+            self.assertIsNone(await store.get_watermark("app1", "orders", "s1"))
+            self.assertEqual(await store.list_watermarks("app1", "orders"), {})
+            await store.put_watermark(_wm(1, "h1"))
+            await store.put_watermark(_wm(1, "h1"))  # no-op path still ensures index
+            await store.put_watermark(_wm(2, "h2"))
+            await store.put_watermark(_wm(1, "h1", stream_key="s2"))
+            got = await store.get_watermark("app1", "orders", "s1")
+            assert got is not None
+            self.assertEqual(got.verified_version, 2)
+            listed = await store.list_watermarks("app1", "orders")
+            self.assertEqual(sorted(listed.keys()), ["s1", "s2"])
+
+        # CAS conflict retries exhaust -> StorageUnavailableError
+        class _AlwaysConflictHttp:
+            async def state_get(self, store: str, key: str):
+                return (None, None)
+
+            async def state_save(self, store: str, items: list[dict[str, Any]]):
+                raise PreconditionFailedError("etag")
+
+            async def state_bulk_get(self, store: str, keys: list[str]):
+                return {}
+
+            async def close(self) -> None:
+                return None
+
+        bad_store = DaprStateWatermarkStore(http=_AlwaysConflictHttp())  # type: ignore[arg-type]
+        with self.assertRaises(StorageUnavailableError):
+            await bad_store.put_watermark(_wm(1, "h1"))
+
+        # Index conflict retries exhaust -> StorageUnavailableError
+        class _IndexConflictHttp:
+            async def state_get(self, store: str, key: str):
+                return (None, None)
+
+            async def state_save(self, store: str, items: list[dict[str, Any]]):
+                if ":streams:" in items[0]["key"]:
+                    raise PreconditionFailedError("idx")
+
+            async def close(self) -> None:
+                return None
+
+        idx_store = DaprStateWatermarkStore(http=_IndexConflictHttp())  # type: ignore[arg-type]
+        with self.assertRaises(StorageUnavailableError):
+            await idx_store.put_watermark(_wm(1, "h1"))
+
+
+class TestAzureBlobWormReaderAndAnchorVerify(unittest.IsolatedAsyncioTestCase):
+    async def test_azure_blob_worm_reader_and_anchor_verification(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            signer = LocalSigner(Path(tmp) / "k1.pem")
+            resolver = LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
+            svc = FakeBlobServiceClient()
+            pub = AzureBlobWormPublisher(blob_service_client=svc)
+            store = InMemoryLedgerStorage()
+            ledger = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="stream_key",
+                storage=store,
+                signer=signer,
+                publisher=pub,
+            )
+            await _append_n(ledger, "s1", 1, 5)
+            await ledger.flush()
+
+            with self.assertRaises(ValueError):
+                AzureBlobWormReader(checkpoints_container=" ", blob_service_client=svc)
+            with self.assertRaises(ValueError):
+                AzureBlobWormReader(incidents_container=" ", blob_service_client=svc)
+            with self.assertRaises(ValueError):
+                AzureBlobWormReader(concurrency=0, blob_service_client=svc)
+
+            async with AzureBlobWormReader(blob_service_client=svc) as reader:
+                keys = await reader.list_stream_keys("app1", "orders")
+                self.assertEqual(keys, ["s1"])
+                self.assertEqual(await reader.list_stream_cursors("app1", "orders"), [])
+                self.assertIsNone(await reader.get_latest_checkpoint("app1", "orders", "s1"))
+                self.assertEqual(await reader.get_cursor("app1", "orders", "s1"), (None, None))
+                self.assertIsNone(await reader.get_halt("app1", "orders", "s1"))
+                self.assertIsNotNone(await reader.get_checkpoint("app1", "orders", "s1", 1))
+                self.assertIsNone(await reader.get_checkpoint("app1", "orders", "s1", 99))
+
+                # Tail bounds validation
+                with self.assertRaises(ValueError):
+                    await reader.load_stream_tail(
+                        "app1", "orders", "s1", after_version=-1, through_version=1
+                    )
+                with self.assertRaises(ValueError):
+                    await reader.load_stream_tail(
+                        "app1", "orders", "s1", after_version=3, through_version=2
+                    )
+                with self.assertRaises(ValueError):
+                    await reader.load_stream_tail(
+                        "app1", "orders", "s1", after_version=1, through_version=2, max_probes=0
+                    )
+
+                # Load tail with upward probe (v3..v5)
+                tail, missing = await reader.load_stream_tail(
+                    "app1", "orders", "s1", after_version=2, through_version=3
+                )
+                self.assertEqual([r.entry.version for r in tail], [3, 4, 5])
+                self.assertEqual(missing, [])
+
+                # Empty tail beyond tip
+                empty_tail, empty_miss = await reader.load_stream_tail(
+                    "app1", "orders", "s1", after_version=5, through_version=5
+                )
+                self.assertEqual((empty_tail, empty_miss), ([], []))
+
+                # Anchor verification: empty tail & valid continuation
+                v2 = await reader.get_record("app1", "orders", "s1", 2)
+                assert v2 is not None
+                anchor = (2, v2.entry_hash, None)
+                empty_res = await verify_stream_checkpoints(
+                    [],
+                    app_id="app1",
+                    ledger_id="orders",
+                    stream_key="s1",
+                    key_resolver=resolver,
+                    anchor=anchor,
+                )
+                self.assertTrue(empty_res.report.valid)
+                self.assertEqual(empty_res.report.last_version, 2)
+
+                cont_res = await verify_stream_checkpoints(
+                    tail,
+                    app_id="app1",
+                    ledger_id="orders",
+                    stream_key="s1",
+                    key_resolver=resolver,
+                    anchor=anchor,
+                )
+                self.assertTrue(cont_res.report.valid)
+                self.assertEqual(cont_res.report.last_version, 5)
+                self.assertIsNone(cont_res.report.last_checkpoint_hash)
+
+                # Bad anchor arguments
+                with self.assertRaises(ValueError):
+                    await verify_stream_checkpoints(
+                        tail,
+                        app_id="app1",
+                        ledger_id="orders",
+                        stream_key="s1",
+                        key_resolver=resolver,
+                        anchor=(0, "h", None),
+                    )
+                with self.assertRaises(ValueError):
+                    await verify_stream_checkpoints(
+                        tail,
+                        app_id="app1",
+                        ledger_id="orders",
+                        stream_key="s1",
+                        key_resolver=resolver,
+                        anchor=(2, "", None),
+                    )
+
+                # Bad anchor hash triggers prev_hash_mismatch
+                bad_res = await verify_stream_checkpoints(
+                    tail,
+                    app_id="app1",
+                    ledger_id="orders",
+                    stream_key="s1",
+                    key_resolver=resolver,
+                    anchor=(2, "wrong-hash", None),
+                )
+                self.assertFalse(bad_res.report.valid)
+                self.assertIn("v3:prev_hash_mismatch", bad_res.all_reasons)
+
+                # Gap in tail
+                del svc.containers["checkpoints"][checkpoint_blob_name("app1", "orders", "s1", 4)]
+                g_tail, g_miss = await reader.load_stream_tail(
+                    "app1", "orders", "s1", after_version=2, through_version=5
+                )
+                self.assertEqual([r.entry.version for r in g_tail], [3, 5])
+                self.assertEqual(g_miss, [4])
+
+                # Corrupt record raises LedgerTamperedError
+                svc.containers["checkpoints"][checkpoint_blob_name("app1", "orders", "s1", 4)] = (
+                    b"{bad"
+                )
+                with self.assertRaises(LedgerTamperedError):
+                    await reader.get_record("app1", "orders", "s1", 4)
+                with self.assertRaises(LedgerTamperedError):
+                    await reader.load_stream_records("app1", "orders", "s1")
+
+                # Identity mismatch on get_record
+                v1_raw = svc.containers["checkpoints"][
+                    checkpoint_blob_name("app1", "orders", "s1", 1)
+                ]
+                svc.containers["checkpoints"][checkpoint_blob_name("app1", "orders", "s1", 4)] = (
+                    v1_raw
+                )
+                with self.assertRaises(LedgerTamperedError):
+                    await reader.get_record("app1", "orders", "s1", 4)
+                with self.assertRaises(LedgerTamperedError):
+                    await reader.load_stream_records("app1", "orders", "s1")
+
+                # Transient error on get_record
+                svc.fail_next = RuntimeError("net down")
+                with self.assertRaises(StorageUnavailableError):
+                    await reader.get_record("app1", "orders", "s1", 1)
+
+            # Halt marker loading (valid, corrupt, invalid)
+            halt = _make_halt()
+            svc.containers.setdefault("incidents", {})[halt_blob_name("app1", "orders", "s1")] = (
+                halt.model_dump_json().encode()
+            )
+            async with AzureBlobWormReader(blob_service_client=svc) as reader_h:
+                got_halt = await reader_h.get_halt("app1", "orders", "s1")
+                assert got_halt is not None
+                self.assertTrue(got_halt.halted)
+
+            svc.containers["incidents"][halt_blob_name("app1", "orders", "s1")] = b"bad"
+            with self.assertRaises(LedgerTamperedError):
+                await AzureBlobWormReader(blob_service_client=svc).get_halt("app1", "orders", "s1")
+
+            bad_halt = _make_halt(stream_key="other")
+            svc.containers["incidents"][halt_blob_name("app1", "orders", "s1")] = (
+                bad_halt.model_dump_json().encode()
+            )
+            with self.assertRaises(LedgerTamperedError):
+                await AzureBlobWormReader(blob_service_client=svc).get_halt("app1", "orders", "s1")
+
+            # list_blobs fallback when walk_blobs is absent
+            class _NoWalkContainer:
+                async def list_blobs(self, *, name_starts_with: str = ""):
+                    class _P:
+                        def __init__(self, name: str) -> None:
+                            self.name = name
+
+                    blob = checkpoint_blob_name("app1", "orders", "alpha", 1)
+                    if blob.startswith(name_starts_with):
+                        yield _P(blob)
+
+            class _NoWalkService:
+                def get_container_client(self, name: str) -> Any:
+                    if name == "incidents":
+
+                        class _Inc:
+                            async def list_blobs(self, *, name_starts_with: str = ""):
+                                raise ResourceNotFoundError(name)
+                                yield  # pragma: no cover
+
+                        return _Inc()
+                    return _NoWalkContainer()
+
+            nw_reader = AzureBlobWormReader(blob_service_client=_NoWalkService())
+            self.assertEqual(await nw_reader.list_stream_keys("app1", "orders"), ["alpha"])
+            self.assertEqual(await nw_reader.load_stream_records("app1", "orders", "missing"), [])
+
+
+class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
+    async def test_incremental_watermark_flow_and_blob_download_counts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            signer = LocalSigner(Path(tmp) / "k1.pem")
+            resolver = LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
+            svc = FakeBlobServiceClient()
+            pub = AzureBlobWormPublisher(blob_service_client=svc)
+            store = InMemoryLedgerStorage()
+            wm_store = InMemoryWatermarkStore()
+            ledger = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="stream_key",
+                storage=store,
+                signer=signer,
+                publisher=pub,
+            )
+            await _append_n(ledger, "s1", 1, 3)
+            await ledger.flush()
+
+            downloads: list[str] = []
+
+            async def _track(container: str, name: str) -> None:
+                if container == "checkpoints":
+                    downloads.append(name)
+
+            svc.on_download = _track
+
+            reader = AzureBlobWormReader(blob_service_client=svc)
+            reconciler = Reconciler(
+                app_id="app1",
+                producer_storage=store,
+                worm_reader=reader,
+                key_resolver=resolver,
+                watermark_store=wm_store,
+            )
+
+            # 1) Dry run does not persist watermark
+            r_dry = await reconciler.run_gate(["orders"], dry_run=True)
+            self.assertTrue(r_dry.ok)
+            self.assertIsNone(await wm_store.get_watermark("app1", "orders", "s1"))
+
+            # 2) First real run verifies v1..v3 and persists watermark at v3
+            downloads.clear()
+            r1 = await reconciler.run_gate(["orders"])
+            self.assertTrue(r1.ok)
+            wm = await wm_store.get_watermark("app1", "orders", "s1")
+            assert wm is not None
+            self.assertEqual(wm.verified_version, 3)
+            self.assertIsNone(wm.verified_checkpoint_hash)
+            self.assertEqual(len(downloads), 3)
+
+            # 3) Second run (idle): zero historical downloads, only probes v4 (404)
+            downloads.clear()
+            r2 = await reconciler.run_gate(["orders"])
+            self.assertTrue(r2.ok)
+            self.assertEqual(downloads, [checkpoint_blob_name("app1", "orders", "s1", 4)])
+
+            # 4) Append v4..v6 and flush -> third run downloads ONLY v4, v5, v6 (+ v7 probe)
+            await _append_n(ledger, "s1", 4, 3)
+            await ledger.flush()
+            downloads.clear()
+            r3 = await reconciler.run_gate(["orders"])
+            self.assertTrue(r3.ok)
+            self.assertEqual(
+                downloads,
+                [
+                    checkpoint_blob_name("app1", "orders", "s1", 4),
+                    checkpoint_blob_name("app1", "orders", "s1", 5),
+                    checkpoint_blob_name("app1", "orders", "s1", 6),
+                    checkpoint_blob_name("app1", "orders", "s1", 7),
+                ],
+            )
+            wm2 = await wm_store.get_watermark("app1", "orders", "s1")
+            assert wm2 is not None
+            self.assertEqual(wm2.verified_version, 6)
+
+            # 5) Partial outbox lag: append v7 (flushed) and v8 (not flushed)
+            await _append_n(ledger, "s1", 7, 1)
+            await ledger.flush()
+            await _append_n(ledger, "s1", 8, 1)
+            r4 = await reconciler.run_gate(["orders"], fail_on_ahead=True)
+            self.assertFalse(r4.ok)
+            self.assertEqual(r4.ledgers[0].streams[0].status, "producer_ahead")
+            wm3 = await wm_store.get_watermark("app1", "orders", "s1")
+            assert wm3 is not None
+            self.assertEqual(wm3.verified_version, 7)
+
+            # Replay ahead with publisher
+            reconciler_rep = Reconciler(
+                app_id="app1",
+                producer_storage=store,
+                worm_reader=reader,
+                key_resolver=resolver,
+                publisher=pub,
+                watermark_store=wm_store,
+            )
+            r5 = await reconciler_rep.run_gate(["orders"], replay_ahead=True)
+            self.assertTrue(r5.ok)
+            self.assertEqual(r5.ledgers[0].streams[0].replayed_versions, [8])
+
+            # 6) Check max_ahead_age_seconds path on incremental
+            await _append_n(ledger, "s1", 9, 1)
+            r6 = await reconciler.run_gate(
+                ["orders"],
+                max_ahead_age_seconds=60.0,
+                now=lambda: datetime.now().astimezone() + timedelta(hours=1),
+            )
+            self.assertFalse(r6.ok)
+            self.assertIn("producer_ahead_stale", r6.ledgers[0].streams[0].reasons[0])
+
+    async def test_incremental_security_detections_and_full_verify(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            signer = LocalSigner(Path(tmp) / "k1.pem")
+            resolver = LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
+            pub = InMemoryWormPublisher()
+            store = InMemoryLedgerStorage()
+            wm_store = InMemoryWatermarkStore()
+            ledger = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="stream_key",
+                storage=store,
+                signer=signer,
+                publisher=pub,
+            )
+            await _append_n(ledger, "s1", 1, 3)
+            await ledger.flush()
+
+            reconciler = Reconciler(
+                app_id="app1",
+                producer_storage=store,
+                worm_reader=pub,
+                key_resolver=resolver,
+                watermark_store=wm_store,
+            )
+            self.assertTrue((await reconciler.run_gate(["orders"])).ok)
+
+            # A) DB rollback below watermark
+            store_rb = InMemoryLedgerStorage()
+            store_rb.docs["orders"] = [dict(d) for d in store.docs["orders"][:2]]
+            rec_rb = Reconciler(
+                app_id="app1",
+                producer_storage=store_rb,
+                worm_reader=pub,
+                key_resolver=resolver,
+                watermark_store=wm_store,
+            )
+            out_rb = await rec_rb.run_gate(["orders"])
+            self.assertFalse(out_rb.ok)
+            self.assertEqual(out_rb.ledgers[0].streams[0].status, "rollback_detected")
+
+            # B) DB rollback between ticks caught by prod_ver+1 probe
+            await _append_n(ledger, "s1", 4, 1)
+            await ledger.flush()
+            out_rb2 = await reconciler.run_gate(["orders"])
+            self.assertTrue(out_rb2.ok)  # advances wm to 4
+            # Simulate rolling DB back to v3 and wm at v3
+            wm_store_3 = InMemoryWatermarkStore()
+            await wm_store_3.put_watermark(_wm(3, store.docs["orders"][2]["entry_hash"]))
+            store_3 = InMemoryLedgerStorage()
+            store_3.docs["orders"] = [dict(d) for d in store.docs["orders"][:3]]
+            rec_rb2 = Reconciler(
+                app_id="app1",
+                producer_storage=store_3,
+                worm_reader=pub,
+                key_resolver=resolver,
+                watermark_store=wm_store_3,
+            )
+            res_rb2 = await rec_rb2.run_gate(["orders"])
+            self.assertFalse(res_rb2.ok)
+            self.assertEqual(res_rb2.ledgers[0].streams[0].status, "rollback_detected")
+
+            # C) DB fork at watermark version (idle)
+            wm_fork = InMemoryWatermarkStore()
+            await wm_fork.put_watermark(_wm(4, "different-hash"))
+            rec_fork = Reconciler(
+                app_id="app1",
+                producer_storage=store,
+                worm_reader=pub,
+                key_resolver=resolver,
+                watermark_store=wm_fork,
+            )
+            res_fork = await rec_fork.run_gate(["orders"])
+            self.assertFalse(res_fork.ok)
+            self.assertEqual(res_fork.ledgers[0].streams[0].status, "fork_detected")
+
+            # D) Corrupted DB head on incremental
+            bad_store = InMemoryLedgerStorage()
+            bad_store.docs["orders"] = [
+                {"stream_key": "s1", "version": "not-int", "entry_hash": "x"}
+            ]
+            rec_bad = Reconciler(
+                app_id="app1",
+                producer_storage=bad_store,
+                worm_reader=pub,
+                key_resolver=resolver,
+                watermark_store=wm_store,
+            )
+            res_bad = await rec_bad.run_gate(["orders"])
+            self.assertFalse(res_bad.ok)
+            self.assertEqual(res_bad.ledgers[0].streams[0].status, "tampered")
+
+            # E) Full-verify cross-checks rollback & fork against watermark
+            res_full_rb = await rec_rb.run_gate(["orders"], full_verify=True)
+            self.assertFalse(res_full_rb.ok)
+            self.assertEqual(res_full_rb.ledgers[0].streams[0].status, "rollback_detected")
+
+            res_full_fork = await rec_fork.run_gate(["orders"], full_verify=True)
+            self.assertFalse(res_full_fork.ok)
+            self.assertEqual(res_full_fork.ledgers[0].streams[0].status, "fork_detected")
+
+            # F) Idle tamper in DB tip entry
+            tampered_store = InMemoryLedgerStorage()
+            tampered_store.docs["orders"] = [dict(d) for d in store.docs["orders"]]
+            tampered_store.docs["orders"][-1]["signature"] = "AAAA"
+            rec_tamper = Reconciler(
+                app_id="app1",
+                producer_storage=tampered_store,
+                worm_reader=pub,
+                key_resolver=resolver,
+                watermark_store=wm_store,
+            )
+            res_tamper = await rec_tamper.run_gate(["orders"])
+            self.assertFalse(res_tamper.ok)
+            self.assertEqual(res_tamper.ledgers[0].streams[0].status, "tampered")
+
+            # G) Active incremental: WORM missing gap & fork
+            await _append_n(ledger, "s1", 5, 2)
+            # Publish only v6 (missing v5)
+            ev6 = pub.events.get(("app1", "orders", "s1", 6)) or None
+            self.assertIsNone(ev6)
+            res_gap = await reconciler.run_gate(["orders"], fail_on_ahead=True)
+            self.assertFalse(res_gap.ok)
+            self.assertEqual(res_gap.ledgers[0].streams[0].status, "producer_ahead")
+
+            # Flush both v5 and v6, then delete v5 in WORM -> tampered
+            await ledger.flush()
+            del pub.events[("app1", "orders", "s1", 5)]
+            res_wgap = await reconciler.run_gate(["orders"])
+            self.assertFalse(res_wgap.ok)
+            self.assertEqual(res_wgap.ledgers[0].streams[0].status, "tampered")
+
+            # H) Halt marker detected on incremental path
+            svc_h = FakeBlobServiceClient()
+            pub_h = AzureBlobWormPublisher(blob_service_client=svc_h)
+            store_h = InMemoryLedgerStorage()
+            wm_h = InMemoryWatermarkStore()
+            ledger_h = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="stream_key",
+                storage=store_h,
+                signer=signer,
+                publisher=pub_h,
+            )
+            await _append_n(ledger_h, "s1", 1, 2)
+            await ledger_h.flush()
+            rec_h = Reconciler(
+                app_id="app1",
+                producer_storage=store_h,
+                worm_reader=AzureBlobWormReader(blob_service_client=svc_h),
+                key_resolver=resolver,
+                watermark_store=wm_h,
+            )
+            self.assertTrue((await rec_h.run_gate(["orders"])).ok)
+            svc_h.containers.setdefault("incidents", {})[halt_blob_name("app1", "orders", "s1")] = (
+                _make_halt().model_dump_json().encode()
+            )
+            rec_h2 = Reconciler(
+                app_id="app1",
+                producer_storage=store_h,
+                worm_reader=AzureBlobWormReader(blob_service_client=svc_h),
+                key_resolver=resolver,
+                watermark_store=wm_h,
+            )
+            res_halt = await rec_h2.run_gate(["orders"])
+            self.assertFalse(res_halt.ok)
+            self.assertEqual(res_halt.ledgers[0].streams[0].status, "halted")
+
+    async def test_checkpoint_record_anchor_and_incremental_dapr_reader(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            signer = LocalSigner(Path(tmp) / "k1.pem")
+            resolver = LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
+
+            # CheckpointRecord stream with anchor verification
+            cp_store = InMemoryCheckpointStorage()
+            receiver = CheckpointReceiver(
+                storage=cp_store,
+                key_resolver=resolver,
+                policy=_make_allowlist(key_id=signer.key_id),
+            )
+            pub_ev = InMemoryEventPublisher()
+            store_cp = InMemoryLedgerStorage()
+            ledger_cp = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="stream_key",
+                storage=store_cp,
+                signer=signer,
+                publisher=pub_ev,
+            )
+            await _append_n(ledger_cp, "s1", 1, 4)
+            await ledger_cp.flush()
+            for ev in pub_ev.events:
+                await receiver.process_raw_event(ev.model_dump(mode="json"))
+
+            cp2 = await cp_store.get_checkpoint("app1", "orders", "s1", 2)
+            cp3 = await cp_store.get_checkpoint("app1", "orders", "s1", 3)
+            cp4 = await cp_store.get_checkpoint("app1", "orders", "s1", 4)
+            assert cp2 is not None and cp3 is not None and cp4 is not None
+
+            ok_cp = await verify_stream_checkpoints(
+                [cp3, cp4],
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="s1",
+                key_resolver=resolver,
+                anchor=(2, cp2.entry_hash, cp2.checkpoint_hash),
+            )
+            self.assertTrue(ok_cp.report.valid)
+            self.assertEqual(ok_cp.report.last_checkpoint_hash, cp4.checkpoint_hash)
+
+            miss_anchor = await verify_stream_checkpoints(
+                [cp3],
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="s1",
+                key_resolver=resolver,
+                anchor=(2, cp2.entry_hash, None),
+            )
+            self.assertIn("v3:missing_anchor_checkpoint_hash", miss_anchor.all_reasons)
+
+            bad_cp_hash = await verify_stream_checkpoints(
+                [cp3],
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="s1",
+                key_resolver=resolver,
+                anchor=(2, cp2.entry_hash, "wrong-cp"),
+            )
+            self.assertIn("v3:prev_checkpoint_hash_mismatch", bad_cp_hash.all_reasons)
+
+            # DaprStateWormReader incremental load_stream_tail
+            sidecar = FakeDaprSidecar("worm")
+            async with DaprHttpClient(
+                dapr_http_url="http://dapr.local",
+                api_token=None,
+                transport=sidecar.transport(),
+            ) as http:
+                d_pub = DaprStateWormPublisher(store_name="worm", http=http)
+                d_reader = DaprStateWormReader(store_name="worm", http=http)
+                d_store = InMemoryLedgerStorage()
+                d_wm = InMemoryWatermarkStore()
+                d_ledger = Ledger(
+                    app_id="app1",
+                    ledger_id="orders",
+                    stream_key="stream_key",
+                    storage=d_store,
+                    signer=signer,
+                    publisher=d_pub,
+                )
+                await _append_n(d_ledger, "s1", 1, 2)
+                await d_ledger.flush()
+                d_rec = Reconciler(
+                    app_id="app1",
+                    producer_storage=d_store,
+                    worm_reader=d_reader,
+                    key_resolver=resolver,
+                    watermark_store=d_wm,
+                )
+                self.assertTrue((await d_rec.run_gate(["orders"])).ok)
+                await _append_n(d_ledger, "s1", 3, 2)
+                await d_ledger.flush()
+                res_d = await d_rec.run_gate(["orders"])
+                self.assertTrue(res_d.ok)
+                wm_d = await d_wm.get_watermark("app1", "orders", "s1")
+                assert wm_d is not None
+                self.assertEqual(wm_d.verified_version, 4)
+
+    async def test_config_open_watermark_store_and_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wm_file = Path(tmp) / "wm.json"
+            key_path = Path(tmp) / "k1.pem"
+            pub_path = Path(tmp) / "k1.pub.pem"
+            signer = LocalSigner(key_path, public_key_export_path=pub_path)
+
+            # Default none
+            cfg_none = ReconcileGateConfig.from_env_and_args(
+                ["--app-id", "app1", "--ledger-id", "orders", "--public-key-path", str(pub_path)],
+                environ={},
+            )
+            self.assertEqual(cfg_none.watermark_backend, "none")
+            async with open_watermark_store(cfg_none) as wm_none:
+                self.assertIsNone(wm_none)
+
+            # Auto-detect file
+            cfg_file = ReconcileGateConfig.from_env_and_args(
+                [
+                    "--app-id",
+                    "app1",
+                    "--ledger-id",
+                    "orders",
+                    "--watermark-file",
+                    str(wm_file),
+                    "--public-key-path",
+                    str(pub_path),
+                ],
+                environ={},
+            )
+            self.assertEqual(cfg_file.watermark_backend, "file")
+            async with open_watermark_store(cfg_file) as wm_f:
+                self.assertIsInstance(wm_f, FileWatermarkStore)
+
+            # Auto-detect azure + open_gate_resources selects AzureBlobWormReader in verify mode
+            cfg_az = ReconcileGateConfig.from_env_and_args(
+                [
+                    "--app-id",
+                    "app1",
+                    "--ledger-id",
+                    "orders",
+                    "--worm-source",
+                    "azure",
+                    "--watermark-container",
+                    "reconcile-state",
+                    "--azure-connection-string",
+                    "DefaultEndpointsProtocol=https;AccountName=a;AccountKey=k;",
+                    "--public-key-path",
+                    str(pub_path),
+                ],
+                environ={},
+            )
+            self.assertEqual(cfg_az.watermark_backend, "azure")
+            with (
+                patch("dapr_ledger.reconcile_io.AzureBlobWormReader") as mock_reader,
+                patch("dapr_ledger.reconcile_io.DaprStateLedgerStorage"),
+                patch("dapr_ledger.reconcile_io.DaprHttpClient") as mock_http,
+                patch("dapr_ledger.reconcile_io.AzureBlobWatermarkStore") as mock_wm,
+            ):
+                mock_http.return_value.wait_for_healthz = _noop_async
+                mock_http.return_value.close = _noop_async
+                mock_reader.return_value.close = _noop_async
+                mock_wm.return_value.close = _noop_async
+                async with open_gate_resources(cfg_az) as (_s, _p, wr, _kr, _pol):
+                    self.assertIs(wr, mock_reader.return_value)
+                async with open_watermark_store(cfg_az) as wm_az:
+                    self.assertIs(wm_az, mock_wm.return_value)
+
+            # --full-verify with azure watermark selects OfflineWormReader
+            cfg_az_full = ReconcileGateConfig.from_env_and_args(
+                [
+                    "--app-id",
+                    "app1",
+                    "--ledger-id",
+                    "orders",
+                    "--worm-source",
+                    "azure",
+                    "--watermark-container",
+                    "reconcile-state",
+                    "--full-verify",
+                    "--azure-connection-string",
+                    "DefaultEndpointsProtocol=https;AccountName=a;AccountKey=k;",
+                    "--public-key-path",
+                    str(pub_path),
+                ],
+                environ={},
+            )
+            with (
+                patch("dapr_ledger.reconcile_io.DaprStateLedgerStorage"),
+                patch("dapr_ledger.reconcile_io.DaprHttpClient") as mock_http,
+            ):
+                mock_http.return_value.wait_for_healthz = _noop_async
+                mock_http.return_value.close = _noop_async
+                async with open_gate_resources(cfg_az_full) as (_s, _p, wr, _kr, _pol):
+                    self.assertIsInstance(wr, OfflineWormReader)
+
+            # Auto-detect dapr watermark store
+            cfg_dapr = ReconcileGateConfig.from_env_and_args(
+                [
+                    "--app-id",
+                    "app1",
+                    "--ledger-id",
+                    "orders",
+                    "--watermark-statestore",
+                    "wm-store",
+                    "--public-key-path",
+                    str(pub_path),
+                ],
+                environ={},
+            )
+            self.assertEqual(cfg_dapr.watermark_backend, "dapr")
+            self.assertTrue(cfg_dapr.has_dapr_sidecar)
+            async with open_watermark_store(cfg_dapr) as wm_d:
+                self.assertIsInstance(wm_d, DaprStateWatermarkStore)
+
+            # Validation errors
+            with self.assertRaises(ValueError):
+                ReconcileGateConfig.from_env_and_args(
+                    ["--app-id", "app1", "--ledger-id", "orders", "--watermark-container", "   "],
+                    environ={},
+                )
+            with self.assertRaises(ValueError):
+                ReconcileGateConfig.from_env_and_args(
+                    ["--app-id", "app1", "--ledger-id", "orders"],
+                    environ={"RECONCILE_WATERMARK_BACKEND": "bogus"},
+                )
+            cfg_az_missing = ReconcileGateConfig.from_env_and_args(
+                ["--app-id", "app1", "--ledger-id", "orders", "--watermark-backend", "azure"],
+                environ={},
+            )
+            with self.assertRaises(ValueError):
+                async with open_watermark_store(cfg_az_missing):
+                    pass
+            cfg_file_missing = ReconcileGateConfig.from_env_and_args(
+                ["--app-id", "app1", "--ledger-id", "orders", "--watermark-backend", "file"],
+                environ={},
+            )
+            with self.assertRaises(ValueError):
+                async with open_watermark_store(cfg_file_missing):
+                    pass
+
+            # async_main smoke test with file watermark store
+            store = InMemoryLedgerStorage()
+            pub_mem = InMemoryWormPublisher()
+            ledger = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="stream_key",
+                storage=store,
+                signer=signer,
+                publisher=pub_mem,
+            )
+            await _append_n(ledger, "s1", 1, 2)
+            await ledger.flush()
+
+            from contextlib import asynccontextmanager
+
+            @asynccontextmanager
+            async def _fake_open(_cfg: Any):
+                yield (
+                    store,
+                    None,
+                    pub_mem,
+                    LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem}),
+                    None,
+                )
+
+            with patch("dapr_ledger.reconcile.open_gate_resources", _fake_open):
+                code, report = await async_main(
+                    [
+                        "--app-id",
+                        "app1",
+                        "--ledger-id",
+                        "orders",
+                        "--watermark-file",
+                        str(wm_file),
+                        "--public-key-path",
+                        str(pub_path),
+                    ],
+                    environ={},
+                )
+            self.assertEqual(code, 0)
+            self.assertTrue(report["ok"])
+            self.assertTrue(wm_file.exists())
+
+    async def test_incremental_and_worm_reader_edge_branches(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            signer = LocalSigner(Path(tmp) / "k1.pem")
+            resolver = LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
+
+            # 1) Active incremental: policy tamper, DB tamper, DB anchor fork, WORM ahead rollback,
+            #    DB/WORM hash mismatch fork, and dry_run replay_ahead
+            pub = InMemoryWormPublisher()
+            store = InMemoryLedgerStorage()
+            wm_store = InMemoryWatermarkStore()
+            ledger = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="stream_key",
+                storage=store,
+                signer=signer,
+                publisher=pub,
+            )
+            await _append_n(ledger, "s1", 1, 2)
+            await ledger.flush()
+            rec = Reconciler(
+                app_id="app1",
+                producer_storage=store,
+                worm_reader=pub,
+                key_resolver=resolver,
+                watermark_store=wm_store,
+                publisher=pub,
+            )
+            self.assertTrue((await rec.run_gate(["orders"])).ok)
+            await _append_n(ledger, "s1", 3, 2)
+            await ledger.flush()
+
+            # Policy tamper on active incremental
+            from dapr_ledger.policy import ProducerChainResetInspector, ProducerPolicyStatus
+
+            async def _bad_inspect(_self: Any, _lid: str) -> ProducerPolicyStatus:
+                return ProducerPolicyStatus(
+                    state="invalid", allows_chain_reset=False, tamper_reasons=("policy:corrupted",)
+                )
+
+            with patch.object(ProducerChainResetInspector, "inspect", _bad_inspect):
+                res_pol = await Reconciler(
+                    app_id="app1",
+                    producer_storage=store,
+                    worm_reader=pub,
+                    key_resolver=resolver,
+                    watermark_store=wm_store,
+                ).run_gate(["orders"])
+            self.assertFalse(res_pol.ok)
+            self.assertEqual(res_pol.ledgers[0].streams[0].status, "tampered")
+
+            # DB tamper on active incremental (v3 signature corrupted)
+            t_store = InMemoryLedgerStorage()
+            t_store.docs["orders"] = [dict(d) for d in store.docs["orders"]]
+            t_store.docs["orders"][2]["signature"] = "AAAA"
+            res_t = await Reconciler(
+                app_id="app1",
+                producer_storage=t_store,
+                worm_reader=pub,
+                key_resolver=resolver,
+                watermark_store=wm_store,
+            ).run_gate(["orders"])
+            self.assertFalse(res_t.ok)
+            self.assertEqual(res_t.ledgers[0].streams[0].status, "tampered")
+
+            # DB anchor fork on active incremental (wm at v2 has wrong hash, DB is at v4)
+            wm_bad_anchor = InMemoryWatermarkStore()
+            await wm_bad_anchor.put_watermark(_wm(2, "wrong-anchor"))
+            res_af = await Reconciler(
+                app_id="app1",
+                producer_storage=store,
+                worm_reader=pub,
+                key_resolver=resolver,
+                watermark_store=wm_bad_anchor,
+            ).run_gate(["orders"])
+            self.assertFalse(res_af.ok)
+            self.assertEqual(res_af.ledgers[0].streams[0].status, "fork_detected")
+
+            # Active incremental rollback (DB at v3, wm at v2, WORM already has v4)
+            rb_active_store = InMemoryLedgerStorage()
+            rb_active_store.docs["orders"] = [dict(d) for d in store.docs["orders"][:3]]
+            res_rba = await Reconciler(
+                app_id="app1",
+                producer_storage=rb_active_store,
+                worm_reader=pub,
+                key_resolver=resolver,
+                watermark_store=wm_store,
+            ).run_gate(["orders"])
+            self.assertFalse(res_rba.ok)
+            self.assertEqual(res_rba.ledgers[0].streams[0].status, "rollback_detected")
+
+            # Active incremental dry_run replay_ahead (does not publish v5)
+            await _append_n(ledger, "s1", 5, 1)
+            res_dry_ah = await rec.run_gate(["orders"], replay_ahead=True, dry_run=True)
+            self.assertTrue(res_dry_ah.ok)
+            self.assertEqual(res_dry_ah.ledgers[0].streams[0].replayed_versions, [5])
+            self.assertIsNone(pub.events.get(("app1", "orders", "s1", 5)))
+
+            # Active incremental DB vs WORM fork (v3 hash differs)
+            # Build a separate fork event with same v3/prev_hash but different payload
+            fork_pub = InMemoryWormPublisher()
+            fork_store = InMemoryLedgerStorage()
+            fork_ledger = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="stream_key",
+                storage=fork_store,
+                signer=signer,
+                publisher=fork_pub,
+            )
+            await _append_n(fork_ledger, "s1", 1, 2)
+            fork_store.docs["orders"] = [dict(d) for d in store.docs["orders"][:2]]
+            await fork_ledger.append(
+                {"stream_key": "s1", "seq": 999}, actor="bob", notes="fork", stream_key="s1"
+            )
+            await fork_ledger.flush()
+            fork_wm = InMemoryWatermarkStore()
+            await fork_wm.put_watermark(_wm(2, store.docs["orders"][1]["entry_hash"]))
+            res_dw_fork = await Reconciler(
+                app_id="app1",
+                producer_storage=store,
+                worm_reader=fork_pub,
+                key_resolver=resolver,
+                watermark_store=fork_wm,
+            ).run_gate(["orders"])
+            self.assertFalse(res_dw_fork.ok)
+            self.assertEqual(res_dw_fork.ledgers[0].streams[0].status, "fork_detected")
+
+            # Full-verify rollback when DB and WORM are both at v2, watermark claims v5
+            both_v2_pub = InMemoryWormPublisher()
+            both_v2_store = InMemoryLedgerStorage()
+            both_v2_ledger = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="stream_key",
+                storage=both_v2_store,
+                signer=signer,
+                publisher=both_v2_pub,
+            )
+            await _append_n(both_v2_ledger, "s1", 1, 2)
+            await both_v2_ledger.flush()
+            wm_high = InMemoryWatermarkStore()
+            await wm_high.put_watermark(_wm(5, "h5"))
+            res_full_high = await Reconciler(
+                app_id="app1",
+                producer_storage=both_v2_store,
+                worm_reader=both_v2_pub,
+                key_resolver=resolver,
+                watermark_store=wm_high,
+            ).run_gate(["orders"], full_verify=True)
+            self.assertFalse(res_full_high.ok)
+            self.assertEqual(res_full_high.ledgers[0].streams[0].status, "rollback_detected")
+
+            # Clean full-verify with an existing valid watermark refreshes cleanly
+            wm_ok_v2 = InMemoryWatermarkStore()
+            await wm_ok_v2.put_watermark(_wm(2, both_v2_store.docs["orders"][1]["entry_hash"]))
+            res_full_ok = await Reconciler(
+                app_id="app1",
+                producer_storage=both_v2_store,
+                worm_reader=both_v2_pub,
+                key_resolver=resolver,
+                watermark_store=wm_ok_v2,
+            ).run_gate(["orders"], full_verify=True)
+            self.assertTrue(res_full_ok.ok)
+
+            # Full-verify empty stream (common_prefix_version == 0)
+            empty_pub = InMemoryWormPublisher()
+            empty_store = InMemoryLedgerStorage()
+            res_empty = await Reconciler(
+                app_id="app1",
+                producer_storage=empty_store,
+                worm_reader=empty_pub,
+                key_resolver=resolver,
+                watermark_store=InMemoryWatermarkStore(),
+            ).run_gate(["orders"], stream_keys=["empty"], full_verify=True)
+            self.assertTrue(res_empty.ok)
+
+            # 2) CheckpointRecord start_version_changed when anchor.version < rec.start_version
+            cp_store = InMemoryCheckpointStorage()
+            receiver = CheckpointReceiver(
+                storage=cp_store,
+                key_resolver=resolver,
+                policy=_make_allowlist(key_id=signer.key_id),
+            )
+            pub_ev = InMemoryEventPublisher()
+            s_cp = InMemoryLedgerStorage()
+            l_cp = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="stream_key",
+                storage=s_cp,
+                signer=signer,
+                publisher=pub_ev,
+            )
+            await _append_n(l_cp, "s1", 1, 3)
+            await l_cp.flush()
+            for ev in pub_ev.events:
+                await receiver.process_raw_event(ev.model_dump(mode="json"))
+            cp3 = await cp_store.get_checkpoint("app1", "orders", "s1", 3)
+            assert cp3 is not None
+            cp3_bad_start = cp3.model_copy(update={"start_version": 3})
+            sv_res = await verify_stream_checkpoints(
+                [cp3_bad_start],
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="s1",
+                key_resolver=resolver,
+                anchor=(2, cp3.entry.prev_hash or "h2", cp3.prev_checkpoint_hash),
+            )
+            self.assertIn("v3:start_version_changed:expected_2_got_3", sv_res.all_reasons)
+
+            # 3) AzureBlobWormReader error branches (list/download failures & duplicate/mixed)
+            svc = FakeBlobServiceClient()
+            az_pub = AzureBlobWormPublisher(blob_service_client=svc)
+            az_store = InMemoryLedgerStorage()
+            az_ledger = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="stream_key",
+                storage=az_store,
+                signer=signer,
+                publisher=az_pub,
+            )
+            await _append_n(az_ledger, "s1", 1, 1)
+            await az_ledger.flush()
+            # Inject mixed format (CheckpointRecord cp3 at its matching v3 path)
+            v1_blob = checkpoint_blob_name("app1", "orders", "s1", 1)
+            v3_blob = checkpoint_blob_name("app1", "orders", "s1", 3)
+            svc.containers["checkpoints"][v3_blob] = cp3.model_dump_json().encode()
+            with self.assertRaises(LedgerTamperedError):
+                await AzureBlobWormReader(blob_service_client=svc).load_stream_records(
+                    "app1", "orders", "s1"
+                )
+            del svc.containers["checkpoints"][v3_blob]
+
+            # Download failure in load_stream_records and _load_halts
+            svc.fail_next = RuntimeError("dl fail")
+            with self.assertRaises(StorageUnavailableError):
+                await AzureBlobWormReader(blob_service_client=svc).load_stream_records(
+                    "app1", "orders", "s1"
+                )
+            svc.containers.setdefault("incidents", {})[halt_blob_name("app1", "orders", "s1")] = (
+                _make_halt().model_dump_json().encode()
+            )
+            svc.fail_next = RuntimeError("halt dl fail")
+            with self.assertRaises(StorageUnavailableError):
+                await AzureBlobWormReader(blob_service_client=svc).get_halt("app1", "orders", "s1")
+
+            # list_stream_keys ResourceNotFoundError and generic error
+            class _ListErrSvc:
+                def __init__(self, exc: Exception) -> None:
+                    self._exc = exc
+
+                def get_container_client(self, name: str) -> Any:
+                    exc = self._exc
+
+                    class _C:
+                        async def walk_blobs(
+                            self, *, name_starts_with: str = "", delimiter: str = "/"
+                        ):
+                            raise exc
+                            yield  # pragma: no cover
+
+                        async def list_blobs(self, *, name_starts_with: str = ""):
+                            raise exc
+                            yield  # pragma: no cover
+
+                    return _C()
+
+            self.assertEqual(
+                await AzureBlobWormReader(
+                    blob_service_client=_ListErrSvc(ResourceNotFoundError("x"))
+                ).list_stream_keys("app1", "orders"),
+                [],
+            )
+            self.assertEqual(
+                await AzureBlobWormReader(
+                    blob_service_client=_ListErrSvc(ResourceNotFoundError("x"))
+                ).load_stream_records("app1", "orders", "s1"),
+                [],
+            )
+            with self.assertRaises(StorageUnavailableError):
+                await AzureBlobWormReader(
+                    blob_service_client=_ListErrSvc(RuntimeError("x"))
+                ).get_halt("app1", "orders", "s1")
+            with self.assertRaises(StorageUnavailableError):
+                await AzureBlobWormReader(
+                    blob_service_client=_ListErrSvc(RuntimeError("x"))
+                ).list_stream_keys("app1", "orders")
+            with self.assertRaises(StorageUnavailableError):
+                await AzureBlobWormReader(
+                    blob_service_client=_ListErrSvc(RuntimeError("x"))
+                ).load_stream_records("app1", "orders", "s1")
+
+            # Verify valid blob download works
+            self.assertIn(v1_blob, svc.containers["checkpoints"])
+
+            # 4) ReconcileGateConfig watermark_key_prefix flag and env var
+            cfg_kp = ReconcileGateConfig.from_env_and_args(
+                ["--app-id", "app1", "--ledger-id", "orders", "--watermark-key-prefix", "custom"],
+                environ={},
+            )
+            self.assertEqual(cfg_kp.watermark_key_prefix, "custom")
+            cfg_kp_env = ReconcileGateConfig.from_env_and_args(
+                ["--app-id", "app1", "--ledger-id", "orders"],
+                environ={"WATERMARK_KEY_PREFIX": "env-wm"},
+            )
+            self.assertEqual(cfg_kp_env.watermark_key_prefix, "env-wm")
+
+            # 5) DaprStateWormReader.load_stream_tail and InMemoryWormPublisher.load_stream_tail
+            #    edge cases: empty tail, upward rollback probe, and max_probes cap
+            sidecar = FakeDaprSidecar("worm")
+            async with DaprHttpClient(
+                dapr_http_url="http://dapr.local",
+                api_token=None,
+                transport=sidecar.transport(),
+            ) as http:
+                d_pub = DaprStateWormPublisher(store_name="worm", http=http)
+                d_reader = DaprStateWormReader(store_name="worm", http=http)
+                d_store = InMemoryLedgerStorage()
+                d_ledger = Ledger(
+                    app_id="app1",
+                    ledger_id="orders",
+                    stream_key="stream_key",
+                    storage=d_store,
+                    signer=signer,
+                    publisher=d_pub,
+                )
+                await _append_n(d_ledger, "s1", 1, 4)
+                await d_ledger.flush()
+
+                # Empty tail beyond tip
+                e_tail, e_miss = await d_reader.load_stream_tail(
+                    "app1", "orders", "s1", after_version=4, through_version=4
+                )
+                self.assertEqual((e_tail, e_miss), ([], []))
+
+                # Upward probe finds v3, v4 when through_version=2
+                u_tail, u_miss = await d_reader.load_stream_tail(
+                    "app1", "orders", "s1", after_version=1, through_version=2
+                )
+                self.assertEqual([r.entry.version for r in u_tail], [2, 3, 4])
+                self.assertEqual(u_miss, [])
+
+                # max_probes=1 caps upward probe at through_version + 1
+                c_tail, c_miss = await d_reader.load_stream_tail(
+                    "app1", "orders", "s1", after_version=1, through_version=2, max_probes=1
+                )
+                self.assertEqual([r.entry.version for r in c_tail], [2, 3])
+                self.assertEqual(c_miss, [])
+
+                # Missing version inside (after_version, through_version]
+                g_d_tail, g_d_miss = await d_reader.load_stream_tail(
+                    "app1", "orders", "s1", after_version=2, through_version=6
+                )
+                self.assertEqual([r.entry.version for r in g_d_tail], [3, 4])
+                self.assertEqual(g_d_miss, [])
+
+            # InMemoryWormPublisher.load_stream_tail empty, gap & max_probes cap
+            mem_empty, mem_miss = await pub.load_stream_tail(
+                "app1", "orders", "s1", after_version=10, through_version=10
+            )
+            self.assertEqual((mem_empty, mem_miss), ([], []))
+            mem_gap, _ = await pub.load_stream_tail(
+                "app1", "orders", "s1", after_version=2, through_version=10
+            )
+            self.assertEqual([r.entry.version for r in mem_gap], [3, 4])
+            mem_cap, _ = await pub.load_stream_tail(
+                "app1", "orders", "s1", after_version=1, through_version=2, max_probes=1
+            )
+            self.assertEqual([r.entry.version for r in mem_cap], [2, 3])
+
+            # AzureBlobWormReader.list_stream_keys ignores non-stream leaf/empty prefixes
+            # and load_stream_tail honors max_probes cap
+            svc_cap = FakeBlobServiceClient()
+            az_cap_pub = AzureBlobWormPublisher(blob_service_client=svc_cap)
+            az_cap_store = InMemoryLedgerStorage()
+            az_cap_ledger = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="stream_key",
+                storage=az_cap_store,
+                signer=signer,
+                publisher=az_cap_pub,
+            )
+            await _append_n(az_cap_ledger, "s1", 1, 4)
+            await az_cap_ledger.flush()
+            svc_cap.containers["checkpoints"]["app1/orders//bad"] = b"ignore"
+            az_cap_reader = AzureBlobWormReader(blob_service_client=svc_cap)
+            self.assertEqual(await az_cap_reader.list_stream_keys("app1", "orders"), ["s1"])
+            az_t_cap, _ = await az_cap_reader.load_stream_tail(
+                "app1", "orders", "s1", after_version=1, through_version=2, max_probes=1
+            )
+            self.assertEqual([r.entry.version for r in az_t_cap], [2, 3])
+
+            # list_blobs fallback also ignores non-stream leaf and empty segment
+            class _NoWalkEdgeContainer:
+                async def list_blobs(self, *, name_starts_with: str = ""):
+                    class _P:
+                        def __init__(self, name: str) -> None:
+                            self.name = name
+
+                    yield _P("app1/orders/leaf")
+                    yield _P("app1/orders//empty")
+                    yield _P(checkpoint_blob_name("app1", "orders", "beta", 1))
+
+            class _NoWalkEdgeSvc:
+                def get_container_client(self, name: str) -> Any:
+                    if name == "incidents":
+
+                        class _Inc:
+                            async def list_blobs(self, *, name_starts_with: str = ""):
+                                raise ResourceNotFoundError(name)
+                                yield  # pragma: no cover
+
+                        return _Inc()
+                    return _NoWalkEdgeContainer()
+
+            self.assertEqual(
+                await AzureBlobWormReader(blob_service_client=_NoWalkEdgeSvc()).list_stream_keys(
+                    "app1", "orders"
+                ),
+                ["beta"],
+            )
+
+
+async def _noop_async(*_args: Any, **_kwargs: Any) -> None:
+    return None
+
+
+if __name__ == "__main__":
+    unittest.main()

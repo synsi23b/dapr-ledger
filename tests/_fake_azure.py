@@ -109,6 +109,21 @@ class FakeContainerClient:
             if blob_name.startswith(name_starts_with):
                 yield SimpleNamespace(name=blob_name)
 
+    async def walk_blobs(self, *, name_starts_with: str = "", delimiter: str = "/"):
+        bucket = self._service.containers.get(self._name, {})
+        seen_prefixes: set[str] = set()
+        for blob_name in sorted(bucket):
+            if not blob_name.startswith(name_starts_with):
+                continue
+            rest = blob_name[len(name_starts_with) :]
+            if delimiter and delimiter in rest:
+                prefix = name_starts_with + rest.split(delimiter, 1)[0] + delimiter
+                if prefix not in seen_prefixes:
+                    seen_prefixes.add(prefix)
+                    yield SimpleNamespace(name=prefix)
+            else:
+                yield SimpleNamespace(name=blob_name)
+
 
 class FakeBlobServiceClient:
     """Shared in-memory Azure BlobServiceClient fake for unit and integration tests."""

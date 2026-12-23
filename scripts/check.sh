@@ -127,6 +127,9 @@ for p in ('/app/.venv/.write_probe', '/python/.write_probe'):
 print('Container hardening invariants OK')
 "
 
+  echo "==> Verifying distroless reconcile entrypoint"
+  "${CONTAINER_RUNTIME}" run --rm --entrypoint /app/.venv/bin/dapr-ledger-reconcile "${APP_IMAGE}" --help >/dev/null
+
   echo "==> Verifying fail-closed startup & read-only runtime smoke test"
   if "${CONTAINER_RUNTIME}" run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true "${APP_IMAGE}" 2>/dev/null; then
     echo "ERROR: container must fail closed without production config" >&2
