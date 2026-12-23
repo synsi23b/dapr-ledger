@@ -1608,17 +1608,32 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 self.assertNotIn(write_method, html)
             for endpoint in ("/readyz", "/metrics", "/metrics/live", "/checkpoints", "/incidents"):
                 self.assertIn(endpoint, html)
+            for marker in ("live-error-banner", "live-ledgers-body", "Activity by Ledger"):
+                self.assertIn(marker, html)
 
     def test_live_stats_collector_windows_latency_and_filtering(self) -> None:
-        from dapr_ledger.reference.stats import LiveStatsCollector
+        from dapr_ledger.reference.stats import (
+            DIRECT_SOURCE_LABEL,
+            OVERFLOW_LABEL,
+            UNKNOWN_LABEL,
+            LiveStatsCollector,
+            classify_result,
+            extract_delivery_context,
+        )
 
         with self.assertRaisesRegex(ValueError, "rolling_window_size"):
             LiveStatsCollector(rolling_window_size=0)
+        with self.assertRaisesRegex(ValueError, "max_ledgers"):
+            LiveStatsCollector(max_ledgers=0)
+        with self.assertRaisesRegex(ValueError, "max_sources_per_ledger"):
+            LiveStatsCollector(max_sources_per_ledger=0)
 
         mono = [1000.0]
         wall = [datetime(2026, 12, 22, 1, 0, 0, tzinfo=UTC)]
         stats = LiveStatsCollector(
             rolling_window_size=2,
+            max_ledgers=2,
+            max_sources_per_ledger=2,
             monotonic_clock=lambda: mono[0],
             wall_clock=lambda: wall[0],
         )
@@ -1627,13 +1642,129 @@ class TestReferenceFastApiApp(unittest.TestCase):
             stats.snapshot(granularity="2m")  # type: ignore[arg-type]
         with self.assertRaisesRegex(ValueError, "max_points"):
             stats.snapshot(max_points=0)
+        with self.assertRaisesRegex(ValueError, "Unsupported delivery outcome"):
+            stats.record(5.0, outcome="bogus")  # type: ignore[arg-type]
+
+        # classify_result mapping
+        self.assertEqual(
+            classify_result(SimpleNamespace(action="SUCCESS", detail="checkpoint_created")),
+            "written",
+        )
+        self.assertEqual(
+            classify_result(SimpleNamespace(action="SUCCESS", detail="duplicate_accepted")),
+            "duplicate",
+        )
+        self.assertEqual(
+            classify_result(
+                SimpleNamespace(action="SUCCESS", detail="recovered_existing_checkpoint")
+            ),
+            "duplicate",
+        )
+        self.assertIsNone(
+            classify_result(SimpleNamespace(action="SUCCESS", detail="attestation_checked:ok"))
+        )
+        self.assertIsNone(classify_result(SimpleNamespace(action="SUCCESS", detail=None)))
+        self.assertEqual(
+            classify_result(SimpleNamespace(action="DROP", detail="bad")),
+            "dropped",
+        )
+        self.assertEqual(
+            classify_result(SimpleNamespace(action="RETRY", detail="gap")),
+            "retried",
+        )
+        self.assertIsNone(classify_result(SimpleNamespace(action="OTHER", detail="x")))
+
+        # extract_delivery_context branches
+        self.assertEqual(
+            extract_delivery_context(b"{bad", SimpleNamespace(incident=None)),
+            (None, None, None),
+        )
+        self.assertEqual(
+            extract_delivery_context(b"[]", SimpleNamespace(incident=None)),
+            (None, None, None),
+        )
+        self.assertEqual(
+            extract_delivery_context(
+                json.dumps({"source": "  ", "data": "not-dict"}).encode(),
+                SimpleNamespace(incident=None),
+            ),
+            (None, None, None),
+        )
+        self.assertEqual(
+            extract_delivery_context(
+                json.dumps({"source": "svc-a", "data": {"entry": "not-dict"}}).encode(),
+                SimpleNamespace(incident=None),
+            ),
+            ("svc-a", None, None),
+        )
+        self.assertEqual(
+            extract_delivery_context(
+                json.dumps(
+                    {
+                        "source": "svc-a",
+                        "data": {"entry": {"app_id": "app-1", "ledger_id": "ldg-1"}},
+                    }
+                ).encode(),
+                SimpleNamespace(incident=None),
+            ),
+            ("svc-a", "app-1", "ldg-1"),
+        )
+        self.assertEqual(
+            extract_delivery_context(
+                json.dumps(
+                    {
+                        "source": "att-svc",
+                        "data": {"attestation": {"app_id": "app-2", "ledger_id": "ldg-2"}},
+                    }
+                ).encode(),
+                SimpleNamespace(incident=None),
+            ),
+            ("att-svc", "app-2", "ldg-2"),
+        )
+        self.assertEqual(
+            extract_delivery_context(
+                json.dumps({"source": "inc-svc", "data": {}}).encode(),
+                SimpleNamespace(incident=SimpleNamespace(app_id="inc-app", ledger_id="inc-ldg")),
+            ),
+            ("inc-svc", "inc-app", "inc-ldg"),
+        )
+        self.assertEqual(
+            extract_delivery_context(
+                json.dumps(
+                    {
+                        "source": "partial-svc",
+                        "data": {"entry": {"app_id": "ev-app", "ledger_id": "ev-ldg"}},
+                    }
+                ).encode(),
+                SimpleNamespace(incident=SimpleNamespace(app_id="inc-app", ledger_id=None)),
+            ),
+            ("partial-svc", "inc-app", "ev-ldg"),
+        )
+        self.assertEqual(
+            extract_delivery_context(
+                json.dumps(
+                    {
+                        "source": "partial-svc",
+                        "data": {"entry": {"app_id": "ev-app", "ledger_id": "ev-ldg"}},
+                    }
+                ).encode(),
+                SimpleNamespace(incident=SimpleNamespace(app_id=None, ledger_id="inc-ldg")),
+            ),
+            ("partial-svc", "ev-app", "inc-ldg"),
+        )
 
         # Cold start snapshot uses defaults (5m, 12 points)
         empty = stats.snapshot()
         self.assertEqual(empty.checkpoints.total_since_start, 0)
+        self.assertEqual(empty.checkpoints.last_1m, 0)
         self.assertEqual(empty.checkpoints.last_5m, 0)
         self.assertEqual(empty.checkpoints.last_1h, 0)
         self.assertEqual(empty.checkpoints.last_24h, 0)
+        self.assertEqual(empty.deliveries.packages.total_since_start, 0)
+        self.assertIsNone(empty.deliveries.last_outcome)
+        self.assertIsNone(empty.deliveries.last_write_happened)
+        self.assertIsNone(empty.deliveries.last_event_at)
+        self.assertIsNone(empty.deliveries.last_write_at)
         self.assertIsNone(empty.latency.rolling_avg_ms)
         self.assertEqual(empty.latency.rolling_window_samples, 0)
         self.assertEqual(empty.latency.rolling_window_size, 2)
@@ -1643,29 +1774,103 @@ class TestReferenceFastApiApp(unittest.TestCase):
         self.assertEqual(empty.latency.history_granularity, "5m")
         self.assertEqual(empty.latency.history_max_points, 12)
         self.assertEqual(empty.latency.avg_history, [])
+        self.assertEqual(empty.ledgers, [])
 
-        # observe_result filtering
-        self.assertFalse(stats.observe_result(SimpleNamespace(action="DROP", detail="bad"), 10.0))
-        self.assertFalse(stats.observe_result(SimpleNamespace(action="RETRY", detail="gap"), 10.0))
+        # Ignored results do not record anything
         self.assertFalse(
             stats.observe_result(
                 SimpleNamespace(action="SUCCESS", detail="attestation_checked:ok"), 10.0
             )
         )
-        self.assertEqual(stats.snapshot().checkpoints.total_since_start, 0)
+        self.assertFalse(stats.observe_result(SimpleNamespace(action="SUCCESS", detail=None), 10.0))
+        self.assertEqual(stats.snapshot().deliveries.packages.total_since_start, 0)
 
-        # Two events in the same second/minute: increasing then decreasing latency
+        # Non-write outcomes count in delivery windows but NOT in writes or write latency
         self.assertTrue(
             stats.observe_result(
-                SimpleNamespace(action="SUCCESS", detail="checkpoint_created"), 12.0
+                SimpleNamespace(action="DROP", detail="bad"),
+                99.0,
+                app_id="app-a",
+                ledger_id="l1",
+                source="rogue",
             )
         )
-        self.assertTrue(stats.observe_result(SimpleNamespace(action="SUCCESS", detail=None), 4.0))
+        self.assertTrue(
+            stats.observe_result(
+                SimpleNamespace(action="RETRY", detail="gap"),
+                88.0,
+                app_id="app-a",
+                ledger_id="l1",
+                source="bus-a",
+            )
+        )
+        self.assertTrue(
+            stats.observe_result(
+                SimpleNamespace(action="SUCCESS", detail="duplicate_accepted"),
+                77.0,
+                app_id="app-a",
+                ledger_id="l1",
+                source="replay",
+            )
+        )
+        self.assertTrue(
+            stats.observe_result(
+                SimpleNamespace(action="SUCCESS", detail="recovered_existing_checkpoint"),
+                66.0,
+                app_id="app-a",
+                ledger_id="l1",
+                source="replay",
+            )
+        )
+        non_write_snap = stats.snapshot(granularity="1m")
+        self.assertEqual(non_write_snap.checkpoints.total_since_start, 0)
+        self.assertEqual(non_write_snap.deliveries.packages.total_since_start, 4)
+        self.assertEqual(non_write_snap.deliveries.duplicates.total_since_start, 2)
+        self.assertEqual(non_write_snap.deliveries.dropped.total_since_start, 1)
+        self.assertEqual(non_write_snap.deliveries.retried.total_since_start, 1)
+        self.assertEqual(non_write_snap.deliveries.last_outcome, "duplicate")
+        self.assertFalse(non_write_snap.deliveries.last_write_happened)
+        self.assertIsNone(non_write_snap.latency.rolling_avg_ms)
+        self.assertIsNone(non_write_snap.latency.worst_ms)
+        self.assertIsNone(non_write_snap.latency.avg_history[0].avg_ms)
+        self.assertIsNone(non_write_snap.latency.avg_history[0].max_ms)
+        self.assertEqual(non_write_snap.latency.avg_history[0].count, 0)
+        self.assertEqual(non_write_snap.latency.avg_history[0].packages_per_min, 4.0)
+        self.assertIsNone(non_write_snap.ledgers[0].write_avg_ms)
+        # Third source ("replay") overflows max_sources_per_ledger=2 into (other)
+        self.assertEqual(
+            {s.source for s in non_write_snap.ledgers[0].sources},
+            {"rogue", "bus-a", OVERFLOW_LABEL},
+        )
+
+        # Two writes in the same second/minute: increasing then decreasing latency
+        self.assertTrue(
+            stats.observe_result(
+                SimpleNamespace(action="SUCCESS", detail="checkpoint_created"),
+                12.0,
+                app_id="app-a",
+                ledger_id="l1",
+                source="rogue",
+            )
+        )
+        self.assertTrue(
+            stats.observe_result(
+                SimpleNamespace(action="SUCCESS", detail="checkpoint_created"),
+                4.0,
+                app_id=None,
+                ledger_id=None,
+                source=None,
+            )
+        )
         snap = stats.snapshot(granularity="1m")
         self.assertEqual(snap.checkpoints.total_since_start, 2)
+        self.assertEqual(snap.checkpoints.last_1m, 2)
         self.assertEqual(snap.checkpoints.last_5m, 2)
         self.assertEqual(snap.checkpoints.last_1h, 2)
         self.assertEqual(snap.checkpoints.last_24h, 2)
+        self.assertEqual(snap.deliveries.packages.total_since_start, 6)
+        self.assertEqual(snap.deliveries.last_outcome, "written")
+        self.assertTrue(snap.deliveries.last_write_happened)
         self.assertEqual(snap.latency.rolling_avg_ms, 8.0)
         self.assertEqual(snap.latency.rolling_window_samples, 2)
         self.assertEqual(snap.latency.last_ms, 4.0)
@@ -1675,7 +1880,28 @@ class TestReferenceFastApiApp(unittest.TestCase):
         self.assertEqual(snap.latency.avg_history[0].avg_ms, 8.0)
         self.assertEqual(snap.latency.avg_history[0].max_ms, 12.0)
         self.assertEqual(snap.latency.avg_history[0].count, 2)
+        self.assertEqual(snap.latency.avg_history[0].writes, 2)
+        self.assertEqual(snap.latency.avg_history[0].duplicates, 2)
+        self.assertEqual(snap.latency.avg_history[0].dropped, 1)
+        self.assertEqual(snap.latency.avg_history[0].retried, 1)
         self.assertEqual(snap.latency.avg_history[0].timestamp, "2026-12-22T01:00:00Z")
+        self.assertEqual(
+            {(item.app_id, item.ledger_id) for item in snap.ledgers},
+            {("app-a", "l1"), (UNKNOWN_LABEL, UNKNOWN_LABEL)},
+        )
+        unknown_ledger = next(item for item in snap.ledgers if item.app_id == UNKNOWN_LABEL)
+        self.assertEqual(unknown_ledger.sources[0].source, DIRECT_SOURCE_LABEL)
+
+        # 1m boundary: +59s still included, +60s expires from last_1m only
+        mono[0] = 1059.0
+        wall[0] = datetime(2026, 12, 22, 1, 0, 59, tzinfo=UTC)
+        self.assertEqual(stats.snapshot().checkpoints.last_1m, 2)
+        self.assertEqual(stats.snapshot().ledgers[0].packages_per_min, 5)
+        mono[0] = 1060.0
+        wall[0] = datetime(2026, 12, 22, 1, 1, 0, tzinfo=UTC)
+        self.assertEqual(stats.snapshot().checkpoints.last_1m, 0)
+        self.assertEqual(stats.snapshot().checkpoints.last_5m, 2)
+        self.assertEqual(stats.snapshot().ledgers[0].packages_per_min, 0)
 
         # 5m boundary: +299s still included, +300s expires from last_5m only
         mono[0] = 1299.0
@@ -1688,18 +1914,25 @@ class TestReferenceFastApiApp(unittest.TestCase):
         self.assertEqual(snap_5m.checkpoints.last_1h, 2)
         self.assertEqual(snap_5m.checkpoints.last_24h, 2)
 
-        # Record new worst latency and evict oldest from rolling_window_size=2
-        stats.record(20.0)
+        # Record new worst latency on a 3rd ledger -> overflows max_ledgers=2 into (other)/(other)
+        stats.record(20.0, app_id="app-z", ledger_id="l9", source="overflow-src")
         snap_worst = stats.snapshot()
         self.assertEqual(snap_worst.latency.rolling_avg_ms, 12.0)
         self.assertEqual(snap_worst.latency.worst_ms, 20.0)
         self.assertEqual(snap_worst.latency.worst_at, "2026-12-22T01:05:00.000Z")
+        self.assertEqual(
+            (snap_worst.ledgers[0].app_id, snap_worst.ledgers[0].ledger_id),
+            (OVERFLOW_LABEL, OVERFLOW_LABEL),
+        )
+        # Re-recording against existing (other)/(other) ledger reuses its slot
+        stats.record(10.0, app_id="app-y", ledger_id="l8", source="overflow-src")
+        self.assertEqual(stats.snapshot().ledgers[0].total_writes, 2)
 
         # Add more minutes to verify 1m/5m/1h roll-ups and max_points truncation
         for offset_min, latency_ms in ((10, 6.0), (11, 8.0)):
             mono[0] = 1000.0 + offset_min * 60.0
             wall[0] = datetime(2026, 12, 22, 1, offset_min, 0, tzinfo=UTC)
-            stats.record(latency_ms)
+            stats.record(latency_ms, app_id="app-a", ledger_id="l1", source="rogue")
 
         snap_1m = stats.snapshot(granularity="1m", max_points=3)
         self.assertEqual(
@@ -1713,38 +1946,39 @@ class TestReferenceFastApiApp(unittest.TestCase):
             [(p.timestamp, p.avg_ms, p.max_ms, p.count) for p in snap_5m_roll.latency.avg_history],
             [
                 ("2026-12-22T01:00:00Z", 8.0, 12.0, 2),
-                ("2026-12-22T01:05:00Z", 20.0, 20.0, 1),
+                ("2026-12-22T01:05:00Z", 15.0, 20.0, 2),
                 ("2026-12-22T01:10:00Z", 7.0, 8.0, 2),
             ],
         )
 
-        # 1h roll-up merges all 5 writes (12+4+20+6+8 = 50 / 5 = 10.0)
+        # 1h roll-up merges all 6 writes (12+4+20+10+6+8 = 60 / 6 = 10.0)
         snap_1h_roll = stats.snapshot(granularity="1h", max_points=12)
         self.assertEqual(
             [(p.timestamp, p.avg_ms, p.max_ms, p.count) for p in snap_1h_roll.latency.avg_history],
-            [("2026-12-22T01:00:00Z", 10.0, 20.0, 5)],
+            [("2026-12-22T01:00:00Z", 10.0, 20.0, 6)],
         )
 
         # 1h boundary: minute 0 (at mono=1000 -> min_idx=16) expires when now_min=76 (mono=4600)
         mono[0] = 4600.0
         wall[0] = datetime(2026, 12, 22, 2, 0, 0, tzinfo=UTC)
         snap_1h = stats.snapshot()
-        self.assertEqual(snap_1h.checkpoints.last_1h, 3)
-        self.assertEqual(snap_1h.checkpoints.last_24h, 5)
+        self.assertEqual(snap_1h.checkpoints.last_1h, 4)
+        self.assertEqual(snap_1h.checkpoints.last_24h, 6)
 
         # 24h boundary and ring-buffer slot reuse after wraparound (exact same modulo slot)
         mono[0] = 1000.0 + 1440.0 * 60.0
         wall[0] = datetime(2026, 12, 23, 1, 0, 0, tzinfo=UTC)
         snap_24h = stats.snapshot()
-        self.assertEqual(snap_24h.checkpoints.last_24h, 3)
-        self.assertEqual(snap_24h.checkpoints.total_since_start, 5)
+        self.assertEqual(snap_24h.checkpoints.last_24h, 4)
+        self.assertEqual(snap_24h.checkpoints.total_since_start, 6)
         # Reuses sec_idx % 300 and min_idx % 1440 slots previously written at mono=1000.0
-        stats.record(2.0)
+        stats.record(2.0, app_id="app-a", ledger_id="l1", source="rogue")
         snap_wrap = stats.snapshot()
-        self.assertEqual(snap_wrap.checkpoints.total_since_start, 6)
+        self.assertEqual(snap_wrap.checkpoints.total_since_start, 7)
+        self.assertEqual(snap_wrap.checkpoints.last_1m, 1)
         self.assertEqual(snap_wrap.checkpoints.last_5m, 1)
         self.assertEqual(snap_wrap.checkpoints.last_1h, 1)
-        self.assertEqual(snap_wrap.checkpoints.last_24h, 4)
+        self.assertEqual(snap_wrap.checkpoints.last_24h, 5)
 
     def test_live_metrics_endpoint_passive_router_collection_and_auth(self) -> None:
         from dapr_ledger.reference.stats import LiveStatsCollector
@@ -1774,6 +2008,10 @@ class TestReferenceFastApiApp(unittest.TestCase):
             asyncio.run(runtime.flush())
             ev1 = pub.events[0].model_dump(mode="json")
             ev2 = pub.events[1].model_dump(mode="json")
+            att_count = asyncio.run(ledger.publish_head_attestation())
+            self.assertEqual(att_count, 1)
+            att_ev = pub.attestations[-1].model_dump(mode="json")
+            self.assertEqual(att_ev["event_type"], "head_attestation")
 
             mono = [100.0]
 
@@ -1785,8 +2023,9 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 monotonic_clock=_tick,
                 wall_clock=lambda: datetime(2026, 12, 22, 1, 30, 0, tzinfo=UTC),
             )
+            storage = InMemoryCheckpointStorage()
             app = create_app(
-                storage=InMemoryCheckpointStorage(),
+                storage=storage,
                 key_resolver=LocalPemKeyResolver(key_path=pub_path),
                 policy=AllowlistPolicy(AllowlistConfig(allow_all_local=True)),
                 authenticator=Authenticator(mode="insecure-headers"),
@@ -1809,8 +2048,10 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 initial = client.get("/metrics/live", headers=read_hdrs)
                 self.assertEqual(initial.status_code, 200)
                 self.assertEqual(initial.json()["checkpoints"]["total_since_start"], 0)
+                self.assertEqual(initial.json()["deliveries"]["packages"]["total_since_start"], 0)
                 self.assertEqual(initial.json()["latency"]["history_granularity"], "5m")
                 self.assertEqual(initial.json()["latency"]["history_max_points"], 12)
+                self.assertEqual(initial.json()["ledgers"], [])
 
                 # Explicit granularity / max_points query params and validation errors
                 r_1m = client.get(
@@ -1843,7 +2084,7 @@ class TestReferenceFastApiApp(unittest.TestCase):
                         422,
                     )
 
-                # Malformed JSON (DROP) and out-of-order version gap (RETRY) do not count
+                # Malformed JSON (DROP) and CloudEvent invalid schema (DROP) count as dropped only
                 self.assertEqual(
                     client.post(
                         "/events/ledger-entries",
@@ -1854,31 +2095,111 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 )
                 self.assertEqual(
                     client.post(
+                        "/events/ledger-entries",
+                        json={
+                            "specversion": "1.0",
+                            "source": "rogue-svc",
+                            "data": {"bad": "schema"},
+                        },
+                        headers=dapr_hdrs,
+                    ).json(),
+                    {"status": "DROP"},
+                )
+                # Out-of-order version gap (RETRY) counts as retried only
+                self.assertEqual(
+                    client.post(
                         "/events/ledger-entries", json=_cloudevent(ev2), headers=dapr_hdrs
                     ).json(),
                     {"status": "RETRY"},
                 )
                 after_ignored = client.get("/metrics/live", headers=read_hdrs).json()
                 self.assertEqual(after_ignored["checkpoints"]["total_since_start"], 0)
+                self.assertEqual(after_ignored["deliveries"]["dropped"]["total_since_start"], 2)
+                self.assertEqual(after_ignored["deliveries"]["retried"]["total_since_start"], 1)
+                self.assertEqual(after_ignored["deliveries"]["packages"]["total_since_start"], 3)
                 self.assertIsNone(after_ignored["latency"]["rolling_avg_ms"])
 
-                # Valid checkpoint write increments windows and records latency
+                # Valid checkpoint write increments writes and records write latency
                 self.assertEqual(
                     client.post(
                         "/events/ledger-entries", json=_cloudevent(ev1), headers=dapr_hdrs
                     ).json(),
                     {"status": "SUCCESS"},
                 )
+                snap_written = client.get("/metrics/live", headers=read_hdrs).json()
+                self.assertEqual(snap_written["checkpoints"]["total_since_start"], 1)
+                self.assertEqual(snap_written["deliveries"]["writes"]["total_since_start"], 1)
+                self.assertTrue(snap_written["deliveries"]["last_write_happened"])
+                self.assertEqual(snap_written["latency"]["rolling_window_samples"], 1)
+                self.assertGreater(snap_written["latency"]["rolling_avg_ms"], 0.0)
+                self.assertEqual(
+                    snap_written["latency"]["last_ms"], snap_written["latency"]["worst_ms"]
+                )
+                self.assertEqual(snap_written["latency"]["worst_at"], "2026-12-22T01:30:00.000Z")
+                first_avg = snap_written["latency"]["rolling_avg_ms"]
+
+                # Redelivery (duplicate_accepted) from another source does NOT add write latency
+                self.assertEqual(
+                    client.post(
+                        "/events/ledger-entries",
+                        json={
+                            "specversion": "1.0",
+                            "source": "replay-worker",
+                            "data": ev1,
+                        },
+                        headers=dapr_hdrs,
+                    ).json(),
+                    {"status": "SUCCESS"},
+                )
+                # Cursor recovery (recovered_existing_checkpoint) does NOT add write latency
+                storage.cursors.clear()
+                self.assertEqual(
+                    client.post(
+                        "/events/ledger-entries",
+                        json={
+                            "specversion": "1.0",
+                            "source": "recovery-worker",
+                            "data": ev1,
+                        },
+                        headers=dapr_hdrs,
+                    ).json(),
+                    {"status": "SUCCESS"},
+                )
+                # Head attestation is ignored by live delivery stats
+                self.assertEqual(
+                    client.post(
+                        "/events/ledger-entries",
+                        json=_cloudevent(att_ev),
+                        headers=dapr_hdrs,
+                    ).json(),
+                    {"status": "SUCCESS"},
+                )
+
                 snap = client.get("/metrics/live", headers=read_hdrs).json()
                 self.assertEqual(snap["checkpoints"]["total_since_start"], 1)
-                self.assertEqual(snap["checkpoints"]["last_5m"], 1)
-                self.assertEqual(snap["checkpoints"]["last_1h"], 1)
-                self.assertEqual(snap["checkpoints"]["last_24h"], 1)
-                self.assertGreater(snap["latency"]["rolling_avg_ms"], 0.0)
-                self.assertEqual(snap["latency"]["last_ms"], snap["latency"]["worst_ms"])
-                self.assertEqual(snap["latency"]["worst_at"], "2026-12-22T01:30:00.000Z")
-                self.assertEqual(len(snap["latency"]["avg_history"]), 1)
-                self.assertEqual(snap["latency"]["avg_history"][0]["count"], 1)
+                self.assertEqual(snap["deliveries"]["writes"]["total_since_start"], 1)
+                self.assertEqual(snap["deliveries"]["duplicates"]["total_since_start"], 2)
+                self.assertEqual(snap["deliveries"]["dropped"]["total_since_start"], 2)
+                self.assertEqual(snap["deliveries"]["retried"]["total_since_start"], 1)
+                self.assertEqual(snap["deliveries"]["packages"]["total_since_start"], 6)
+                self.assertEqual(snap["deliveries"]["last_outcome"], "duplicate")
+                self.assertFalse(snap["deliveries"]["last_write_happened"])
+                self.assertEqual(snap["latency"]["rolling_window_samples"], 1)
+                self.assertEqual(snap["latency"]["rolling_avg_ms"], first_avg)
+
+                # Ledger granularity: no stream_key in ledgers, sources attributed accurately
+                cfg_ledger = next(
+                    item for item in snap["ledgers"] if item["ledger_id"] == "app_config_ledger"
+                )
+                self.assertNotIn("stream_key", cfg_ledger)
+                self.assertEqual(cfg_ledger["total_writes"], 1)
+                self.assertEqual(cfg_ledger["total_duplicates"], 2)
+                self.assertEqual(cfg_ledger["total_retried"], 1)
+                by_src = {s["source"]: s for s in cfg_ledger["sources"]}
+                self.assertEqual(by_src["config-ledger"]["writes"], 1)
+                self.assertEqual(by_src["config-ledger"]["retried"], 1)
+                self.assertEqual(by_src["replay-worker"]["duplicates"], 1)
+                self.assertEqual(by_src["recovery-worker"]["duplicates"], 1)
 
                 # Core receiver stays unwrapped on app.state
                 self.assertIsInstance(app.state.receiver, CheckpointReceiver)
