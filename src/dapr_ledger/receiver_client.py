@@ -264,7 +264,16 @@ class CheckpointReceiverClient:
         )
         if data is None:
             return None
-        return CheckpointRecord.model_validate(data)
+        record = CheckpointRecord.model_validate(data)
+        e = record.entry
+        if (e.app_id, e.ledger_id, e.stream_key, e.version) != (
+            app_id,
+            ledger_id,
+            stream_key,
+            version,
+        ):
+            raise StorageUnavailableError("Receiver checkpoint identity does not match request")
+        return record
 
     async def get_latest_checkpoint(
         self, app_id: str, ledger_id: str, stream_key: str

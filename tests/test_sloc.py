@@ -48,12 +48,12 @@ ADAPTER_SLOC_BUDGET: dict[str, int] = {
     "file_storage.py": 537,
     "mongo.py": 404,
     "postgres.py": 547,
-    "receiver_client.py": 304,
-    "reconcile.py": 1194,
+    "receiver_client.py": 313,
+    "reconcile.py": 1224,
     "reconcile_io.py": 604,
     "subscriber.py": 179,
     "testing.py": 309,
-    "worm.py": 711,
+    "worm.py": 716,
 }
 
 _IGNORED_TOKENS = frozenset(

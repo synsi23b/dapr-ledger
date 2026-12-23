@@ -218,6 +218,98 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
 
         return httpx2.MockTransport(handler), requests_seen
 
+    async def test_offline_restore_reports_sparse_history_without_point_reads(self) -> None:
+        for step in range(1, 4):
+            await self.orders.append({"step": step}, actor="a", notes="test", stream_key="s1")
+        await self._flush_to_receiver()
+        cp1 = await self.cp_storage.get_checkpoint("app1", "orders", "s1", 1)
+        cp3 = await self.cp_storage.get_checkpoint("app1", "orders", "s1", 3)
+        assert cp1 is not None and cp3 is not None
+        path = self.root / "sparse.jsonl"
+        path.write_text(f"{cp1.model_dump_json()}\n{cp3.model_dump_json()}\n", encoding="utf-8")
+        reader = OfflineWormReader.from_jsonl(path)
+        target = InMemoryLedgerStorage()
+        reconciler = Reconciler(
+            app_id="app1", producer_storage=target, worm_reader=reader, key_resolver=self.resolver
+        )
+        with patch.object(reader, "get_checkpoint", side_effect=AssertionError("point read")):
+            inspection = await reconciler.inspect("orders", "s1")
+            report = await reconciler.run_gate(["orders"], mode="restore")
+        self.assertIn("v3:version_gap:expected_2_got_3", inspection.report.worm_tamper_reasons)
+        outcome = report.ledgers[0].streams[0]
+        self.assertEqual(outcome.status, "tampered")
+        self.assertEqual(outcome.reasons, ["missing_worm_checkpoint:v2"])
+        self.assertIsNone(await target.get_latest("orders", "s1"))
+
+    async def test_point_reader_reconciliation_stops_at_probe_budget(self) -> None:
+        for step in range(1, 4):
+            await self.orders.append({"step": step}, actor="a", notes="test", stream_key="s1")
+        await self._flush_to_receiver()
+        transport, seen = self._make_receiver_transport(lag_cursor_by_one=False)
+        async with CheckpointReceiverClient("http://receiver.local", transport=transport) as reader:
+            reconciler = Reconciler(
+                app_id="app1",
+                producer_storage=self.prod_storage,
+                worm_reader=reader,
+                key_resolver=self.resolver,
+            )
+            with patch("dapr_ledger.reconcile._MAX_WORM_CHECKPOINT_PROBES", 1):
+                with self.assertRaisesRegex(StorageUnavailableError, "checkpoint probe limit"):
+                    await reconciler.inspect("orders", "s1")
+        self.assertEqual(
+            [r.url.path for r in seen if r.url.path.startswith("/checkpoints/app1/orders/s1/")],
+            ["/checkpoints/app1/orders/s1/3"],
+        )
+
+    async def test_receiver_checkpoint_must_match_requested_identity(self) -> None:
+        await self.orders.append({"step": 1}, actor="a", notes="test", stream_key="s1")
+        await self._flush_to_receiver()
+        cp = await self.cp_storage.get_checkpoint("app1", "orders", "s1", 1)
+        assert cp is not None
+        for field, value in (
+            ("app_id", "other"),
+            ("ledger_id", "other"),
+            ("stream_key", "other"),
+            ("version", 2),
+        ):
+            with self.subTest(field=field):
+                data = cp.model_dump(mode="json")
+                data["entry"][field] = value
+
+                def handler(_request: httpx2.Request, body=data) -> httpx2.Response:
+                    return httpx2.Response(200, json=body)
+
+                async with CheckpointReceiverClient(
+                    "http://receiver.local", transport=httpx2.MockTransport(handler)
+                ) as reader:
+                    with self.assertRaisesRegex(StorageUnavailableError, "checkpoint identity"):
+                        await reader.get_checkpoint("app1", "orders", "s1", 1)
+
+    async def test_point_reader_rejects_invalid_bounds_and_lookup_identity(self) -> None:
+        await self.orders.append({"step": 1}, actor="a", notes="test", stream_key="s1")
+        await self._flush_to_receiver()
+        cp = await self.cp_storage.get_checkpoint("app1", "orders", "s1", 1)
+        assert cp is not None
+        reconciler = Reconciler(
+            app_id="app1",
+            producer_storage=self.prod_storage,
+            worm_reader=self.cp_storage,
+            key_resolver=self.resolver,
+        )
+        bad_bounds = cp.model_copy(update={"start_version": 2})
+        with patch.object(self.cp_storage, "get_latest_checkpoint", return_value=bad_bounds):
+            with self.assertRaisesRegex(StorageUnavailableError, "checkpoint bounds"):
+                await reconciler.inspect("orders", "s1")
+
+        wrong_entry = cp.entry.model_copy(update={"version": 2})
+        wrong_cp = cp.model_copy(update={"entry": wrong_entry})
+        with (
+            patch.object(self.cp_storage, "get_latest_checkpoint", return_value=None),
+            patch.object(self.cp_storage, "get_checkpoint", return_value=wrong_cp),
+        ):
+            with self.assertRaisesRegex(StorageUnavailableError, "checkpoint identity"):
+                await reconciler.inspect("orders", "s1")
+
     async def test_restore_crash_idempotency_outbox_and_concurrent_write(self) -> None:
         await self.orders.append({"step": 1}, actor="a", notes="v1", stream_key="s1")
         await self.orders.append({"step": 2}, actor="a", notes="v2", stream_key="s1")
