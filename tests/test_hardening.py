@@ -21,7 +21,7 @@ from dapr_ledger import (  # noqa: E402
     LocalSigner,
 )
 from dapr_ledger.azure import AzureKeyVaultKeyResolver  # noqa: E402
-from dapr_ledger.errors import KeyNotFoundError  # noqa: E402
+from dapr_ledger.errors import KeyNotFoundError, StorageUnavailableError  # noqa: E402
 from dapr_ledger.models import AllowlistConfig, AppAllowlistEntry  # noqa: E402
 from dapr_ledger.storage import cursor_blob_name, encode_storage_segment  # noqa: E402
 from dapr_ledger.testing import (  # noqa: E402
@@ -254,6 +254,106 @@ class TestWormCursorReconciliation(unittest.IsolatedAsyncioTestCase):
             ),
             attestation_clock_skew_seconds=0.0,
         )
+
+    async def test_concurrent_any_start_reserves_before_first_checkpoint(self) -> None:
+        for n in (1, 2):
+            await self.ledger.append({"n": n}, actor="a", notes=str(n), stream_key=STREAM)
+        await self.ledger.flush()
+        first, second = [e.model_dump(mode="json") for e in self.pub.events]
+        receiver = self._receiver(expected_start_versions={"*/*/*": "any"})
+        sibling = CheckpointReceiver(
+            storage=self.cp, key_resolver=receiver._key_resolver, policy=receiver._policy
+        )
+        write = self.cp.put_checkpoint_if_absent
+
+        async def interleave(record):
+            if record.entry.version == 1:
+                result = await sibling.handle_event(second)
+                self.assertEqual(result.action, "RETRY")
+                self.assertIsNone(await sibling.get_cursor(APP, LEDGER, STREAM))
+                self.assertIsNone(await sibling.get_checkpoint(APP, LEDGER, STREAM, 2))
+            await write(record)
+
+        self.cp.put_checkpoint_if_absent = interleave
+        self.assertEqual((await receiver.handle_event(first)).action, "SUCCESS")
+        self.assertEqual((await sibling.handle_event(second)).action, "SUCCESS")
+        cp = await sibling.get_checkpoint(APP, LEDGER, STREAM, 2)
+        self.assertEqual(cp.start_version, 1)
+        self.assertIsNotNone(cp.prev_checkpoint_hash)
+
+    async def test_winner_advances_during_baseline_reservation(self) -> None:
+        await self.ledger.append({"n": 1}, actor="a", notes="first", stream_key=STREAM)
+        await self.ledger.flush()
+        event = self.pub.events[0].model_dump(mode="json")
+
+        async def exercise(stage: str) -> None:
+            receiver = self._receiver()
+            sibling = CheckpointReceiver(
+                storage=self.cp, key_resolver=receiver._key_resolver, policy=receiver._policy
+            )
+            latest = self.cp.get_latest_checkpoint
+            put = self.cp.put_cursor
+
+            async def race_before(*sid):
+                self.cp.get_latest_checkpoint = latest
+                self.assertEqual((await sibling.handle_event(event)).action, "SUCCESS")
+                return None
+
+            async def race_after(cursor, etag):
+                await put(cursor, etag)
+                self.cp.put_cursor = put
+                self.assertEqual((await sibling.handle_event(event)).action, "SUCCESS")
+
+            if stage == "before":
+                self.cp.get_latest_checkpoint = race_before
+            else:
+                self.cp.put_cursor = race_after
+            self.assertEqual((await receiver.handle_event(event)).action, "RETRY")
+            self.assertEqual((await receiver.handle_event(event)).action, "SUCCESS")
+
+        await exercise("before")
+        await exercise("after")
+
+    async def test_concurrent_identical_checkpoint_recovered(self) -> None:
+        await self.ledger.append({"n": 1}, actor="a", notes="first", stream_key=STREAM)
+        await self.ledger.flush()
+        event = self.pub.events[0].model_dump(mode="json")
+        receiver = self._receiver()
+        put = self.cp.put_checkpoint_if_absent
+
+        async def race(record):
+            await put(record)
+            await put(record)
+
+        self.cp.put_checkpoint_if_absent = race
+        result = await receiver.handle_event(event)
+        self.assertEqual(
+            (result.action, result.detail), ("SUCCESS", "recovered_existing_checkpoint")
+        )
+
+    async def test_incompatible_checkpoint_never_promoted(self) -> None:
+        for n in (1, 2, 3):
+            await self.ledger.append({"n": n}, actor="a", notes=str(n), stream_key=STREAM)
+        await self.ledger.flush()
+        first, second, third = [e.model_dump(mode="json") for e in self.pub.events]
+        source = self._receiver()
+        await source.handle_event(first)
+        await source.handle_event(second)
+        cp = await source.get_checkpoint(APP, LEDGER, STREAM, 2)
+        for bad in (
+            cp.model_copy(update={"start_version": 2, "prev_checkpoint_hash": None}),
+            cp.model_copy(update={"prev_checkpoint_hash": "0" * 64}),
+            cp.model_copy(update={"entry": cp.entry.model_copy(update={"prev_hash": "0" * 64})}),
+        ):
+            receiver = self._receiver()
+            await receiver.handle_event(first)
+            await self.cp.put_checkpoint_if_absent(bad)
+            with self.assertRaises(StorageUnavailableError):
+                await receiver.get_cursor(APP, LEDGER, STREAM)
+            self.assertNotEqual((await receiver.handle_event(third)).action, "SUCCESS")
+            self.assertNotEqual((await receiver.handle_event(second)).action, "SUCCESS")
+            cursor, _ = await self.cp.get_cursor(APP, LEDGER, STREAM)
+            self.assertEqual(cursor.last_version, 1)
 
     async def test_deleted_cursor_rebuilt_from_worm_on_next_append(self) -> None:
         for i in range(1, 4):

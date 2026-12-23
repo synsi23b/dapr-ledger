@@ -1544,8 +1544,13 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                     rec = cp_base.model_copy(
                         update={
                             "entry": cp_base.entry.model_copy(
-                                update={"version": ver, "stream_key": "lag"}
-                            )
+                                update={
+                                    "version": ver,
+                                    "stream_key": "lag",
+                                    "prev_hash": cp_base.entry_hash if ver > 1 else None,
+                                }
+                            ),
+                            "prev_checkpoint_hash": cp_base.checkpoint_hash if ver > 1 else None,
                         }
                     )
                     return httpx2.Response(200, json=rec.model_dump(mode="json"))

@@ -244,12 +244,32 @@ class TestWormState(unittest.IsolatedAsyncioTestCase):
         storage.get_cp_calls = 0
 
         async def _serve(_a: str, _l: str, _s: str, v: int) -> CheckpointRecord | None:
-            return _make_cp(v) if 1 <= v <= max_ver else None
+            if not 1 <= v <= max_ver:
+                return None
+            prev = cp1.checkpoint_hash if v == 2 else f"{v - 1:064x}"
+            return _make_cp(v, prev_cp_hash=prev).model_copy(
+                update={"checkpoint_hash": f"{v:064x}"}
+            )
 
         storage.on_get_checkpoint = _serve
         tip = await scan_worm_tip(storage, cp1)
         self.assertEqual(tip.entry.version, max_ver)
         self.assertLess(storage.get_cp_calls, 40)
+
+    async def test_missing_cursor_rejects_incompatible_worm_history(self) -> None:
+        first = _make_cp(1)
+        second = _make_cp(2, prev_cp_hash=first.checkpoint_hash)
+        for records in (
+            [second],
+            [first.model_copy(update={"prev_checkpoint_hash": "0" * 64})],
+            [first, second, _make_cp(3, start_version=3)],
+        ):
+            storage = InMemoryCheckpointStorage()
+            for record in records:
+                await storage.put_checkpoint_if_absent(record)
+            with self.assertRaises(StorageUnavailableError):
+                await heal_worm_stream(storage, "app1", "orders", "s1", probe_versions=(1,))
+            self.assertEqual(await storage.list_cursors(), [])
 
     async def test_resolve_readonly_vs_heal_and_error_paths(self) -> None:
         storage = _CountingCpStorage()

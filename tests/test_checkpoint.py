@@ -80,7 +80,7 @@ class _FaultyCheckpointStorage(InMemoryCheckpointStorage):
         self.put_incident_errors: list[Exception] = []
 
     async def put_cursor(self, cursor: StreamCursor, etag: str | None) -> None:
-        if self.put_cursor_errors:
+        if self.put_cursor_errors and cursor.last_version:
             raise self.put_cursor_errors.pop(0)
         await super().put_cursor(cursor, etag)
 
