@@ -33,7 +33,7 @@ async def bare_append_and_publish(
     prev_hash = None if latest is None else latest["entry_hash"]
     ts = datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
     entry: dict[str, Any] = {"app_id": app_id, "ledger_id": ledger_id, "stream_key": stream_key}
-    entry |= {"ledger_module_version": "0.4.0", "version": version, "schema_version": 0}
+    entry |= {"ledger_module_version": "0.4.1", "version": version, "schema_version": 0}
     entry |= {"allow_chain_reset": False, "actor": actor, "notes": notes, "timestamp": ts}
     entry |= {"prev_hash": prev_hash, "payload": payload}
     canonical = json.dumps(entry, sort_keys=True, separators=(",", ":"), ensure_ascii=False)

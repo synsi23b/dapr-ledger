@@ -1102,3 +1102,88 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
                 text=True,
             )
             self.assertEqual(sub.returncode, 0, msg=sub.stdout + "\n" + sub.stderr)
+
+    def test_bump_version_excludes_self_and_adr_docs(self) -> None:
+        repo_root = Path(__file__).resolve().parents[1]
+        bump_src = repo_root / "scripts" / "bump_version.sh"
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            (td_path / "scripts").mkdir()
+            bump_copy = td_path / "scripts" / "bump_version.sh"
+            bump_copy.write_text(bump_src.read_text(encoding="utf-8"), encoding="utf-8")
+            (td_path / "src" / "dapr_ledger").mkdir(parents=True)
+            (td_path / "tools" / "ledger-cli" / "ledger_cli").mkdir(parents=True)
+            (td_path / "playground" / "benchmark").mkdir(parents=True)
+            (td_path / "docs" / "adr").mkdir(parents=True)
+            (td_path / "tests").mkdir()
+            (td_path / "sec_reviews").mkdir()
+
+            (td_path / "pyproject.toml").write_text('version = "0.4.0"\n', encoding="utf-8")
+            (td_path / "src" / "dapr_ledger" / "version.py").write_text(
+                '__version__ = "0.4.0"\n', encoding="utf-8"
+            )
+            (td_path / "tools" / "ledger-cli" / "pyproject.toml").write_text(
+                'version = "0.4.0"\ndapr-ledger>=0.4.0\n', encoding="utf-8"
+            )
+            (td_path / "tools" / "ledger-cli" / "ledger_cli" / "__init__.py").write_text(
+                '__version__ = "0.4.0"\n', encoding="utf-8"
+            )
+            (td_path / "README.md").write_text("0.4.0\n", encoding="utf-8")
+            (td_path / "playground" / "README.md").write_text("0.4.0\n", encoding="utf-8")
+            (td_path / "playground" / "benchmark" / "bare_append.py").write_text(
+                'V = "0.4.0"\n', encoding="utf-8"
+            )
+            adr_file = td_path / "docs" / "adr" / "0005-example.md"
+            adr_file.write_text("dapr-ledger 0.4.0\n", encoding="utf-8")
+            (td_path / "docs" / "benchmark-results.md").write_text("0.4.0\n", encoding="utf-8")
+            (td_path / "tests" / "sample.py").write_text('v = "0.4.0"\n', encoding="utf-8")
+            (td_path / "sec_reviews" / "review.md").write_text("0.4.0\n", encoding="utf-8")
+
+            git_bin = shutil.which("git")
+            bash_bin = shutil.which("bash")
+            assert git_bin is not None and bash_bin is not None
+            subprocess.run([git_bin, "init"], cwd=td, check=True, capture_output=True)  # noqa: S603
+            subprocess.run(  # noqa: S603
+                [git_bin, "config", "user.email", "t@t"], cwd=td, check=True, capture_output=True
+            )
+            subprocess.run(  # noqa: S603
+                [git_bin, "config", "user.name", "t"], cwd=td, check=True, capture_output=True
+            )
+            subprocess.run([git_bin, "add", "."], cwd=td, check=True, capture_output=True)  # noqa: S603
+
+            proc = subprocess.run(  # noqa: S603
+                [bash_bin, "scripts/bump_version.sh", "0.4.1"],
+                cwd=td,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            for rel in (
+                "pyproject.toml",
+                "src/dapr_ledger/version.py",
+                "tools/ledger-cli/pyproject.toml",
+                "tools/ledger-cli/ledger_cli/__init__.py",
+                "README.md",
+                "playground/README.md",
+                "playground/benchmark/bare_append.py",
+            ):
+                self.assertIn("0.4.1", (td_path / rel).read_text(encoding="utf-8"))
+            self.assertIn("0.4.0", bump_copy.read_text(encoding="utf-8"))
+            self.assertEqual(adr_file.read_text(encoding="utf-8"), "dapr-ledger 0.4.0\n")
+
+            extra_doc = td_path / "docs" / "live-guide.md"
+            extra_doc.write_text("dapr-ledger 0.4.1\n", encoding="utf-8")
+            subprocess.run(  # noqa: S603
+                [git_bin, "add", "docs/live-guide.md"], cwd=td, check=True, capture_output=True
+            )
+            fail_proc = subprocess.run(  # noqa: S603
+                [bash_bin, "scripts/bump_version.sh", "0.4.2"],
+                cwd=td,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(fail_proc.returncode, 0)
+            self.assertIn("docs/live-guide.md", fail_proc.stderr)
+            self.assertIn("EXCLUDES", fail_proc.stderr)
+            self.assertIn("0.4.1", (td_path / "pyproject.toml").read_text(encoding="utf-8"))

@@ -39,5 +39,5 @@ cd playground/failure-modes
 By default, each project builds the images from your local checkout. To test a published release instead, set `CHECKPOINT_IMAGE` (or `CHECKPOINT_AZURE_IMAGE` for loadtest) and `DAPR_LEDGER_SPEC` when you start a project. Run this command from the project directory:
 
 ```bash
-CHECKPOINT_IMAGE=ghcr.io/synsi23b/dapr-ledger-checkpoint:0.4.0 DAPR_LEDGER_SPEC=dapr-ledger==0.4.0 docker compose up --build -d
+CHECKPOINT_IMAGE=ghcr.io/synsi23b/dapr-ledger-checkpoint:0.4.1 DAPR_LEDGER_SPEC=dapr-ledger==0.4.1 docker compose up --build -d
 ```

@@ -8,10 +8,10 @@ usage() {
   cat <<'EOF'
 Usage: ./scripts/bump_version.sh <new-version>
 
-Bumps the repository version across all tracked version files using the
-current version in pyproject.toml. Fails if any listed file is missing,
-does not contain the current version, or if any other tracked file matches
-the current version.
+Bumps the repository version across all tracked version files (FILES) using
+the current version in pyproject.toml. Fails if any listed file is missing,
+does not contain the current version, or if any other tracked file not
+matched by EXCLUDES contains the current version.
 EOF
 }
 
@@ -43,6 +43,19 @@ FILES=(
   "playground/benchmark/bare_append.py"
 )
 
+# Paths or git exclude pathspecs ignored when scanning for untracked references
+# to OLD_VERSION (e.g. historical docs, tests, security reviews, and this script).
+# Plain paths without a git exclude prefix (":!" or ":(exclude...") are
+# automatically prefixed with ":!" before passing to git grep.
+EXCLUDES=(
+  ":!scripts/bump_version.sh"
+  ":!tests/"
+  ":!tools/ledger-cli/tests/"
+  ":!sec_reviews/"
+  ":!docs/adr/"
+  ":!docs/benchmark-results.md"
+)
+
 missing=0
 for f in "${FILES[@]}"; do
   if [ ! -f "${f}" ]; then
@@ -69,7 +82,7 @@ OLD_REGEX="${OLD_VERSION//./\\.}"
 
 missing_match=0
 for f in "${FILES[@]}"; do
-  if ! grep -qF -- "${OLD_VERSION}" "${f}"; then
+  if ! grep -qE -- "(^|[^0-9.])${OLD_REGEX}([^0-9.]|$)" "${f}"; then
     echo "ERROR: expected previous version ${OLD_VERSION} not found in ${f}" >&2
     missing_match=1
   fi
@@ -89,20 +102,32 @@ is_known_file() {
   return 1
 }
 
+exclude_args=()
+for ex in "${EXCLUDES[@]+"${EXCLUDES[@]}"}"; do
+  case "${ex}" in
+    ":!"*|":(exclude"*|":("*exclude*)
+      exclude_args+=("${ex}")
+      ;;
+    *)
+      exclude_args+=(":!${ex}")
+      ;;
+  esac
+done
+
 extra_files=()
 while IFS= read -r matched; do
   [ -n "${matched}" ] || continue
   if ! is_known_file "${matched}"; then
     extra_files+=("${matched}")
   fi
-done < <(git grep -lE -- "(^|[^0-9.])${OLD_REGEX}([^0-9.]|$)" -- . ':!tests/' ':!tools/ledger-cli/tests/' ':!sec_reviews/' ':!docs/benchmark-results.md' || true)
+done < <(git grep -lE -- "(^|[^0-9.])${OLD_REGEX}([^0-9.]|$)" -- . "${exclude_args[@]+"${exclude_args[@]}"}" || true)
 
 if [ "${#extra_files[@]}" -gt 0 ]; then
   echo "ERROR: extra file(s) match previous version ${OLD_VERSION}:" >&2
   for ef in "${extra_files[@]}"; do
     echo "  ${ef}" >&2
   done
-  echo "Update FILES in scripts/bump_version.sh if these files should be bumped too." >&2
+  echo "Update FILES (to bump) or EXCLUDES (to ignore) in scripts/bump_version.sh." >&2
   exit 1
 fi
 
