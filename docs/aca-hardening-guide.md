@@ -194,3 +194,14 @@ Run these checks after each deployment:
 3. **Internal Envoy blocks unauthenticated Dapr routes**: From inside the VNet/environment (without `dapr-api-token`), `GET https://<receiver-internal-fqdn>/dapr/subscribe` and `POST https://<receiver-internal-fqdn>/events/ledger-entries` return **`401 Unauthorized`**.
 4. **Read APIs enforce Entra JWT + role**: Calling `GET https://<nginx-fqdn>/api/checkpoint/checkpoints` without a Bearer token returns `401`; with a valid token lacking `READ_ROLE` returns `403`; with `READ_ROLE` returns `200`.
 5. **Dapr pub/sub works end-to-end**: Append an **Entry** from a producer (e.g. `ca-time-tracker`) and confirm `dapr_ledger_checkpoints_written_total` increments on `GET /metrics/prometheus` with zero `401` errors in `daprd` logs.
+
+## Hardening a Direct-to-WORM cron job on ACA
+
+In Mode B (Direct-to-WORM), you replace the always-on `ca-checkpoint-receiver` app and Service Bus with an Azure Container Apps Job. The job runs `/app/.venv/bin/dapr-ledger-reconcile` from the `dapr-ledger-checkpoint` image on a schedule. It exposes no HTTP ingress and needs no `ca-nginx` route.
+
+Assign separate Managed Identities to the producer app and the cron job:
+
+- Producer app identity: grant `Storage Blob Data Contributor` scoped only to its locked WORM container, and grant Key Vault sign permission. The locked immutability policy blocks overwrites and deletes.
+- Cron job identity: grant `Storage Blob Data Reader` on the WORM container and `Storage Blob Data Contributor` on the separate mutable `reconcile-state` watermark container. Also grant Key Vault public-key read permission and read-only access on the producer database.
+
+If the cron job uses a Dapr sidecar (for `DaprStateLedgerStorage`, `WORM_SOURCE=dapr`, or `RECONCILE_WATERMARK_BACKEND=dapr`), set `DAPR_SHUTDOWN_ON_EXIT=1` (or pass `--shutdown-dapr-sidecar`). That flag tells `daprd` to exit when the job finishes so the job does not hang. If the cron job connects directly to PostgreSQL or MongoDB without Dapr, build the image with `--build-arg EXTRAS=azure,fastapi,postgres` or `--build-arg EXTRAS=azure,fastapi,mongo`.

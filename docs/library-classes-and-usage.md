@@ -27,6 +27,18 @@ Use this table as a table of contents for the library classes. Each row links to
 | [PostgresLedgerStorage](#postgresledgerstorage) | `dapr_ledger.postgres.PostgresLedgerStorage` | Stores producer entries, publication markers, and snapshots in PostgreSQL (`dapr-ledger[postgres]`). |
 | [DaprEventPublisher](#dapreventpublisher-and-nullpublisher) | `dapr_ledger.DaprEventPublisher` | Publishes entry and head-attestation events over HTTP to a Dapr sidecar. |
 | [NullPublisher](#dapreventpublisher-and-nullpublisher) | `dapr_ledger.NullPublisher` | Drops outbound publish calls for standalone or local ledgers without Dapr Pub/Sub. |
+| [AzureBlobWormPublisher](#direct-to-worm-publishers-and-readers) | `dapr_ledger.worm_publisher.AzureBlobWormPublisher` | Writes immutable signed events straight to Azure Blob Storage (`dapr-ledger[azure]`). |
+| [DaprStateWormPublisher](#direct-to-worm-publishers-and-readers) | `dapr_ledger.worm_publisher.DaprStateWormPublisher` | Writes immutable signed events straight to a Dapr state store. |
+| [FileWormPublisher](#direct-to-worm-publishers-and-readers) | `dapr_ledger.worm_publisher.FileWormPublisher` | Appends signed events straight to a local append-only JSONL file. |
+| [AzureBlobWormReader](#direct-to-worm-publishers-and-readers) | `dapr_ledger.worm_publisher.AzureBlobWormReader` | Reads targeted Azure Blob WORM records for incremental cron runs (`dapr-ledger[azure]`). |
+| [DaprStateWormReader](#direct-to-worm-publishers-and-readers) | `dapr_ledger.worm_publisher.DaprStateWormReader` | Reads Direct-to-WORM events from a Dapr state store. |
+| [InMemoryWormPublisher](#direct-to-worm-publishers-and-readers) | `dapr_ledger.worm_publisher.InMemoryWormPublisher` | Provides an in-memory Direct-to-WORM publisher and reader for unit tests. |
+| [WatermarkStore](#verification-watermark-stores) | `dapr_ledger.watermark.WatermarkStore` | Structural protocol for persisting incremental verification watermarks. |
+| [VerificationWatermark](#verification-watermark-stores) | `dapr_ledger.watermark.VerificationWatermark` | Pydantic model holding the newest inspected version and hash per stream. |
+| [AzureBlobWatermarkStore](#verification-watermark-stores) | `dapr_ledger.watermark.AzureBlobWatermarkStore` | Stores verification watermarks in a mutable Azure Blob container (`dapr-ledger[azure]`). |
+| [FileWatermarkStore](#verification-watermark-stores) | `dapr_ledger.watermark.FileWatermarkStore` | Stores verification watermarks in an atomic local JSON file. |
+| [DaprStateWatermarkStore](#verification-watermark-stores) | `dapr_ledger.watermark.DaprStateWatermarkStore` | Stores verification watermarks in a Dapr state store with ETag concurrency. |
+| [InMemoryWatermarkStore](#verification-watermark-stores) | `dapr_ledger.watermark.InMemoryWatermarkStore` | Provides an in-memory verification watermark store for unit tests. |
 | [LocalSigner](#localsigner-and-localpemkeyresolver) | `dapr_ledger.LocalSigner` | Signs digests with ES256 using a local P-256 PEM private key file. |
 | [LocalPemKeyResolver](#localsigner-and-localpemkeyresolver) | `dapr_ledger.LocalPemKeyResolver` | Loads ES256 public keys from local PEM files, directories, or inline bytes. |
 | [SignerKeyResolver](#localsigner-and-localpemkeyresolver) | `dapr_ledger.signing.SignerKeyResolver` | Resolves only the active public key held by one `Signer` instance. |
@@ -119,6 +131,11 @@ Every producer storage adapter implements the `LedgerStorage` protocol. `DaprSta
 | `DaprEventPublisher` | `close()` | Close the internally owned `httpx2.AsyncClient`. |
 | `DaprEventPublisher` | `close_nowait()` | Schedule client closure without awaiting. |
 | `NullPublisher` | `publish(topic, event)` | Accept and discard an event without network calls. |
+| `AzureBlobWormPublisher` | `publish(topic, event)`, `close()` | Write a signed event once to Azure Blob Storage with `if_none_match="*"`. |
+| `DaprStateWormPublisher` | `publish(topic, event)`, `close()` | Write a signed event once to a Dapr state store with `first-write`. |
+| `FileWormPublisher` | `publish(topic, event)` | Append a signed event to a local JSONL file with `flock` and `fsync`. |
+| `AzureBlobWormReader` | `list_stream_keys(...)`, `load_stream_tail(...)`, `load_stream_records(...)`, `get_record(...)`, `close()` | Read targeted Azure Blob WORM records without downloading full history. |
+| `DaprStateWormReader` | `list_stream_keys(...)`, `load_stream_tail(...)`, `load_stream_records(...)`, `get_record(...)`, `close()` | Read Direct-to-WORM events from a Dapr state store. |
 
 ### Signer and key resolver methods
 
@@ -202,9 +219,11 @@ Every checkpoint storage adapter implements the `CheckpointStorage` protocol. In
 | `canonicalize(value)` | Function | Serialize JSON-compatible data to RFC 8785 JCS UTF-8 bytes. |
 | `verify_worm_jsonl(path, ...)` | Function | Audit a `FileCheckpointStorage` JSONL log offline with public keys. |
 | `verify_worm_azure_blob(...)` | Function | Audit an Azure Blob checkpoints container offline with public keys. |
+| `verify_worm_dapr_state(...)` | Function | Audit Direct-to-WORM events in a Dapr state store with public keys. |
+| `WatermarkStore` | `get_watermark(...)`, `put_watermark(...)`, `list_watermarks(...)` | Read, advance, and list persisted verification watermarks. |
 | `verify_checkpoint_chain(records, ...)` | Function | Audit an in-memory sequence of `CheckpointRecord` items. |
 | `verify_stream_checkpoints(records, ...)` | Function | Audit all WORM checkpoints for a single stream. |
-| `Reconciler` | Class | Stateful reconciler providing single-pass `inspect(...)` and pre-start `run_gate(...)`. |
+| `Reconciler` | Class | Stateful reconciler providing `inspect(...)`, `run_gate(...)`, and optional `watermark_store`. |
 | `StreamReconciliation` | Class | Verified snapshot handle supporting `restore()`, `replay_ahead()`, and `cutover(...)`. |
 
 ## Detailed class guides and usage examples
@@ -456,6 +475,91 @@ async with LedgerRuntime.create(
     await audit.append({"id": "rec-1"}, actor="batch@example.com", notes="local write")
 ```
 
+### Direct-to-WORM publishers and readers
+
+Use Direct-to-WORM publishers in Mode B when you do not run a message broker or `CheckpointReceiver`. `AzureBlobWormPublisher` (`container_name="checkpoints"`), `DaprStateWormPublisher` (`store_name="worm-statestore"`), and `FileWormPublisher` (`path`) implement `EventPublisher`. Set `attest_interval=None` on the runtime so producers skip head attestations.
+
+When a write collides with an existing record, each publisher reads the existing record back. Identical signed content succeeds, and differing content raises `LedgerTamperedError` without advancing `mark_published`. Pair these publishers with `AzureBlobWormReader` (`checkpoints_container="checkpoints"`), `DaprStateWormReader` (`store_name="worm-statestore"`), or `OfflineWormReader.from_jsonl(...)` during scheduled cron runs. Use `InMemoryWormPublisher` in unit tests.
+
+```python
+from dapr_ledger import LedgerRuntime, LocalSigner
+from dapr_ledger.testing import InMemoryLedgerStorage
+from dapr_ledger.worm_publisher import (
+    AzureBlobWormPublisher,
+    AzureBlobWormReader,
+    DaprStateWormPublisher,
+    DaprStateWormReader,
+    FileWormPublisher,
+)
+
+# Azure Blob Direct-to-WORM publisher (requires dapr-ledger[azure])
+publisher = AzureBlobWormPublisher(
+    account_url="https://mywormaccount.blob.core.windows.net",
+    container_name="checkpoints",
+)
+reader = AzureBlobWormReader(
+    account_url="https://mywormaccount.blob.core.windows.net",
+    checkpoints_container="checkpoints",
+)
+
+async with LedgerRuntime.create(
+    app_id="orders-service",
+    storage=InMemoryLedgerStorage(),
+    signer=LocalSigner("/tmp/orders-key.pem"),
+    publisher=publisher,
+    attest_interval=None,
+) as runtime:
+    orders = runtime.get_ledger("orders", stream_key="order_id")
+    await orders.append({"order_id": "o-1"}, actor="api@example.com", notes="create")
+
+await reader.close()
+await publisher.close()
+
+# Alternatives:
+# dapr_pub = DaprStateWormPublisher(store_name="worm-statestore")
+# dapr_reader = DaprStateWormReader(store_name="worm-statestore")
+# file_pub = FileWormPublisher("/var/lib/dapr-ledger/worm/events.jsonl")
+```
+
+### Verification watermark stores
+
+A verification watermark is a mutable record (`VerificationWatermark`) of the newest version and hash inspected by the cron verifier. All `WatermarkStore` implementations enforce monotonic advancement and raise `LedgerTamperedError` on regression, forks, or invalid data. Choose from four implementations:
+
+- `AzureBlobWatermarkStore(account_url=..., container_name="reconcile-state")`: stores one JSON blob per stream in a separate non-WORM container.
+- `FileWatermarkStore(path)`: writes one atomic JSON file with a thread lock and companion file lock.
+- `DaprStateWatermarkStore(store_name="statestore")`: stores per-stream keys and an index with ETag concurrency.
+- `InMemoryWatermarkStore()`: stores watermarks in memory for unit tests.
+
+Pass `watermark_store=...` to `Reconciler(...)` so routine `run_gate(...)` calls read only new entries after the watermark plus one rollback probe.
+
+```python
+from dapr_ledger import Reconciler
+from dapr_ledger.watermark import AzureBlobWatermarkStore, FileWatermarkStore
+
+wm_store = AzureBlobWatermarkStore(
+    account_url="https://mywormaccount.blob.core.windows.net",
+    container_name="reconcile-state",
+)
+
+reconciler = Reconciler(
+    app_id="orders-service",
+    producer_storage=prod_storage,
+    worm_reader=reader,
+    key_resolver=resolver,
+    watermark_store=wm_store,
+)
+report = await reconciler.run_gate(
+    ["orders"],
+    mode="verify",
+    replay_ahead=False,
+    max_ahead_age_seconds=600.0,
+)
+await wm_store.close()
+
+# Local file alternative:
+# wm_store = FileWatermarkStore("/var/lib/dapr-ledger/watermarks.json")
+```
+
 ### LocalSigner and LocalPemKeyResolver
 
 `LocalSigner` loads an ECDSA P-256 private key from `key_path` or creates a new `0600` PKCS8 PEM file if missing. It computes a deterministic `local-es256-<sha256>` identifier and can export the public key PEM to `public_key_export_path`. `LocalPemKeyResolver` loads public keys from a file, a directory of `*.pem` files, a `keys_by_id` map, or `inline_pems`.
@@ -688,9 +792,9 @@ assert result.action == "SUCCESS"
 
 ### Offline WORM auditing, reconciliation, models, and errors
 
-Use `verify_checkpoint_chain`, `verify_stream_checkpoints`, `verify_worm_jsonl`, and `verify_worm_azure_blob` to audit WORM checkpoints offline with public keys only. They ignore mutable cursors and return a `WormVerificationReport` with `valid`, `total_records`, `total_streams`, `corrupted_records`, `streams`, and `global_issues`. Use `canonicalize(value)` when external tools must compute matching RFC 8785 JCS bytes.
+Use `verify_checkpoint_chain`, `verify_stream_checkpoints`, `verify_worm_jsonl`, `verify_worm_azure_blob`, and `verify_worm_dapr_state` to audit WORM records offline with public keys only. They ignore mutable cursors and return a `WormVerificationReport` with `valid`, `total_records`, `total_streams`, `corrupted_records`, `streams`, and `global_issues`. Use `canonicalize(value)` when external tools must compute matching RFC 8785 JCS bytes.
 
-Reconciliation compares producer storage against WORM checkpoints to detect rollbacks, forks, or tampering. Construct a `Reconciler` and call `await reconciler.inspect(ledger_id, stream_key)` to obtain a verified `StreamReconciliation` handle with `.report`. Call `await rec.restore()`, `await rec.replay_ahead()`, or `await rec.cutover(...)` on that handle without re-reading producer history or re-verifying WORM checkpoints, or call `await reconciler.run_gate(ledger_ids, mode=...)` for pre-start gating. All library exceptions inherit from `LedgerError`. These classes include `LedgerNotConfiguredError`, `ConcurrentWriteError`, `LedgerTamperedError`, `LedgerRollbackError`, `KeyNotFoundError`, `KeyResolutionTransientError`, `StorageUnavailableError`, `BlobAlreadyExistsError`, and `PreconditionFailedError`.
+Reconciliation compares producer storage against WORM checkpoints to detect rollbacks, forks, or tampering. Construct a `Reconciler` and call `await reconciler.inspect(ledger_id, stream_key)` to obtain a verified `StreamReconciliation` handle with `.report`. Call `await rec.restore()`, `await rec.replay_ahead()`, or `await rec.cutover(...)` on that handle without re-reading producer history or re-verifying WORM checkpoints. For scheduled or pre-start runs, call `await reconciler.run_gate(ledger_ids, mode=..., fail_on_ahead=..., max_ahead_age_seconds=..., full_verify=...)`. All library exceptions inherit from `LedgerError`. These classes include `LedgerNotConfiguredError`, `ConcurrentWriteError`, `LedgerTamperedError`, `LedgerRollbackError`, `KeyNotFoundError`, `KeyResolutionTransientError`, `StorageUnavailableError`, `BlobAlreadyExistsError`, and `PreconditionFailedError`.
 
 ```python
 from dapr_ledger import (

@@ -1,16 +1,32 @@
 # Operations and failure modes
 
-`dapr-ledger` records business changes so that nobody can alter or erase history without leaving proof. Each application service acts as a producer that writes records to its own working database and sends copies to one independent receiver. The receiver saves permanent receipts in WORM storage, which is write-once storage where nobody can edit or delete saved files. You can read any section of this guide on its own when an alarm fires or when you plan maintenance.
+`dapr-ledger` records business changes so that nobody can alter or erase history without leaving proof. It supports two deployment modes. Mode A uses a message bus with one independent `CheckpointReceiver`. Mode B (Direct-to-WORM) writes signed entries straight from producer outboxes to locked WORM storage and inspects them with a scheduled cron job. WORM storage is write-once storage where nobody can edit or delete saved files. You can read any section of this guide on its own when an alarm fires or when you plan maintenance.
 
 ## Why this system exists
 
 A standard database lets an administrator edit or delete any row in place. If an attacker steals database administrator credentials, or if an operator edits a table by mistake, the original numbers disappear. Normal application logs also fail as legal or financial proof because the same administrator can delete or rewrite log files. Auditors and security teams need independent proof that the history in the database matches what the application originally wrote.
 
-`dapr-ledger` solves this problem by splitting daily work across two separate security zones. In the producer zone, each application signs every record with a private key (a secret mathematical stamp held in Key Vault). Each new record also embeds a hash (a unique digital fingerprint) of the previous record to form a chain. In the receiver zone, one independent `CheckpointReceiver` inspects those stamps and fingerprints and writes receipts into locked WORM storage. Even if someone gains full control over the producer database, they cannot rewrite the locked WORM receipts in the receiver zone.
+`dapr-ledger` protects that history by storing signed records inside locked WORM storage. In the producer zone, each application signs every record with a private key (a secret mathematical stamp held in Key Vault). Each new record also embeds a hash (a unique digital fingerprint) of the previous record to form a chain. Even if someone gains full control over the producer database, they cannot rewrite the locked WORM files.
+
+The table below compares the two deployment modes:
+
+| Attribute | Mode A: Pub/Sub + `CheckpointReceiver` | Mode B: Direct-to-WORM + Cron Verifier |
+|---|---|---|
+| Message broker | Required (for example Azure Service Bus or Kafka) | None |
+| Always-on receiver | `CheckpointReceiver` | None |
+| WORM writer | `CheckpointReceiver` | Producer `BackgroundWorker` via Direct-to-WORM publisher |
+| Tamper and rollback detection timing | Real time on writes and every 5 minutes on attestations | On the next scheduled `dapr-ledger-reconcile` run |
+| Stream halt markers | Written to WORM by `CheckpointReceiver` | None (cron job exits with code `2` on conflicts) |
+| Read API and dashboard | Included (`/checkpoints`, `/incidents`, `/dashboard`) | None (use cron job JSON output or `verify-worm`) |
+| Typical use | Shared multi-app platforms that need live APIs | Small or low-cost private deployments |
 
 ## How normal operations work
 
-A business history is organized by ledger (one category, such as `orders`) and stream (the numbered history for one item, such as `alice`). Every write passes through five stages from the producer to WORM storage:
+A business history is organized by ledger (one category, such as `orders`) and stream (the numbered history for one item, such as `alice`).
+
+### Mode A: Pub/Sub and CheckpointReceiver
+
+In Mode A, every write passes through five stages from the producer to WORM storage:
 
 ![Producers sign entries locally, then send them over the message bus to CheckpointReceiver and locked WORM storage.](images/01-normal-operations.svg)
 
@@ -21,6 +37,18 @@ A business history is organized by ledger (one category, such as `orders`) and s
 - `CheckpointReceiver` makes sure that the signature and version 4 fingerprint match, then writes a permanent checkpoint (receipt) into WORM storage.
 
 Producers never wait for `CheckpointReceiver` during a write. If the message bus or receiver is busy, the entry stays in the producer outbox and a background timer sends it later. Every five minutes by default, each producer also sends a signed head attestation (a summary of the newest version per stream). `CheckpointReceiver` compares that summary against WORM storage so that it can detect deleted database rows even on quiet streams.
+
+### Mode B: Direct-to-WORM and cron verifier
+
+In Mode B, producers write signed events straight to locked WORM storage without a message bus or receiver. A scheduled `dapr-ledger-reconcile` container inspects the producer database against WORM storage on a timer:
+
+- The producer signs the next numbered entry and inserts it into its database.
+- The producer `BackgroundWorker` drains its outbox and calls `AzureBlobWormPublisher`, `DaprStateWormPublisher`, or `FileWormPublisher`.
+- The publisher writes the signed event once to locked WORM storage and refuses to overwrite differing content.
+- The producer runs with `attest_interval=None` because no live receiver processes head attestations.
+- A scheduled `dapr-ledger-reconcile` job reads producer storage, WORM storage, and public keys to detect tampering or rollbacks.
+
+A verification watermark stores the newest inspected version and hash per stream. With it, routine cron runs read only new entries after the watermark plus one probe past the producer head. Run a periodic `--full-verify` sweep (for example once per month) to inspect every historical record in WORM storage and cross-match the watermark.
 
 ## Guarantees and limits
 
@@ -40,6 +68,8 @@ The system also has four explicit limits that operators and product owners must 
 - If an attacker deletes both a brand-new database row and its outbox row before delivery to WORM, WORM has no copy.
 - When a stream fails an integrity test, that stream stops accepting writes until an operator repairs it or cuts over.
 
+In Mode B, rollback and tamper alarms fire on the next cron run instead of within seconds. Each producer identity also holds create permission on its own locked WORM container instead of sending messages through a separate receiver process. The locked WORM retention policy still blocks edits or deletes after a write.
+
 ## Day-to-day operations
 
 Daily operation of `dapr-ledger` requires no manual database edits or receiver maintenance. Teams handle business corrections with new entries, run an automated pre-start gate on each deploy, and keep historical public keys readable during key rotation. Database permissions and two health metrics protect the system between deployments.
@@ -52,17 +82,33 @@ People and applications sometimes record a wrong business number, such as 500 ho
 
 ![Editing a row breaks the fingerprint chain, while appending a compensating entry keeps WORM intact.](images/04-compensating-entry.svg)
 
-### Routine deployments and the pre-start gate
+### Routine deployments and scheduled verification
+
+#### Mode A: Pre-start gate
 
 Hands-off environments run `python -m dapr_ledger.reconcile` (or `dapr-ledger-reconcile`) from the producer container image before new producer pods start. In default `RECONCILE_MODE=verify` mode, this pre-start container compares the newest versions in the producer database against the receiver over `RECEIVER_URL`. If the producer database holds valid newer entries that never reached WORM, the gate publishes them to Dapr Pub/Sub automatically. If the producer database is missing entries that WORM already holds, the gate exits with an error and blocks pod startup. Blocking pod startup prevents a live pod from sending an incomplete startup summary that permanently locks streams in WORM.
 
 ![The pre-start gate compares producer database heads against CheckpointReceiver and blocks startup on missing rows.](images/05-pre-start-gate.svg)
 
+#### Mode B: Scheduled cron verifier and watermarks
+
+In Mode B, you run `/app/.venv/bin/dapr-ledger-reconcile` from the `dapr-ledger-checkpoint` container image on a schedule (for example every 10 minutes). The default `Dockerfile` builds with `EXTRAS=azure,fastapi`. If the cron container connects directly to PostgreSQL or MongoDB, build with `--build-arg EXTRAS=azure,fastapi,postgres` or `--build-arg EXTRAS=azure,fastapi,mongo`.
+
+Set `RECONCILE_WATERMARK_BACKEND` to `azure`, `file`, or `dapr` so routine runs inspect only new entries (`version > watermark`) plus one probe at `prod_head + 1`. Pass `--max-ahead-age` (for example `600` seconds) so a stuck producer outbox triggers an alarm. Run a periodic sweep with `--full-verify` (for example monthly) to inspect every historical record in WORM storage and cross-match the saved watermark.
+
+The cron command uses three exit codes:
+
+- Exit code `0`: Every stream matches WORM storage, or the producer is ahead within `--max-ahead-age`.
+- Exit code `1`: Configuration failed, or a transient storage or key error stopped the run.
+- Exit code `2`: An integrity failure, watermark mismatch, or `--max-ahead-age` breach occurred.
+
 ### Rotating signing keys
 
-Security teams rotate signing keys on a regular schedule in Key Vault or local key directories. Historical entries still carry signatures from older key versions, so readers and the receiver must keep read access to old public keys. Follow these steps in order when you rotate a producer signing key:
+Security teams rotate signing keys on a regular schedule in Key Vault or local key directories. Historical entries still carry signatures from older key versions, so readers and verifiers must keep read access to old public keys.
 
 ![Five ordered steps for rotating producer signing keys without deleting older key versions.](images/06-key-rotation.svg)
+
+In Mode A, follow these steps in order:
 
 1. Create the new key version in Key Vault or your public-key directory.
 2. Add the new key identifier to the receiver allowlist file while keeping all historical key identifiers in that list.
@@ -70,11 +116,27 @@ Security teams rotate signing keys on a regular schedule in Key Vault or local k
 4. Deploy the producer pods configured to sign new entries with the new key version.
 5. Set retired Key Vault key versions to disabled rather than deleted so that historical public keys remain readable.
 
-### Database roles and daily monitoring
+In Mode B, follow these steps in order:
 
-Producer services never update or delete ledger rows during normal operation. Database administrators must create the runtime database account with `SELECT` and `INSERT` (or MongoDB `find` and `insert`) permissions only. Removing `UPDATE` and `DELETE` permissions stops application bugs and stolen application credentials from corrupting existing entries. Operations teams monitor `GET /readyz` and `GET /metrics/prometheus` on `CheckpointReceiver` and alert on any increase in `halted_streams` or `incidents_recorded`.
+1. Create the new key version in Key Vault or your public-key directory.
+2. Add the new key identifier to the cron job allowlist file or `ALLOWED_KEY_IDS`.
+3. Deploy the producer pods configured to sign new entries with the new key version.
+4. Set retired Key Vault key versions to disabled rather than deleted so that historical public keys remain readable.
+
+### Database roles, WORM permissions, and daily monitoring
+
+Producer services never update or delete ledger rows during normal operation. Database administrators must create the runtime database account with `SELECT` and `INSERT` (or MongoDB `find` and `insert`) permissions on ledger tables only. Operational head and cursor tables accept `SELECT`, `INSERT`, and `UPDATE` without `DELETE`.
 
 ![Producer database accounts allow only SELECT and INSERT while operations monitor receiver health and incident metrics.](images/07-roles-and-monitoring.svg)
+
+In Mode A, monitor `GET /readyz` and `GET /metrics/prometheus` on `CheckpointReceiver`. Alert on any increase in `halted_streams` or `incidents_recorded`.
+
+In Mode B, assign separate permissions to the producer and the cron job:
+
+- Producer identity: grant blob-create permission on its dedicated locked WORM container, and grant Key Vault sign permission.
+- Cron job identity: grant read-only access on the WORM container, the producer database, and Key Vault public keys.
+- Watermark container: grant read and write access on the separate non-WORM `reconcile-state` container to the cron job identity only.
+- Monitoring: alert on cron exit code `2`, cron exit code `1`, and missed scheduled runs.
 
 ## Migrations and database replacements
 
@@ -88,10 +150,12 @@ Use this procedure when a producer database fails or loses disk data and you wan
 
 ![With pods at zero, RECONCILE_MODE=restore downloads WORM receipts and writes them into the replacement database.](images/09-restore-from-worm.svg)
 
+In Mode B, scale producers to zero even though no live head attestation runs. This stops pods from writing conflicting versions during the restore.
+
 1. Scale all live producer pods for the application to zero replicas.
-2. Make sure that `CheckpointReceiver` is running and healthy (or select raw WORM access via `WORM_SOURCE=azure` or `WORM_SOURCE=jsonl`).
+2. In Mode A, make sure that `CheckpointReceiver` is healthy, or select `WORM_SOURCE=azure` or `WORM_SOURCE=jsonl`. In Mode B, set `WORM_SOURCE=azure`, `WORM_SOURCE=dapr`, or `WORM_SOURCE=jsonl`.
 3. Run the pre-start container with `RECONCILE_MODE=restore` (or `--restore`) so that it downloads, inspects, and inserts all missing entries.
-4. Switch the pre-start container back to `RECONCILE_MODE=verify`.
+4. Switch the container back to `RECONCILE_MODE=verify`.
 5. Start the producer pods.
 
 ### Resetting or rolling back a database on purpose (replacement database holds the truth)
@@ -100,11 +164,22 @@ Use this procedure when you wipe a staging database or intentionally restore an 
 
 ![Keep the first WORM generation sealed and point CheckpointReceiver at a new WORM generation.](images/10-new-worm-generation.svg)
 
+In Mode A, follow these steps:
+
 1. Scale all producer pods for the application to zero replicas.
 2. Point `CheckpointReceiver` at new WORM storage locations (`CHECKPOINTS_CONTAINER`, `INCIDENTS_CONTAINER`, and `RECEIVER_STATE_CONTAINER`, or new JSONL file paths).
 3. If the replacement database is a non-empty backup, set `expected_start_versions` to `"any"` in the receiver allowlist.
 4. Restart `CheckpointReceiver`.
 5. Start the producer pods against the replacement database.
+
+In Mode B, follow these steps:
+
+1. Scale all producer pods for the application to zero replicas.
+2. Create a new WORM container, key prefix, or JSONL file path for the new WORM generation.
+3. Clear or replace the verification watermark container, prefix, or file.
+4. If the replacement database is a non-empty backup, set `expected_start_versions` to `"any"` in the cron job allowlist.
+5. Update producer and cron job configuration to use the new WORM location.
+6. Start the producer pods against the replacement database.
 
 ## Keeping critical writes open during tampering
 
@@ -113,6 +188,8 @@ When a producer detects tampering or missing rows on stream `alice`, `Ledger.app
 ![Healthy streams keep running while writes for damaged stream alice route to a separate quarantine ledger.](images/11-quarantine-ledger.svg)
 
 If your application runs live queries or aggregation pipelines on one new collection, configure `on_tamper="continue"` on that `Ledger` and list its `ledger_id` in `chain_reset_ledgers` inside `AllowlistConfig` on `CheckpointReceiver`. When tampering or row loss occurs on an active stream `alice`, the producer writes the next highest version in place with `prev_hash=null` and `allow_chain_reset=true`. The receiver logs a non-halting `chain_reset_detected` security incident in WORM and keeps saving every new receipt in WORM under `alice`. Switching a ledger from allowed back to disallowed (`on_tamper="halt"` or removing it from `chain_reset_ledgers`) writes an irreversible seal, so historical resets remain verifiable while future resets are permanently blocked.
+
+In Mode B, there is no live `CheckpointReceiver` halt marker. You can still set `on_tamper="continue"` with `chain_reset_ledgers` in the cron job allowlist, or use a separate quarantine ledger to isolate damaged streams.
 
 If you evaluate `dapr-ledger` in shadow mode without `on_tamper="continue"`, call `best_effort_append` as a drop-in replacement for `append`. It logs `LedgerError` or storage and signer failures, runs an optional `on_error` callback, and returns `None` without writing onto a damaged stream.
 
@@ -263,3 +340,47 @@ Separate a harmless cursor-cache loss from real WORM corruption with these steps
 1. Run `dapr-ledger-cli verify-worm` directly against the WORM blob container or JSONL file using public keys.
 2. If `verify-worm` passes and both producer storage and cursors were lost, run reconciliation with `WORM_SOURCE=azure` or `WORM_SOURCE=jsonl`.
 3. If `verify-worm` fails, enable write-once retention on new WORM containers and rotate `CheckpointReceiver` to the new generation.
+
+### Mode B (Direct-to-WORM) failure mode mapping and cron alarms
+
+Mode B removes the message broker and `CheckpointReceiver`, so some Mode A failure modes do not apply. The table below maps Failure Modes 1 through 9 to Mode B:
+
+| Failure mode | Behavior in Mode B (Direct-to-WORM) |
+|---|---|
+| 1. Unauthenticated message on bus | Does not apply (no message bus). WORM container IAM limits who can write blobs. |
+| 2. Message bus delay or lost messages | Appears as `producer_ahead` in the cron report. Use `--max-ahead-age` to catch stuck outboxes. |
+| 3. Recent rows deleted before WORM halts | Pod memory raises `LedgerRollbackError`, or the next cron run exits with code `2` and `rollback_detected`. |
+| 4. Deleted rows locked by receiver | No live halt marker exists. The next cron run exits with code `2` and `rollback_detected`. |
+| 5. Fork (`fork_detected`) | The Direct-to-WORM publisher raises `LedgerTamperedError` on conflict. The cron run also exits with code `2`. |
+| 6. Edited database row | Safe reads raise `LedgerTamperedError`. The next cron run exits with code `2`. |
+| 7. False alarm after key rotation or schema change | Fix the producer key resolver, cron job allowlist, or Pydantic model. Do not wipe storage. |
+| 8. Receiver offline or WORM unreachable | Producers keep writing to the database and retry WORM from the outbox. Cron runs return exit code `1` during WORM outages. |
+| 9. Cursor cache lost or WORM altered | A lost watermark rebuilds on the next cron run. An altered WORM record causes `--full-verify` to exit with code `2`. |
+
+Three alarms are specific to Mode B scheduled cron jobs.
+
+#### Producer ahead too long (`producer_ahead` past `--max-ahead-age`)
+
+The cron job exits with code `2` when an un-checkpointed producer entry is older than `--max-ahead-age`. Common causes include a WORM outage, invalid producer WORM credentials, or a stopped `BackgroundWorker`. Take these steps:
+
+1. Inspect producer logs for Direct-to-WORM write errors or permission denials.
+2. Make sure that `BackgroundWorker` is running in the producer pods.
+3. Make sure that the producer can reach the WORM storage account or Dapr state store.
+4. Wait for the outbox to drain, then run `dapr-ledger-reconcile` again.
+
+#### Verification watermark missing or cleared
+
+A deleted watermark container, prefix, or file is a harmless cache loss. The next cron run reads each stream from version `1`, inspects the full chain, and writes a new watermark. Take these steps:
+
+1. Allow the next scheduled cron run to finish.
+2. If the stream is large, increase the job timeout for that single catch-up run.
+3. Restore IAM permissions on the watermark container so that only the cron job identity can delete or overwrite files.
+
+#### Watermark mismatch (`watermark_regression`, `watermark_fork`, or `corrupted_watermark`)
+
+The cron job exits with code `2` when the saved watermark disagrees with WORM storage or fails parsing. Someone altered the watermark store, or someone replaced the WORM container without rotating the watermark. Take these steps:
+
+1. Run `dapr-ledger-reconcile` with `--full-verify` to inspect the full WORM chain.
+2. Inspect audit logs for the watermark container or file to identify who changed it.
+3. Restrict write access on the watermark store to the cron job identity only.
+4. If you intentionally started a new WORM generation, rotate or clear the watermark store for that generation.
