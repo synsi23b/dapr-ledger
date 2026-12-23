@@ -135,7 +135,13 @@ mount_dapr_pubsub(
 
 ### 2. `nginx.aca.conf` reference snippet
 
-Use explicit `location` blocks (never wildcard-proxy `/dapr/` or `/events/`), set TLS SNI + the backend's internal FQDN as `Host`, strip spoofable headers, and use a dynamic DNS `resolver` with a variable in `proxy_pass` so nginx refreshes ACA internal IPs:
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:6f061a146fe419f340a0e2c77ca44b9718ebe194d21c7a61db20633223f2da31 -->
+
+Use explicit `location` blocks (never wildcard-proxy `/dapr/` or `/events/`), set TLS SNI + the backend's internal FQDN as `Host`, strip spoofable headers, and use a dynamic DNS `resolver` with a variable in `proxy_pass` so nginx refreshes ACA internal IPs. Set `proxy_ssl_trusted_certificate` to a PEM CA bundle in the nginx image that trusts the receiver's certificate chain:
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ```nginx
 # Use Azure / container DNS with a short TTL so internal ACA FQDN IPs stay fresh.
@@ -151,7 +157,7 @@ server {
     location ^~ /events/ { return 404; }
 
     # Forward only read/health/dashboard routes for ca-checkpoint-receiver.
-    location ~ ^/api/checkpoint/(health|readyz|checkpoints|incidents|metrics)(/|$) {
+    location ~ ^/api/checkpoint/(health|readyz|checkpoints|incidents|metrics|dashboard)(/|$) {
         rewrite ^/api/checkpoint/(.*)$ /$1 break;
 
         proxy_pass $receiver_origin;
@@ -159,6 +165,8 @@ server {
 
         # Required for ACA internal Envoy SNI + Host routing.
         proxy_ssl_server_name on;
+        proxy_ssl_verify on;
+        proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
         proxy_set_header Host <ca-checkpoint-receiver-internal-fqdn>;
 
         # Forward Entra Bearer token; strip spoofable internal/auth headers.

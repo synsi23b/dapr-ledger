@@ -194,6 +194,31 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(LedgerTamperedError):
                 await storage.append_entry("orders", raw_latest)
 
+    async def test_duplicate_alias_blocks_later_versions_during_flush(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = _FakeAsyncDatabase()
+            publisher = InMemoryEventPublisher()
+            runtime = LedgerRuntime.create(
+                app_id="orders-svc",
+                storage=MongoLedgerStorage(db),
+                signer=LocalSigner(Path(tmp) / "k.pem"),
+                publisher=publisher,
+                background_worker=False,
+            )
+            ledger = runtime.get_ledger("orders", stream_key="stream_key")
+            for stream_key in ("ord-1", "ord-1", "ord-2"):
+                await ledger.append(
+                    {"total": 10}, actor="alice", notes="order", stream_key=stream_key
+                )
+
+            db["orders"].docs[0]["stream_key"] = "ord-2"
+
+            self.assertFalse(await ledger.flush(batch_size=1))
+            self.assertEqual(
+                [(event.entry.stream_key, event.entry.version) for event in publisher.events],
+                [("ord-2", 1)],
+            )
+
     async def test_phantom_head_healing_round_robin_and_leases(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             now = [1000.0]

@@ -18,7 +18,6 @@ async def _stream_heads(
     heads: Any,
     ledger_id: str,
     stream_keys: Sequence[str] | None,
-    excluded: Collection[str],
 ) -> AsyncIterator[dict[str, Any]]:
     # The existing (ledger_id, stream_key) indexes cover both metadata lookups.
     # Chunk explicit keys too, so the query document is independent of filter size.
@@ -37,17 +36,16 @@ async def _stream_heads(
         for head in page:
             if (
                 isinstance(head.get("stream_key"), str)
-                and head["stream_key"] not in excluded
                 and _integer(head.get("head_version"))
                 and head["head_version"] > 0
             ):
                 yield head
-        if keys is None:
-            if len(page) < _HEAD_PAGE_SIZE:
-                return
-            after = page[-1]["stream_key"]
-        else:
+        if keys is not None:
             offset += _HEAD_PAGE_SIZE
+        elif len(page) < _HEAD_PAGE_SIZE:
+            return
+        else:
+            after = page[-1]["stream_key"]
 
 
 async def _read_stream(
@@ -67,10 +65,16 @@ async def _read_stream(
     if cursor.extra:
         versions["$nin"] = sorted(v for v in cursor.extra if start <= v <= head_ver)
     query = entries.find({"sk": sk, "v": versions}, sort=[("v", 1)])
-    if cap is not None:
-        query = query.limit(cap)
-    docs = await query.to_list(length=cap)
-    items = [deserialize_stored_entry(doc) for doc in docs if _integer(doc.get("v"))]
+    docs = await (query.limit(cap) if cap is not None else query).to_list(length=cap)
+    items = []
+    for doc in docs:
+        if not _integer(doc.get("v")):
+            continue
+        item = deserialize_stored_entry(doc)
+        if isinstance(item, dict) and item.get("corrupted_duplicate_alias") is True:
+            # Use the query identity so the outbox blocks this stream on failure.
+            item = {"stream_key": sk, "version": doc["v"], "corrupted_duplicate_alias": True}
+        items.append(item)
     if cap is not None and len(docs) == cap:
         last = docs[-1].get("v")
         return items, last if _integer(last) and last < head_ver else None
@@ -103,7 +107,7 @@ async def unpublished_batches(
     is_stale: Callable[[Any], bool],
 ) -> AsyncIterator[list[StoredEntry]]:
     keys = sorted(set(stream_keys)) if stream_keys is not None else None
-    source = _stream_heads(heads, ledger_id, keys, excluded)
+    source = _stream_heads(heads, ledger_id, keys)
     revisit: deque[tuple[dict[str, Any], int]] = deque()
     exhausted = False
     while True:
@@ -111,22 +115,18 @@ async def unpublished_batches(
         remaining = limit or 1
         while remaining:
             selected = []
-            while len(selected) < (
-                _HEAD_PAGE_SIZE if limit is None else min(remaining, _HEAD_PAGE_SIZE)
-            ):
-                if not exhausted:
-                    head = await anext(source, None)
-                    exhausted = head is None
-                    if head is not None:
-                        if head["stream_key"] not in excluded:
-                            selected.append((head, 0))
-                        continue
-                if not revisit:
+            capacity = _HEAD_PAGE_SIZE if limit is None else min(remaining, _HEAD_PAGE_SIZE)
+            while len(selected) < capacity:
+                head = None if exhausted else await anext(source, None)
+                exhausted = head is None
+                if head is not None:
+                    after = 0
+                elif revisit:
+                    head, after = revisit.popleft()
+                else:
                     break
-                head, after = revisit.popleft()
-                if head["stream_key"] in excluded:
-                    continue
-                selected.append((head, after))
+                if head["stream_key"] not in excluded:
+                    selected.append((head, after))
 
             if not selected:
                 break

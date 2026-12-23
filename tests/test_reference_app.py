@@ -144,6 +144,10 @@ class TestReferenceFastApiApp(unittest.TestCase):
             # Caller-injected storage is NOT closed by lifespan shutdown
             self.assertFalse(storage.closed)
 
+    def test_direct_config_requires_nonblank_app_api_token(self) -> None:
+        with self.assertRaisesRegex(ValueError, "APP_API_TOKEN"):
+            create_app(config=ReferenceConfig(app_api_token=" \t ", insecure_dev=True))
+
     def test_app_api_token_enforced_on_dapr_routes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             pub_path = Path(tmp) / "local.pub.pem"

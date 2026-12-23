@@ -185,9 +185,8 @@ def create_app(
     dev auth modes) unless DAPR_LEDGER_INSECURE_DEV=1 is set.
     """
     cfg = config or ReferenceConfig.from_env()
-    resolved_app_api_token = (
-        app_api_token.strip() or None if app_api_token is not None else cfg.app_api_token
-    )
+    raw_app_api_token = app_api_token if app_api_token is not None else cfg.app_api_token
+    resolved_app_api_token = (raw_app_api_token or "").strip()
     if not resolved_app_api_token:
         raise ValueError(
             "APP_API_TOKEN is required (even with DAPR_LEDGER_INSECURE_DEV=1): "
