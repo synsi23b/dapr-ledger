@@ -763,6 +763,13 @@ class OfflineWormReader:
             halt=self._halts.get(sid),
         )
 
+    async def get_stream_checkpoints(
+        self, app_id: str, ledger_id: str, stream_key: str
+    ) -> list[CheckpointRecord]:
+        """Return the available records without walking the claimed version interval."""
+        await self._loader(app_id, ledger_id)
+        return list(self._records.get((app_id, ledger_id, stream_key), {}).values())
+
     async def get_checkpoint(
         self, app_id: str, ledger_id: str, stream_key: str, version: int
     ) -> CheckpointRecord | None:
