@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import math
 from typing import Any
 
 try:
@@ -69,14 +70,24 @@ class FakeAsyncCollection:
     def _matches_field(doc_val: Any, cond: Any) -> bool:
         if isinstance(cond, dict) and "$exists" in cond:
             return (doc_val is not None) if cond["$exists"] else (doc_val is None)
-        if isinstance(cond, dict) and ("$gte" in cond or "$lte" in cond):
-            if not isinstance(doc_val, (int, float)) or isinstance(doc_val, bool):
-                return False
-            if "$gte" in cond and doc_val < cond["$gte"]:
-                return False
-            if "$lte" in cond and doc_val > cond["$lte"]:
-                return False
+        if isinstance(cond, dict):
+            for op, value in cond.items():
+                if op == "$in" and doc_val not in value:
+                    return False
+                if op == "$nin" and doc_val in value:
+                    return False
+                if op in ("$gt", "$gte", "$lte"):
+                    if not isinstance(doc_val, type(value)) or isinstance(doc_val, bool):
+                        return False
+                    if op == "$gt" and doc_val <= value:
+                        return False
+                    if op == "$gte" and doc_val < value:
+                        return False
+                    if op == "$lte" and doc_val > value:
+                        return False
             return True
+        if isinstance(doc_val, float) and math.isnan(doc_val):
+            return isinstance(cond, float) and math.isnan(cond)
         return doc_val == cond
 
     @staticmethod

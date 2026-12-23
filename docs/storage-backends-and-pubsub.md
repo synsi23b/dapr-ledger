@@ -261,7 +261,13 @@ flowchart LR
 **How it works:**
 - Requires no multi-document transactions (works on standalone MongoDB) and preserves `find, insert`-only permissions on `{ledger_id}` and `{ledger_id}__snapshots` (`grant_append_only_role_js()`).
 - Because MongoDB writes span two collections without transactions, `append_entry()` does a write-ahead atomic `$max` bump on `heads_collection.head_version` before `col.insert_one(serialize_stored_entry(record))`. If a process crashes or loses a race after bumping `head_version`, `list_unpublished()` self-heals the phantom head back to the actual max version in `{ledger_id}` after `orphan_grace_seconds = 60.0`.
-- `list_unpublished()` fetches needed versions per stream with a single range query (`$gte: min_v, $lte: max_v`) instead of N+1 `find_one` calls.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:974d319fa0c9edc9bb7374c7d235c14762f323b8c6dbb80584fbb580387ce668 -->
+
+- Discovery walks the existing stream-head index in key order and reads publisher cursors for the selected streams. It shares the entry limit across those streams before fetching entry documents. Each flush keeps its scan position and revisits streams with more entries after giving later streams a turn. Each scan uses the heads it encounters; a concurrent append to a stream already visited can be picked up by the next flush.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ```python
 # MongoLedgerStorage pseudocode

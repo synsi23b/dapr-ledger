@@ -4,9 +4,10 @@ import json
 import logging
 import math
 import time
-from collections.abc import Callable, Collection, Iterable, Sequence
+from collections.abc import AsyncIterator, Callable, Collection, Iterable, Sequence
 from typing import Any
 
+from dapr_ledger._mongo_discovery import unpublished_batches
 from dapr_ledger.errors import ConcurrentWriteError
 from dapr_ledger.models import StoredLedgerEntry, StreamSnapshot, validate_identifier
 from dapr_ledger.storage import (
@@ -32,10 +33,6 @@ def _require_duplicate_key_error() -> type[Exception]:
             'MongoLedgerStorage requires the "mongo" extra: pip install "dapr-ledger[mongo]"'
         ) from exc
     return DuplicateKeyError
-
-
-def _is_strict_int(val: Any) -> bool:
-    return isinstance(val, int) and not isinstance(val, bool)
 
 
 class MongoLedgerStorage:
@@ -295,86 +292,35 @@ class MongoLedgerStorage:
         stream_keys: Sequence[str] | None = None,
         exclude_streams: Collection[str] | None = None,
     ) -> list[StoredEntry]:
-        ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
         included, excluded = resolve_unpublished_filter(
             limit=limit, stream_keys=stream_keys, exclude_streams=exclude_streams
         )
-        if included is not None and not included:
-            return []
-        allowed = set(included) if included is not None else None
-        heads = self._collection(self.heads_collection)
-        cursors = self._collection(self.cursors_collection)
-        head_docs = await heads.find({"ledger_id": ledger_id}, sort=[("stream_key", 1)]).to_list(
-            length=None
+        batches = self.iter_unpublished_batches(
+            ledger_id, limit=limit, stream_keys=included, exclude_streams=excluded
         )
-        cursor_docs = await cursors.find({"ledger_id": ledger_id}).to_list(length=None)
-        cursor_map = {str(d.get("stream_key", "")): d for d in cursor_docs}
+        if limit is not None:
+            return await anext(batches, [])
+        return [entry async for batch in batches for entry in batch]
 
-        behind: list[tuple[str, int, PublishCursor]] = []
-        head_meta: dict[str, tuple[int, Any]] = {}
-        for hdoc in head_docs:
-            sk = hdoc.get("stream_key")
-            head_ver = hdoc.get("head_version")
-            if not isinstance(sk, str) or not _is_strict_int(head_ver) or head_ver < 1:
-                continue
-            if (allowed is not None and sk not in allowed) or sk in excluded:
-                continue
-            cursor = PublishCursor.from_raw(cursor_map.get(sk))
-            if cursor.published_through < head_ver:
-                behind.append((sk, head_ver, cursor))
-                head_meta[sk] = (head_ver, hdoc.get("updated_at"))
-        if not behind:
-            return []
-
-        col = self._collection(ledger_id)
-        now = self._clock()
-        per_stream: list[list[StoredEntry]] = []
-        for sk, head_ver, cursor in behind:
-            cap = (limit + len(cursor.extra)) if limit is not None else None
-            q = col.find({"sk": sk, "v": {"$gte": cursor.published_through + 1}}, sort=[("v", 1)])
-            if cap is not None:
-                q = q.limit(cap)
-            docs = await q.to_list(length=cap)
-            items: list[StoredEntry] = []
-            max_seen = 0
-            for doc in docs:
-                dv = doc.get("v")
-                if not _is_strict_int(dv):
-                    continue
-                max_seen = max(max_seen, dv)
-                if dv not in cursor.extra:
-                    items.append(deserialize_stored_entry(doc))
-            if items:
-                per_stream.append(items)
-            if (cap is None or len(docs) < cap) and max_seen < head_ver:
-                _, updated_at = head_meta[sk]
-                if self._is_stale_head(updated_at, now):
-                    await heads.update_one(
-                        {
-                            "ledger_id": ledger_id,
-                            "stream_key": sk,
-                            "head_version": head_ver,
-                        },
-                        {"$set": {"head_version": max_seen}},
-                    )
-        if not per_stream:
-            return []
-        if limit is None:
-            return [entry for items in per_stream for entry in items]
-        results: list[StoredEntry] = []
-        round_idx = 0
-        while len(results) < limit:
-            added = False
-            for items in per_stream:
-                if round_idx < len(items):
-                    results.append(items[round_idx])
-                    added = True
-                    if len(results) >= limit:
-                        return results
-            if not added:
-                break
-            round_idx += 1
-        return results
+    def iter_unpublished_batches(
+        self,
+        ledger_id: str,
+        *,
+        limit: int | None,
+        stream_keys: Sequence[str] | None,
+        exclude_streams: Collection[str],
+    ) -> AsyncIterator[list[StoredEntry]]:
+        ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
+        return unpublished_batches(
+            self._collection(self.heads_collection),
+            self._collection(self.cursors_collection),
+            self._collection(ledger_id),
+            ledger_id,
+            limit=limit,
+            stream_keys=stream_keys,
+            excluded=exclude_streams,
+            is_stale=lambda ts: self._is_stale_head(ts, self._clock()),
+        )
 
     async def get_latest(self, ledger_id: str, stream_key: str) -> StoredEntry | None:
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
