@@ -10,7 +10,7 @@
 - Safe reads by default: safe reads (`get_latest()`) replay the full hash chain (entries where each hash includes the previous hash) and raise `LedgerTamperedError` on tampering. For fast reads without chain replay, call `get_latest_unverified()`, `get_history_unverified()`, or `iter_history_unverified()`.
 - Embedded or standalone checkpoint receiver: you can run `CheckpointReceiver` inside any async worker, or run the FastAPI server (`dapr-ledger[fastapi,azure]`) and GHCR container image.
 
-Read [Library classes and usage](docs/library-classes-and-usage.md) for a class directory, method overview, and usage examples. Read [Operations and failure modes](docs/operations-and-failure-modes.md) for daily operations, migrations, quarantine ledgers, and failure modes. Read [GLOSSARY.md](GLOSSARY.md) for domain terms.
+Read [Library classes and usage](docs/library-classes-and-usage.md) for a class directory, method overview, and usage examples. Read [Operations and failure modes](docs/operations-and-failure-modes.md) for daily operations, migrations, quarantine ledgers, and failure modes. Read [Hardening on Azure Container Apps](docs/aca-hardening-guide.md) for ACA deployment without Easy Auth. Read [GLOSSARY.md](GLOSSARY.md) for domain terms.
 
 ## Architecture
 
@@ -308,7 +308,7 @@ These environment variables control the FastAPI server:
 | `CHECKPOINT_DIR` | Directory for `FileCheckpointStorage` state and logs (default `/data/checkpoint-store`) |
 | `CHECKPOINT_WORM_FILE` / `CHECKPOINT_INCIDENTS_FILE` | Separate append-only `.jsonl` paths, such as a `chattr +a` mount |
 | `AUTH_MODE` | `entra` or `easyauth` (`local` uses HS256 with a 32-byte `DEV_JWT_SECRET`, and `insecure-headers` trusts `X-Actor` for development only) |
-| `APP_API_TOKEN` | Required. Dapr must send it as `dapr-api-token` on the event route |
+| `APP_API_TOKEN` | Required. Dapr must send it as `dapr-api-token` on the event route. On Azure Container Apps with managed Dapr, leave this unset in your container env config—ACA [automatically injects `APP_API_TOKEN` per revision](https://learn.microsoft.com/en-us/azure/container-apps/dapr-authentication-token), and setting it manually will mismatch the sidecar header |
 | `ALLOWLIST_JSON` / `ALLOWLIST_PATH` | Required |
 | `DAPR_PUBSUB_NAME` | Dapr pub/sub component name returned by `/dapr/subscribe` (default `pubsub`) |
 | `LEDGER_TOPIC` | Dapr pub/sub topic name returned by `/dapr/subscribe` (default `ledger-entries`) |
