@@ -6,6 +6,7 @@ import os
 import sys
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -36,8 +37,10 @@ from dapr_ledger.storage import (
 from dapr_ledger.storage import WormLedgerReader as WormLedgerReader
 from dapr_ledger.storage import WormStreamReader as WormStreamReader
 from dapr_ledger.verification import verify_chain
-from dapr_ledger.worm import verify_stream_checkpoints
+from dapr_ledger.worm import OfflineWormReader, verify_stream_checkpoints
 from dapr_ledger.worm_state import resolve_worm_stream, synthesize_cursor
+
+_MAX_WORM_CHECKPOINT_PROBES = 10_000
 
 _DiffStatus = Literal[
     "match",
@@ -513,28 +516,56 @@ class Reconciler:
         ledger_id: str,
         stream_key: str,
     ) -> tuple[list[CheckpointRecord], StreamCursor | None, SecurityIncident | None, list[int]]:
-        cursor, _ = await reader.get_cursor(self._app_id, ledger_id, stream_key)
-        halt = await reader.get_halt(self._app_id, ledger_id, stream_key)
+        sid = self._app_id, ledger_id, stream_key
+        cursor, _ = await reader.get_cursor(*sid)
+        halt = await reader.get_halt(*sid)
+        if isinstance(reader, OfflineWormReader):
+            records = await reader.get_stream_checkpoints(*sid)
+            versions = sorted(rec.entry.version for rec in records)
+            # Keep one missing-version marker per gap for callers that check this field.
+            missing_starts = [a + 1 for a, b in pairwise(versions) if b > a + 1]
+            if records and (start := min(rec.start_version for rec in records)) < versions[0]:
+                missing_starts.insert(0, start)
+            return records, cursor, halt, missing_starts
+
         fetched: dict[int, CheckpointRecord] = {}
         missing: set[int] = set()
         start_ver: int | None = None
         end_ver = 0
+        probes_left = _MAX_WORM_CHECKPOINT_PROBES
+
+        def _check_budget(probes: int) -> None:
+            if probes > probes_left:
+                raise StorageUnavailableError(
+                    f"WORM checkpoint probe limit exceeded for {ledger_id}/{stream_key}; "
+                    "use offline JSONL or Azure evidence for full reconciliation"
+                )
 
         async def _probe(ver: int) -> CheckpointRecord | None:
+            nonlocal probes_left
             if ver in fetched:
                 return fetched[ver]
-            rec = await reader.get_checkpoint(self._app_id, ledger_id, stream_key, ver)
+            _check_budget(1)
+            probes_left -= 1
+            rec = await reader.get_checkpoint(*sid, ver)
             if rec is not None:
+                e = rec.entry
+                if (e.app_id, e.ledger_id, e.stream_key, e.version) != (*sid, ver):
+                    raise StorageUnavailableError("WORM checkpoint identity does not match request")
                 fetched[ver] = rec
             return rec
 
-        def _adopt(rec: CheckpointRecord, hint: int = 0) -> None:
+        def _adopt(rec: CheckpointRecord) -> None:
             nonlocal start_ver, end_ver
-            rec_start = max(1, rec.start_version)
+            e = rec.entry
+            record_sid = e.app_id, e.ledger_id, e.stream_key
+            if record_sid != sid or not 1 <= rec.start_version <= e.version:
+                raise StorageUnavailableError("Invalid WORM checkpoint bounds or stream identity")
+            rec_start = rec.start_version
             start_ver = rec_start if start_ver is None else min(start_ver, rec_start)
-            end_ver = max(end_ver, rec.entry.version, hint)
+            end_ver = max(end_ver, rec.entry.version)
 
-        latest = await reader.get_latest_checkpoint(self._app_id, ledger_id, stream_key)
+        latest = await reader.get_latest_checkpoint(*sid)
         if latest is not None:
             fetched[latest.entry.version] = latest
             _adopt(latest)
@@ -542,7 +573,7 @@ class Reconciler:
             if not (start_ver is not None and start_ver <= cursor.last_version <= end_ver):
                 last_rec = await _probe(cursor.last_version)
                 if last_rec is not None:
-                    _adopt(last_rec, cursor.last_version)
+                    _adopt(last_rec)
                 else:
                     missing.add(cursor.last_version)
         candidates = [1]
@@ -557,16 +588,19 @@ class Reconciler:
         for cand in candidates:
             if cand >= 1 and not (start_ver is not None and start_ver <= cand <= end_ver):
                 if (rec := await _probe(cand)) is not None:
-                    _adopt(rec, cand)
+                    _adopt(rec)
         if start_ver is not None:
+            _check_budget(end_ver - start_ver + 1 - len(fetched))
             while await _probe(end_ver + 1) is not None:
                 end_ver += 1
+                _check_budget(end_ver - start_ver + 1 - len(fetched))
             for ver in range(start_ver, end_ver + 1):
                 if await _probe(ver) is None:
                     missing.add(ver)
             min_rec_start = min(max(1, r.start_version) for r in fetched.values())
             if min_rec_start < start_ver:
                 if await _probe(min_rec_start) is not None:
+                    _check_budget(start_ver - min_rec_start - 1)
                     for ver in range(min_rec_start, start_ver):
                         if await _probe(ver) is None:
                             missing.add(ver)

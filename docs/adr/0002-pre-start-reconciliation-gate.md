@@ -20,3 +20,13 @@ The pre-start gate enforces asymmetric startup safety across all production stor
 - Writing missing entries from WORM into producer storage requires explicit `RECONCILE_MODE=restore` (`--restore`) while live producer pods are scaled to `0`. `restore_stream_from_worm` must treat identical `ConcurrentWriteError` rows as idempotent and complete `mark_published` on retried runs after an interrupted restore.
 - The command supports `postgres`, `mongo`, and `dapr` storage under non-admin runtime roles (`auto_create_tables=False` and `auto_create_indexes=False`). For one-shot Dapr Jobs, it waits for `daprd` outbound health and supports `POST /v1.0/shutdown` on exit.
 - Default `WORM_SOURCE=receiver` authenticates to `RECEIVER_URL` with Entra Managed Identity (`RECEIVER_ENTRA_SCOPE`), static Bearer JWTs (`RECEIVER_BEARER_TOKEN`), transient HTTP retries, or development `X-Actor` headers. Optional read-only `WORM_SOURCE=azure` and `WORM_SOURCE=jsonl` sources handle catastrophic recovery when both producer storage and mutable `receiver-state` cursors are lost.
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:2ea8c74170bb75bb14806479c5811b4f2edabf1304926335c11af0ee4f147c79 -->
+
+## Full history reconciliation
+
+Inspection and restore allow up to 10,000 version-specific checkpoint reads per stream with a point reader. If the budget cannot cover the history, the operation fails with a storage error. Use Azure or JSONL offline evidence for longer histories. Offline evidence reports the first missing version of each gap; inspection also reports the expected and observed versions for gaps between records.
+
+<!-- /coderabbit-ai-generated:v1 -->
