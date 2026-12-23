@@ -842,8 +842,26 @@
       gap: 10px;
     }
 
+    .live-stat-row-4 {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+    }
+
+    @media (max-width: 720px) {
+      .live-stat-row-4 {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
     @media (max-width: 560px) {
       .live-stat-row {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    @media (max-width: 480px) {
+      .live-stat-row-4 {
         grid-template-columns: 1fr;
       }
     }
@@ -888,8 +906,27 @@
       white-space: nowrap;
     }
 
+    .live-stat-ok {
+      color: var(--ok);
+    }
+
     .live-stat-warn {
       color: var(--warn);
+    }
+
+    .live-stat-bad {
+      color: var(--bad);
+    }
+
+    .live-notice {
+      margin: 0;
+    }
+
+    .live-ledgers-wrap {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      overflow: hidden;
     }
 
     .live-history-grid {
@@ -1100,42 +1137,55 @@
       <div class="panel">
         <div class="panel-header">
           <div class="panel-title">
-            <span>Live Throughput &amp; Write Latency</span>
+            <span>Live Telemetry &amp; End-to-End Write Latency</span>
             <span class="pill pill-neutral">In-Memory</span>
           </div>
           <div class="panel-actions">
+            <span id="live-last-outcome"></span>
             <span id="live-uptime-meta" class="mono muted">Uptime: --</span>
           </div>
         </div>
         <div class="live-body">
+          <div id="live-error-banner" class="banner banner-auth live-notice" hidden>
+            <div class="banner-text">
+              <strong>Live metrics unavailable:</strong>
+              <span id="live-error-text"></span>
+            </div>
+          </div>
+
           <div class="live-grid">
             <div class="live-group">
               <div class="live-group-title">
-                <span>Checkpoints Received</span>
+                <span>Delivery Rates (per minute)</span>
                 <span id="live-since-start" class="mono">Since start: --</span>
               </div>
-              <div class="live-stat-row">
+              <div class="live-stat-row-4">
                 <div class="live-stat-box">
-                  <div class="live-stat-label">Last 5m</div>
-                  <div id="live-count-5m" class="live-stat-value">--</div>
-                  <div class="live-stat-sub">1s buckets</div>
+                  <div class="live-stat-label">Packages / min</div>
+                  <div id="live-rate-pkg" class="live-stat-value">--</div>
+                  <div id="live-pkg-windows" class="live-stat-sub">5m: -- · 1h: --</div>
                 </div>
                 <div class="live-stat-box">
-                  <div class="live-stat-label">Last 1h</div>
-                  <div id="live-count-1h" class="live-stat-value">--</div>
-                  <div class="live-stat-sub">1m buckets</div>
+                  <div class="live-stat-label">Writes / min</div>
+                  <div id="live-rate-writes" class="live-stat-value live-stat-ok">--</div>
+                  <div id="live-writes-sub" class="live-stat-sub">5m: -- · total: --</div>
                 </div>
                 <div class="live-stat-box">
-                  <div class="live-stat-label">Last 24h</div>
-                  <div id="live-count-24h" class="live-stat-value">--</div>
-                  <div class="live-stat-sub">1m buckets</div>
+                  <div class="live-stat-label">Duplicates / min</div>
+                  <div id="live-rate-dups" class="live-stat-value live-stat-warn">--</div>
+                  <div id="live-dups-sub" class="live-stat-sub">5m: -- · total: --</div>
+                </div>
+                <div class="live-stat-box">
+                  <div class="live-stat-label">Dropped / min</div>
+                  <div id="live-rate-drops" class="live-stat-value live-stat-bad">--</div>
+                  <div id="live-drops-sub" class="live-stat-sub">retried/m: --</div>
                 </div>
               </div>
             </div>
 
             <div class="live-group">
               <div class="live-group-title">
-                <span>Write Latency (checkpoint &rarr; blob)</span>
+                <span>End-to-End Write Latency (new blobs only)</span>
                 <span id="live-window-meta" class="mono">Window: --</span>
               </div>
               <div class="live-stat-row">
@@ -1145,9 +1195,9 @@
                   <div id="live-lat-samples" class="live-stat-sub">0 samples</div>
                 </div>
                 <div class="live-stat-box">
-                  <div class="live-stat-label">Latest</div>
+                  <div class="live-stat-label">Latest Write</div>
                   <div id="live-lat-last" class="live-stat-value">--</div>
-                  <div class="live-stat-sub">most recent write</div>
+                  <div id="live-lat-last-at" class="live-stat-sub">new checkpoint only</div>
                 </div>
                 <div class="live-stat-box">
                   <div class="live-stat-label">Worst Case</div>
@@ -1161,7 +1211,7 @@
           <div class="live-history-grid">
             <div class="live-chart-wrap">
               <div class="live-group-title">
-                <span>Past Computed Averages</span>
+                <span>End-to-End Write Latency History</span>
                 <div class="panel-actions">
                   <select id="live-granularity" aria-label="History granularity">
                     <option value="1m">1m</option>
@@ -1176,7 +1226,7 @@
                   <span id="live-chart-meta" class="mono">0 &times; 5m</span>
                 </div>
               </div>
-              <div id="live-chart-container" class="live-chart-empty">No checkpoint writes recorded yet.</div>
+              <div id="live-chart-container" class="live-chart-empty">Loading live history…</div>
             </div>
 
             <div class="live-history-wrap">
@@ -1185,16 +1235,47 @@
                   <thead>
                     <tr>
                       <th>Bucket (UTC)</th>
+                      <th>Pkg/m</th>
+                      <th>Writes</th>
+                      <th>Dups</th>
+                      <th>Drops</th>
                       <th>Avg (ms)</th>
                       <th>Max (ms)</th>
-                      <th>Count</th>
                     </tr>
                   </thead>
                   <tbody id="live-history-body">
-                    <tr class="empty-row"><td colspan="4">No latency history yet.</td></tr>
+                    <tr class="empty-row"><td colspan="7">No latency history yet.</td></tr>
                   </tbody>
                 </table>
               </div>
+            </div>
+          </div>
+
+          <div class="live-ledgers-wrap">
+            <div class="panel-header">
+              <div class="panel-title">Activity by Ledger</div>
+              <div class="panel-actions">
+                <span id="live-ledgers-meta" class="mono muted">0 ledgers &middot; ledger granularity</span>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Ledger</th>
+                    <th>Source(s)</th>
+                    <th>Last Outcome</th>
+                    <th>Pkg/m</th>
+                    <th>Writes/m</th>
+                    <th>Dups/m</th>
+                    <th>Drops/m</th>
+                    <th>Write Avg / Worst</th>
+                  </tr>
+                </thead>
+                <tbody id="live-ledgers-body">
+                  <tr class="empty-row"><td colspan="8">No ledger activity recorded yet.</td></tr>
+                </tbody>
+              </table>
             </div>
           </div>
         </div>
@@ -1419,6 +1500,7 @@
         intervalMs: 5000,
         timerId: null,
         controller: null,
+        liveController: null,
         auth: {
           mode: "session",
           bearer: "",
@@ -1430,6 +1512,8 @@
         readyz: null,
         metrics: null,
         liveStats: null,
+        liveError: "",
+        liveStatus: "idle",
         liveHistory: {
           granularity: "5m",
           max_points: 12
@@ -1558,48 +1642,111 @@
         return node;
       }
 
+      function outcomePillKind(outcome) {
+        if (outcome === "written") {
+          return "ok";
+        }
+        if (outcome === "duplicate") {
+          return "warn";
+        }
+        if (outcome === "dropped") {
+          return "bad";
+        }
+        return "neutral";
+      }
+
       function renderLiveStats() {
         const ls = state.liveStats;
-        const cp = ls && ls.checkpoints ? ls.checkpoints : null;
+        const del = ls && ls.deliveries ? ls.deliveries : null;
+        const pkg = del && del.packages ? del.packages : null;
+        const writes = del && del.writes ? del.writes : (ls && ls.checkpoints ? ls.checkpoints : null);
+        const dups = del && del.duplicates ? del.duplicates : null;
+        const drops = del && del.dropped ? del.dropped : null;
+        const retries = del && del.retried ? del.retried : null;
         const lat = ls && ls.latency ? ls.latency : null;
+
+        const liveErrBanner = document.getElementById("live-error-banner");
+        const liveErrText = document.getElementById("live-error-text");
+        if (state.liveError) {
+          liveErrText.textContent = state.liveError;
+          liveErrBanner.hidden = false;
+        } else {
+          liveErrBanner.hidden = true;
+          liveErrText.textContent = "";
+        }
+
+        const outcomeHost = document.getElementById("live-last-outcome");
+        if (del && del.last_outcome) {
+          const pill = makeStatusPill(del.last_outcome.toUpperCase(), outcomePillKind(del.last_outcome));
+          pill.title = del.last_event_at ? "Last delivery: " + del.last_event_at : "";
+          outcomeHost.replaceChildren(pill);
+        } else {
+          outcomeHost.replaceChildren();
+        }
 
         document.getElementById("live-uptime-meta").textContent = ls
           ? "Uptime: " + formatUptime(ls.uptime_seconds)
           : "Uptime: --";
-        document.getElementById("live-since-start").textContent = cp
-          ? "Since start: " + cp.total_since_start
+        document.getElementById("live-since-start").textContent = pkg
+          ? "Since start: " + pkg.total_since_start + " pkgs (" + (writes ? writes.total_since_start : 0) + " written)"
           : "Since start: --";
-        document.getElementById("live-count-5m").textContent = cp ? String(cp.last_5m) : "--";
-        document.getElementById("live-count-1h").textContent = cp ? String(cp.last_1h) : "--";
-        document.getElementById("live-count-24h").textContent = cp ? String(cp.last_24h) : "--";
+
+        document.getElementById("live-rate-pkg").textContent = pkg ? String(pkg.last_1m) : "--";
+        document.getElementById("live-pkg-windows").textContent = pkg
+          ? "5m: " + pkg.last_5m + " · 1h: " + pkg.last_1h + " · 24h: " + pkg.last_24h
+          : "5m: -- · 1h: --";
+
+        document.getElementById("live-rate-writes").textContent = writes ? String(writes.last_1m) : "--";
+        document.getElementById("live-writes-sub").textContent = writes
+          ? "5m: " + writes.last_5m + " · total: " + writes.total_since_start
+          : "5m: -- · total: --";
+
+        document.getElementById("live-rate-dups").textContent = dups ? String(dups.last_1m) : "--";
+        document.getElementById("live-dups-sub").textContent = dups
+          ? "5m: " + dups.last_5m + " · total: " + dups.total_since_start
+          : "5m: -- · total: --";
+
+        document.getElementById("live-rate-drops").textContent = drops ? String(drops.last_1m) : "--";
+        document.getElementById("live-drops-sub").textContent = drops && retries
+          ? "total: " + drops.total_since_start + " · retried/m: " + retries.last_1m
+          : "retried/m: --";
 
         document.getElementById("live-window-meta").textContent = lat
-          ? "Window: last " + lat.rolling_window_size
+          ? "Window: last " + lat.rolling_window_size + " writes"
           : "Window: --";
         document.getElementById("live-lat-avg").textContent = lat ? formatMs(lat.rolling_avg_ms) : "--";
         document.getElementById("live-lat-samples").textContent = lat
-          ? lat.rolling_window_samples + " / " + lat.rolling_window_size + " samples"
+          ? lat.rolling_window_samples + " / " + lat.rolling_window_size + " writes"
           : "0 samples";
         document.getElementById("live-lat-last").textContent = lat ? formatMs(lat.last_ms) : "--";
+        const lastWriteAtEl = document.getElementById("live-lat-last-at");
+        lastWriteAtEl.textContent = del && del.last_write_at
+          ? formatUtcDateTime(del.last_write_at)
+          : "new checkpoint only";
+        lastWriteAtEl.title = del && del.last_write_at ? del.last_write_at : "";
+
         document.getElementById("live-lat-worst").textContent = lat ? formatMs(lat.worst_ms) : "--";
         const worstAtEl = document.getElementById("live-lat-worst-at");
         worstAtEl.textContent = lat && lat.worst_at ? formatUtcDateTime(lat.worst_at) : "--";
         worstAtEl.title = lat && lat.worst_at ? lat.worst_at : "";
 
         const history = lat && Array.isArray(lat.avg_history) ? lat.avg_history : [];
+        const writeHistory = history.filter(function (pt) {
+          return pt.avg_ms !== null && pt.avg_ms !== undefined && (pt.writes || pt.count || 0) > 0;
+        });
         const activeGran = lat && lat.history_granularity ? lat.history_granularity : state.liveHistory.granularity;
         document.getElementById("live-chart-meta").textContent = history.length + " × " + activeGran;
 
         const chartWrap = document.getElementById("live-chart-container");
-        if (history.length === 0) {
+        if (writeHistory.length === 0) {
+          let emptyChartMsg = "No writes in the selected history.";
+          if (state.liveError) {
+            emptyChartMsg = "Live metrics unavailable.";
+          } else if (state.authRequired && !ls) {
+            emptyChartMsg = "Authentication required to load live stats.";
+          }
           chartWrap.className = "live-chart-empty";
-          chartWrap.replaceChildren(
-            document.createTextNode(
-              state.authRequired
-                ? "Authentication required to load live stats."
-                : "No checkpoint writes recorded yet."
-            )
-          );
+          chartWrap.replaceChildren(document.createTextNode(emptyChartMsg));
         } else {
           chartWrap.className = "";
           const w = 560;
@@ -1612,9 +1759,9 @@
           const plotH = h - padT - padB;
 
           let maxVal = 0;
-          for (let i = 0; i < history.length; i += 1) {
-            if (history[i].avg_ms > maxVal) {
-              maxVal = history[i].avg_ms;
+          for (let i = 0; i < writeHistory.length; i += 1) {
+            if (writeHistory[i].avg_ms > maxVal) {
+              maxVal = writeHistory[i].avg_ms;
             }
           }
           if (lat && lat.rolling_avg_ms !== null && lat.rolling_avg_ms > maxVal) {
@@ -1628,7 +1775,7 @@
             viewBox: "0 0 " + w + " " + h,
             class: "live-chart-svg",
             role: "img",
-            "aria-label": "Past computed latency averages"
+            "aria-label": "Past computed end-to-end write latency averages"
           });
 
           svg.appendChild(
@@ -1673,10 +1820,10 @@
           zeroLabel.textContent = "0";
           svg.appendChild(zeroLabel);
 
-          const slotW = plotW / history.length;
+          const slotW = plotW / writeHistory.length;
           const barW = Math.max(2, Math.min(24, slotW - 2));
-          for (let i = 0; i < history.length; i += 1) {
-            const pt = history[i];
+          for (let i = 0; i < writeHistory.length; i += 1) {
+            const pt = writeHistory[i];
             const barH = Math.max(2, (pt.avg_ms / maxVal) * plotH);
             const x = padL + i * slotW + (slotW - barW) / 2;
             const y = padT + plotH - barH;
@@ -1691,12 +1838,16 @@
             const tip = svgEl("title");
             tip.textContent =
               formatUtcDateTime(pt.timestamp) +
-              " · avg " +
+              " · write avg " +
               formatMs(pt.avg_ms) +
               " · max " +
               formatMs(pt.max_ms) +
-              " · n=" +
-              pt.count;
+              " · writes=" +
+              (pt.writes || pt.count || 0) +
+              " · dups=" +
+              (pt.duplicates || 0) +
+              " · drops=" +
+              (pt.dropped || 0);
             rect.appendChild(tip);
             svg.appendChild(rect);
           }
@@ -1715,16 +1866,16 @@
           }
 
           const firstLabel = svgEl("text", { x: padL, y: h - 5, class: "live-axis-label" });
-          firstLabel.textContent = history[0].timestamp.slice(11, 16) + "Z";
+          firstLabel.textContent = writeHistory[0].timestamp.slice(11, 16) + "Z";
           svg.appendChild(firstLabel);
 
-          if (history.length > 1) {
+          if (writeHistory.length > 1) {
             const lastLabel = svgEl("text", {
               x: w - padR,
               y: h - 5,
               class: "live-axis-label live-axis-label-end"
             });
-            lastLabel.textContent = history[history.length - 1].timestamp.slice(11, 16) + "Z";
+            lastLabel.textContent = writeHistory[writeHistory.length - 1].timestamp.slice(11, 16) + "Z";
             svg.appendChild(lastLabel);
           }
 
@@ -1737,9 +1888,13 @@
           const td = el(
             "td",
             "",
-            state.authRequired ? "Authentication required to load history." : "No latency history yet."
+            state.liveError
+              ? "Live metrics unavailable."
+              : state.authRequired && !ls
+                ? "Authentication required to load history."
+                : "No delivery history yet."
           );
-          td.colSpan = 4;
+          td.colSpan = 7;
           tr.appendChild(td);
           tbody.replaceChildren(tr);
         } else {
@@ -1751,12 +1906,92 @@
             const tdTime = el("td", "mono", pt.timestamp.slice(0, 16).replace("T", " ") + "Z");
             tdTime.title = pt.timestamp;
             tr.appendChild(tdTime);
-            tr.appendChild(el("td", "mono", pt.avg_ms.toFixed(2)));
-            tr.appendChild(el("td", "mono", pt.max_ms.toFixed(2)));
-            tr.appendChild(el("td", "mono", String(pt.count)));
+            const pkgRate = pt.packages_per_min !== undefined ? Number(pt.packages_per_min).toFixed(1) : "--";
+            tr.appendChild(el("td", "mono", pkgRate));
+            tr.appendChild(el("td", "mono", String(pt.writes !== undefined ? pt.writes : pt.count)));
+            tr.appendChild(el("td", "mono", String(pt.duplicates || 0)));
+            tr.appendChild(el("td", "mono", String(pt.dropped || 0)));
+            tr.appendChild(el("td", "mono", pt.avg_ms !== null && pt.avg_ms !== undefined ? pt.avg_ms.toFixed(2) : "--"));
+            tr.appendChild(el("td", "mono", pt.max_ms !== null && pt.max_ms !== undefined ? pt.max_ms.toFixed(2) : "--"));
             rows.push(tr);
           }
           tbody.replaceChildren.apply(tbody, rows);
+        }
+
+        const ledgers = ls && Array.isArray(ls.ledgers) ? ls.ledgers : [];
+        document.getElementById("live-ledgers-meta").textContent =
+          ledgers.length + " ledger(s) · ledger granularity";
+        const ledgersBody = document.getElementById("live-ledgers-body");
+        if (ledgers.length === 0) {
+          const tr = el("tr", "empty-row");
+          const td = el(
+            "td",
+            "",
+            state.liveError
+              ? "Live ledger breakdown unavailable."
+              : state.authRequired && !ls
+                ? "Authentication required to load ledger breakdown."
+                : "No ledger activity recorded yet."
+          );
+          td.colSpan = 8;
+          tr.appendChild(td);
+          ledgersBody.replaceChildren(tr);
+        } else {
+          const rows = [];
+          for (let i = 0; i < ledgers.length; i += 1) {
+            const ld = ledgers[i];
+            const tr = el("tr");
+            tr.appendChild(el("td", "mono", ld.app_id + " / " + ld.ledger_id));
+
+            const srcParts = [];
+            const srcTips = [];
+            const srcs = Array.isArray(ld.sources) ? ld.sources : [];
+            for (let j = 0; j < srcs.length; j += 1) {
+              const s = srcs[j];
+              const flags = [];
+              if (s.duplicates > 0) {
+                flags.push(s.duplicates + "d");
+              }
+              if (s.dropped > 0) {
+                flags.push(s.dropped + "x");
+              }
+              srcParts.push(flags.length > 0 ? s.source + " (" + flags.join("/") + ")" : s.source);
+              srcTips.push(
+                s.source +
+                  ": pkg=" +
+                  s.packages +
+                  " w=" +
+                  s.writes +
+                  " d=" +
+                  s.duplicates +
+                  " x=" +
+                  s.dropped +
+                  " r=" +
+                  s.retried
+              );
+            }
+            const tdSrc = el("td", "cell-truncate mono", srcParts.join(", ") || "--");
+            tdSrc.title = srcTips.join("\n");
+            tr.appendChild(tdSrc);
+
+            const tdOut = el("td");
+            tdOut.appendChild(makeStatusPill(ld.last_outcome.toUpperCase(), outcomePillKind(ld.last_outcome)));
+            tdOut.appendChild(el("span", "tag", formatTime(ld.last_event_at)));
+            tr.appendChild(tdOut);
+
+            tr.appendChild(el("td", "mono", String(ld.packages_per_min) + " (" + ld.total_packages + ")"));
+            tr.appendChild(el("td", "mono", String(ld.writes_per_min) + " (" + ld.total_writes + ")"));
+            tr.appendChild(el("td", "mono", String(ld.duplicates_per_min) + " (" + ld.total_duplicates + ")"));
+            tr.appendChild(el("td", "mono", String(ld.dropped_per_min) + " (" + ld.total_dropped + ")"));
+
+            const latText =
+              ld.write_avg_ms !== null && ld.write_avg_ms !== undefined
+                ? formatMs(ld.write_avg_ms) + " / " + formatMs(ld.write_worst_ms)
+                : "--";
+            tr.appendChild(el("td", "mono", latText));
+            rows.push(tr);
+          }
+          ledgersBody.replaceChildren.apply(ledgersBody, rows);
         }
       }
 
@@ -2244,12 +2479,60 @@
         }
       }
 
+      async function fetchLiveStats(signal) {
+        const liveParams = new URLSearchParams();
+        liveParams.set("granularity", state.liveHistory.granularity);
+        liveParams.set("max_points", String(state.liveHistory.max_points));
+        try {
+          const res = await apiGet("/metrics/live?" + liveParams.toString(), signal);
+          if (signal.aborted) {
+            return;
+          }
+          if (res.ok && res.body) {
+            state.liveStats = res.body;
+            state.liveError = "";
+            state.liveStatus = "ok";
+          } else if (res.status === 401 || res.status === 403) {
+            state.liveStatus = "auth";
+            state.liveError =
+              res.body && res.body.detail
+                ? res.body.detail + " (HTTP " + res.status + ")"
+                : "HTTP " + res.status + " accessing /metrics/live";
+          } else {
+            state.liveStatus = "error";
+            state.liveError =
+              res.body && res.body.detail
+                ? res.body.detail + " (HTTP " + res.status + ")"
+                : "Failed to load /metrics/live (HTTP " + res.status + ")";
+          }
+        } catch (err) {
+          if (signal.aborted || (err && err.name === "AbortError")) {
+            return;
+          }
+          state.liveStatus = "error";
+          state.liveError = err && err.message ? err.message : "Network error loading /metrics/live";
+        }
+      }
+
+      async function refreshLiveOnly() {
+        if (state.liveController) {
+          state.liveController.abort();
+        }
+        state.liveController = new AbortController();
+        const signal = state.liveController.signal;
+        await fetchLiveStats(signal);
+        if (!signal.aborted) {
+          renderLiveStats();
+        }
+      }
+
       async function refreshAll() {
         if (state.controller) {
           state.controller.abort();
         }
         state.controller = new AbortController();
         const signal = state.controller.signal;
+        refreshLiveOnly();
 
         const cpParams = new URLSearchParams();
         if (state.streamsFilter.status) {
@@ -2274,33 +2557,32 @@
         const incParams = new URLSearchParams();
         incParams.set("limit", String(state.incidentsFilter.limit));
 
-        const liveParams = new URLSearchParams();
-        liveParams.set("granularity", state.liveHistory.granularity);
-        liveParams.set("max_points", String(state.liveHistory.max_points));
-
         let errMessage = "";
+        let coreSucceeded = false;
         try {
           const results = await Promise.all([
             apiGet("/readyz", signal),
             apiGet("/metrics", signal),
             apiGet("/checkpoints?" + cpParams.toString(), signal),
             apiGet("/checkpoints?" + ovParams.toString(), signal),
-            apiGet("/incidents?" + incParams.toString(), signal),
-            apiGet("/metrics/live?" + liveParams.toString(), signal)
+            apiGet("/incidents?" + incParams.toString(), signal)
           ]);
+
+          if (signal.aborted) {
+            return;
+          }
 
           const readyzRes = results[0];
           const metricsRes = results[1];
           const streamsRes = results[2];
           const ovStreamsRes = results[3];
           const incRes = results[4];
-          const liveStatsRes = results[5];
 
           if (readyzRes.body) {
             state.readyz = readyzRes.body;
           }
 
-          const authBlocked = [metricsRes, streamsRes, ovStreamsRes, incRes, liveStatsRes].find(function (r) {
+          const authBlocked = [metricsRes, streamsRes, ovStreamsRes, incRes].find(function (r) {
             return r.status === 401 || r.status === 403;
           });
 
@@ -2336,26 +2618,25 @@
               errMessage = (incRes.body && incRes.body.detail) || "Failed to load /incidents";
             }
 
-            if (liveStatsRes.ok && liveStatsRes.body) {
-              state.liveStats = liveStatsRes.body;
-            } else if (!liveStatsRes.ok && !errMessage) {
-              errMessage = (liveStatsRes.body && liveStatsRes.body.detail) || "Failed to load /metrics/live";
+            if (!errMessage) {
+              coreSucceeded = true;
             }
           }
 
-          const now = new Date();
-          const lastUpdated = document.getElementById("last-updated");
-          lastUpdated.textContent = now.toTimeString().slice(0, 8);
-          lastUpdated.title = now.toISOString();
+          if (coreSucceeded) {
+            const now = new Date();
+            const lastUpdated = document.getElementById("last-updated");
+            lastUpdated.textContent = now.toTimeString().slice(0, 8);
+            lastUpdated.title = now.toISOString();
+          }
         } catch (err) {
-          if (err && err.name === "AbortError") {
+          if (signal.aborted || (err && err.name === "AbortError")) {
             return;
           }
           errMessage = err ? err.message : "Network error";
         }
 
         renderHealthAndKpis();
-        renderLiveStats();
         renderBanners(errMessage);
         renderTables();
       }
@@ -2428,11 +2709,11 @@
         document.getElementById("refresh-btn").addEventListener("click", refreshAll);
         document.getElementById("live-granularity").addEventListener("change", function (ev) {
           state.liveHistory.granularity = ev.target.value;
-          refreshAll();
+          refreshLiveOnly();
         });
         document.getElementById("live-max-points").addEventListener("change", function (ev) {
           state.liveHistory.max_points = Number(ev.target.value) || 12;
-          refreshAll();
+          refreshLiveOnly();
         });
         document.getElementById("refresh-interval").addEventListener("change", function (ev) {
           state.intervalMs = Number(ev.target.value) || 0;
