@@ -1226,7 +1226,7 @@
                   <span id="live-chart-meta" class="mono">0 &times; 5m</span>
                 </div>
               </div>
-              <div id="live-chart-container" class="live-chart-empty">No checkpoint writes recorded yet.</div>
+              <div id="live-chart-container" class="live-chart-empty">Loading live history…</div>
             </div>
 
             <div class="live-history-wrap">
@@ -1739,13 +1739,11 @@
 
         const chartWrap = document.getElementById("live-chart-container");
         if (writeHistory.length === 0) {
-          let emptyChartMsg = "No checkpoint writes recorded yet.";
+          let emptyChartMsg = "No writes in the selected history.";
           if (state.liveError) {
             emptyChartMsg = "Live metrics unavailable.";
           } else if (state.authRequired && !ls) {
             emptyChartMsg = "Authentication required to load live stats.";
-          } else if (pkg && pkg.total_since_start > 0) {
-            emptyChartMsg = "Deliveries observed, but no new checkpoint writes created yet.";
           }
           chartWrap.className = "live-chart-empty";
           chartWrap.replaceChildren(document.createTextNode(emptyChartMsg));
@@ -2508,7 +2506,7 @@
                 : "Failed to load /metrics/live (HTTP " + res.status + ")";
           }
         } catch (err) {
-          if (err && err.name === "AbortError") {
+          if (signal.aborted || (err && err.name === "AbortError")) {
             return;
           }
           state.liveStatus = "error";
@@ -2532,13 +2530,9 @@
         if (state.controller) {
           state.controller.abort();
         }
-        if (state.liveController) {
-          state.liveController.abort();
-        }
         state.controller = new AbortController();
-        state.liveController = new AbortController();
         const signal = state.controller.signal;
-        const liveSignal = state.liveController.signal;
+        refreshLiveOnly();
 
         const cpParams = new URLSearchParams();
         if (state.streamsFilter.status) {
@@ -2563,8 +2557,6 @@
         const incParams = new URLSearchParams();
         incParams.set("limit", String(state.incidentsFilter.limit));
 
-        const livePromise = fetchLiveStats(liveSignal);
-
         let errMessage = "";
         let coreSucceeded = false;
         try {
@@ -2575,6 +2567,10 @@
             apiGet("/checkpoints?" + ovParams.toString(), signal),
             apiGet("/incidents?" + incParams.toString(), signal)
           ]);
+
+          if (signal.aborted) {
+            return;
+          }
 
           const readyzRes = results[0];
           const metricsRes = results[1];
@@ -2634,19 +2630,13 @@
             lastUpdated.title = now.toISOString();
           }
         } catch (err) {
-          if (err && err.name === "AbortError") {
+          if (signal.aborted || (err && err.name === "AbortError")) {
             return;
           }
           errMessage = err ? err.message : "Network error";
         }
 
-        await livePromise;
-        if (signal.aborted) {
-          return;
-        }
-
         renderHealthAndKpis();
-        renderLiveStats();
         renderBanners(errMessage);
         renderTables();
       }

@@ -207,15 +207,19 @@ class _SecondBucket:
 
 
 @dataclass(slots=True)
-class _MinuteBucket:
-    idx: int | None = None
-    wall_minute: int = 0
+class _HistoryBucket:
     writes: int = 0
     duplicates: int = 0
     dropped: int = 0
     retried: int = 0
     latency_sum_ms: float = 0.0
     max_latency_ms: float = 0.0
+
+
+@dataclass(slots=True)
+class _MinuteBucket:
+    idx: int | None = None
+    history: dict[int, _HistoryBucket] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -328,19 +332,17 @@ class LiveStatsCollector:
             min_slot = self._minute_buckets[min_idx % _MINUTES_24H]
             if min_slot.idx != min_idx:
                 min_slot.idx = min_idx
-                min_slot.wall_minute = wall_minute
-                min_slot.writes = 0
-                min_slot.duplicates = 0
-                min_slot.dropped = 0
-                min_slot.retried = 0
-                min_slot.latency_sum_ms = 0.0
-                min_slot.max_latency_ms = 0.0
-            _bump_outcome(min_slot, outcome)
+                min_slot.history.clear()
+            # Wall clock boundaries need not fall on monotonic minute boundaries.
+            history_slot = min_slot.history.get(wall_minute)
+            if history_slot is None:
+                history_slot = min_slot.history[wall_minute] = _HistoryBucket()
+            _bump_outcome(history_slot, outcome)
 
             if outcome == "written":
-                min_slot.latency_sum_ms += ms
-                if ms > min_slot.max_latency_ms:
-                    min_slot.max_latency_ms = ms
+                history_slot.latency_sum_ms += ms
+                if ms > history_slot.max_latency_ms:
+                    history_slot.max_latency_ms = ms
                 self._rolling_latencies.append(ms)
                 self._last_ms = ms
                 self._last_write_at = wall_iso
@@ -452,37 +454,40 @@ class LiveStatsCollector:
             w_1h = d_1h = x_1h = r_1h = 0
             w_24h = d_24h = x_24h = r_24h = 0
             grouped: dict[int, list[float]] = {}
-            for slot in self._minute_buckets:
-                if slot.idx is None or not (now_min - _MINUTES_24H < slot.idx <= now_min):
+            for minute_slot in self._minute_buckets:
+                if minute_slot.idx is None or not (
+                    now_min - _MINUTES_24H < minute_slot.idx <= now_min
+                ):
                     continue
-                w_24h += slot.writes
-                d_24h += slot.duplicates
-                x_24h += slot.dropped
-                r_24h += slot.retried
-                if slot.idx > now_min - _MINUTES_1H:
-                    w_1h += slot.writes
-                    d_1h += slot.duplicates
-                    x_1h += slot.dropped
-                    r_1h += slot.retried
-                bucket_start = (slot.wall_minute // step) * step
-                agg = grouped.get(bucket_start)
-                if agg is None:
-                    grouped[bucket_start] = [
-                        slot.writes,
-                        slot.duplicates,
-                        slot.dropped,
-                        slot.retried,
-                        slot.latency_sum_ms,
-                        slot.max_latency_ms,
-                    ]
-                else:
-                    agg[0] += slot.writes
-                    agg[1] += slot.duplicates
-                    agg[2] += slot.dropped
-                    agg[3] += slot.retried
-                    agg[4] += slot.latency_sum_ms
-                    if slot.max_latency_ms > agg[5]:
-                        agg[5] = slot.max_latency_ms
+                for wall_minute, slot in minute_slot.history.items():
+                    w_24h += slot.writes
+                    d_24h += slot.duplicates
+                    x_24h += slot.dropped
+                    r_24h += slot.retried
+                    if minute_slot.idx > now_min - _MINUTES_1H:
+                        w_1h += slot.writes
+                        d_1h += slot.duplicates
+                        x_1h += slot.dropped
+                        r_1h += slot.retried
+                    bucket_start = (wall_minute // step) * step
+                    agg = grouped.get(bucket_start)
+                    if agg is None:
+                        grouped[bucket_start] = [
+                            slot.writes,
+                            slot.duplicates,
+                            slot.dropped,
+                            slot.retried,
+                            slot.latency_sum_ms,
+                            slot.max_latency_ms,
+                        ]
+                    else:
+                        agg[0] += slot.writes
+                        agg[1] += slot.duplicates
+                        agg[2] += slot.dropped
+                        agg[3] += slot.retried
+                        agg[4] += slot.latency_sum_ms
+                        if slot.max_latency_ms > agg[5]:
+                            agg[5] = slot.max_latency_ms
 
             avg_history: list[LatencyAveragePoint] = []
             for bucket_min, agg in sorted(grouped.items())[-max_points:]:

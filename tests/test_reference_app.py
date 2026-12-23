@@ -1611,6 +1611,39 @@ class TestReferenceFastApiApp(unittest.TestCase):
             for marker in ("live-error-banner", "live-ledgers-body", "Activity by Ledger"):
                 self.assertIn(marker, html)
 
+    def test_live_history_uses_wall_boundaries_and_monotonic_expiry(self) -> None:
+        from dapr_ledger.reference.stats import LiveStatsCollector
+
+        mono = [1000.0]
+        wall = [datetime(2026, 12, 22, 0, 59, 59, tzinfo=UTC)]
+        stats = LiveStatsCollector(monotonic_clock=lambda: mono[0], wall_clock=lambda: wall[0])
+        stats.observe_result(SimpleNamespace(action="DROP", detail="bad"), 99.0)
+        mono[0] += 2
+        wall[0] += timedelta(seconds=2)
+        stats.record(12.0)
+
+        for granularity, drop_time in (("1m", "00:59"), ("5m", "00:55"), ("1h", "00:00")):
+            with self.subTest(granularity=granularity):
+                snapshot = stats.snapshot(granularity=granularity)
+                self.assertEqual(
+                    [
+                        (p.timestamp, p.writes, p.dropped, p.avg_ms)
+                        for p in snapshot.latency.avg_history
+                    ],
+                    [
+                        (f"2026-12-22T{drop_time}:00Z", 0, 1, None),
+                        ("2026-12-22T01:00:00Z", 1, 0, 12.0),
+                    ],
+                )
+                self.assertEqual(snapshot.deliveries.packages.last_1h, 2)
+
+        # Keep the wall clock fixed: both points still expire on the monotonic ring.
+        mono[0] += 24 * 60 * 60
+        expired = stats.snapshot()
+        self.assertEqual(expired.deliveries.packages.last_24h, 0)
+        self.assertEqual(expired.deliveries.packages.total_since_start, 2)
+        self.assertEqual(expired.latency.avg_history, [])
+
     def test_live_stats_collector_windows_latency_and_filtering(self) -> None:
         from dapr_ledger.reference.stats import (
             DIRECT_SOURCE_LABEL,
