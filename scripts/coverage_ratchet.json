@@ -9,6 +9,7 @@
       "files": {
         "src/dapr_ledger/__init__.py": 100.0,
         "src/dapr_ledger/_internal.py": 100.0,
+        "src/dapr_ledger/_mongo_discovery.py": 98.7,
         "src/dapr_ledger/allowlist.py": 100.0,
         "src/dapr_ledger/attestation.py": 100.0,
         "src/dapr_ledger/azure.py": 100.0,

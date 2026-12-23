@@ -335,6 +335,73 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
                 await storage.try_acquire_stream_lease("orders", "ord-4", "w1", ttl_seconds=15.0)
             )
 
+    async def test_drain_pages_heads_and_shares_the_entry_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = _FakeAsyncDatabase()
+            storage = MongoLedgerStorage(db)
+            publisher = InMemoryEventPublisher()
+            runtime = LedgerRuntime.create(
+                app_id="orders-svc",
+                storage=storage,
+                signer=LocalSigner(Path(tmp) / "k.pem"),
+                publisher=publisher,
+                background_worker=False,
+            )
+            ledger = runtime.get_ledger("orders", stream_key="sk")
+            stream_count = 260
+            for i in range(stream_count):
+                await ledger.append({"sk": f"s{i:03}"}, actor="alice", notes="event")
+            for _ in range(3):
+                await ledger.append({"sk": "s000"}, actor="alice", notes="later")
+
+            entries = db["orders"]
+            heads = db[storage.heads_collection]
+            page = await storage.list_unpublished("orders", limit=7)
+            self.assertEqual([e.stream_key for e in page], [f"s{i:03}" for i in range(7)])
+            self.assertEqual(len(entries.find_filters), 7)
+            self.assertEqual(sum(entries.limits_seen), 7)
+            self.assertEqual(len(heads.find_filters), 1)
+
+            entries.find_filters.clear()
+            heads.find_filters.clear()
+            self.assertTrue(await ledger.flush(batch_size=7))
+            delivered = [(e.entry.stream_key, e.entry.version) for e in publisher.events]
+            self.assertEqual(
+                delivered,
+                [(f"s{i:03}", 1) for i in range(stream_count)] + [("s000", v) for v in range(2, 5)],
+            )
+            self.assertEqual(len(entries.find_filters), stream_count + 1)
+            self.assertEqual(len(heads.find_filters), 3)
+            self.assertIn("$gt", heads.find_filters[1]["stream_key"])
+            self.assertEqual(await storage.list_unpublished("orders", limit=1), [])
+
+    async def test_paged_drain_continues_past_unleased_stream(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = _FakeAsyncDatabase()
+            storage = MongoLedgerStorage(db)
+            publisher = InMemoryEventPublisher()
+            runtime = LedgerRuntime.create(
+                app_id="orders-svc",
+                storage=storage,
+                signer=LocalSigner(Path(tmp) / "k.pem"),
+                publisher=publisher,
+                background_worker=False,
+            )
+            ledger = runtime.get_ledger("orders", stream_key="sk")
+            for sk in ("a", "a", "b", "c"):
+                await ledger.append({"sk": sk}, actor="alice", notes="event")
+            self.assertTrue(await storage.try_acquire_stream_lease("orders", "a", "other-worker"))
+            self.assertTrue(
+                await ledger.flush(use_lease=True, batch_size=1, stream_keys=["a", "c"])
+            )
+            self.assertEqual([e.entry.stream_key for e in publisher.events], ["c"])
+            # A database wrapper can expose collections without PyMongo's with_options().
+            with patch.object(_FakeAsyncCollection, "with_options", None):
+                pending = await storage.list_unpublished("orders")
+            self.assertEqual(
+                [(e.stream_key, e.version) for e in pending], [("a", 1), ("a", 2), ("b", 1)]
+            )
+
     async def test_append_only_rbac_and_role_script_generation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             backing = _FakeAsyncDatabase()

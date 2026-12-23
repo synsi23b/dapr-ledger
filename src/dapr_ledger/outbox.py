@@ -233,8 +233,10 @@ class Outbox:
 
         effective_ttl = (self._lease_ttl if lease_ttl is None else lease_ttl) if use_lease else None
         had_failures = False
-        failed_streams: set[str] = set()
-        unleased_streams: set[str] = set()
+        excluded: set[str] = set()
+        iter_batches = getattr(self._storage, "iter_unpublished_batches", None)
+        discovery = dict(limit=batch_size, stream_keys=target_streams, exclude_streams=excluded)
+        batches = iter_batches(ledger_id, **discovery) if callable(iter_batches) else None
         sem = asyncio.Semaphore(publish_concurrency)
 
         async def _publish_one(sk: str, ver: int, raw_entry: StoredEntry) -> tuple[str, int, bool]:
@@ -257,26 +259,17 @@ class Outbox:
         def _fail_stream(sk: str, *, drop_queue: bool = False) -> None:
             nonlocal had_failures
             had_failures = True
-            failed_streams.add(sk)
+            excluded.add(sk)
             self._lease_cache.pop((ledger_id, sk), None)
             if drop_queue:
                 active_queues.pop(sk, None)
 
         while True:
-            excluded = failed_streams | unleased_streams
             prev_excluded = len(excluded)
-            q_streams = (
-                [s for s in sorted(set(target_streams)) if s not in excluded]
-                if target_streams is not None
-                else None
-            )
-            if target_streams is not None and not q_streams:
-                break
-            docs = await self._storage.list_unpublished(
-                ledger_id,
-                limit=batch_size,
-                stream_keys=q_streams,
-                exclude_streams=excluded or None,
+            docs = await (
+                anext(batches, [])
+                if batches is not None
+                else self._storage.list_unpublished(ledger_id, **discovery)
             )
             if not docs:
                 break
@@ -297,7 +290,7 @@ class Outbox:
                 active_queues, newly_unleased = await self._acquire_leases(
                     ledger_id, by_stream, effective_ttl
                 )
-                unleased_streams.update(newly_unleased)
+                excluded.update(newly_unleased)
             else:
                 active_queues = {
                     sk: sorted(items, key=lambda x: x[0]) for sk, items in by_stream.items()
@@ -343,9 +336,9 @@ class Outbox:
                     )
                 )
 
-            if len(docs) < batch_size:
+            if batches is None and len(docs) < batch_size:
                 break
-            if batch_marked == 0 and len(failed_streams | unleased_streams) == prev_excluded:
+            if batch_marked == 0 and len(excluded) == prev_excluded:
                 break
 
         return not had_failures
