@@ -188,12 +188,23 @@ cleanup
 LOG_PID=""
 
 EXIT_CODE=0
+COORD_CID="$(compose ps -a -q coordinator 2>/dev/null || true)"
+if [ -n "${COORD_CID}" ]; then
+  COORD_EXIT="$("${RUNTIME}" inspect -f '{{.State.ExitCode}}' "${COORD_CID}" 2>/dev/null || echo 1)"
+  if [ "${COORD_EXIT}" != "0" ]; then
+    echo "ERROR: Coordinator exited with code ${COORD_EXIT}." >&2
+    EXIT_CODE="${COORD_EXIT}"
+  fi
+fi
 if [ "${DO_CHECK}" -eq 1 ]; then
   echo "==> Running gap checker..."
   set +e
   compose run --rm check
-  EXIT_CODE=$?
+  CHECK_EXIT=$?
   set -e
+  if [ "${EXIT_CODE}" -eq 0 ]; then
+    EXIT_CODE="${CHECK_EXIT}"
+  fi
 fi
 
 if [ "${DO_DOWN}" -eq 1 ]; then

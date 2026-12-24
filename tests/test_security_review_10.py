@@ -1203,5 +1203,27 @@ class TestFinding9CiCheckShAndDockerfile(unittest.TestCase):
         self.assertIn("ProxyHandler({})", dockerfile)
 
 
+class TestFinding10LoadtestCheckGapsAndRunSh(unittest.TestCase):
+    def test_check_gaps_uses_azure_blob_worm_reader_and_fails_closed(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        for rel in (
+            "playground/loadtest/check_gaps.py",
+            "playground/loadtest_dapr_store_combined/check_gaps.py",
+        ):
+            src = (root / rel).read_text(encoding="utf-8")
+            self.assertNotIn("OfflineWormReader.from_azure_blob", src)
+            self.assertIn("async with AzureBlobWormReader(", src)
+            self.assertIn("if not db_streams:", src)
+            self.assertIn('p.get("errors")', src)
+            self.assertIn("stream_keys=db_streams", src)
+            self.assertIn("isinstance(db_ver, bool)", src)
+
+    def test_run_sh_checks_coordinator_exit_code(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        run_sh = (root / "playground/loadtest_dapr_store_combined/run.sh").read_text("utf-8")
+        self.assertIn("{{.State.ExitCode}}", run_sh)
+        self.assertIn("COORD_EXIT", run_sh)
+
+
 if __name__ == "__main__":
     unittest.main()
