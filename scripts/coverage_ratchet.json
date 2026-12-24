@@ -36,7 +36,6 @@
         "src/dapr_ledger/reference/app.py": 100.0,
         "src/dapr_ledger/reference/auth.py": 99.3,
         "src/dapr_ledger/reference/config.py": 100.0,
-        "src/dapr_ledger/reference/dashboard.py": 100.0,
         "src/dapr_ledger/reference/stats.py": 100.0,
         "src/dapr_ledger/registry.py": 99.0,
         "src/dapr_ledger/schema.py": 100.0,

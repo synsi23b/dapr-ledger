@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import math
 import threading
 import time
@@ -52,44 +51,17 @@ def _cap_label(value: Any) -> str | None:
 
 def classify_result(result: Any) -> DeliveryOutcome | None:
     """Classify a handler result into a delivery outcome, or None if not tracked."""
-    action = getattr(result, "action", None)
-    detail = str(getattr(result, "detail", "") or "")
-    if action == "SUCCESS":
-        if detail == "checkpoint_created":
-            return "written"
-        if detail in ("duplicate_accepted", "recovered_existing_checkpoint"):
-            return "duplicate"
+    outcome = getattr(result, "outcome", None)
+    if outcome in _VALID_OUTCOMES:
+        return outcome
+    if outcome is not None:
         return None
+    action = getattr(result, "action", None)
     if action == "DROP":
         return "dropped"
     if action == "RETRY":
         return "retried"
     return None
-
-
-def extract_delivery_context(raw: bytes, result: Any) -> tuple[str | None, str | None, str | None]:
-    """Best-effort extract (source, app_id, ledger_id) from raw payload and handler result."""
-    incident = getattr(result, "incident", None)
-    app_id = _cap_label(getattr(incident, "app_id", None))
-    ledger_id = _cap_label(getattr(incident, "ledger_id", None))
-    source: str | None = None
-    try:
-        body = json.loads(raw)
-    except (ValueError, RecursionError, UnicodeDecodeError):
-        body = None
-    if isinstance(body, dict):
-        source = _cap_label(body.get("source"))
-        if app_id is None or ledger_id is None:
-            data = body.get("data", body)
-            if isinstance(data, dict):
-                entry = data.get("entry")
-                inner = entry if isinstance(entry, dict) else data.get("attestation")
-                if isinstance(inner, dict):
-                    if app_id is None:
-                        app_id = _cap_label(inner.get("app_id"))
-                    if ledger_id is None:
-                        ledger_id = _cap_label(inner.get("ledger_id"))
-    return source, app_id, ledger_id
 
 
 class CheckpointWindowCounts(BaseModel):
@@ -677,7 +649,14 @@ class ObservedBytesHandler:
         started = self._stats.monotonic_now()
         result = await self._inner.handle_bytes(raw)
         elapsed_ms = max(0.0, (self._stats.monotonic_now() - started) * 1000.0)
-        source, app_id, ledger_id = extract_delivery_context(raw, result)
+        incident = getattr(result, "incident", None)
+        source = _cap_label(getattr(result, "source", None))
+        app_id = _cap_label(getattr(result, "app_id", None)) or _cap_label(
+            getattr(incident, "app_id", None)
+        )
+        ledger_id = _cap_label(getattr(result, "ledger_id", None)) or _cap_label(
+            getattr(incident, "ledger_id", None)
+        )
         self._stats.observe_result(
             result,
             elapsed_ms,

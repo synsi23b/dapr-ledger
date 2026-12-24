@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal, cast
 
 from dapr_ledger._internal import KeyedAsyncLock, _cap_str, utc_now_iso
@@ -16,6 +16,7 @@ from dapr_ledger.errors import (
 from dapr_ledger.incidents import IncidentTracker, StreamId
 from dapr_ledger.models import (
     CheckpointRecord,
+    HeadAttestationEvent,
     LedgerEntryAppendedEvent,
     MetricsSummary,
     SecurityIncident,
@@ -44,6 +45,8 @@ from dapr_ledger.worm_state import (
     resolve_worm_stream,
 )
 
+ProcessOutcome = Literal["written", "duplicate", "dropped", "retried", "attestation"]
+
 
 @dataclass(frozen=True)
 class ProcessResult:
@@ -52,6 +55,31 @@ class ProcessResult:
     action: Literal["SUCCESS", "RETRY", "DROP"]
     detail: str
     incident: SecurityIncident | None = None
+    outcome: ProcessOutcome | None = None
+    app_id: str | None = None
+    ledger_id: str | None = None
+    source: str | None = None
+
+
+def _clean_id(value: Any) -> str | None:
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if cleaned:
+            return cleaned
+    return None
+
+
+def _rejected_stream_ids(rejected: RejectedEvent) -> tuple[str | None, str | None]:
+    if isinstance(rejected.event, LedgerEntryAppendedEvent):
+        return rejected.event.entry.app_id, rejected.event.entry.ledger_id
+    if isinstance(rejected.event, HeadAttestationEvent):
+        return rejected.event.attestation.app_id, rejected.event.attestation.ledger_id
+    raw = rejected.raw_event
+    entry = raw.get("entry")
+    inner = entry if isinstance(entry, dict) else raw.get("attestation")
+    if isinstance(inner, dict):
+        return _clean_id(inner.get("app_id")), _clean_id(inner.get("ledger_id"))
+    return None, None
 
 
 _TRANSIENT_ERRORS = (StorageUnavailableError, PreconditionFailedError, KeyResolutionTransientError)
@@ -106,7 +134,14 @@ class CheckpointReceiver:
             event=event,
             expected_version=expected_version,
         )
-        return ProcessResult(action="RETRY", detail=detail, incident=incident)
+        return ProcessResult(
+            action="RETRY",
+            detail=detail,
+            incident=incident,
+            outcome="retried",
+            app_id=event.entry.app_id,
+            ledger_id=event.entry.ledger_id,
+        )
 
     async def _drop_with_incident(
         self,
@@ -117,6 +152,9 @@ class CheckpointReceiver:
         key_id: str | None = None,
         event_id: str | None = None,
         halt_stream: bool = True,
+        app_id: str | None = None,
+        ledger_id: str | None = None,
+        source: str | None = None,
     ) -> ProcessResult:
         incident = await self._incidents.record_incident(
             reason=reason,
@@ -126,27 +164,55 @@ class CheckpointReceiver:
             event_id=event_id,
             halt_stream=halt_stream,
         )
-        return ProcessResult(action="DROP", detail=incident.reason, incident=incident)
+        return ProcessResult(
+            action="DROP",
+            detail=incident.reason,
+            incident=incident,
+            outcome="dropped",
+            app_id=incident.app_id or app_id,
+            ledger_id=incident.ledger_id or ledger_id,
+            source=source,
+        )
 
     async def _run_incoming(self, coro: Awaitable[IncomingResult]) -> ProcessResult:
+        app_id: str | None = None
+        ledger_id: str | None = None
+        source: str | None = None
         try:
             outcome = await coro
             if isinstance(outcome, VerifiedEntry):
                 entry = outcome.event.entry
+                app_id, ledger_id, source = entry.app_id, entry.ledger_id, outcome.source
                 async with self._stream_locks.acquire(
                     (entry.app_id, entry.ledger_id, entry.stream_key)
                 ):
-                    return await self._apply_state_machine(outcome.raw_event, outcome.event)
+                    res = await self._apply_state_machine(outcome.raw_event, outcome.event)
+                return replace(res, source=source) if source is not None else res
             if isinstance(outcome, VerifiedHeadAttestation):
+                data = outcome.event.attestation
+                app_id, ledger_id, source = data.app_id, data.ledger_id, outcome.source
                 att = await self._attestations.apply(outcome)
                 if att.incidents:
                     return ProcessResult(
                         action="DROP",
                         detail=f"attestation_incidents:{len(att.incidents)}:{att.summary}",
                         incident=att.incidents[0],
+                        outcome="dropped",
+                        app_id=app_id,
+                        ledger_id=ledger_id,
+                        source=source,
                     )
-                return ProcessResult(action="SUCCESS", detail=f"attestation_checked:{att.summary}")
+                return ProcessResult(
+                    action="SUCCESS",
+                    detail=f"attestation_checked:{att.summary}",
+                    outcome="attestation",
+                    app_id=app_id,
+                    ledger_id=ledger_id,
+                    source=source,
+                )
             rejected = cast(RejectedEvent, outcome)
+            rej_app, rej_ledger = _rejected_stream_ids(rejected)
+            app_id, ledger_id, source = rej_app, rej_ledger, rejected.source
             entry_ev = (
                 rejected.event if isinstance(rejected.event, LedgerEntryAppendedEvent) else None
             )
@@ -157,9 +223,19 @@ class CheckpointReceiver:
                 key_id=rejected.key_id,
                 event_id=rejected.event_id,
                 halt_stream=False,
+                app_id=rej_app,
+                ledger_id=rej_ledger,
+                source=source,
             )
         except _TRANSIENT_ERRORS as exc:
-            return ProcessResult(action="RETRY", detail=str(exc))
+            return ProcessResult(
+                action="RETRY",
+                detail=str(exc),
+                outcome="retried",
+                app_id=app_id,
+                ledger_id=ledger_id,
+                source=source,
+            )
 
     async def handle_bytes(self, raw: bytes) -> ProcessResult:
         """Decode raw JSON bytes and process a Dapr CloudEvent or unwrapped event."""
@@ -201,7 +277,14 @@ class CheckpointReceiver:
         if state.status == "halted":
             healed_inc = state.halt_incident if state.healed_halt else None
             if healed_inc is not None and healed_inc.event_id == _cap_str(event.event_id):
-                return ProcessResult(action="DROP", detail=healed_inc.reason, incident=healed_inc)
+                return ProcessResult(
+                    action="DROP",
+                    detail=healed_inc.reason,
+                    incident=healed_inc,
+                    outcome="dropped",
+                    app_id=entry.app_id,
+                    ledger_id=entry.ledger_id,
+                )
             halted_reason = state.cursor.halted_reason if state.cursor is not None else ""
             return await self._drop_with_incident(
                 reason=f"stream_halted:{halted_reason}",
@@ -227,9 +310,21 @@ class CheckpointReceiver:
             if existing is not None and checkpoint_matches_event(existing, event):
                 if state.cursor_advanced:
                     self._incidents.record_checkpoint_recovered(stream_id)
-                    return ProcessResult(action="SUCCESS", detail="recovered_existing_checkpoint")
+                    return ProcessResult(
+                        action="SUCCESS",
+                        detail="recovered_existing_checkpoint",
+                        outcome="duplicate",
+                        app_id=entry.app_id,
+                        ledger_id=entry.ledger_id,
+                    )
                 self._incidents.record_duplicate_accepted()
-                return ProcessResult(action="SUCCESS", detail="duplicate_accepted")
+                return ProcessResult(
+                    action="SUCCESS",
+                    detail="duplicate_accepted",
+                    outcome="duplicate",
+                    app_id=entry.app_id,
+                    ledger_id=entry.ledger_id,
+                )
             return await self._drop_with_incident(
                 reason=(
                     f"fork_detected:v{entry.version}"
@@ -259,7 +354,13 @@ class CheckpointReceiver:
             )
             if recovery == "recovered":
                 self._incidents.record_checkpoint_recovered(stream_id)
-                return ProcessResult(action="SUCCESS", detail="recovered_existing_checkpoint")
+                return ProcessResult(
+                    action="SUCCESS",
+                    detail="recovered_existing_checkpoint",
+                    outcome="duplicate",
+                    app_id=entry.app_id,
+                    ledger_id=entry.ledger_id,
+                )
             if recovery == "fork":
                 return await self._drop_with_incident(
                     reason=f"fork_detected:v{entry.version}",
@@ -383,10 +484,22 @@ class CheckpointReceiver:
         )
         if outcome == "created":
             self._incidents.record_checkpoint_written(stream_id, accepted_at=now)
-            return ProcessResult(action="SUCCESS", detail="checkpoint_created")
+            return ProcessResult(
+                action="SUCCESS",
+                detail="checkpoint_created",
+                outcome="written",
+                app_id=entry.app_id,
+                ledger_id=entry.ledger_id,
+            )
         if outcome == "recovered":
             self._incidents.record_checkpoint_recovered(stream_id)
-            return ProcessResult(action="SUCCESS", detail="recovered_existing_checkpoint")
+            return ProcessResult(
+                action="SUCCESS",
+                detail="recovered_existing_checkpoint",
+                outcome="duplicate",
+                app_id=entry.app_id,
+                ledger_id=entry.ledger_id,
+            )
         if outcome == "missing":
             return await self._drop_with_incident(
                 reason=f"checkpoint_missing_for_known_version:v{entry.version}",

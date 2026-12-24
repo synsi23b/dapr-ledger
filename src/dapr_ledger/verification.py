@@ -5,7 +5,7 @@ import hashlib
 import json
 import logging
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
 from typing import Any, Literal, cast
@@ -573,6 +573,7 @@ class VerifiedEntry:
 
     event: LedgerEntryAppendedEvent
     raw_event: dict[str, Any]
+    source: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -583,6 +584,7 @@ class VerifiedHeadAttestation:
     raw_event: dict[str, Any]
     attested_at_iso: str
     attested_at: datetime
+    source: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -591,6 +593,7 @@ class IgnoredEvent:
 
     detail: Literal["ignored_ledger", "ignored_head_attestation"]
     raw_event: dict[str, Any]
+    source: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -603,6 +606,7 @@ class RejectedEvent:
     event: LedgerEntryAppendedEvent | HeadAttestationEvent | None = None
     event_id: str | None = None
     key_id: str | None = None
+    source: str | None = None
 
 
 IncomingResult = VerifiedEntry | VerifiedHeadAttestation | IgnoredEvent | RejectedEvent
@@ -837,13 +841,26 @@ async def verify_incoming(
                 {"raw": raw_bytes[:4096].decode("utf-8", errors="replace")},
             )
 
+    raw_source = body.get("source") if isinstance(body, dict) else None
+    source = raw_source.strip() or None if isinstance(raw_source, str) else None
     raw_event = body.get("data", body) if isinstance(body, dict) else body
+    result: IncomingResult
     if not isinstance(raw_event, dict):
-        return _reject(DropReason.INVALID_EVENT_PAYLOAD, "invalid_event_payload", {"raw": body})
-    if raw_event.get("event_type") == "head_attestation":
+        result = _reject(DropReason.INVALID_EVENT_PAYLOAD, "invalid_event_payload", {"raw": body})
+    elif raw_event.get("event_type") == "head_attestation":
         if not accept_attestations:
-            return IgnoredEvent(detail="ignored_head_attestation", raw_event=raw_event)
-        return await verify_incoming_attestation(
+            result = IgnoredEvent(detail="ignored_head_attestation", raw_event=raw_event)
+        else:
+            result = await verify_incoming_attestation(
+                raw_event,
+                key_resolver=key_resolver,
+                policy=policy,
+                ledger_ids=ledger_ids,
+                expected_app_ids=expected_app_ids,
+                allowed_key_ids=allowed_key_ids,
+            )
+    else:
+        result = await verify_incoming_entry(
             raw_event,
             key_resolver=key_resolver,
             policy=policy,
@@ -851,11 +868,4 @@ async def verify_incoming(
             expected_app_ids=expected_app_ids,
             allowed_key_ids=allowed_key_ids,
         )
-    return await verify_incoming_entry(
-        raw_event,
-        key_resolver=key_resolver,
-        policy=policy,
-        ledger_ids=ledger_ids,
-        expected_app_ids=expected_app_ids,
-        allowed_key_ids=allowed_key_ids,
-    )
+    return replace(result, source=source) if source is not None else result

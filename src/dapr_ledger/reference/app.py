@@ -1,16 +1,19 @@
 from __future__ import annotations
 
 import asyncio
+import functools
+import importlib.resources
 import json
 import logging
 import logging.config
+import secrets
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi import Path as PathParam
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 
 from dapr_ledger._internal import close_resource
 from dapr_ledger.allowlist import AllowlistPolicy
@@ -28,7 +31,6 @@ from dapr_ledger.models import (
 )
 from dapr_ledger.reference.auth import AuthenticatedActor, Authenticator, get_current_actor
 from dapr_ledger.reference.config import INSECURE_DEV_ENV, ReferenceConfig, insecure_settings
-from dapr_ledger.reference.dashboard import render_dashboard_response
 from dapr_ledger.reference.stats import (
     LiveStatsCollector,
     LiveStatsSnapshot,
@@ -41,6 +43,58 @@ from dapr_ledger.version import __version__
 logger = logging.getLogger(__name__)
 
 MAX_EVENT_BYTES = 1024 * 1024
+_CSP_NONCE_PLACEHOLDER = "__CSP_NONCE__"
+
+
+@functools.lru_cache(maxsize=1)
+def load_dashboard_template() -> str:
+    """Load the self-contained dashboard SPA HTML template from package resources."""
+    return (
+        importlib.resources.files("dapr_ledger.reference")
+        .joinpath("dashboard.html")
+        .read_text(encoding="utf-8")
+    )
+
+
+def render_dashboard_response() -> HTMLResponse:
+    """Render the read-only dashboard HTML with a fresh per-request CSP nonce."""
+    nonce = secrets.token_urlsafe(16)
+    html = load_dashboard_template().replace(_CSP_NONCE_PLACEHOLDER, nonce)
+    csp = (
+        "default-src 'none'; "
+        f"script-src 'nonce-{nonce}'; "
+        f"style-src 'nonce-{nonce}'; "
+        "img-src 'self' data:; "
+        "connect-src 'self'; "
+        "base-uri 'none'; "
+        "form-action 'none'; "
+        "frame-ancestors 'none'"
+    )
+    return HTMLResponse(
+        content=html,
+        headers={
+            "Cache-Control": "no-store",
+            "Content-Security-Policy": csp,
+            "Referrer-Policy": "no-referrer",
+            "X-Content-Type-Options": "nosniff",
+            "X-Frame-Options": "DENY",
+        },
+    )
+
+
+def _enforce_insecure_settings(
+    problems: list[str], *, insecure_dev: bool, seen: set[str] | None = None
+) -> None:
+    new_problems = [p for p in problems if seen is None or p not in seen]
+    if new_problems and not insecure_dev:
+        raise ValueError(
+            "Refusing to start with insecure settings: "
+            + "; ".join(new_problems)
+            + f". Set {INSECURE_DEV_ENV}=1 for local development only."
+        )
+    for problem in new_problems:
+        logger.warning("INSECURE (dev mode): %s", problem)
+
 
 _STRUCTURED_LOG_FIELDS = (
     "event",
@@ -201,14 +255,7 @@ def create_app(
         allowed_vault_hosts=cfg.allowed_vault_hosts,
         policy=policy,
     )
-    if problems and not cfg.insecure_dev:
-        raise ValueError(
-            "Refusing to start with insecure settings: "
-            + "; ".join(problems)
-            + f". Set {INSECURE_DEV_ENV}=1 for local development only."
-        )
-    for problem in problems:
-        logger.warning("INSECURE (dev mode): %s", problem)
+    _enforce_insecure_settings(problems, insecure_dev=cfg.insecure_dev)
     owns_storage = storage is None
     owns_key_resolver = key_resolver is None
 
@@ -240,9 +287,8 @@ def create_app(
                 stack.push_async_callback(close_resource, resolved_key)
             resolved_policy = policy or cfg.build_policy()
             if policy is None:
-                policy_problems = [
-                    p
-                    for p in insecure_settings(
+                _enforce_insecure_settings(
+                    insecure_settings(
                         storage=resolved_storage,
                         storage_backend=cfg.storage_backend,
                         auth_mode=authenticator.mode
@@ -252,17 +298,10 @@ def create_app(
                         key_resolver_backend=cfg.key_resolver_backend,
                         allowed_vault_hosts=cfg.allowed_vault_hosts,
                         policy=resolved_policy,
-                    )
-                    if p not in problems
-                ]
-                if policy_problems and not cfg.insecure_dev:
-                    raise ValueError(
-                        "Refusing to start with insecure settings: "
-                        + "; ".join(policy_problems)
-                        + f". Set {INSECURE_DEV_ENV}=1 for local development only."
-                    )
-                for problem in policy_problems:
-                    logger.warning("INSECURE (dev mode): %s", problem)
+                    ),
+                    insecure_dev=cfg.insecure_dev,
+                    seen=set(problems),
+                )
             receiver = CheckpointReceiver(
                 storage=resolved_storage,
                 key_resolver=resolved_key,
@@ -273,6 +312,7 @@ def create_app(
             app.state.pubsub_name = pubsub_name or cfg.pubsub_name
             app.state.ledger_topic = ledger_topic or cfg.ledger_topic
             app.state.receiver = receiver
+            app.state.observed_handler = ObservedBytesHandler(receiver, app.state.live_stats)
             app.state.authenticator = authenticator or cfg.build_authenticator()
             yield
 
@@ -347,10 +387,7 @@ def create_app(
     mount_dapr_pubsub(
         app,
         DaprPubSubRoute(
-            handler=lambda request: ObservedBytesHandler(
-                request.app.state.receiver,
-                request.app.state.live_stats,
-            ),
+            handler=lambda request: request.app.state.observed_handler,
             pubsub_name=pubsub_name or cfg.pubsub_name,
             topic=ledger_topic or cfg.ledger_topic,
             route="/events/ledger-entries",

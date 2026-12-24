@@ -1650,8 +1650,8 @@ class TestReferenceFastApiApp(unittest.TestCase):
             OVERFLOW_LABEL,
             UNKNOWN_LABEL,
             LiveStatsCollector,
+            ObservedBytesHandler,
             classify_result,
-            extract_delivery_context,
         )
 
         with self.assertRaisesRegex(ValueError, "rolling_window_size"):
@@ -1678,112 +1678,117 @@ class TestReferenceFastApiApp(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unsupported delivery outcome"):
             stats.record(5.0, outcome="bogus")  # type: ignore[arg-type]
 
-        # classify_result mapping
+        # classify_result mapping (structured outcome + generic BytesResult fallbacks)
         self.assertEqual(
-            classify_result(SimpleNamespace(action="SUCCESS", detail="checkpoint_created")),
+            classify_result(SimpleNamespace(action="SUCCESS", outcome="written")),
             "written",
         )
         self.assertEqual(
-            classify_result(SimpleNamespace(action="SUCCESS", detail="duplicate_accepted")),
+            classify_result(SimpleNamespace(action="SUCCESS", outcome="duplicate")),
             "duplicate",
         )
         self.assertEqual(
-            classify_result(
-                SimpleNamespace(action="SUCCESS", detail="recovered_existing_checkpoint")
-            ),
-            "duplicate",
-        )
-        self.assertIsNone(
-            classify_result(SimpleNamespace(action="SUCCESS", detail="attestation_checked:ok"))
-        )
-        self.assertIsNone(classify_result(SimpleNamespace(action="SUCCESS", detail=None)))
-        self.assertEqual(
-            classify_result(SimpleNamespace(action="DROP", detail="bad")),
+            classify_result(SimpleNamespace(action="DROP", outcome="dropped")),
             "dropped",
         )
         self.assertEqual(
-            classify_result(SimpleNamespace(action="RETRY", detail="gap")),
+            classify_result(SimpleNamespace(action="RETRY", outcome="retried")),
             "retried",
         )
-        self.assertIsNone(classify_result(SimpleNamespace(action="OTHER", detail="x")))
+        self.assertIsNone(classify_result(SimpleNamespace(action="SUCCESS", outcome="attestation")))
+        self.assertIsNone(classify_result(SimpleNamespace(action="SUCCESS", detail="other")))
+        self.assertEqual(classify_result(SimpleNamespace(action="DROP")), "dropped")
+        self.assertEqual(classify_result(SimpleNamespace(action="RETRY")), "retried")
+        self.assertIsNone(classify_result(SimpleNamespace(action="OTHER")))
 
-        # extract_delivery_context branches
-        self.assertEqual(
-            extract_delivery_context(b"{bad", SimpleNamespace(incident=None)),
-            (None, None, None),
+        # ObservedBytesHandler reads structured ProcessResult without re-parsing JSON
+        class _FakeHandler:
+            async def handle_bytes(self, _raw: bytes) -> SimpleNamespace:
+                return SimpleNamespace(
+                    action="SUCCESS",
+                    outcome="written",
+                    app_id="app-1",
+                    ledger_id="ldg-1",
+                    source="svc-a",
+                    incident=None,
+                )
+
+        obs_stats = LiveStatsCollector(
+            monotonic_clock=lambda: mono[0],
+            wall_clock=lambda: wall[0],
         )
-        self.assertEqual(
-            extract_delivery_context(b"[]", SimpleNamespace(incident=None)),
-            (None, None, None),
-        )
-        self.assertEqual(
-            extract_delivery_context(
-                json.dumps({"source": "  ", "data": "not-dict"}).encode(),
-                SimpleNamespace(incident=None),
+        obs = ObservedBytesHandler(_FakeHandler(), obs_stats)
+        with patch("json.loads", side_effect=AssertionError("must not re-parse raw JSON")):
+            asyncio.run(obs.handle_bytes(b"not-json"))
+        obs_snap = obs_stats.snapshot()
+        self.assertEqual(obs_snap.deliveries.writes.total_since_start, 1)
+        self.assertEqual(obs_snap.ledgers[0].app_id, "app-1")
+        self.assertEqual(obs_snap.ledgers[0].ledger_id, "ldg-1")
+        self.assertEqual(obs_snap.ledgers[0].sources[0].source, "svc-a")
+        obs_stats.record(1.0, outcome="written", app_id="  ", ledger_id="  ", source="  ")
+        self.assertEqual(obs_stats.snapshot().deliveries.writes.total_since_start, 2)
+
+        # Fallback to incident app_id/ledger_id when result fields are absent
+        class _IncidentOnlyHandler:
+            async def handle_bytes(self, _raw: bytes) -> SimpleNamespace:
+                return SimpleNamespace(
+                    action="DROP",
+                    incident=SimpleNamespace(app_id="inc-app", ledger_id="inc-ldg"),
+                )
+
+        inc_obs = ObservedBytesHandler(_IncidentOnlyHandler(), obs_stats)
+        asyncio.run(inc_obs.handle_bytes(b"{bad"))
+        self.assertEqual(obs_stats.snapshot().deliveries.dropped.total_since_start, 1)
+
+        # _rejected_stream_ids covers HeadAttestationEvent, Entry, raw dict, and blank ids
+        from dapr_ledger.checkpoint import _clean_id, _rejected_stream_ids
+        from dapr_ledger.models import HeadAttestationData, HeadAttestationEvent
+        from dapr_ledger.verification import RejectedEvent
+
+        self.assertIsNone(_clean_id("   "))
+        self.assertIsNone(_clean_id(123))
+        self.assertEqual(_clean_id(" app "), "app")
+        att_ev = HeadAttestationEvent(
+            event_id="e1",
+            attestation=HeadAttestationData(
+                app_id="att-app",
+                ledger_id="att-ldg",
+                ledger_module_version="0.4.0",
+                attested_at="2026-12-22T01:00:00Z",
+                heads=[],
             ),
-            (None, None, None),
+            attestation_hash="h",
+            key_id="k",
+            algorithm="ES256",
+            signature="s",
         )
         self.assertEqual(
-            extract_delivery_context(
-                json.dumps({"source": "svc-a", "data": {"entry": "not-dict"}}).encode(),
-                SimpleNamespace(incident=None),
-            ),
-            ("svc-a", None, None),
+            _rejected_stream_ids(RejectedEvent(reason="r", detail="d", raw_event={}, event=att_ev)),
+            ("att-app", "att-ldg"),
         )
         self.assertEqual(
-            extract_delivery_context(
-                json.dumps(
-                    {
-                        "source": "svc-a",
-                        "data": {"entry": {"app_id": "app-1", "ledger_id": "ldg-1"}},
-                    }
-                ).encode(),
-                SimpleNamespace(incident=None),
+            _rejected_stream_ids(
+                RejectedEvent(
+                    reason="r",
+                    detail="d",
+                    raw_event={"entry": {"app_id": "raw-app", "ledger_id": "raw-ldg"}},
+                )
             ),
-            ("svc-a", "app-1", "ldg-1"),
+            ("raw-app", "raw-ldg"),
         )
         self.assertEqual(
-            extract_delivery_context(
-                json.dumps(
-                    {
-                        "source": "att-svc",
-                        "data": {"attestation": {"app_id": "app-2", "ledger_id": "ldg-2"}},
-                    }
-                ).encode(),
-                SimpleNamespace(incident=None),
+            _rejected_stream_ids(
+                RejectedEvent(
+                    reason="r",
+                    detail="d",
+                    raw_event={"attestation": {"app_id": "ra", "ledger_id": "rl"}},
+                )
             ),
-            ("att-svc", "app-2", "ldg-2"),
+            ("ra", "rl"),
         )
         self.assertEqual(
-            extract_delivery_context(
-                json.dumps({"source": "inc-svc", "data": {}}).encode(),
-                SimpleNamespace(incident=SimpleNamespace(app_id="inc-app", ledger_id="inc-ldg")),
-            ),
-            ("inc-svc", "inc-app", "inc-ldg"),
-        )
-        self.assertEqual(
-            extract_delivery_context(
-                json.dumps(
-                    {
-                        "source": "partial-svc",
-                        "data": {"entry": {"app_id": "ev-app", "ledger_id": "ev-ldg"}},
-                    }
-                ).encode(),
-                SimpleNamespace(incident=SimpleNamespace(app_id="inc-app", ledger_id=None)),
-            ),
-            ("partial-svc", "inc-app", "ev-ldg"),
-        )
-        self.assertEqual(
-            extract_delivery_context(
-                json.dumps(
-                    {
-                        "source": "partial-svc",
-                        "data": {"entry": {"app_id": "ev-app", "ledger_id": "ev-ldg"}},
-                    }
-                ).encode(),
-                SimpleNamespace(incident=SimpleNamespace(app_id=None, ledger_id="inc-ldg")),
-            ),
-            ("partial-svc", "ev-app", "inc-ldg"),
+            _rejected_stream_ids(RejectedEvent(reason="r", detail="d", raw_event={})),
+            (None, None),
         )
 
         # Cold start snapshot uses defaults (5m, 12 points)
@@ -1839,7 +1844,7 @@ class TestReferenceFastApiApp(unittest.TestCase):
         )
         self.assertTrue(
             stats.observe_result(
-                SimpleNamespace(action="SUCCESS", detail="duplicate_accepted"),
+                SimpleNamespace(action="SUCCESS", detail="duplicate_accepted", outcome="duplicate"),
                 77.0,
                 app_id="app-a",
                 ledger_id="l1",
@@ -1848,7 +1853,9 @@ class TestReferenceFastApiApp(unittest.TestCase):
         )
         self.assertTrue(
             stats.observe_result(
-                SimpleNamespace(action="SUCCESS", detail="recovered_existing_checkpoint"),
+                SimpleNamespace(
+                    action="SUCCESS", detail="recovered_existing_checkpoint", outcome="duplicate"
+                ),
                 66.0,
                 app_id="app-a",
                 ledger_id="l1",
@@ -1879,7 +1886,7 @@ class TestReferenceFastApiApp(unittest.TestCase):
         # Two writes in the same second/minute: increasing then decreasing latency
         self.assertTrue(
             stats.observe_result(
-                SimpleNamespace(action="SUCCESS", detail="checkpoint_created"),
+                SimpleNamespace(action="SUCCESS", detail="checkpoint_created", outcome="written"),
                 12.0,
                 app_id="app-a",
                 ledger_id="l1",
@@ -1888,7 +1895,7 @@ class TestReferenceFastApiApp(unittest.TestCase):
         )
         self.assertTrue(
             stats.observe_result(
-                SimpleNamespace(action="SUCCESS", detail="checkpoint_created"),
+                SimpleNamespace(action="SUCCESS", detail="checkpoint_created", outcome="written"),
                 4.0,
                 app_id=None,
                 ledger_id=None,
@@ -2014,7 +2021,7 @@ class TestReferenceFastApiApp(unittest.TestCase):
         self.assertEqual(snap_wrap.checkpoints.last_24h, 5)
 
     def test_live_metrics_endpoint_passive_router_collection_and_auth(self) -> None:
-        from dapr_ledger.reference.stats import LiveStatsCollector
+        from dapr_ledger.reference.stats import LiveStatsCollector, ObservedBytesHandler
 
         with tempfile.TemporaryDirectory() as tmp:
             pub_path = Path(tmp) / "local.pub.pem"
@@ -2234,8 +2241,9 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 self.assertEqual(by_src["replay-worker"]["duplicates"], 1)
                 self.assertEqual(by_src["recovery-worker"]["duplicates"], 1)
 
-                # Core receiver stays unwrapped on app.state
+                # Core receiver stays unwrapped on app.state and observed_handler is reused
                 self.assertIsInstance(app.state.receiver, CheckpointReceiver)
+                self.assertIsInstance(app.state.observed_handler, ObservedBytesHandler)
 
     def test_f6_env_loaded_allow_unsigned_blocked_in_production_and_warned_in_dev(self) -> None:
         with tempfile.TemporaryDirectory() as td:
