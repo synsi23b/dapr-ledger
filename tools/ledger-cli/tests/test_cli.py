@@ -1526,6 +1526,16 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(rc_nc, 0)
 
+    async def test_verify_worm_rejects_blank_key_vault_hosts(self) -> None:
+        from ledger_cli.client import op_verify_worm
+
+        with self.assertRaisesRegex(ValueError, "must not be blank"):
+            await op_verify_worm(
+                jsonl=Path("unused.jsonl"),
+                key_vault_allowed_hosts="   ,  ",
+                unsigned=True,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

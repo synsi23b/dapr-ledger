@@ -1225,5 +1225,23 @@ class TestFinding10LoadtestCheckGapsAndRunSh(unittest.TestCase):
         self.assertIn("COORD_EXIT", run_sh)
 
 
+class TestFinding11CliAndBumpVersion(unittest.TestCase):
+    def test_bump_version_pep440_regex_and_right_boundary(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        src = (root / "scripts" / "bump_version.sh").read_text(encoding="utf-8")
+        self.assertIn("((a|b|rc)[0-9]+)?(\\.post[0-9]+)?(\\.dev[0-9]+)?", src)
+        self.assertIn("([^0-9A-Za-z.-]|$)", src)
+
+    def test_cli_attacks_and_verify_worm_validation(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        attacks = (root / "tools/ledger-cli/ledger_cli/attacks.py").read_text("utf-8")
+        self.assertIn("public_key_export_path=cfg.public_key_export_path", attacks)
+        self.assertIn("1 if version is None else version", attacks)
+        self.assertIn("cfg.ledger_id if target_ledger is None else target_ledger", attacks)
+
+        client = (root / "tools/ledger-cli/ledger_cli/client.py").read_text("utf-8")
+        self.assertIn("--key-vault-allowed-hosts must not be blank", client)
+
+
 if __name__ == "__main__":
     unittest.main()
