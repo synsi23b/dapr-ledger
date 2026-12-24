@@ -239,6 +239,30 @@ def create_app(
             if owns_key_resolver:
                 stack.push_async_callback(close_resource, resolved_key)
             resolved_policy = policy or cfg.build_policy()
+            if policy is None:
+                policy_problems = [
+                    p
+                    for p in insecure_settings(
+                        storage=resolved_storage,
+                        storage_backend=cfg.storage_backend,
+                        auth_mode=authenticator.mode
+                        if authenticator is not None
+                        else cfg.auth_mode,
+                        key_resolver=resolved_key,
+                        key_resolver_backend=cfg.key_resolver_backend,
+                        allowed_vault_hosts=cfg.allowed_vault_hosts,
+                        policy=resolved_policy,
+                    )
+                    if p not in problems
+                ]
+                if policy_problems and not cfg.insecure_dev:
+                    raise ValueError(
+                        "Refusing to start with insecure settings: "
+                        + "; ".join(policy_problems)
+                        + f". Set {INSECURE_DEV_ENV}=1 for local development only."
+                    )
+                for problem in policy_problems:
+                    logger.warning("INSECURE (dev mode): %s", problem)
             receiver = CheckpointReceiver(
                 storage=resolved_storage,
                 key_resolver=resolved_key,
