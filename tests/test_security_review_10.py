@@ -10,7 +10,7 @@ from pydantic import ValidationError
 
 from dapr_ledger.allowlist import AllowlistPolicy
 from dapr_ledger.checkpoint import CheckpointReceiver
-from dapr_ledger.errors import StorageUnavailableError
+from dapr_ledger.errors import LedgerTamperedError, StorageUnavailableError
 from dapr_ledger.file_storage import FileCheckpointStorage
 from dapr_ledger.incidents import IncidentTracker
 from dapr_ledger.ledger import Ledger
@@ -30,7 +30,12 @@ from dapr_ledger.testing import (
     InMemoryEventPublisher,
     InMemoryLedgerStorage,
 )
-from dapr_ledger.watermark import FileWatermarkStore, VerificationWatermark
+from dapr_ledger.watermark import (
+    DaprStateWatermarkStore,
+    FileWatermarkStore,
+    VerificationWatermark,
+    validate_watermark_advance,
+)
 from dapr_ledger.worm import OfflineWormReader, WormReader, WormReaderCapabilities
 
 
@@ -344,7 +349,11 @@ class _TailWormReader(_DictWormReader):
 
     async def list_stream_keys(self, app_id: str, ledger_id: str) -> list[str]:
         return sorted(
-            {sk for (a, lid, sk) in self._storage.cursors if (a, lid) == (app_id, ledger_id)}
+            {
+                c.stream_key
+                for c in await self._storage.list_cursors()
+                if c.app_id == app_id and c.ledger_id == ledger_id
+            }
         )
 
     async def load_stream_tail(
@@ -627,6 +636,200 @@ class TestFinding4OfflineAndChainReset(unittest.IsolatedAsyncioTestCase):
                 can_reset_ahead=True,
             )
             self.assertTrue(slice_reasons)
+
+
+class TestFinding5WatermarksAndRestore(unittest.IsolatedAsyncioTestCase):
+    def test_format_version_strict_and_reject_checkpoint_hash_downgrade(self) -> None:
+        with self.assertRaises(ValidationError):
+            VerificationWatermark(
+                format_version=True,  # type: ignore[arg-type]
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="s1",
+                verified_version=1,
+                verified_entry_hash="a" * 64,
+                verified_at="2026-01-01T00:00:00Z",
+            )
+        existing = VerificationWatermark(
+            app_id="app1",
+            ledger_id="orders",
+            stream_key="s1",
+            verified_version=1,
+            verified_entry_hash="a" * 64,
+            verified_checkpoint_hash="c" * 64,
+            verified_at="2026-01-01T00:00:00Z",
+        )
+        incoming = existing.model_copy(
+            update={"verified_version": 2, "verified_checkpoint_hash": None}
+        )
+        with self.assertRaises(LedgerTamperedError) as ctx:
+            validate_watermark_advance(existing, incoming)
+        self.assertIn("mixed_worm_record_formats", ctx.exception.reasons)
+
+    async def test_file_watermark_store_recursion_and_oserror(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wm_path = Path(tmp) / "wm.json"
+            wm_path.write_text("[" * 2000 + "]" * 2000, encoding="utf-8")
+            store = FileWatermarkStore(wm_path)
+            with self.assertRaises(LedgerTamperedError):
+                await store.get_watermark("app1", "orders", "s1")
+
+            # Directory in place of file triggers OSError -> StorageUnavailableError
+            dir_path = Path(tmp) / "wm_dir"
+            dir_path.mkdir()
+            bad_store = FileWatermarkStore(dir_path)
+            wm = VerificationWatermark(
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="s1",
+                verified_version=1,
+                verified_entry_hash="a" * 64,
+                verified_at="2026-01-01T00:00:00Z",
+            )
+            with self.assertRaises(StorageUnavailableError):
+                await bad_store.get_watermark("app1", "orders", "s1")
+            with self.assertRaises(StorageUnavailableError):
+                await bad_store.put_watermark(wm)
+            with self.assertRaises(StorageUnavailableError):
+                await bad_store.list_watermarks("app1", "orders")
+
+    async def test_dapr_watermark_store_missing_indexed_key_fails_closed(self) -> None:
+        from unittest.mock import patch
+
+        store = DaprStateWatermarkStore(store_name="wm-store", dapr_http_url="http://dapr.local")
+        with (
+            patch.object(store._http, "state_get", AsyncMock(return_value=(["s1"], "e1"))),
+            patch.object(store._http, "state_bulk_get", AsyncMock(return_value={})),
+            self.assertRaises(LedgerTamperedError),
+        ):
+            await store.list_watermarks("app1", "orders")
+
+    async def test_check_watermark_match_and_restore_stream_gate_enforcement(self) -> None:
+        wm = VerificationWatermark(
+            app_id="app1",
+            ledger_id="orders",
+            stream_key="s1",
+            verified_version=2,
+            verified_entry_hash="a" * 64,
+            verified_checkpoint_hash="c" * 64,
+            verified_at="2026-01-01T00:00:00Z",
+        )
+        fail = Reconciler._check_watermark_match(
+            "s1",
+            watermark=wm,
+            prod_ver=2,
+            worm_ver=2,
+            entry_hash="a" * 64,
+            checkpoint_hash=None,
+            check_checkpoint_hash=False,
+        )
+        assert fail is not None
+        self.assertEqual(fail.status, "tampered")
+        self.assertIn("mixed_worm_record_formats", fail.reasons)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            signer = LocalSigner(Path(tmp) / "k.pem")
+            resolver = LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
+            prod = InMemoryLedgerStorage()
+            pub = InMemoryEventPublisher()
+            cp = InMemoryCheckpointStorage()
+            policy = AllowlistPolicy(
+                AllowlistConfig(
+                    apps={"app1": AppAllowlistEntry(ledgers=["orders"], key_ids=[signer.key_id])}
+                )
+            )
+            rx = CheckpointReceiver(storage=cp, key_resolver=resolver, policy=policy)
+            ledger = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="stream_key",
+                storage=prod,
+                signer=signer,
+                publisher=pub,
+            )
+            await ledger.append({"n": 1}, actor="u", notes="v1", stream_key="s1")
+            await ledger.flush()
+            await rx.handle_event(pub.events[-1].model_dump(mode="json"))
+
+            # Rollback against watermark blocks restore
+            wm_store = FileWatermarkStore(Path(tmp) / "wm.json")
+            await wm_store.put_watermark(wm.model_copy(update={"verified_version": 5}))
+            res_rb = await Reconciler(
+                app_id="app1",
+                producer_storage=prod,
+                worm_reader=_TailWormReader(cp),
+                key_resolver=resolver,
+                policy=policy,
+                watermark_store=wm_store,
+            ).run_gate(["orders"], mode="restore")
+            self.assertFalse(res_rb.ok)
+            self.assertEqual(res_rb.ledgers[0].streams[0].status, "rollback_detected")
+
+            # Fork against watermark blocks restore
+            cp1 = await cp.get_checkpoint("app1", "orders", "s1", 1)
+            assert cp1 is not None
+            wm_fork = FileWatermarkStore(Path(tmp) / "wm_fork.json")
+            await wm_fork.put_watermark(
+                wm.model_copy(update={"verified_version": 1, "verified_entry_hash": "0" * 64})
+            )
+            res_fk = await Reconciler(
+                app_id="app1",
+                producer_storage=prod,
+                worm_reader=_TailWormReader(cp),
+                key_resolver=resolver,
+                policy=policy,
+                watermark_store=wm_fork,
+            ).run_gate(["orders"], mode="restore")
+            self.assertFalse(res_fk.ok)
+
+            # Clean restore persists watermark on restore_from_worm, retry_unpublished, and in_sync
+            wm_ok = FileWatermarkStore(Path(tmp) / "wm_ok.json")
+            empty_prod = InMemoryLedgerStorage()
+            res_restored = await Reconciler(
+                app_id="app1",
+                producer_storage=empty_prod,
+                worm_reader=_TailWormReader(cp),
+                key_resolver=resolver,
+                policy=policy,
+                watermark_store=wm_ok,
+            ).run_gate(["orders"], mode="restore", stream_keys=["s1"])
+            self.assertTrue(res_restored.ok)
+            persisted = await wm_ok.get_watermark("app1", "orders", "s1")
+            assert persisted is not None
+            self.assertEqual(persisted.verified_version, 1)
+
+            res_sync = await Reconciler(
+                app_id="app1",
+                producer_storage=empty_prod,
+                worm_reader=_TailWormReader(cp),
+                key_resolver=resolver,
+                policy=policy,
+                watermark_store=wm_ok,
+            ).run_gate(["orders"], mode="restore", stream_keys=["s1"])
+            self.assertTrue(res_sync.ok)
+
+            await ledger.append({"n": 2}, actor="u", notes="v2", stream_key="s1")
+            await ledger.flush()
+            res_ahead = await Reconciler(
+                app_id="app1",
+                producer_storage=prod,
+                worm_reader=_TailWormReader(cp),
+                key_resolver=resolver,
+                policy=policy,
+                watermark_store=wm_ok,
+            ).run_gate(["orders"], mode="restore", stream_keys=["s1"], replay_ahead=False)
+            self.assertTrue(res_ahead.ok)
+
+            # Empty stream restore skips watermark persistence cleanly
+            res_empty = await Reconciler(
+                app_id="app1",
+                producer_storage=empty_prod,
+                worm_reader=_TailWormReader(cp),
+                key_resolver=resolver,
+                policy=policy,
+                watermark_store=wm_ok,
+            ).run_gate(["orders"], mode="restore", stream_keys=["empty-stream"])
+            self.assertTrue(res_empty.ok)
 
 
 if __name__ == "__main__":

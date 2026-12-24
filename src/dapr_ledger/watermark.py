@@ -4,7 +4,7 @@ import asyncio
 import json
 import threading
 from pathlib import Path
-from typing import Any, Literal, Protocol, Self, cast
+from typing import Any, Protocol, Self, cast
 
 import httpx2
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -36,7 +36,7 @@ class VerificationWatermark(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    format_version: Literal[1] = 1
+    format_version: int = Field(default=1, strict=True, ge=1, le=1)
     app_id: str = Field(min_length=1)
     ledger_id: str = Field(min_length=1)
     stream_key: str = Field(min_length=1)
@@ -72,6 +72,8 @@ def validate_watermark_advance(
     """Enforce monotonic watermark progression; return True if a write is needed."""
     if existing is None:
         return True
+    if existing.verified_checkpoint_hash is not None and incoming.verified_checkpoint_hash is None:
+        raise LedgerTamperedError(incoming.stream_key, ["mixed_worm_record_formats"])
     if incoming.verified_version < existing.verified_version:
         raise LedgerTamperedError(
             incoming.stream_key,
@@ -191,7 +193,7 @@ class FileWatermarkStore:
             return {}
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
-        except (ValueError, UnicodeDecodeError) as exc:
+        except (ValueError, UnicodeDecodeError, RecursionError) as exc:
             raise LedgerTamperedError(label_stream, ["corrupted_watermark"]) from exc
         fv = data.get("format_version") if isinstance(data, dict) else None
         if type(fv) is not int or fv != 1:
@@ -271,18 +273,27 @@ class FileWatermarkStore:
     async def get_watermark(
         self, app_id: str, ledger_id: str, stream_key: str
     ) -> VerificationWatermark | None:
-        return await asyncio.to_thread(self._get_sync, app_id, ledger_id, stream_key)
+        try:
+            return await asyncio.to_thread(self._get_sync, app_id, ledger_id, stream_key)
+        except OSError as exc:
+            raise StorageUnavailableError(f"Failed reading watermark file: {exc}") from exc
 
     async def put_watermark(self, watermark: VerificationWatermark) -> None:
         validate_watermark_identity(
             watermark, watermark.app_id, watermark.ledger_id, watermark.stream_key
         )
-        await asyncio.to_thread(self._put_sync, watermark)
+        try:
+            await asyncio.to_thread(self._put_sync, watermark)
+        except OSError as exc:
+            raise StorageUnavailableError(f"Failed writing watermark file: {exc}") from exc
 
     async def list_watermarks(
         self, app_id: str, ledger_id: str
     ) -> dict[str, VerificationWatermark]:
-        return await asyncio.to_thread(self._list_sync, app_id, ledger_id)
+        try:
+            return await asyncio.to_thread(self._list_sync, app_id, ledger_id)
+        except OSError as exc:
+            raise StorageUnavailableError(f"Failed listing watermark file: {exc}") from exc
 
     async def close(self) -> None:
         return None
@@ -532,6 +543,7 @@ class DaprStateWatermarkStore(DaprClientMixin):
         out: dict[str, VerificationWatermark] = {}
         for sk, key in zip(stream_keys, keys, strict=True):
             raw = values.get(key)
-            if raw is not None:
-                out[sk] = _parse_watermark_strict(raw, app_clean, ledger_clean, sk)
+            if raw is None:
+                raise LedgerTamperedError(sk, ["corrupted_watermark"])
+            out[sk] = _parse_watermark_strict(raw, app_clean, ledger_clean, sk)
         return out
