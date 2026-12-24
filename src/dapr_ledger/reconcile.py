@@ -1000,6 +1000,67 @@ class Reconciler:
             )
         )
 
+    async def _check_fast_path_watermark(
+        self,
+        ledger_id: str,
+        stream_key: str,
+        *,
+        watermark: VerificationWatermark | None,
+        worm_reader: WormStreamReader,
+        cursor: StreamCursor | None,
+        prod_ver: int | None,
+        worm_ver: int,
+    ) -> StreamGateOutcome | None:
+        if watermark is None:
+            return None
+        wm_ver = watermark.verified_version
+        if cursor is None or worm_ver < wm_ver or (prod_ver or 0) < wm_ver:
+            return _outcome(
+                stream_key,
+                "rollback_detected",
+                False,
+                prod=prod_ver,
+                worm=worm_ver or None,
+                reasons=[f"rollback_detected:watermark_v{wm_ver}"],
+            )
+        if worm_ver == wm_ver:
+            if cursor.last_entry_hash != watermark.verified_entry_hash or (
+                watermark.verified_checkpoint_hash is not None
+                and cursor.last_checkpoint_hash != watermark.verified_checkpoint_hash
+            ):
+                return _outcome(
+                    stream_key,
+                    "fork_detected",
+                    False,
+                    prod=prod_ver,
+                    worm=worm_ver,
+                    reasons=[f"fork_detected:v{wm_ver}"],
+                )
+            return None
+        wm_cp = await worm_reader.get_checkpoint(self._app_id, ledger_id, stream_key, wm_ver)
+        if wm_cp is None:
+            return _outcome(
+                stream_key,
+                "tampered",
+                False,
+                prod=prod_ver,
+                worm=worm_ver,
+                reasons=[f"missing_worm_checkpoint:v{wm_ver}"],
+            )
+        if wm_cp.entry_hash != watermark.verified_entry_hash or (
+            watermark.verified_checkpoint_hash is not None
+            and wm_cp.checkpoint_hash != watermark.verified_checkpoint_hash
+        ):
+            return _outcome(
+                stream_key,
+                "fork_detected",
+                False,
+                prod=prod_ver,
+                worm=worm_ver,
+                reasons=[f"fork_detected:v{wm_ver}"],
+            )
+        return None
+
     async def _verify_stream_incremental(
         self,
         ledger_id: str,
@@ -1317,13 +1378,19 @@ class Reconciler:
                         reasons=[f"rollback_detected:watermark_v{wm_ver}"],
                     )
                 wm_rec = rec._worm_by_ver.get(wm_ver)
-                if wm_rec is not None and (
-                    wm_rec.entry_hash != watermark.verified_entry_hash
-                    or (
-                        not is_direct_records
-                        and watermark.verified_checkpoint_hash is not None
-                        and wm_rec.checkpoint_hash != watermark.verified_checkpoint_hash
+                if wm_rec is None:
+                    return _outcome(
+                        stream_key,
+                        "tampered",
+                        False,
+                        prod=rep.producer_head_version,
+                        worm=rep.worm_head_version,
+                        reasons=[f"missing_worm_checkpoint:v{wm_ver}"],
                     )
+                if wm_rec.entry_hash != watermark.verified_entry_hash or (
+                    not is_direct_records
+                    and watermark.verified_checkpoint_hash is not None
+                    and wm_rec.checkpoint_hash != watermark.verified_checkpoint_hash
                 ):
                     return _outcome(
                         stream_key,
@@ -1438,6 +1505,17 @@ class Reconciler:
                 worm=worm_ver,
                 reasons=[f"rollback_detected:producer_v{prod_ver or 0}_worm_v{worm_ver}"],
             )
+        wm_fail = await self._check_fast_path_watermark(
+            ledger_id,
+            stream_key,
+            watermark=watermark,
+            worm_reader=worm_reader,
+            cursor=cursor,
+            prod_ver=prod_ver,
+            worm_ver=worm_ver,
+        )
+        if wm_fail is not None:
+            return wm_fail
         if prod_ver is None and worm_ver == 0:
             return _outcome(stream_key, "empty", True)
         pol = await policy_inspector.inspect(ledger_id)
@@ -1480,6 +1558,14 @@ class Reconciler:
                     worm=worm_ver,
                     reasons=reasons or [f"missing_version:v{worm_ver}"],
                 )
+            await self._persist_watermark(
+                ledger_id,
+                stream_key,
+                verified_version=worm_ver,
+                verified_entry_hash=cursor.last_entry_hash,
+                verified_checkpoint_hash=cursor.last_checkpoint_hash or None,
+                dry_run=dry_run,
+            )
             return _outcome(stream_key, "in_sync", True, prod=prod_ver, worm=worm_ver)
 
         slice_start = cur_start if worm_ver > 1 else 1
@@ -1525,6 +1611,15 @@ class Reconciler:
                     prod=prod_ver,
                     reasons=[f"start_version_below_pin:{first_ver}<{pinned}"],
                 )
+        if worm_ver >= 1 and cursor is not None:
+            await self._persist_watermark(
+                ledger_id,
+                stream_key,
+                verified_version=worm_ver,
+                verified_entry_hash=cursor.last_entry_hash,
+                verified_checkpoint_hash=cursor.last_checkpoint_hash or None,
+                dry_run=dry_run,
+            )
         ahead = [ver for ver in sorted(prod_by_ver) if ver > worm_ver]
         if replay_ahead and self._publisher is not None:
             if not dry_run:

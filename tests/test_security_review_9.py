@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import httpx2
+from _fake_azure import FakeBlobServiceClient
 
 from dapr_ledger import (
     AllowlistPolicy,
@@ -19,18 +20,27 @@ from dapr_ledger import (
     LocalPemKeyResolver,
     LocalSigner,
     Reconciler,
+    verify_stream_checkpoints,
 )
 from dapr_ledger.errors import PreconditionFailedError
 from dapr_ledger.models import (
     AllowlistConfig,
     AppAllowlistEntry,
+    SecurityIncident,
     StreamCursor,
 )
 from dapr_ledger.receiver_client import CheckpointReceiverClient
+from dapr_ledger.storage import checkpoint_blob_name, halt_blob_name
 from dapr_ledger.testing import (
     InMemoryCheckpointStorage,
     InMemoryEventPublisher,
     InMemoryLedgerStorage,
+)
+from dapr_ledger.watermark import InMemoryWatermarkStore, VerificationWatermark
+from dapr_ledger.worm_publisher import (
+    AzureBlobWormPublisher,
+    AzureBlobWormReader,
+    InMemoryWormPublisher,
 )
 from dapr_ledger.worm_state import active_cursor, heal_worm_stream
 
@@ -465,6 +475,238 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
                 ).run_gate([LEDGER], mode="verify", replay_ahead=False)
                 self.assertFalse(report.ok)
                 self.assertEqual(report.ledgers[0].streams[0].status, "rollback_detected")
+
+    async def test_f5_reconciler_watermarks_anchored_downgrade_and_azure_halt_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            signer = LocalSigner(Path(td) / "k.pem")
+            resolver = LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
+
+            # 1) Missing watermark version in full_verify/is_direct fails closed (not skipped)
+            prod = InMemoryLedgerStorage()
+            worm_pub = InMemoryWormPublisher()
+            ledger = Ledger(
+                app_id=APP,
+                ledger_id=LEDGER,
+                stream_key="stream_key",
+                storage=prod,
+                signer=signer,
+                publisher=worm_pub,
+            )
+            for i in range(1, 6):
+                await ledger.append({"seq": i}, actor="alice", notes=f"v{i}", stream_key=STREAM)
+            await ledger.flush()
+            wm_store = InMemoryWatermarkStore()
+            v3_hash = prod.docs[LEDGER][2]["entry_hash"]
+            await wm_store.put_watermark(
+                VerificationWatermark(
+                    app_id=APP,
+                    ledger_id=LEDGER,
+                    stream_key=STREAM,
+                    verified_version=3,
+                    verified_entry_hash=v3_hash,
+                    verified_at="2026-12-24T00:00:00Z",
+                )
+            )
+            # Delete v1..v4 from WORM leaving only v5
+            for v in (1, 2, 3, 4):
+                del worm_pub.events[(APP, LEDGER, STREAM, v)]
+            rep_miss = await Reconciler(
+                app_id=APP,
+                producer_storage=prod,
+                worm_reader=worm_pub,
+                key_resolver=resolver,
+                watermark_store=wm_store,
+            ).run_gate([LEDGER], mode="verify", full_verify=True)
+            self.assertFalse(rep_miss.ok)
+            self.assertEqual(rep_miss.ledgers[0].streams[0].status, "tampered")
+            self.assertIn("missing_worm_checkpoint:v3", rep_miss.ledgers[0].streams[0].reasons)
+            wm_after = await wm_store.get_watermark(APP, LEDGER, STREAM)
+            assert wm_after is not None
+            self.assertEqual(wm_after.verified_version, 3)
+
+            # 2) Fast cursor-tip path enforces and persists watermarks
+            class _LedgerCpReader(InMemoryCheckpointStorage):
+                async def list_stream_cursors(
+                    self, app_id: str, ledger_id: str
+                ) -> list[StreamCursor]:
+                    return [
+                        c
+                        for c in await self.list_cursors()
+                        if c.app_id == app_id and c.ledger_id == ledger_id
+                    ]
+
+            prod2 = InMemoryLedgerStorage()
+            pub2 = InMemoryEventPublisher()
+            cp2 = _LedgerCpReader()
+            policy2 = AllowlistPolicy(
+                AllowlistConfig(
+                    apps={APP: AppAllowlistEntry(ledgers=[LEDGER], key_ids=[signer.key_id])}
+                )
+            )
+            l2 = Ledger(
+                app_id=APP,
+                ledger_id=LEDGER,
+                stream_key="stream_key",
+                storage=prod2,
+                signer=signer,
+                publisher=pub2,
+            )
+            rx2 = CheckpointReceiver(storage=cp2, key_resolver=resolver, policy=policy2)
+            for i in range(1, 4):
+                await l2.append({"seq": i}, actor="alice", notes=f"v{i}", stream_key=STREAM)
+            await l2.flush()
+            for ev in pub2.events[:2]:
+                self.assertEqual(
+                    (await rx2.handle_event(ev.model_dump(mode="json"))).action, "SUCCESS"
+                )
+            wm2 = InMemoryWatermarkStore()
+            rec2 = Reconciler(
+                app_id=APP,
+                producer_storage=prod2,
+                worm_reader=cp2,
+                key_resolver=resolver,
+                policy=policy2,
+                watermark_store=wm2,
+            )
+            # Producer ahead (v3 vs WORM v2): persists watermark at v2
+            r_ahead = await rec2.run_gate([LEDGER], mode="verify", replay_ahead=False)
+            self.assertTrue(r_ahead.ok)
+            w_v2 = await wm2.get_watermark(APP, LEDGER, STREAM)
+            assert w_v2 is not None
+            self.assertEqual(w_v2.verified_version, 2)
+            self.assertIsNotNone(w_v2.verified_checkpoint_hash)
+
+            # Advance WORM to v3 -> in_sync checks watermark v2 against WORM and advances to v3
+            self.assertEqual(
+                (await rx2.handle_event(pub2.events[2].model_dump(mode="json"))).action, "SUCCESS"
+            )
+            r_sync = await rec2.run_gate([LEDGER], mode="verify", replay_ahead=False)
+            self.assertTrue(r_sync.ok)
+            w_v3 = await wm2.get_watermark(APP, LEDGER, STREAM)
+            assert w_v3 is not None
+            self.assertEqual(w_v3.verified_version, 3)
+
+            # Fast-path idle in_sync with matching watermark at v3
+            r_sync2 = await rec2.run_gate([LEDGER], mode="verify", replay_ahead=False)
+            self.assertTrue(r_sync2.ok)
+
+            # Fast-path fork at worm_ver == wm_ver
+            wm_fork_eq = InMemoryWatermarkStore()
+            await wm_fork_eq.put_watermark(
+                w_v3.model_copy(update={"verified_entry_hash": "0" * 64})
+            )
+            r_feq = await Reconciler(
+                app_id=APP,
+                producer_storage=prod2,
+                worm_reader=cp2,
+                key_resolver=resolver,
+                policy=policy2,
+                watermark_store=wm_fork_eq,
+            ).run_gate([LEDGER], mode="verify", replay_ahead=False)
+            self.assertFalse(r_feq.ok)
+            self.assertEqual(r_feq.ledgers[0].streams[0].status, "fork_detected")
+
+            # Fast-path fork at worm_ver > wm_ver
+            wm_fork_gt = InMemoryWatermarkStore()
+            await wm_fork_gt.put_watermark(
+                w_v2.model_copy(update={"verified_entry_hash": "0" * 64})
+            )
+            r_fgt = await Reconciler(
+                app_id=APP,
+                producer_storage=prod2,
+                worm_reader=cp2,
+                key_resolver=resolver,
+                policy=policy2,
+                watermark_store=wm_fork_gt,
+            ).run_gate([LEDGER], mode="verify", replay_ahead=False)
+            self.assertFalse(r_fgt.ok)
+            self.assertEqual(r_fgt.ledgers[0].streams[0].status, "fork_detected")
+
+            # Fast-path missing WORM checkpoint at wm_ver when worm_ver > wm_ver
+            cp2_key_v2 = checkpoint_blob_name(APP, LEDGER, STREAM, 2)
+            saved_v2 = cp2.checkpoints.pop(cp2_key_v2)
+            wm_at_v2 = InMemoryWatermarkStore()
+            await wm_at_v2.put_watermark(w_v2)
+            r_mgt = await Reconciler(
+                app_id=APP,
+                producer_storage=prod2,
+                worm_reader=cp2,
+                key_resolver=resolver,
+                policy=policy2,
+                watermark_store=wm_at_v2,
+            ).run_gate([LEDGER], mode="verify", replay_ahead=False)
+            self.assertFalse(r_mgt.ok)
+            self.assertEqual(r_mgt.ledgers[0].streams[0].status, "tampered")
+            self.assertIn("missing_worm_checkpoint:v2", r_mgt.ledgers[0].streams[0].reasons)
+            cp2.checkpoints[cp2_key_v2] = saved_v2
+
+            # Fast-path total wipe (both producer and WORM empty) caught by watermark
+            r_wipe = await Reconciler(
+                app_id=APP,
+                producer_storage=InMemoryLedgerStorage(),
+                worm_reader=_LedgerCpReader(),
+                key_resolver=resolver,
+                policy=policy2,
+                watermark_store=wm2,
+            ).run_gate([LEDGER], mode="verify", replay_ahead=False)
+            self.assertFalse(r_wipe.ok)
+            self.assertEqual(r_wipe.ledgers[0].streams[0].status, "rollback_detected")
+
+            # 3) Anchored verify_stream_checkpoints rejects CheckpointRecord -> direct downgrade
+            cp_v2 = await cp2.get_checkpoint(APP, LEDGER, STREAM, 2)
+            assert cp_v2 is not None
+            downgrade = await verify_stream_checkpoints(
+                [pub2.events[2]],
+                app_id=APP,
+                ledger_id=LEDGER,
+                stream_key=STREAM,
+                key_resolver=resolver,
+                anchor=(2, cp_v2.entry_hash, cp_v2.checkpoint_hash),
+            )
+            self.assertFalse(downgrade.report.valid)
+            self.assertIn("v3:mixed_worm_record_formats", downgrade.all_reasons)
+
+            # 4) Reused AzureBlobWormReader picks up newly written WORM halt markers on next pass
+            svc = FakeBlobServiceClient()
+            az_pub = AzureBlobWormPublisher(blob_service_client=svc)
+            az_prod = InMemoryLedgerStorage()
+            az_wm = InMemoryWatermarkStore()
+            az_ledger = Ledger(
+                app_id=APP,
+                ledger_id=LEDGER,
+                stream_key="stream_key",
+                storage=az_prod,
+                signer=signer,
+                publisher=az_pub,
+            )
+            await az_ledger.append({"seq": 1}, actor="alice", notes="v1", stream_key=STREAM)
+            await az_ledger.flush()
+            az_reader = AzureBlobWormReader(blob_service_client=svc)
+            az_rec = Reconciler(
+                app_id=APP,
+                producer_storage=az_prod,
+                worm_reader=az_reader,
+                key_resolver=resolver,
+                watermark_store=az_wm,
+            )
+            self.assertTrue((await az_rec.run_gate([LEDGER])).ok)
+            halt = SecurityIncident(
+                incident_id="inc-halt-1",
+                detected_at="2026-12-24T00:00:00Z",
+                reason="fork_detected:v1",
+                app_id=APP,
+                ledger_id=LEDGER,
+                stream_key=STREAM,
+                version=1,
+                halted=True,
+                raw_event={},
+            )
+            svc.containers.setdefault("incidents", {})[halt_blob_name(APP, LEDGER, STREAM)] = (
+                halt.model_dump_json().encode("utf-8")
+            )
+            res_halted = await az_rec.run_gate([LEDGER])
+            self.assertFalse(res_halted.ok)
+            self.assertEqual(res_halted.ledgers[0].streams[0].status, "halted")
 
 
 if __name__ == "__main__":

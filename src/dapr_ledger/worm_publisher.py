@@ -771,6 +771,7 @@ class AzureBlobWormReader:
                 pass
             else:
                 raise StorageUnavailableError(f"Azure WORM stream listing failed: {exc}") from exc
+        self._halts_cache.pop((app_clean, ledger_clean), None)
         halts = await self._load_halts(app_clean, ledger_clean)
         streams.update(halts.keys())
         return sorted(streams)

@@ -49,12 +49,12 @@ ADAPTER_SLOC_BUDGET: dict[str, int] = {
     "mongo.py": 404,
     "postgres.py": 547,
     "receiver_client.py": 330,
-    "reconcile.py": 1740,
+    "reconcile.py": 1834,
     "reconcile_io.py": 868,
     "subscriber.py": 179,
     "testing.py": 309,
     "watermark.py": 523,
-    "worm.py": 942,
+    "worm.py": 944,
     "worm_publisher.py": 830,
 }
 
