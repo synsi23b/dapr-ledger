@@ -10,8 +10,12 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import json
+
 import httpx2
 from _fake_azure import FakeBlobServiceClient
+from _fake_dapr import FakeDaprSidecar
+from pydantic import ValidationError
 
 from dapr_ledger import (
     AllowlistPolicy,
@@ -22,7 +26,7 @@ from dapr_ledger import (
     Reconciler,
     verify_stream_checkpoints,
 )
-from dapr_ledger.errors import PreconditionFailedError
+from dapr_ledger.errors import LedgerTamperedError, PreconditionFailedError
 from dapr_ledger.models import (
     AllowlistConfig,
     AppAllowlistEntry,
@@ -30,13 +34,19 @@ from dapr_ledger.models import (
     StreamCursor,
 )
 from dapr_ledger.receiver_client import CheckpointReceiverClient
-from dapr_ledger.storage import checkpoint_blob_name, halt_blob_name
+from dapr_ledger.storage import checkpoint_blob_name, halt_blob_name, stream_blob_prefix
 from dapr_ledger.testing import (
     InMemoryCheckpointStorage,
     InMemoryEventPublisher,
     InMemoryLedgerStorage,
 )
-from dapr_ledger.watermark import InMemoryWatermarkStore, VerificationWatermark
+from dapr_ledger.watermark import (
+    AzureBlobWatermarkStore,
+    DaprStateWatermarkStore,
+    FileWatermarkStore,
+    InMemoryWatermarkStore,
+    VerificationWatermark,
+)
 from dapr_ledger.worm_publisher import (
     AzureBlobWormPublisher,
     AzureBlobWormReader,
@@ -707,6 +717,100 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
             res_halted = await az_rec.run_gate([LEDGER])
             self.assertFalse(res_halted.ok)
             self.assertEqual(res_halted.ledgers[0].streams[0].status, "halted")
+
+    async def test_f7_watermark_store_corruption_and_strict_type_validation(self) -> None:
+        # 1) VerificationWatermark rejects coerced bool/str/float versions
+        for bad_ver in (True, "5", 1.0):
+            with self.assertRaises(ValidationError):
+                VerificationWatermark.model_validate(
+                    {
+                        "app_id": APP,
+                        "ledger_id": LEDGER,
+                        "stream_key": STREAM,
+                        "verified_version": bad_ver,
+                        "verified_entry_hash": "h1",
+                        "verified_at": "2026-12-24T00:00:00Z",
+                    }
+                )
+
+        with tempfile.TemporaryDirectory() as td:
+            wm_path = Path(td) / "wm.json"
+            fstore = FileWatermarkStore(wm_path)
+
+            # 2) FileWatermarkStore rejects bool format_version=True
+            wm_path.write_text(
+                json.dumps({"format_version": True, "watermarks": {}}), encoding="utf-8"
+            )
+            with self.assertRaises(LedgerTamperedError):
+                await fstore.list_watermarks(APP, LEDGER)
+
+            # 3) FileWatermarkStore wraps invalid stored stream_key into LedgerTamperedError
+            bad_wm = {
+                "format_version": 1,
+                "app_id": APP,
+                "ledger_id": LEDGER,
+                "stream_key": "../bad",
+                "verified_version": 1,
+                "verified_entry_hash": "h1",
+                "verified_at": "2026-12-24T00:00:00Z",
+            }
+            wm_path.write_text(
+                json.dumps({"format_version": 1, "watermarks": {f"{APP}:{LEDGER}:x": bad_wm}}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(LedgerTamperedError):
+                await fstore.list_watermarks(APP, LEDGER)
+
+        # 4) AzureBlobWatermarkStore wraps invalid stored stream_key into LedgerTamperedError
+        svc = FakeBlobServiceClient()
+        blob_name = stream_blob_prefix(APP, LEDGER, "s1", namespace="watermarks", leaf=True)
+        svc.containers.setdefault("reconcile-state", {})[blob_name] = json.dumps(bad_wm).encode()
+        async with AzureBlobWatermarkStore(blob_service_client=svc) as az_wm:
+            with self.assertRaises(LedgerTamperedError):
+                await az_wm.list_watermarks(APP, LEDGER)
+
+        # 5) DaprStateWatermarkStore: non-string index entries do not crash put_watermark;
+        #    corrupted non-list, non-string, or invalid-identifier index fails closed on list.
+        sidecar = FakeDaprSidecar("statestore")
+        async with DaprStateWatermarkStore(
+            store_name="statestore",
+            dapr_http_url="http://dapr.local",
+            api_token=None,
+            transport=sidecar.transport(),
+        ) as dstore:
+            idx_key = dstore._streams_key(APP, LEDGER)
+            sidecar.items[idx_key] = ([123, {"bad": 1}], 1)
+            await dstore.put_watermark(
+                VerificationWatermark(
+                    app_id=APP,
+                    ledger_id=LEDGER,
+                    stream_key=STREAM,
+                    verified_version=1,
+                    verified_entry_hash="h1",
+                    verified_at="2026-12-24T00:00:00Z",
+                )
+            )
+            listed = await dstore.list_watermarks(APP, LEDGER)
+            self.assertEqual(list(listed.keys()), [STREAM])
+
+            # Empty list -> {}
+            sidecar.items[idx_key] = ([], 2)
+            self.assertEqual(await dstore.list_watermarks(APP, LEDGER), {})
+
+            # Non-list index fails closed
+            sidecar.items[idx_key] = ({"wiped": True}, 3)
+            with self.assertRaises(LedgerTamperedError):
+                await dstore.list_watermarks(APP, LEDGER)
+
+            # Non-string element in index fails closed
+            sidecar.items[idx_key] = ([123], 4)
+            with self.assertRaises(LedgerTamperedError):
+                await dstore.list_watermarks(APP, LEDGER)
+
+            # Invalid stream_key identifier in index fails closed
+            sidecar.items[idx_key] = (["../evil"], 5)
+            with self.assertRaises(LedgerTamperedError):
+                await dstore.list_watermarks(APP, LEDGER)
 
 
 if __name__ == "__main__":
