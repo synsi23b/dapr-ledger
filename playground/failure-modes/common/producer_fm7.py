@@ -117,17 +117,18 @@ async def seed_orders(
     signer = LocalSigner(signing_key_path)
     storage = DaprStateLedgerStorage(store_name="statestore", dapr_http_url=dapr_http_url)
     publisher = DaprEventPublisher(dapr_http_url=dapr_http_url, pubsub_name="pubsub")
-    resolver = LocalPemKeyResolver(key_path=public_keys_dir)
-    runtime = LedgerRuntime.create(
-        app_id=app_id,
-        storage=storage,
-        signer=signer,
-        publisher=publisher,
-        topic="ledger-entries",
-        key_resolver=resolver,
-        background_worker=False,
-    )
+    runtime = None
     try:
+        resolver = LocalPemKeyResolver(key_path=public_keys_dir)
+        runtime = LedgerRuntime.create(
+            app_id=app_id,
+            storage=storage,
+            signer=signer,
+            publisher=publisher,
+            topic="ledger-entries",
+            key_resolver=resolver,
+            background_worker=False,
+        )
         ledger = runtime.get_ledger(ledger_id, OrderV1, stream_key="stream")
         e1 = await ledger.append(
             OrderV1(stream=stream, order_id=1, amount=100),
@@ -146,7 +147,8 @@ async def seed_orders(
             "key_id": signer.key_id,
         }
     finally:
-        await runtime.close()
+        if runtime is not None:
+            await runtime.close()
         await publisher.close()
         await storage.close()
 
@@ -164,38 +166,38 @@ async def check_once(
     mode = load_producer_mode(config_path)
     signer = LocalSigner(mode["signing_key_path"])
     storage = DaprStateLedgerStorage(store_name="statestore", dapr_http_url=dapr_http_url)
-    schema_cls = _SCHEMA_MAP[mode["schema_mode"]]
-    resolver = _build_key_resolver(
-        mode["key_resolver"], signer=signer, public_keys_dir=public_keys_dir
-    )
-
-    report: dict[str, Any] = {
-        "mode": mode,
-        "stream": stream,
-        "checks": {},
-    }
-    exit_code = 0
-
-    async def _probe(
-        probe_resolver: SignerKeyResolver | LocalPemKeyResolver, probe_schema: type[BaseModel]
-    ) -> dict[str, Any]:
-        rt = LedgerRuntime.create(
-            app_id=app_id,
-            storage=storage,
-            signer=signer,
-            key_resolver=probe_resolver,
-            background_worker=False,
-        )
-        try:
-            ledger = rt.get_ledger(ledger_id, probe_schema, stream_key="stream")
-            hist = await ledger.get_history(stream)
-            return {"ok": True, "count": len(hist)}
-        except LedgerTamperedError as exc:
-            return {"ok": False, "error": type(exc).__name__, "reasons": list(exc.reasons)}
-        finally:
-            await rt.close()
-
     try:
+        schema_cls = _SCHEMA_MAP[mode["schema_mode"]]
+        resolver = _build_key_resolver(
+            mode["key_resolver"], signer=signer, public_keys_dir=public_keys_dir
+        )
+
+        report: dict[str, Any] = {
+            "mode": mode,
+            "stream": stream,
+            "checks": {},
+        }
+        exit_code = 0
+
+        async def _probe(
+            probe_resolver: SignerKeyResolver | LocalPemKeyResolver, probe_schema: type[BaseModel]
+        ) -> dict[str, Any]:
+            rt = LedgerRuntime.create(
+                app_id=app_id,
+                storage=storage,
+                signer=signer,
+                key_resolver=probe_resolver,
+                background_worker=False,
+            )
+            try:
+                ledger = rt.get_ledger(ledger_id, probe_schema, stream_key="stream")
+                hist = await ledger.get_history(stream)
+                return {"ok": True, "count": len(hist)}
+            except LedgerTamperedError as exc:
+                return {"ok": False, "error": type(exc).__name__, "reasons": list(exc.reasons)}
+            finally:
+                await rt.close()
+
         primary = await _probe(resolver, schema_cls)
         report["checks"]["configured"] = primary
         if not primary["ok"]:

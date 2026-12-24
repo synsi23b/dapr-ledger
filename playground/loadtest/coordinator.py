@@ -352,21 +352,37 @@ class Coordinator:
         key = (worker_id, boot_id, report_seq)
         if key in self._seen_reports:
             return {"accepted": True, "duplicate": True}
-        self._seen_reports.add(key)
 
+        validated_deltas: list[tuple[int, int, int, int, list[float]]] = []
         for delta in body.get("step_deltas") or ():
             idx = int(delta["step_index"])
+            appended = int(delta.get("appended") or 0)
+            errors = int(delta.get("errors") or 0)
+            conflicts = int(delta.get("conflicts") or 0)
+            raw_lats = delta.get("latencies_ms") or ()
+            if not isinstance(raw_lats, list):
+                raise ValueError("latencies_ms must be a list")
+            parsed_lats: list[float] = []
+            for x in raw_lats:
+                val = float(x)
+                if not math.isfinite(val) or val < 0:
+                    raise ValueError("latencies_ms entries must be finite and >= 0")
+                parsed_lats.append(val)
+            validated_deltas.append((idx, appended, errors, conflicts, parsed_lats))
+
+        self._seen_reports.add(key)
+
+        for idx, appended, errors, conflicts, parsed_lats in validated_deltas:
             bucket = self._step_buckets.get(idx)
             if bucket is None:
                 bucket = StepBucket(
                     step_index=idx, target_rps=self.target_rps, producer_rps=self.producer_rps
                 )
                 self._step_buckets[idx] = bucket
-            bucket.appended += int(delta.get("appended") or 0)
-            bucket.errors += int(delta.get("errors") or 0)
-            bucket.conflicts += int(delta.get("conflicts") or 0)
-            lats = delta.get("latencies_ms") or ()
-            bucket.latencies_ms.extend(float(x) for x in lats)
+            bucket.appended += appended
+            bucket.errors += errors
+            bucket.conflicts += conflicts
+            bucket.latencies_ms.extend(parsed_lats)
 
         for item in body.get("per_producer") or ():
             stream = str(item.get("stream") or "")
@@ -418,6 +434,9 @@ class Coordinator:
             "ramp_steps": self._completed_steps,
             "rate_changes": self.rate_changes,
             "totals": self.totals(),
+            "workers_drain": {
+                wid: slot.drain for wid, slot in sorted(self.slots.items()) if slot.drain
+            },
         }
         if per_producer:
             data["per_producer"] = [

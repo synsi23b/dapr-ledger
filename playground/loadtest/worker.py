@@ -80,6 +80,10 @@ class RateState:
         ev, self._wake = self._wake, asyncio.Event()
         ev.set()
 
+    def wake(self) -> None:
+        ev, self._wake = self._wake, asyncio.Event()
+        ev.set()
+
     def next_delay(self, rng: random.Random) -> float:
         if self.pacing == "constant":
             return 1.0 / self.producer_rps
@@ -193,6 +197,8 @@ class LocalDaprd:
                 await asyncio.to_thread(self.proc.wait, timeout=5.0)
             if self.proc.poll() is None:
                 self.proc.kill()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    await asyncio.to_thread(self.proc.wait, timeout=5.0)
 
 
 class Worker:
@@ -470,10 +476,14 @@ class Worker:
                     asyncio.create_task(self._producer_loop(storage, ledger, p), name=p.stream)
                     for p in self.producers
                 ]
-                await asyncio.gather(*prod_tasks, return_exceptions=True)
-                poller.cancel()
-                reporter.cancel()
-                await asyncio.gather(poller, reporter, return_exceptions=True)
+                try:
+                    await asyncio.gather(*prod_tasks, return_exceptions=True)
+                finally:
+                    for task in prod_tasks:
+                        task.cancel()
+                    poller.cancel()
+                    reporter.cancel()
+                    await asyncio.gather(*prod_tasks, poller, reporter, return_exceptions=True)
                 drain = await self._drain_outbox(storage, ledger)
                 await self._send_report(client, final=True, drain=drain)
                 logger.info(

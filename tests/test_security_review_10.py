@@ -1243,5 +1243,41 @@ class TestFinding11CliAndBumpVersion(unittest.TestCase):
         self.assertIn("--key-vault-allowed-hosts must not be blank", client)
 
 
+class TestFinding12PlaygroundHardening(unittest.TestCase):
+    def test_playground_scripts_helpers_workers_coordinators_and_benchmark(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        create_sh = (
+            root / "playground/failure-modes/fm9-cursors-vs-worm/create_fault.sh"
+        ).read_text("utf-8")
+        self.assertIn('fm_compose "${COMPOSE_FILE}" stop producer', create_sh)
+
+        fix_sh = (root / "playground/failure-modes/fm9-cursors-vs-worm/fix_fault.sh").read_text(
+            "utf-8"
+        )
+        self.assertIn(
+            "CHECKPOINT_INCIDENTS_FILE=/data/checkpoint-store/gen1/incidents.jsonl", fix_sh
+        )
+
+        wizard_sh = (root / "playground/failure-modes/wizard.sh").read_text("utf-8")
+        self.assertIn("read --stream orders-fm1 --history --unverified", wizard_sh)
+
+        lab = (root / "playground/failure-modes/common/lab_helper.py").read_text("utf-8")
+        self.assertIn("contextlib.AsyncExitStack", lab)
+        self.assertIn("elif resp.status_code != 404:", lab)
+
+        bench = (root / "playground/benchmark/benchmark.py").read_text("utf-8")
+        self.assertIn("{diff['overhead_ms']:+.3f}ms", bench)
+
+        for coord_rel in (
+            "playground/loadtest/coordinator.py",
+            "playground/loadtest_dapr_store_combined/coordinator.py",
+        ):
+            coord = (root / coord_rel).read_text("utf-8")
+            self.assertIn("latencies_ms entries must be finite and >= 0", coord)
+        self.assertIn(
+            '"workers_drain"', (root / "playground/loadtest/coordinator.py").read_text("utf-8")
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

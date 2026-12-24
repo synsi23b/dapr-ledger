@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import os
 import shutil
@@ -93,8 +94,12 @@ def set_expected_start_any(
     ledger_id: str,
 ) -> dict[str, Any]:
     """Set expected_start_versions[app/ledger/*] = 'any' in allowlist.json."""
+    from dapr_ledger.models import validate_identifier
+
+    app_clean = validate_identifier(app_id, field_name="app_id")
+    ledger_clean = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
     cfg = AllowlistConfig.model_validate_json(allowlist_path.read_text(encoding="utf-8"))
-    pattern = f"{app_id}/{ledger_id}/*"
+    pattern = f"{app_clean}/{ledger_clean}/*"
     cfg.expected_start_versions[pattern] = "any"
     _atomic_write_json(allowlist_path, cfg.model_dump(mode="json"))
     return {
@@ -258,20 +263,23 @@ async def fm1_rotated_append(
     public_keys_dir: Path,
 ) -> dict[str, Any]:
     """Append an entry signed by a newly rotated key not yet added to allowlist.json."""
-    signer = LocalSigner(key_path, public_key_export_path=public_key_export)
-    storage = DaprStateLedgerStorage(store_name="statestore", dapr_http_url=dapr_url)
-    publisher = DaprEventPublisher(dapr_http_url=dapr_url, pubsub_name="pubsub")
-    resolver = LocalPemKeyResolver(key_path=public_keys_dir)
-    runtime = LedgerRuntime.create(
-        app_id=app_id,
-        storage=storage,
-        signer=signer,
-        publisher=publisher,
-        topic="ledger-entries",
-        key_resolver=resolver,
-        background_worker=False,
-    )
-    try:
+    async with contextlib.AsyncExitStack() as stack:
+        signer = LocalSigner(key_path, public_key_export_path=public_key_export)
+        storage = DaprStateLedgerStorage(store_name="statestore", dapr_http_url=dapr_url)
+        stack.push_async_callback(storage.close)
+        publisher = DaprEventPublisher(dapr_http_url=dapr_url, pubsub_name="pubsub")
+        stack.push_async_callback(publisher.close)
+        resolver = LocalPemKeyResolver(key_path=public_keys_dir)
+        runtime = LedgerRuntime.create(
+            app_id=app_id,
+            storage=storage,
+            signer=signer,
+            publisher=publisher,
+            topic="ledger-entries",
+            key_resolver=resolver,
+            background_worker=False,
+        )
+        stack.push_async_callback(runtime.close)
         ledger = runtime.get_ledger(ledger_id, stream_key="stream")
         entry = await ledger.append(
             {
@@ -292,10 +300,6 @@ async def fm1_rotated_append(
             "entry_hash": entry.entry_hash,
             "key_id": entry.key_id,
         }
-    finally:
-        await runtime.close()
-        await publisher.close()
-        await storage.close()
 
 
 async def fm2_create_gap(
@@ -308,45 +312,48 @@ async def fm2_create_gap(
     gap_timeout: float,
 ) -> dict[str, Any]:
     """Create lost-in-transit versions in DB (empty outbox), then publish a future version."""
-    signer = LocalSigner(key_path)
-    storage = DaprStateLedgerStorage(store_name="statestore", dapr_http_url=dapr_url)
-    null_pub = NullPublisher()
-    rt_lost = LedgerRuntime.create(
-        app_id=app_id,
-        storage=storage,
-        signer=signer,
-        publisher=null_pub,
-        topic="ledger-entries",
-        background_worker=False,
-    )
-    lost_versions: list[int] = []
-    try:
-        ledger_lost = rt_lost.get_ledger(ledger_id, stream_key="stream")
-        for idx in range(2):
-            e = await ledger_lost.append(
-                {
-                    "stream": stream,
-                    "step": f"lost-in-bus-{idx + 1}",
-                    "ts": utc_now_iso(),
-                },
-                actor="producer@example.com",
-                notes="FM2 simulated lost pubsub message",
-            )
-            await storage.mark_published(ledger_id, stream, e.version)
-            lost_versions.append(e.version)
-    finally:
-        await rt_lost.close()
+    async with contextlib.AsyncExitStack() as stack:
+        signer = LocalSigner(key_path)
+        storage = DaprStateLedgerStorage(store_name="statestore", dapr_http_url=dapr_url)
+        stack.push_async_callback(storage.close)
+        null_pub = NullPublisher()
+        rt_lost = LedgerRuntime.create(
+            app_id=app_id,
+            storage=storage,
+            signer=signer,
+            publisher=null_pub,
+            topic="ledger-entries",
+            background_worker=False,
+        )
+        lost_versions: list[int] = []
+        try:
+            ledger_lost = rt_lost.get_ledger(ledger_id, stream_key="stream")
+            for idx in range(2):
+                e = await ledger_lost.append(
+                    {
+                        "stream": stream,
+                        "step": f"lost-in-bus-{idx + 1}",
+                        "ts": utc_now_iso(),
+                    },
+                    actor="producer@example.com",
+                    notes="FM2 simulated lost pubsub message",
+                )
+                await storage.mark_published(ledger_id, stream, e.version)
+                lost_versions.append(e.version)
+        finally:
+            await rt_lost.close()
 
-    real_pub = DaprEventPublisher(dapr_http_url=dapr_url, pubsub_name="pubsub")
-    rt_ahead = LedgerRuntime.create(
-        app_id=app_id,
-        storage=storage,
-        signer=signer,
-        publisher=real_pub,
-        topic="ledger-entries",
-        background_worker=False,
-    )
-    try:
+        real_pub = DaprEventPublisher(dapr_http_url=dapr_url, pubsub_name="pubsub")
+        stack.push_async_callback(real_pub.close)
+        rt_ahead = LedgerRuntime.create(
+            app_id=app_id,
+            storage=storage,
+            signer=signer,
+            publisher=real_pub,
+            topic="ledger-entries",
+            background_worker=False,
+        )
+        stack.push_async_callback(rt_ahead.close)
         ledger_ahead = rt_ahead.get_ledger(ledger_id, stream_key="stream")
         future_entry = await ledger_ahead.append(
             {
@@ -390,10 +397,6 @@ async def fm2_create_gap(
             "delivered_ahead_version": future_entry.version,
             "gap_timeout_waited_seconds": gap_timeout + 1.5,
         }
-    finally:
-        await rt_ahead.close()
-        await real_pub.close()
-        await storage.close()
 
 
 async def fm6_diff(
@@ -405,9 +408,14 @@ async def fm6_diff(
     stream: str,
 ) -> dict[str, Any]:
     """Compare producer state entries against WORM checkpoints version by version."""
+    from dapr_ledger.models import validate_identifier
+
+    app_clean = validate_identifier(app_id, field_name="app_id")
+    ledger_clean = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
+    stream_clean = validate_identifier(stream, field_name="stream_key")
     storage = DaprStateLedgerStorage(store_name="statestore", dapr_http_url=dapr_url)
     try:
-        prod_docs = await storage.get_history(ledger_id, stream)
+        prod_docs = await storage.get_history(ledger_clean, stream_clean)
     finally:
         await storage.close()
 
@@ -419,15 +427,17 @@ async def fm6_diff(
             prod_by_ver[ver] = doc
     worm_by_ver: dict[int, dict[str, Any]] = {}
     base = (
-        f"/checkpoints/{quote(app_id, safe='')}/"
-        f"{quote(ledger_id, safe='')}/"
-        f"{quote(stream, safe='')}"
+        f"/checkpoints/{quote(app_clean, safe='')}/"
+        f"{quote(ledger_clean, safe='')}/"
+        f"{quote(stream_clean, safe='')}"
     )
     async with httpx2.AsyncClient(base_url=receiver_url.rstrip("/"), timeout=5.0) as client:
         for ver in sorted(prod_by_ver):
             resp = await client.get(f"{base}/{ver}", headers={"X-Actor": "lab-helper"})
             if resp.status_code == 200:
                 worm_by_ver[ver] = resp.json()
+            elif resp.status_code != 404:
+                resp.raise_for_status()
 
     diffs: list[dict[str, Any]] = []
     for ver in sorted(set(prod_by_ver) | set(worm_by_ver)):

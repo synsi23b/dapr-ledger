@@ -26,7 +26,8 @@ done
 fm_wait_cursor "${COMPOSE_FILE}" "${STREAM}" active 3 30 >/dev/null
 
 if [ "${VARIANT}" = "cursor-loss" ]; then
-  fm_step "Variant A (cursor-loss): wiping mutable cursor cache AND flushing producer DB (WORM JSONL intact)"
+  fm_step "Variant A (cursor-loss): stopping producer, wiping mutable cursor cache AND flushing producer DB (WORM JSONL intact)"
+  fm_compose "${COMPOSE_FILE}" stop producer
   fm_run_lab "${COMPOSE_FILE}" python /app/lab_helper.py fm9-wipe-cursors \
     --checkpoint-dir /data/checkpoint-store/gen1
   fm_compose "${COMPOSE_FILE}" exec -T redis-state redis-cli FLUSHDB
