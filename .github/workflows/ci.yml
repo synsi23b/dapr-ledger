@@ -40,7 +40,7 @@ jobs:
       - name: Test base package without optional extras
         run: |
           pip install -e .
-          python -m unittest tests/test_jcs.py tests/test_ledger.py tests/test_outbox.py tests/test_worm_state.py tests/test_checkpoint.py tests/test_dapr_state.py tests/test_dapr_http.py tests/test_verification.py tests/test_subscriber.py tests/test_imports.py tests/test_azure.py tests/test_file_storage.py tests/test_rollback.py tests/test_hardening.py tests/test_delivery_semantics.py tests/test_bugfixes.py tests/test_sloc.py tests/test_coverage_ratchet.py tests/test_security_review_2.py tests/test_security_review_3.py tests/test_worm_verify.py tests/test_reconcile.py tests/test_reconcile_gate.py tests/test_chain_reset.py tests/test_hot_reload.py tests/test_background_worker.py tests/test_snapshots_and_pagination.py tests/test_security_review_4.py tests/test_security_review_5.py tests/test_security_review_6.py tests/test_schema_versioning.py tests/test_security_review_7.py tests/test_config.py tests/test_playground_failure_modes.py tests/test_security_review_8.py tests/test_worm_publisher.py tests/test_watermark.py tests/test_security_review_9.py -v
+          python -m unittest tests/test_jcs.py tests/test_ledger.py tests/test_outbox.py tests/test_worm_state.py tests/test_checkpoint.py tests/test_dapr_state.py tests/test_dapr_http.py tests/test_verification.py tests/test_subscriber.py tests/test_imports.py tests/test_azure.py tests/test_file_storage.py tests/test_rollback.py tests/test_hardening.py tests/test_delivery_semantics.py tests/test_bugfixes.py tests/test_sloc.py tests/test_coverage_ratchet.py tests/test_security_review_2.py tests/test_security_review_3.py tests/test_worm_verify.py tests/test_reconcile.py tests/test_reconcile_gate.py tests/test_chain_reset.py tests/test_hot_reload.py tests/test_background_worker.py tests/test_snapshots_and_pagination.py tests/test_security_review_4.py tests/test_security_review_5.py tests/test_security_review_6.py tests/test_schema_versioning.py tests/test_security_review_7.py tests/test_config.py tests/test_playground_failure_modes.py tests/test_security_review_8.py tests/test_worm_publisher.py tests/test_watermark.py tests/test_security_review_9.py tests/test_storage_contract.py tests/test_unsigned_mode.py tests/test_security_review_10.py -v
       - name: Test all extras including reference FastAPI server and ledger-cli
         if: matrix.python-version != '3.14'
         run: |
@@ -88,13 +88,17 @@ jobs:
             exit 1
           fi
           docker run --rm --entrypoint /app/.venv/bin/python dapr-ledger-checkpoint:ci -c "
-          import importlib.metadata, os, pathlib, shutil, ssl
+          import importlib.metadata, importlib.util, os, pathlib, shutil, ssl, httpx2
           assert os.getuid() == 65532 and os.getgid() == 65532, (os.getuid(), os.getgid())
           assert shutil.which('pip') is None and shutil.which('uv') is None and shutil.which('sh') is None
           dists = {d.metadata['Name'].lower() for d in importlib.metadata.distributions()}
           for forbidden in ('pip', 'setuptools', 'wheel', 'hatchling', 'pymongo', 'psycopg', 'psycopg-pool', 'ruff', 'uvloop', 'pyyaml', 'websockets', 'watchfiles', 'python-dotenv', 'httptools', 'httpx'):
               assert forbidden not in dists, f'unexpected dist: {forbidden}'
-          assert 'httpx2' in dists
+          assert 'httpx2' in dists and importlib.util.find_spec('httpx') is None
+          from dapr_ledger.reference.app import load_dashboard_template
+          assert '__CSP_NONCE__' in load_dashboard_template()
+          with httpx2.Client() as c:
+              assert c is not None
           assert ssl.create_default_context().cert_store_stats()['x509_ca'] > 50
           for p in ('/app/.venv/.write_probe', '/python/.write_probe'):
               try:
@@ -104,6 +108,7 @@ jobs:
                   pass
           print('Container hardening invariants OK')
           "
+          docker run --rm --entrypoint /app/.venv/bin/dapr-ledger-reconcile dapr-ledger-checkpoint:ci --help >/dev/null
           if docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true dapr-ledger-checkpoint:ci 2>/dev/null; then
             echo "ERROR: container must fail closed without production config" >&2
             exit 1
@@ -132,6 +137,11 @@ jobs:
                   time.sleep(0.5)
           else:
               raise SystemExit('server did not become healthy')
+          try:
+              urllib.request.urlopen('http://127.0.0.1:8000/dashboard', timeout=2)
+              raise AssertionError('expected 404 when DASHBOARD_ENABLED is unset')
+          except urllib.error.HTTPError as e:
+              assert e.code == 404
           try:
               urllib.request.urlopen('http://127.0.0.1:8000/dapr/subscribe', timeout=2)
               raise AssertionError('expected 401 without token')

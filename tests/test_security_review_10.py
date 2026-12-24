@@ -1179,5 +1179,29 @@ class TestFinding8StorageAdapterFixes(unittest.IsolatedAsyncioTestCase):
             await ls.close()
 
 
+class TestFinding9CiCheckShAndDockerfile(unittest.TestCase):
+    def test_check_sh_ci_ghcr_and_dockerfile_hardening(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        check_sh = (root / "scripts" / "check.sh").read_text(encoding="utf-8")
+        self.assertIn("from dapr_ledger.reference.app import load_dashboard_template", check_sh)
+        self.assertNotIn("dapr_ledger.reference.dashboard", check_sh)
+
+        ci = (root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        for test_file in (
+            "tests/test_storage_contract.py",
+            "tests/test_unsigned_mode.py",
+            "tests/test_security_review_10.py",
+        ):
+            self.assertIn(test_file, ci)
+
+        for wf in (ci, (root / ".github" / "workflows" / "publish-ghcr.yml").read_text("utf-8")):
+            self.assertIn("from dapr_ledger.reference.app import load_dashboard_template", wf)
+            self.assertIn("dapr-ledger-reconcile", wf)
+            self.assertIn("/dashboard", wf)
+
+        dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("ProxyHandler({})", dockerfile)
+
+
 if __name__ == "__main__":
     unittest.main()

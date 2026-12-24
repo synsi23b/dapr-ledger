@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.util
 import json
 import tempfile
 import unittest
@@ -36,7 +37,6 @@ from dapr_ledger.models import (
     StreamSnapshotData,
 )
 from dapr_ledger.reconcile_io import ReconcileGateConfig, open_gate_resources
-from dapr_ledger.reference.app import create_app
 from dapr_ledger.reference.config import ReferenceConfig, insecure_settings
 from dapr_ledger.signing import SignerKeyResolver, is_authorized_signer, is_supported_algorithm
 from dapr_ledger.testing import InMemoryCheckpointStorage, InMemoryLedgerStorage
@@ -335,7 +335,12 @@ class TestUnsignedPrimitives(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(inc_ok.event.key_id, UNSIGNED_KEY_ID)  # type: ignore[union-attr]
 
+    @unittest.skipUnless(
+        importlib.util.find_spec("fastapi") is not None, "fastapi extra not installed"
+    )
     def test_reference_insecure_settings_blocks_unsigned_mode(self) -> None:
+        from dapr_ledger.reference.app import create_app
+
         probs_backend = insecure_settings(
             storage=InMemoryCheckpointStorage(),
             storage_backend="azure",
