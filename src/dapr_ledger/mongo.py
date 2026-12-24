@@ -458,6 +458,7 @@ class MongoLedgerStorage(LedgerStorage):
         exclude_streams: Collection[str] = (),
     ) -> AsyncIterator[list[StoredEntry]]:
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
+        validate_pos_int("limit", limit, allow_none=True)
         return _unpublished_batches(
             self._collection(self.heads_collection),
             self._collection(self.cursors_collection),

@@ -1024,5 +1024,160 @@ class TestFinding7WormParsingProbeBudgetAndAzureHalt(unittest.IsolatedAsyncioTes
             await reader.get_halt("app1", "orders", "s1")
 
 
+class TestFinding8StorageAdapterFixes(unittest.IsolatedAsyncioTestCase):
+    async def test_interleave_round_robin_limit_below_one(self) -> None:
+        from dapr_ledger.storage import interleave_round_robin
+
+        self.assertEqual(interleave_round_robin([[1, 2], [3, 4]], limit=0), [])
+        self.assertEqual(interleave_round_robin([[1, 2], [3, 4]], limit=-1), [])
+
+    async def test_file_worm_publisher_wraps_oserror(self) -> None:
+        from unittest.mock import patch
+
+        from dapr_ledger.worm_publisher import FileWormPublisher
+
+        with tempfile.TemporaryDirectory() as tmp:
+            signer = LocalSigner(Path(tmp) / "k.pem")
+            pub = InMemoryEventPublisher()
+            ledger = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="stream_key",
+                storage=InMemoryLedgerStorage(),
+                signer=signer,
+                publisher=pub,
+            )
+            await ledger.append({"n": 1}, actor="u", notes="v1", stream_key="s1")
+            await ledger.flush()
+            fpub = FileWormPublisher(Path(tmp) / "worm.jsonl")
+            with (
+                patch.object(fpub, "_publish_sync", side_effect=OSError("disk full")),
+                self.assertRaises(StorageUnavailableError),
+            ):
+                await fpub.publish("ledger-entries", pub.events[0])
+
+    async def test_postgres_get_pool_closes_and_clears_owned_pool_on_open_failure(self) -> None:
+        from unittest.mock import patch
+
+        from dapr_ledger.postgres import PostgresLedgerStorage
+
+        class _FailOpenPool:
+            def __init__(self, **_kwargs):
+                self.closed = False
+
+            async def open(self, wait: bool = True):
+                raise RuntimeError("connect failed")
+
+            async def close(self):
+                self.closed = True
+
+        store = PostgresLedgerStorage(conninfo="postgresql://unused")
+        with (
+            patch(
+                "dapr_ledger.postgres._require_psycopg",
+                return_value=(None, None, _FailOpenPool),
+            ),
+            self.assertRaisesRegex(RuntimeError, "connect failed"),
+        ):
+            await store._get_pool()
+        self.assertIsNone(store._pool)
+
+        # Injected pool (self._owns_pool=False) is NOT closed on failed open()
+        injected = _FailOpenPool()
+        store_inj = PostgresLedgerStorage(pool=injected)
+        store_inj._pool_opened = False
+        with self.assertRaisesRegex(RuntimeError, "connect failed"):
+            await store_inj._get_pool()
+        self.assertFalse(injected.closed)
+        self.assertIs(store_inj._pool, injected)
+
+    async def test_mongo_iter_unpublished_batches_validates_limit_eagerly(self) -> None:
+        from dapr_ledger.mongo import MongoLedgerStorage
+
+        store = MongoLedgerStorage(database=object(), auto_create_indexes=False)
+        with self.assertRaises(ValueError):
+            store.iter_unpublished_batches("orders", limit=0)
+
+    async def test_dapr_state_halt_identity_and_history_with_gaps(self) -> None:
+        import sys
+        from unittest.mock import patch
+
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from _fake_dapr import FakeDaprSidecar
+
+        from dapr_ledger.dapr_state import DaprStateCheckpointStorage, DaprStateLedgerStorage
+
+        sidecar = FakeDaprSidecar("statestore")
+        cp = DaprStateCheckpointStorage(
+            store_name="statestore",
+            dapr_http_url="http://dapr.local",
+            transport=sidecar.transport(),
+        )
+        try:
+            bad_inc = SecurityIncident(
+                incident_id="h-bad",
+                detected_at="2026-01-01T00:00:00Z",
+                reason="fork_detected",
+                app_id="other-app",
+                ledger_id="orders",
+                stream_key="s1",
+                version=1,
+                halted=True,
+                raw_event={},
+            )
+            good_inc = bad_inc.model_copy(update={"incident_id": "h-good", "app_id": "app1"})
+            good_key = cp._halt_key("app1", "orders", "s1")
+            bad_key = cp._halt_key("app1", "orders", "s2")
+            with patch.object(
+                cp._http, "state_get", AsyncMock(return_value=(bad_inc.model_dump(), "e1"))
+            ):
+                with self.assertRaises(StorageUnavailableError):
+                    await cp.get_halt("app1", "orders", "s1")
+
+            with (
+                patch.object(
+                    cp._http,
+                    "state_get",
+                    AsyncMock(return_value=([good_key, bad_key], "e1")),
+                ),
+                patch.object(
+                    cp._http,
+                    "state_bulk_get",
+                    AsyncMock(
+                        return_value={
+                            good_key: good_inc.model_dump(),
+                            bad_key: bad_inc.model_dump(),
+                        }
+                    ),
+                ),
+            ):
+                halts = await cp.list_halts()
+                self.assertEqual([h.incident_id for h in halts], ["h-good"])
+        finally:
+            await cp.close()
+
+        # get_history with limit skips missing v1 and still returns v2
+        ls = DaprStateLedgerStorage(
+            store_name="statestore",
+            dapr_http_url="http://dapr.local",
+            transport=sidecar.transport(),
+        )
+        try:
+            v2_key = ls.entry_key("orders", "s1", 2)
+            with (
+                patch.object(ls._http, "state_get", AsyncMock(return_value=({"version": 2}, "e1"))),
+                patch.object(
+                    ls._http,
+                    "state_bulk_get",
+                    AsyncMock(return_value={v2_key: {"version": 2, "stream_key": "s1"}}),
+                ),
+            ):
+                hist = await ls.get_history("orders", "s1", limit=1)
+                self.assertEqual(len(hist), 1)
+                self.assertEqual(hist[0]["version"], 2)
+        finally:
+            await ls.close()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -223,7 +223,14 @@ class PostgresLedgerStorage(LedgerStorage):
                     open=False,
                 )
             if not self._pool_opened:
-                await self._pool.open(wait=True)
+                try:
+                    await self._pool.open(wait=True)
+                except BaseException:
+                    if self._owns_pool:
+                        pool = self._pool
+                        self._pool = None
+                        await pool.close()
+                    raise
                 self._pool_opened = True
             return self._pool
 

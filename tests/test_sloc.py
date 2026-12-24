@@ -29,13 +29,13 @@ CORE_SLOC_BUDGET: dict[str, int] = {
     "registry.py": 722,
     "schema.py": 142,
     "signing.py": 264,
-    "storage.py": 556,
+    "storage.py": 558,
     "stream_verifier.py": 760,
     "verification.py": 744,
     "version.py": 2,
     "worm_state.py": 492,
 }
-MAX_CORE_SLOC = 7475
+MAX_CORE_SLOC = 7477
 
 # Backend/storage adapters, consumer/framework adapters, tools, and test doubles.
 # Capped per-file so existing adapters do not bloat; adding a new backend only
@@ -43,11 +43,11 @@ MAX_CORE_SLOC = 7475
 ADAPTER_SLOC_BUDGET: dict[str, int] = {
     "azure.py": 692,
     "config.py": 134,
-    "dapr_state.py": 668,
+    "dapr_state.py": 680,
     "fastapi.py": 128,
     "file_storage.py": 524,
-    "mongo.py": 483,
-    "postgres.py": 543,
+    "mongo.py": 484,
+    "postgres.py": 550,
     "receiver_client.py": 334,
     "reconcile.py": 1880,
     "reconcile_io.py": 858,
@@ -55,7 +55,7 @@ ADAPTER_SLOC_BUDGET: dict[str, int] = {
     "testing.py": 293,
     "watermark.py": 466,
     "worm.py": 1637,
-    "worm_publisher.py": 327,
+    "worm_publisher.py": 330,
 }
 
 _IGNORED_TOKENS = frozenset(

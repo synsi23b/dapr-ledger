@@ -334,14 +334,17 @@ class DaprStateLedgerStorage(DaprClientMixin, LedgerStorage):
         entries: list[StoredEntry] = []
         by_stream: dict[str, list[StoredEntry]] = {}
         while active and (limit is None or len(entries) < limit):
+            remaining = (limit - len(entries)) if limit is not None else None
+            wave_active = active[:remaining] if remaining is not None else active
+            rest_active = active[remaining:] if remaining is not None else []
             wave_size = (
-                min(_SCAN_WAVE_SIZE, max(limit - len(entries), 64))
-                if limit is not None
+                min(_SCAN_WAVE_SIZE, max(remaining, 64))
+                if remaining is not None
                 else _SCAN_WAVE_SIZE
             )
             wave_keys: list[str] = []
             wave_spans: list[tuple[list[Any], list[str]]] = []
-            for st in active:
+            for st in wave_active:
                 sk, head_ver, cur_v, extra = st
                 skeys: list[str] = []
                 while cur_v <= head_ver and len(skeys) < wave_size:
@@ -359,7 +362,7 @@ class DaprStateLedgerStorage(DaprClientMixin, LedgerStorage):
             )
             empty_streams: list[list[Any]] = []
             found_by_stream: list[list[StoredEntry]] = []
-            next_active: list[list[Any]] = []
+            next_active: list[list[Any]] = list(rest_active)
             for st, skeys in wave_spans:
                 sk, head_ver, cur_v, _extra = st
                 found_docs = [
@@ -435,8 +438,6 @@ class DaprStateLedgerStorage(DaprClientMixin, LedgerStorage):
             return [{"version": raw_ver, "corrupted_head": head}]
         start_ver = max(1, min_version)
         end_ver = min(max_ver, max_version) if max_version is not None else max_ver
-        if limit is not None:
-            end_ver = min(end_ver, start_ver + limit - 1)
         if end_ver < start_ver:
             return []
         docs: list[dict[str, Any]] = []
@@ -448,6 +449,8 @@ class DaprStateLedgerStorage(DaprClientMixin, LedgerStorage):
             )
             chunk_docs = [fetched[k] for k in chunk_keys if isinstance(fetched.get(k), dict)]
             docs.extend(chunk_docs)
+            if limit is not None and len(docs) >= limit:
+                break
             if not chunk_docs and end < end_ver:
                 tail_end = end_ver
                 while tail_end > end:
@@ -469,6 +472,8 @@ class DaprStateLedgerStorage(DaprClientMixin, LedgerStorage):
         entries.sort(
             key=lambda e: (0, v) if (v := inspect_stored_entry(e).version) is not None else (1, 0)
         )
+        if limit is not None:
+            return entries[:limit]
         expected_count = end_ver - start_ver + 1
         if (
             end_ver == max_ver
@@ -717,9 +722,12 @@ class DaprStateCheckpointStorage(DaprClientMixin):
         if data is None:
             return None
         try:
-            return SecurityIncident.model_validate(data)
+            inc = SecurityIncident.model_validate(data)
         except ValidationError as exc:
             raise StorageUnavailableError(f"Corrupted halt record: {exc}") from exc
+        if halt_stream_id(inc) != (app_id, ledger_id, stream_key):
+            raise StorageUnavailableError("Halt record identity does not match request")
+        return inc
 
     async def list_halts(self) -> list[SecurityIncident]:
         idx_raw, _ = await self._http.state_get(self.store_name, self._halts_index_key())
@@ -728,7 +736,13 @@ class DaprStateCheckpointStorage(DaprClientMixin):
         fetched = await self._http.state_bulk_get(
             self.store_name, [str(k) for k in idx_raw], chunk_size=_SCAN_WAVE_SIZE
         )
-        return parse_incident_records(fetched.items(), label="halt", log=logger)
+        out: list[SecurityIncident] = []
+        for key, inc_raw in fetched.items():
+            for inc in parse_incident_records([(key, inc_raw)], label="halt", log=logger):
+                sid = halt_stream_id(inc)
+                if sid is not None and self._halt_key(*sid) == key:
+                    out.append(inc)
+        return out
 
     async def list_incidents(self, limit: int = 100) -> list[SecurityIncident]:
         if validate_incident_limit(limit) == 0:

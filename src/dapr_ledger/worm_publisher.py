@@ -244,7 +244,10 @@ class FileWormPublisher:
         if isinstance(event, HeadAttestationEvent):
             return None
         _validate_outgoing_event(event)
-        await asyncio.to_thread(self._publish_sync, event)
+        try:
+            await asyncio.to_thread(self._publish_sync, event)
+        except OSError as exc:
+            raise StorageUnavailableError(f"Failed publishing WORM event: {exc}") from exc
 
     async def close(self) -> None:
         return None
