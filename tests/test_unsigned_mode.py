@@ -38,7 +38,7 @@ from dapr_ledger.models import (
 from dapr_ledger.reconcile_io import ReconcileGateConfig, open_gate_resources
 from dapr_ledger.reference.app import create_app
 from dapr_ledger.reference.config import ReferenceConfig, insecure_settings
-from dapr_ledger.signing import SignerKeyResolver, is_supported_algorithm
+from dapr_ledger.signing import SignerKeyResolver, is_authorized_signer, is_supported_algorithm
 from dapr_ledger.testing import InMemoryCheckpointStorage, InMemoryLedgerStorage
 from dapr_ledger.verification import (
     DropReason,
@@ -132,6 +132,16 @@ class TestUnsignedPrimitives(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(is_supported_algorithm(UNSIGNED_ALGORITHM, noop_resolver))
         self.assertTrue(is_supported_algorithm("ES256", noop_resolver))
         self.assertFalse(is_supported_algorithm("HS256", noop_resolver))
+        self.assertTrue(is_authorized_signer(UNSIGNED_KEY_ID, UNSIGNED_ALGORITHM, noop_resolver))
+        self.assertFalse(
+            is_authorized_signer(
+                UNSIGNED_KEY_ID,
+                UNSIGNED_ALGORITHM,
+                noop_resolver,
+                allowed_key_ids=["other-key"],
+            )
+        )
+        self.assertFalse(is_authorized_signer("k1", UNSIGNED_ALGORITHM, skr))
 
     def test_allowlist_rejects_none_in_key_ids_and_enforces_flag(self) -> None:
         with self.assertRaisesRegex(ValueError, "allow_unsigned=True"):

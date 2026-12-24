@@ -9,7 +9,13 @@ from typing import Any, Generic, Literal, TypeVar
 
 from pydantic import BaseModel
 
-from dapr_ledger._internal import KeyedAsyncLock, utc_now_iso
+from dapr_ledger._internal import (
+    KeyedAsyncLock,
+    normalize_allowed_key_ids,
+    utc_now_iso,
+    validate_on_tamper,
+    validate_pos_int,
+)
 from dapr_ledger.errors import (
     LedgerError,
     LedgerPolicyError,
@@ -23,7 +29,6 @@ from dapr_ledger.models import (
     StoredLedgerEntry,
     StreamHead,
     StreamSnapshot,
-    StreamSnapshotData,
     StreamSummary,
     VerifiedLedgerEntry,
     validate_identifier,
@@ -44,7 +49,7 @@ from dapr_ledger.stream_verifier import StreamVerifier
 from dapr_ledger.verification import (
     canonical_attestation_digest,
     canonical_entry_digest,
-    canonical_snapshot_digest,
+    sign_stream_snapshot,
 )
 from dapr_ledger.version import __version__
 
@@ -97,6 +102,7 @@ class Ledger(Generic[TPayload]):
         snapshot_interval: int | None = None,
         on_tamper: Literal["halt", "continue"] = "halt",
         outbox: Outbox | None = None,
+        on_append: Callable[[str, str], None] | None = None,
     ) -> None:
         schemas = LedgerSchema.compile(schema, schema_version=schema_version)
         self.app_id = validate_identifier(app_id, field_name="app_id")
@@ -107,20 +113,13 @@ class Ledger(Generic[TPayload]):
         self._signer = s
         default_kr = NoopKeyResolver() if isinstance(s, NoopSigner) else SignerKeyResolver(s)
         self._key_resolver = key_resolver or default_kr
-        if allowed_key_ids is not None:
-            allowed_set = frozenset(allowed_key_ids)
-            if not allowed_set:
-                raise ValueError("allowed_key_ids cannot be empty when specified")
-            self._allowed_key_ids: frozenset[str] | None = allowed_set
-        else:
-            self._allowed_key_ids = None
-        if snapshot_interval is not None and snapshot_interval < 1:
-            raise ValueError("snapshot_interval must be >= 1 or None")
-        if on_tamper not in ("halt", "continue"):
-            raise ValueError("on_tamper must be 'halt' or 'continue'")
-        self._snapshot_interval = snapshot_interval
-        self._on_tamper: Literal["halt", "continue"] = on_tamper
+        self._allowed_key_ids: frozenset[str] | None = normalize_allowed_key_ids(allowed_key_ids)
+        self._snapshot_interval = validate_pos_int(
+            "snapshot_interval", snapshot_interval, allow_none=True
+        )
+        self._on_tamper: Literal["halt", "continue"] = validate_on_tamper(on_tamper)
         self._publisher = publisher
+        self._on_append = on_append
         self._outbox = (
             outbox
             if outbox is not None
@@ -437,7 +436,8 @@ class Ledger(Generic[TPayload]):
                         stored.version,
                         exc,
                     )
-            self._outbox.notify(self.ledger_id, stream_clean)
+            if self._on_append is not None:
+                self._on_append(self.ledger_id, stream_clean)
             return self._verifier.decode_entry(stored, validated_payload=validated_payload)
 
     def validate_payload(self, payload: Any) -> tuple[Any, dict[str, Any]]:
@@ -446,23 +446,14 @@ class Ledger(Generic[TPayload]):
     async def _sign_snapshot(
         self, stream_key: str, version: int, entry_hash: str
     ) -> StreamSnapshot:
-        data = StreamSnapshotData(
+        return await sign_stream_snapshot(
+            self._signer,
             app_id=self.app_id,
             ledger_id=self.ledger_id,
-            ledger_module_version=self.ledger_module_version,
             stream_key=stream_key,
             version=version,
             entry_hash=entry_hash,
-            created_at=utc_now_iso(),
-        )
-        digest = canonical_snapshot_digest(data)
-        sig_bytes = await self._signer.sign(digest)
-        return StreamSnapshot(
-            snapshot=data,
-            snapshot_hash=digest.hex(),
-            key_id=self._signer.key_id,
-            algorithm=self._signer.algorithm,
-            signature=base64.b64encode(sig_bytes).decode("ascii"),
+            ledger_module_version=self.ledger_module_version,
         )
 
     async def create_snapshot(self, stream_key: str) -> StreamSnapshot | None:
@@ -483,7 +474,6 @@ class Ledger(Generic[TPayload]):
         stream_batch_size: int = DEFAULT_STREAM_BATCH_SIZE,
         publish_concurrency: int = DEFAULT_PUBLISH_CONCURRENCY,
         lease_ttl: float | None = None,
-        pending_only: bool = False,
         use_lease: bool = False,
     ) -> bool:
         """Drain unpublished Entries in strict per-Stream FIFO waves; return True if clean."""
@@ -496,7 +486,6 @@ class Ledger(Generic[TPayload]):
             stream_batch_size=stream_batch_size,
             publish_concurrency=publish_concurrency,
             lease_ttl=lease_ttl,
-            pending_only=pending_only,
             use_lease=use_lease,
         )
 

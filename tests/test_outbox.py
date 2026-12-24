@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import tempfile
 import unittest
 from collections.abc import Collection, Sequence
@@ -14,9 +13,9 @@ from dapr_ledger.signing import LocalSigner
 from dapr_ledger.storage import (
     PublishCursor,
     StoredEntry,
+    interleave_round_robin,
     normalize_published_versions,
     resolve_unpublished_filter,
-    select_unpublished_versions,
     validate_lease_request,
 )
 from dapr_ledger.testing import InMemoryEventPublisher, InMemoryLedgerStorage
@@ -153,22 +152,20 @@ class TestStorageOutboxHelpers(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(ValueError, "owner"):
                 validate_lease_request(bad_owner, 5.0)  # type: ignore[arg-type]
 
-        behind = [
-            ("a", 3, PublishCursor(0, frozenset({2}))),
-            ("b", 2, PublishCursor(0, frozenset())),
-        ]
+        groups = [["a1", "a2", "a3"], ["b1", "b2"], []]
         self.assertEqual(
-            select_unpublished_versions(behind, limit=None),
-            [("a", 1), ("a", 3), ("b", 1), ("b", 2)],
+            interleave_round_robin(groups, limit=None),
+            ["a1", "a2", "a3", "b1", "b2"],
         )
         self.assertEqual(
-            select_unpublished_versions(behind, limit=3),
-            [("a", 1), ("b", 1), ("a", 3)],
+            interleave_round_robin(groups, limit=3),
+            ["a1", "b1", "a2"],
         )
         self.assertEqual(
-            select_unpublished_versions([("c", 2, PublishCursor(0, frozenset({1, 2})))], limit=2),
-            [],
+            interleave_round_robin(groups, limit=10),
+            ["a1", "b1", "a2", "b2", "a3"],
         )
+        self.assertEqual(interleave_round_robin([], limit=2), [])
 
     async def test_in_memory_ledger_storage_two_head_and_lease_contract(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -426,70 +423,28 @@ class TestOutbox(unittest.IsolatedAsyncioTestCase):
         storage.fail_lease_exc = None
         self.assertTrue(await ob1.drain("orders", use_lease=True))
 
-    async def test_notify_pending_only_overflow_and_wait_for_work(self) -> None:
+    async def test_drain_uses_iter_unpublished_batches_and_standalone_ledger_has_no_hook(
+        self,
+    ) -> None:
         storage = _FaultyOutboxStorage()
         pub = _ControllablePublisher()
         await self._seed(storage, "orders", "s1", 1)
         await self._seed(storage, "orders", "s2", 1)
-        notified = 0
-
-        def _on_notify() -> None:
-            nonlocal notified
-            notified += 1
-
-        ob = Outbox(storage, pub, on_notify=_on_notify)
-        # No pending streams -> pending_only returns immediately without publishing
-        self.assertTrue(await ob.drain("orders", pending_only=True))
-        self.assertEqual(pub.events, [])
-
-        # notify s1 -> pending_only drains only s1; empty intersection with stream_keys returns True
-        ob.notify("orders", "s1")
-        self.assertEqual(notified, 1)
-        self.assertTrue(await ob.drain("orders", pending_only=True, stream_keys=["other"]))
-        self.assertEqual(pub.events, [])
-
-        ob.notify("orders", "s1")
-        self.assertTrue(await ob.drain("orders", pending_only=True))
-        self.assertEqual([e.entry.stream_key for e in pub.events], ["s1"])
-
-        # Overflow collapses pending set to full-scan sentinel
-        import dapr_ledger.outbox as outbox_mod
-
-        orig_cap = outbox_mod._MAX_PENDING_STREAMS
-        try:
-            outbox_mod._MAX_PENDING_STREAMS = 1
-            ob.notify("orders", "s1")
-            ob.notify("orders", "s2")
-            ob.notify("orders", "s3")
-        finally:
-            outbox_mod._MAX_PENDING_STREAMS = orig_cap
-        self.assertTrue(await ob.drain("orders", pending_only=True))
+        ob = Outbox(storage, pub)
+        self.assertTrue(await ob.drain("orders", batch_size=1))
         self.assertEqual(sorted(e.entry.stream_key for e in pub.events), ["s1", "s2"])
 
-        # wait_for_work: timeout, wake+coalesce, stop during coalesce, allow_wake=False
-        stop = asyncio.Event()
-        self.assertEqual(await ob.wait_for_work(stop, 0.01, allow_wake=False), "timeout")
-        ob.notify("orders", "s1")
-        self.assertEqual(await ob.wait_for_work(stop, 1.0, allow_wake=True, coalesce=0.01), "wake")
-        self.assertEqual(await ob.wait_for_work(stop, 0.01, allow_wake=True), "timeout")
-
-        ob.notify("orders", "s1")
-        stop_during_coalesce = asyncio.Event()
-
-        async def _set_stop() -> None:
-            await asyncio.sleep(0.01)
-            stop_during_coalesce.set()
-
-        t = asyncio.create_task(_set_stop())
-        self.assertEqual(
-            await ob.wait_for_work(stop_during_coalesce, 1.0, allow_wake=True, coalesce=0.5),
-            "stop",
-        )
-        await t
-
-        stop.set()
-        self.assertEqual(await ob.wait_for_work(stop, 1.0, allow_wake=False), "stop")
-        self.assertEqual(await ob.wait_for_work(stop, 1.0, allow_wake=True), "stop")
+        with tempfile.TemporaryDirectory() as tmp:
+            signer = LocalSigner(Path(tmp) / "standalone.pem")
+            ledger = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="stream_key",
+                storage=storage,
+                signer=signer,
+                publisher=pub,
+            )
+            self.assertIsNone(ledger._on_append)
 
 
 if __name__ == "__main__":

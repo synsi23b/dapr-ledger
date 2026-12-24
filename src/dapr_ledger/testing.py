@@ -6,7 +6,7 @@ import uuid
 from collections.abc import Callable, Collection, Sequence
 from typing import Any
 
-from dapr_ledger._internal import KeyedAsyncLock
+from dapr_ledger._internal import KeyedAsyncLock, validate_pos_int
 from dapr_ledger.errors import (
     BlobAlreadyExistsError,
     PreconditionFailedError,
@@ -24,6 +24,7 @@ from dapr_ledger.models import (
 )
 from dapr_ledger.storage import (
     LEDGER_POLICY_MARKERS,
+    LedgerStorage,
     PublishCursor,
     StoredEntry,
     checkpoint_blob_name,
@@ -32,6 +33,7 @@ from dapr_ledger.storage import (
     halt_blob_name,
     halt_stream_id,
     incident_blob_name,
+    interleave_round_robin,
     latest_checkpoint_blob,
     normalize_published_versions,
     parse_cursor_payload,
@@ -78,7 +80,7 @@ class InMemoryEventPublisher:
         self.records.clear()
 
 
-class InMemoryLedgerStorage:
+class InMemoryLedgerStorage(LedgerStorage):
     """Transactional in-memory LedgerStorage adapter with Publish Cursors and Stream Leases."""
 
     def __init__(self, *, clock: Callable[[], float] = time.time) -> None:
@@ -185,24 +187,7 @@ class InMemoryLedgerStorage:
             ]
             if items:
                 per_stream.append(items)
-        if not per_stream:
-            return []
-        if limit is None:
-            return [entry for items in per_stream for entry in items]
-        results: list[StoredEntry] = []
-        round_idx = 0
-        while len(results) < limit:
-            added = False
-            for items in per_stream:
-                if round_idx < len(items):
-                    results.append(items[round_idx])
-                    added = True
-                    if len(results) >= limit:
-                        return results
-            if not added:
-                break
-            round_idx += 1
-        return results
+        return interleave_round_robin(per_stream, limit=limit)
 
     async def get_latest(self, ledger_id: str, stream_key: str) -> StoredEntry | None:
         stream_docs = [d for d in self.docs.get(ledger_id, []) if d.get("stream_key") == stream_key]
@@ -220,8 +205,7 @@ class InMemoryLedgerStorage:
         max_version: int | None = None,
         limit: int | None = None,
     ) -> list[StoredEntry]:
-        if limit is not None and limit < 1:
-            raise ValueError("limit must be >= 1")
+        validate_pos_int("limit", limit, allow_none=True)
         stream_docs = [d for d in self.docs.get(ledger_id, []) if d.get("stream_key") == stream_key]
         if min_version > 1 or max_version is not None:
             stream_docs = [

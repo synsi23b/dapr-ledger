@@ -8,6 +8,7 @@ from typing import Any
 import httpx2
 from pydantic import ValidationError
 
+from dapr_ledger._internal import validate_pos_int
 from dapr_ledger.dapr_http import (
     ENV_API_TOKEN,
     ApiTokenArg,
@@ -32,6 +33,7 @@ from dapr_ledger.models import (
 )
 from dapr_ledger.storage import (
     LEDGER_POLICY_MARKERS,
+    LedgerStorage,
     PublishCursor,
     StoredEntry,
     deserialize_stored_entry,
@@ -39,6 +41,7 @@ from dapr_ledger.storage import (
     encode_storage_segment,
     halt_stream_id,
     inspect_stored_entry,
+    interleave_round_robin,
     normalize_published_versions,
     parse_cursor_payload,
     parse_cursor_records,
@@ -102,7 +105,7 @@ def _parse_head_version(head: Any) -> int | None:
     return None
 
 
-class DaprStateLedgerStorage(DaprClientMixin):
+class DaprStateLedgerStorage(DaprClientMixin, LedgerStorage):
     """Transactional LedgerStorage backed by Dapr State Management (/transaction + ETag)."""
 
     def __init__(
@@ -244,13 +247,18 @@ class DaprStateLedgerStorage(DaprClientMixin):
             updated = PublishCursor.from_raw(raw).advance(done_vers)
             return None if updated is None else updated.to_dict(omit_empty_extra=True)
 
-        await self._http.state_update_cas(
-            self.store_name,
-            self.pub_cursor_key(ledger_id, stream_key),
-            _advance,
-            metadata=state_ledger_metadata(ledger_id),
-            max_retries=10,
-        )
+        try:
+            await self._http.state_update_cas(
+                self.store_name,
+                self.pub_cursor_key(ledger_id, stream_key),
+                _advance,
+                metadata=state_ledger_metadata(ledger_id),
+                max_retries=10,
+            )
+        except PreconditionFailedError as exc:
+            raise ConcurrentWriteError(
+                f"Concurrent pub-cursor update for stream {stream_key!r}; retry."
+            ) from exc
 
     async def try_acquire_stream_lease(
         self,
@@ -378,18 +386,9 @@ class DaprStateLedgerStorage(DaprClientMixin):
                         st[2] = max(st[2], st[1] - _SCAN_WAVE_SIZE + 1)
                         next_active.append(st)
             if limit is not None and found_by_stream:
-                round_idx = 0
-                while len(entries) < limit:
-                    added = False
-                    for items in found_by_stream:
-                        if round_idx < len(items):
-                            entries.append(items[round_idx])
-                            added = True
-                            if len(entries) >= limit:
-                                return entries
-                    if not added:
-                        break
-                    round_idx += 1
+                entries.extend(interleave_round_robin(found_by_stream, limit=limit - len(entries)))
+                if len(entries) >= limit:
+                    return entries
             active = next_active
         if limit is None:
             for sk, _, _ in behind:
@@ -423,8 +422,7 @@ class DaprStateLedgerStorage(DaprClientMixin):
         max_version: int | None = None,
         limit: int | None = None,
     ) -> list[StoredEntry]:
-        if limit is not None and limit < 1:
-            raise ValueError("limit must be >= 1")
+        validate_pos_int("limit", limit, allow_none=True)
         meta = state_ledger_metadata(ledger_id)
         head, _ = await self._http.state_get(
             self.store_name, self.head_key(ledger_id, stream_key), metadata=meta

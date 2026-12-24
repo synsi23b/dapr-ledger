@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
-import math
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType, TracebackType
@@ -11,7 +10,14 @@ from typing import Any, Literal, Self, TypedDict, TypeVar, Unpack, overload
 
 from pydantic import BaseModel
 
-from dapr_ledger._internal import close_resource, resolve_app_id
+from dapr_ledger._internal import (
+    close_resource,
+    normalize_allowed_key_ids,
+    resolve_app_id,
+    validate_on_tamper,
+    validate_pos_float,
+    validate_pos_int,
+)
 from dapr_ledger.dapr_http import ENV_API_TOKEN, ApiTokenArg
 from dapr_ledger.errors import (
     LedgerNotConfiguredError,
@@ -41,6 +47,86 @@ class BackgroundWorkerStats:
     errors: int = 0
 
 
+_MAX_PENDING_STREAMS = 10_000
+
+
+async def _wait_event(event: asyncio.Event, timeout: float) -> bool:
+    try:
+        await asyncio.wait_for(event.wait(), timeout=timeout)
+        return True
+    except TimeoutError:
+        return False
+
+
+class _OutboxWake:
+    """Bounded per-Ledger pending Stream tracker and coalescing wake signal."""
+
+    def __init__(self) -> None:
+        self._pending: dict[str, set[str] | None] = {}
+        self._wake = asyncio.Event()
+
+    def record(self, ledger_id: str, stream_key: str) -> None:
+        if ledger_id not in self._pending:
+            self._pending[ledger_id] = {stream_key}
+        elif (pending := self._pending[ledger_id]) is not None:
+            if stream_key not in pending and len(pending) >= _MAX_PENDING_STREAMS:
+                self._pending[ledger_id] = None
+            else:
+                pending.add(stream_key)
+        self._wake.set()
+
+    def take_target_streams(
+        self,
+        ledger_id: str,
+        stream_keys: Sequence[str] | None,
+        *,
+        local_only: bool,
+    ) -> tuple[bool, Sequence[str] | None]:
+        has_pending = ledger_id in self._pending
+        pending = self._pending.pop(ledger_id, None)
+        if not local_only:
+            return True, stream_keys
+        if not has_pending:
+            return False, None
+        if pending is None:
+            return True, stream_keys
+        if stream_keys is not None:
+            matched = sorted(pending & set(stream_keys))
+            return bool(matched), matched
+        return True, sorted(pending)
+
+    async def wait(
+        self,
+        stop_event: asyncio.Event,
+        timeout: float,
+        *,
+        allow_wake: bool = True,
+        coalesce: float = 0.0,
+    ) -> Literal["stop", "wake", "timeout"]:
+        if not allow_wake:
+            return "stop" if await _wait_event(stop_event, timeout) else "timeout"
+        stop_t = asyncio.create_task(stop_event.wait())
+        wake_t = asyncio.create_task(self._wake.wait())
+        try:
+            done, _ = await asyncio.wait(
+                (stop_t, wake_t), timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+            )
+            if stop_t in done:
+                return "stop"
+            if wake_t not in done:
+                return "timeout"
+        finally:
+            for task in (stop_t, wake_t):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(stop_t, wake_t, return_exceptions=True)
+
+        self._wake.clear()
+        if coalesce > 0 and await _wait_event(stop_event, coalesce):
+            return "stop"
+        return "wake"
+
+
 class BackgroundWorker:
     """Asyncio background loop draining unpublished entries and publishing attestations."""
 
@@ -48,7 +134,7 @@ class BackgroundWorker:
         self,
         *,
         runtime: LedgerRuntime,
-        outbox: Outbox,
+        wake: _OutboxWake,
         outbox_interval: float | None,
         attest_interval: float | None,
         ledger_ids: tuple[str, ...] | None,
@@ -57,7 +143,7 @@ class BackgroundWorker:
         outbox_stream_keys: tuple[str, ...] | None = None,
     ) -> None:
         self._runtime = runtime
-        self._outbox = outbox
+        self._wake = wake
         self._outbox_interval = outbox_interval
         self._attest_interval = attest_interval
         self._ledger_ids = ledger_ids
@@ -75,13 +161,12 @@ class BackgroundWorker:
         op: str,
         ledger: Ledger[Any],
         *,
-        pending_only: bool = False,
+        stream_keys: Sequence[str] | None = None,
     ) -> bool:
         try:
             if op == "flush":
                 ok = await ledger.flush(
-                    stream_keys=self._outbox_stream_keys,
-                    pending_only=pending_only,
+                    stream_keys=self._outbox_stream_keys if stream_keys is None else stream_keys,
                     use_lease=True,
                 )
                 return not ok
@@ -180,14 +265,16 @@ class BackgroundWorker:
 
     async def _run_outbox_tick(self, *, local_only: bool) -> bool:
         had_failure = False
+        filter_local = local_only and self._outbox_stream_keys is None
         for ledger in self._target_ledgers():
             if self._stop_event.is_set():
                 return had_failure
-            if await self._run_op(
-                "flush",
-                ledger,
-                pending_only=(local_only and self._outbox_stream_keys is None),
-            ):
+            should_run, target_streams = self._wake.take_target_streams(
+                ledger.ledger_id, self._outbox_stream_keys, local_only=filter_local
+            )
+            if not should_run:
+                continue
+            if await self._run_op("flush", ledger, stream_keys=target_streams):
                 had_failure = True
         self._bump_tick("flush")
         return had_failure
@@ -196,7 +283,7 @@ class BackgroundWorker:
         backoff = False
         coalesce = min(0.1, interval)
         while not self._stop_event.is_set():
-            trigger = await self._outbox.wait_for_work(
+            trigger = await self._wake.wait(
                 self._stop_event, interval, allow_wake=not backoff, coalesce=coalesce
             )
             if trigger == "stop" or self._stop_event.is_set():
@@ -281,11 +368,6 @@ class _RuntimeConfig:
     worker_on_error: Callable[[str, str, Exception], Any] | None = None
 
 
-def _validate_interval(name: str, interval: float | None) -> None:
-    if interval is not None and (not math.isfinite(interval) or interval <= 0):
-        raise ValueError(f"{name} must be finite and > 0 (or None)")
-
-
 def _validate_stream_keys(stream_keys: Iterable[str] | None) -> tuple[str, ...] | None:
     if stream_keys is None:
         return None
@@ -301,6 +383,7 @@ class LedgerRuntime:
     def __init__(self) -> None:
         self._config: _RuntimeConfig | None = None
         self._outbox: Outbox | None = None
+        self._outbox_wake: _OutboxWake | None = None
         self._ledgers: dict[str, Ledger[Any]] = {}
         self._worker: BackgroundWorker | None = None
         self._worker_stopped_by_user: bool = False
@@ -382,16 +465,22 @@ class LedgerRuntime:
         worker_on_error: Callable[[str, str, Exception], Any] | None = None,
     ) -> None:
         """Configure this runtime."""
-        if snapshot_interval is not None and snapshot_interval < 1:
-            raise ValueError("snapshot_interval must be >= 1 or None")
-        if on_tamper not in ("halt", "continue"):
-            raise ValueError("on_tamper must be 'halt' or 'continue'")
-        _validate_interval("outbox_interval", outbox_interval)
-        _validate_interval("attest_interval", attest_interval)
-        _validate_interval("outbox_lease_ttl", outbox_lease_ttl)
+        resolved_snapshot_interval = validate_pos_int(
+            "snapshot_interval", snapshot_interval, allow_none=True
+        )
+        resolved_on_tamper = validate_on_tamper(on_tamper)
+        resolved_outbox_interval = validate_pos_float(
+            "outbox_interval", outbox_interval, allow_none=True
+        )
+        resolved_attest_interval = validate_pos_float(
+            "attest_interval", attest_interval, allow_none=True
+        )
+        resolved_lease_ttl = validate_pos_float(
+            "outbox_lease_ttl", outbox_lease_ttl, allow_none=True
+        )
         resolved_stream_keys = _validate_stream_keys(outbox_stream_keys)
         resolved_app_id = resolve_app_id(app_id)
-        allowed_set = frozenset(allowed_key_ids) if allowed_key_ids is not None else None
+        allowed_set = normalize_allowed_key_ids(allowed_key_ids)
         owns_publisher = publisher is None
         resolved_publisher = publisher or DaprEventPublisher(
             dapr_http_url=dapr_http_url,
@@ -413,13 +502,13 @@ class LedgerRuntime:
             ledger_module_version=ledger_module_version,
             key_resolver=key_resolver,
             allowed_key_ids=allowed_set,
-            snapshot_interval=snapshot_interval,
-            on_tamper=on_tamper,
+            snapshot_interval=resolved_snapshot_interval,
+            on_tamper=resolved_on_tamper,
             owns_publisher=owns_publisher,
             background_worker=background_worker,
-            outbox_interval=outbox_interval,
-            attest_interval=attest_interval,
-            outbox_lease_ttl=outbox_lease_ttl,
+            outbox_interval=resolved_outbox_interval,
+            attest_interval=resolved_attest_interval,
+            outbox_lease_ttl=resolved_lease_ttl,
             outbox_stream_keys=resolved_stream_keys,
             run_on_start=run_on_start,
             worker_on_error=worker_on_error,
@@ -429,17 +518,22 @@ class LedgerRuntime:
             resolved_publisher,
             app_id=resolved_app_id,
             ledger_module_version=ledger_module_version,
-            lease_ttl=outbox_lease_ttl,
-            on_notify=self._ensure_background_worker,
+            lease_ttl=resolved_lease_ttl,
         )
+        self._outbox_wake = _OutboxWake()
         self._ledgers.clear()
         self._retire_prev_state(prev_cfg, prev_worker)
+        self._ensure_background_worker()
+
+    def _on_entry_appended(self, ledger_id: str, stream_key: str) -> None:
+        if self._outbox_wake is not None:
+            self._outbox_wake.record(ledger_id, stream_key)
         self._ensure_background_worker()
 
     def _spawn_worker(
         self,
         *,
-        outbox: Outbox,
+        wake: _OutboxWake,
         outbox_interval: float | None,
         attest_interval: float | None,
         ledger_ids: tuple[str, ...] | None,
@@ -449,7 +543,7 @@ class LedgerRuntime:
     ) -> BackgroundWorker:
         worker = BackgroundWorker(
             runtime=self,
-            outbox=outbox,
+            wake=wake,
             outbox_interval=outbox_interval,
             attest_interval=attest_interval,
             ledger_ids=ledger_ids,
@@ -466,7 +560,7 @@ class LedgerRuntime:
             return self._worker
         if (
             self._config is None
-            or self._outbox is None
+            or self._outbox_wake is None
             or not self._config.background_worker
             or self._worker_stopped_by_user
         ):
@@ -478,7 +572,7 @@ class LedgerRuntime:
         except RuntimeError:
             return None
         return self._spawn_worker(
-            outbox=self._outbox,
+            wake=self._outbox_wake,
             outbox_interval=self._config.outbox_interval,
             attest_interval=self._config.attest_interval,
             ledger_ids=None,
@@ -540,8 +634,8 @@ class LedgerRuntime:
         """Return a configured Ledger instance by ledger_id."""
         if self._config is None:
             raise LedgerNotConfiguredError("dapr_ledger is not configured; call configure() first.")
-        if on_tamper is not None and on_tamper not in ("halt", "continue"):
-            raise ValueError("on_tamper must be 'halt' or 'continue'")
+        if on_tamper is not None:
+            validate_on_tamper(on_tamper)
         clean_id = validate_identifier(ledger_id.strip(), field_name="ledger_id", is_ledger_id=True)
         existing = self._ledgers.get(clean_id)
         if existing is not None:
@@ -573,6 +667,7 @@ class LedgerRuntime:
             snapshot_interval=self._config.snapshot_interval,
             on_tamper=on_tamper or self._config.on_tamper,
             outbox=self._outbox,
+            on_append=self._on_entry_appended,
         )
         self._ledgers[clean_id] = ledger
         if worker := self._ensure_background_worker():
@@ -590,14 +685,18 @@ class LedgerRuntime:
         outbox_stream_keys: Iterable[str] | None = None,
     ) -> BackgroundWorker:
         """Start background outbox-retry and head-attestation loops on this runtime."""
-        if self._config is None or self._outbox is None:
+        if self._config is None or self._outbox_wake is None:
             raise LedgerNotConfiguredError("dapr_ledger is not configured; call configure() first.")
         if self._worker is not None and self._worker.is_running:
             raise RuntimeError("Background worker is already running")
         if outbox_interval is None and attest_interval is None:
             raise ValueError("At least one of outbox_interval or attest_interval must be set")
-        _validate_interval("outbox_interval", outbox_interval)
-        _validate_interval("attest_interval", attest_interval)
+        resolved_outbox_interval = validate_pos_float(
+            "outbox_interval", outbox_interval, allow_none=True
+        )
+        resolved_attest_interval = validate_pos_float(
+            "attest_interval", attest_interval, allow_none=True
+        )
         resolved_ids: tuple[str, ...] | None = None
         if ledger_ids is not None:
             resolved_ids = tuple(
@@ -611,9 +710,9 @@ class LedgerRuntime:
         )
         self._worker_stopped_by_user = False
         return self._spawn_worker(
-            outbox=self._outbox,
-            outbox_interval=outbox_interval,
-            attest_interval=attest_interval,
+            wake=self._outbox_wake,
+            outbox_interval=resolved_outbox_interval,
+            attest_interval=resolved_attest_interval,
             ledger_ids=resolved_ids,
             on_error=on_error,
             run_on_start=run_on_start,
@@ -659,6 +758,7 @@ class LedgerRuntime:
         self._worker_stopped_by_user = False
         self._config = None
         self._outbox = None
+        self._outbox_wake = None
         self._ledgers.clear()
         self._retire_prev_state(prev_cfg, prev_worker)
 

@@ -337,7 +337,7 @@ class TestDaprStateEdgeCases(unittest.IsolatedAsyncioTestCase):
                 "state_save",
                 side_effect=PreconditionFailedError("etag conflict"),
             ):
-                with self.assertRaises(PreconditionFailedError):
+                with self.assertRaises(ConcurrentWriteError):
                     await storage.mark_published("orders", "s1", 1)
 
             # Delete entry while keeping head -> get_latest returns missing_head_entry

@@ -18,7 +18,7 @@ Pub cursor (updated only by background worker): pub_cursors / pub-cursor -> (pub
 1. **Zero outbox-cursor contention on append.** `append_entry()` updates only the write head and immutable entry — never the publisher cursor or entries' `"published"` flags.
 2. **O(1) cursor size forever.** Even a prolonged broker outage leaves `pub-cursor` at ~30 bytes per **Stream**, with zero append-vs-drainer contention.
 3. **Strict FIFO wave draining + leases.** `Outbox.drain()` (exposed via `Ledger.flush() -> bool`) drains round-robin waves across streams (defaults `batch_size=50`, `stream_batch_size=25`, `publish_concurrency=16`), never publishing a later version of a failed stream ahead of an earlier version, and caches per-stream leases (15s TTL by default) inside `Outbox` so storage adapters stay stateless on leases.
-4. **Outbox-only with wake-on-append & explicit `flush()`.** `Ledger.append()` always notifies `Outbox` (which tracks bounded pending streams and wakes `BackgroundWorker` with brief coalescing, backing off to `outbox_interval` on failures) and returns immediately. Scripts or CronJobs without a background worker call `await ledger.flush()`, `await runtime.flush()`, or `await runtime.close(drain=True)`.
+4. **Outbox-only with wake-on-append & explicit `flush()`.** `Ledger.append()` invokes `LedgerRuntime`'s `on_append` hook (which records bounded pending streams and wakes `BackgroundWorker` with brief coalescing, backing off to `outbox_interval` on failures) and returns immediately. Scripts or CronJobs without a background worker call `await ledger.flush()`, `await runtime.flush()`, or `await runtime.close(drain=True)`.
 
 ---
 
@@ -26,12 +26,12 @@ Pub cursor (updated only by background worker): pub_cursors / pub-cursor -> (pub
 
 ### Producer Write & Outbox-Only Publishing (`ledger.py`, `publisher.py`)
 - `Ledger.append()` ([`src/dapr_ledger/ledger.py`](../src/dapr_ledger/ledger.py)) acquires a per-**Stream** `KeyedAsyncLock`, verifies head continuity, computes the JCS + SHA-256 `entry_hash` and `ES256` signature, and calls `storage.append_entry(ledger_id, record)` so the **Entry** is durably persisted.
-- Every backend uses **outbox-only publishing**: `append()` calls `Outbox.notify(ledger_id, stream_key)` to record the stream and wake `BackgroundWorker`, returning immediately without blocking on Pub/Sub.
+- Every backend uses **outbox-only publishing**: `append()` notifies `LedgerRuntime`/`BackgroundWorker` via `on_append` (recording the stream and waking the loop) and returns immediately without blocking on Pub/Sub; `Outbox` itself stays a pure FIFO and `Stream Lease` drainer.
 - Short-lived scripts or processes running with `background_worker=False` call `await ledger.flush()`, `await runtime.flush()`, `await dapr_ledger.flush()`, or `await runtime.close(drain=True)` to publish immediately via `DaprEventPublisher.publish(topic, event)` ([`src/dapr_ledger/publisher.py`](../src/dapr_ledger/publisher.py)) -> `POST /v1.0/publish/{pubsub}/{topic}`.
 
 ### Background Retry & Head Attestations (`registry.py`, `outbox.py`, `ledger.py`)
 - `LedgerRuntime` ([`src/dapr_ledger/registry.py`](../src/dapr_ledger/registry.py)) auto-starts `BackgroundWorker` with defaults `outbox_interval=5.0`s, `attest_interval=300.0`s, `outbox_lease_ttl=15.0`s, and `run_on_start=True`.
-- The **Outbox** loop waits via `Outbox.wait_for_work(...)` (coalesced up to `min(0.1, outbox_interval)`) and sweeps all streams on timer ticks, backing off to `outbox_interval` whenever `Outbox.drain()` returns `False`.
+- The **Outbox** loop waits on `BackgroundWorker`'s internal wake tracker (coalesced up to `min(0.1, outbox_interval)`) and sweeps all streams on timer ticks, backing off to `outbox_interval` whenever `Outbox.drain()` returns `False`.
 - `Ledger.flush(stream_keys=None, batch_size=50, stream_batch_size=25, publish_concurrency=16, lease_ttl=None, use_lease=False) -> bool` delegates to `Outbox.drain(...)` ([`src/dapr_ledger/outbox.py`](../src/dapr_ledger/outbox.py)):
   - Reads unpublished **Entries** via the mandatory `LedgerStorage.list_unpublished(..., stream_keys, exclude_streams)` contract.
   - Acquires per-stream leases via stateless `LedgerStorage.try_acquire_stream_lease(...)` (2/3-TTL local cache owned by `Outbox`).

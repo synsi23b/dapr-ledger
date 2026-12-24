@@ -15,7 +15,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, utils
 from pydantic import ValidationError
 
-from dapr_ledger._internal import _cap_str, normalize_timestamp, parse_utc_timestamp
+from dapr_ledger._internal import _cap_str, normalize_timestamp, parse_utc_timestamp, utc_now_iso
 from dapr_ledger.allowlist import AllowlistDenialReason, AllowlistPolicy
 from dapr_ledger.errors import KeyNotFoundError
 from dapr_ledger.jcs import canonicalize
@@ -37,8 +37,9 @@ from dapr_ledger.schema import (
     UnregisteredSchemaVersionError,
     extract_schema_version,
 )
-from dapr_ledger.signing import KeyResolver, is_supported_algorithm
+from dapr_ledger.signing import KeyResolver, Signer, is_supported_algorithm
 from dapr_ledger.storage import stored_entry_to_dict
+from dapr_ledger.version import __version__
 
 logger = logging.getLogger(__name__)
 
@@ -216,6 +217,37 @@ async def verify_head_attestation(
 def canonical_snapshot_digest(data: StreamSnapshotData) -> bytes:
     """Compute the SHA-256 digest over the RFC 8785 (JCS) canonical Stream Snapshot body."""
     return hashlib.sha256(canonicalize(data.model_dump(mode="json", exclude_none=True))).digest()
+
+
+async def sign_stream_snapshot(
+    signer: Signer,
+    *,
+    app_id: str,
+    ledger_id: str,
+    stream_key: str,
+    version: int,
+    entry_hash: str,
+    ledger_module_version: str = __version__,
+) -> StreamSnapshot:
+    """Build and sign a StreamSnapshot using the canonical JCS snapshot digest."""
+    data = StreamSnapshotData(
+        app_id=app_id,
+        ledger_id=ledger_id,
+        ledger_module_version=ledger_module_version,
+        stream_key=stream_key,
+        version=version,
+        entry_hash=entry_hash,
+        created_at=utc_now_iso(),
+    )
+    digest = canonical_snapshot_digest(data)
+    sig_bytes = await signer.sign(digest)
+    return StreamSnapshot(
+        snapshot=data,
+        snapshot_hash=digest.hex(),
+        key_id=signer.key_id,
+        algorithm=signer.algorithm,
+        signature=base64.b64encode(sig_bytes).decode("ascii"),
+    )
 
 
 async def verify_stream_snapshot(

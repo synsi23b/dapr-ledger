@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import logging
 from collections.abc import Collection
 from dataclasses import dataclass
@@ -18,13 +17,11 @@ from dapr_ledger.models import (
     LedgerEntryData,
     LedgerPolicyMarker,
     LedgerPolicyRecord,
-    StreamSnapshot,
-    StreamSnapshotData,
 )
-from dapr_ledger.signing import KeyResolver, Signer, is_supported_algorithm
+from dapr_ledger.signing import KeyResolver, Signer, is_authorized_signer
 from dapr_ledger.storage import CheckpointStorage, LedgerStorage, inspect_stored_entry
 from dapr_ledger.verification import (
-    canonical_snapshot_digest,
+    sign_stream_snapshot,
     verify_chain,
     verify_stream_snapshot,
 )
@@ -189,9 +186,12 @@ class ProducerChainResetSeal:
         self._can_reset = False
 
     def _signer_authorized(self) -> bool:
-        return (
-            self._allowed_key_ids is None or self._signer.key_id in self._allowed_key_ids
-        ) and is_supported_algorithm(self._signer.algorithm, self._key_resolver)
+        return is_authorized_signer(
+            self._signer.key_id,
+            self._signer.algorithm,
+            self._key_resolver,
+            allowed_key_ids=self._allowed_key_ids,
+        )
 
     async def _read_state(self) -> _PersistedState:
         return await _read_producer_policy_state(
@@ -199,23 +199,14 @@ class ProducerChainResetSeal:
         )
 
     async def _write_policy(self, version: int, entry_hash: str) -> None:
-        data = StreamSnapshotData(
+        snap = await sign_stream_snapshot(
+            self._signer,
             app_id=self._app_id,
             ledger_id=self._ledger_id,
-            ledger_module_version=self._ledger_module_version,
             stream_key=POLICY_STREAM_KEY,
             version=version,
             entry_hash=entry_hash,
-            created_at=utc_now_iso(),
-        )
-        digest = canonical_snapshot_digest(data)
-        sig = base64.b64encode(await self._signer.sign(digest)).decode("ascii")
-        snap = StreamSnapshot(
-            snapshot=data,
-            snapshot_hash=digest.hex(),
-            key_id=self._signer.key_id,
-            algorithm=self._signer.algorithm,
-            signature=sig,
+            ledger_module_version=self._ledger_module_version,
         )
         await self._storage.put_snapshot(self._ledger_id, snap)
 
@@ -258,7 +249,7 @@ class ProducerChainResetSeal:
                     )
                 if not self._signer_authorized():
                     raise LedgerPolicyError(
-                        "on_tamper='continue' requires an authorized ES256 signer for ledger "
+                        "on_tamper='continue' requires an authorized signer for ledger "
                         f"{self._ledger_id!r}"
                     )
                 if state == "unset":
@@ -277,7 +268,7 @@ class ProducerChainResetSeal:
                 if not self._signer_authorized():
                     raise LedgerPolicyError(
                         f"Cannot seal opt-in ledger {self._ledger_id!r} "
-                        "without an authorized ES256 signer"
+                        "without an authorized signer"
                     )
                 await self._write_policy(2, POLICY_SEALED_HASH)
             self._can_reset = False

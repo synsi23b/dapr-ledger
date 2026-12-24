@@ -2,15 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import math
 import socket
 import time
 import uuid
 from collections import defaultdict
 from collections.abc import Callable, Sequence
-from typing import Any, Literal
+from typing import Any
 
-from dapr_ledger._internal import normalize_timestamp
+from dapr_ledger._internal import normalize_timestamp, validate_pos_float, validate_pos_int
 from dapr_ledger.models import LedgerEntryAppendedEvent, LedgerEntryData
 from dapr_ledger.publisher import EventPublisher
 from dapr_ledger.storage import (
@@ -27,25 +26,7 @@ DEFAULT_BATCH_SIZE = 50
 DEFAULT_STREAM_BATCH_SIZE = 25
 DEFAULT_PUBLISH_CONCURRENCY = 16
 DEFAULT_LEASE_TTL = 15.0
-_MAX_PENDING_STREAMS = 10_000
-
-
-def _validate_pos_int(name: str, value: int) -> None:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise ValueError(f"{name} must be >= 1")
-
-
-def _validate_opt_ttl(ttl: float | None) -> None:
-    if ttl is not None and (isinstance(ttl, bool) or not math.isfinite(ttl) or ttl <= 0):
-        raise ValueError("lease_ttl must be finite and > 0 (or None)")
-
-
-async def _wait_event(event: asyncio.Event, timeout: float) -> bool:
-    try:
-        await asyncio.wait_for(event.wait(), timeout=timeout)
-        return True
-    except TimeoutError:
-        return False
+_MAX_LEASE_CACHE = 10_000
 
 
 def stored_entry_to_event(
@@ -102,9 +83,8 @@ class Outbox:
         worker_id: str | None = None,
         lease_ttl: float | None = DEFAULT_LEASE_TTL,
         clock: Callable[[], float] = time.monotonic,
-        on_notify: Callable[[], Any] | None = None,
     ) -> None:
-        _validate_opt_ttl(lease_ttl)
+        validate_pos_float("lease_ttl", lease_ttl, allow_none=True)
         if worker_id is not None and (not isinstance(worker_id, str) or not worker_id.strip()):
             raise ValueError("worker_id must be a non-empty string")
         self._storage = storage
@@ -114,48 +94,12 @@ class Outbox:
         self._worker_id = worker_id or f"{socket.gethostname()}-{uuid.uuid4().hex[:8]}"
         self._lease_ttl = lease_ttl
         self._clock = clock
-        self._on_notify = on_notify
         self._lease_cache: dict[tuple[str, str], tuple[float, float]] = {}
-        self._pending: dict[str, set[str] | None] = {}
-        self._wake = asyncio.Event()
 
     @property
     def worker_id(self) -> str:
         """Identifier used as owner when claiming Stream Leases."""
         return self._worker_id
-
-    def notify(self, ledger_id: str, stream_key: str) -> None:
-        """Record a locally pending Stream, wake waiters, and invoke on_notify."""
-        if ledger_id not in self._pending:
-            self._pending[ledger_id] = {stream_key}
-        elif (pending := self._pending[ledger_id]) is not None:
-            if stream_key not in pending and len(pending) >= _MAX_PENDING_STREAMS:
-                self._pending[ledger_id] = None
-            else:
-                pending.add(stream_key)
-        self._wake.set()
-        if self._on_notify is not None:
-            self._on_notify()
-
-    def _resolve_target_streams(
-        self,
-        ledger_id: str,
-        stream_keys: Sequence[str] | None,
-        *,
-        pending_only: bool,
-    ) -> tuple[bool, Sequence[str] | None]:
-        has_pending = ledger_id in self._pending
-        pending = self._pending.pop(ledger_id, None)
-        if not pending_only:
-            return True, stream_keys
-        if not has_pending:
-            return False, None
-        if pending is None:
-            return True, stream_keys
-        if stream_keys is not None:
-            matched = sorted(pending & set(stream_keys))
-            return bool(matched), matched
-        return True, sorted(pending)
 
     async def _acquire_leases(
         self,
@@ -197,11 +141,11 @@ class Outbox:
             else:
                 self._lease_cache.pop((ledger_id, sk), None)
                 unleased.add(sk)
-        if len(self._lease_cache) > _MAX_PENDING_STREAMS:
+        if len(self._lease_cache) > _MAX_LEASE_CACHE:
             for k in [k for k, (exp, _ttl) in self._lease_cache.items() if exp <= now]:
                 self._lease_cache.pop(k, None)
-            if len(self._lease_cache) > _MAX_PENDING_STREAMS:
-                overflow = len(self._lease_cache) - _MAX_PENDING_STREAMS
+            if len(self._lease_cache) > _MAX_LEASE_CACHE:
+                overflow = len(self._lease_cache) - _MAX_LEASE_CACHE
                 for k, _ in sorted(self._lease_cache.items(), key=lambda kv: kv[1][0])[:overflow]:
                     self._lease_cache.pop(k, None)
         return active, unleased
@@ -212,7 +156,6 @@ class Outbox:
         *,
         topic: str = "ledger-entries",
         stream_keys: Sequence[str] | None = None,
-        pending_only: bool = False,
         batch_size: int = DEFAULT_BATCH_SIZE,
         stream_batch_size: int = DEFAULT_STREAM_BATCH_SIZE,
         publish_concurrency: int = DEFAULT_PUBLISH_CONCURRENCY,
@@ -220,23 +163,14 @@ class Outbox:
         use_lease: bool = False,
     ) -> bool:
         """Drain unpublished Entries in strict per-Stream FIFO waves; return True if clean."""
-        _validate_pos_int("batch_size", batch_size)
-        _validate_pos_int("stream_batch_size", stream_batch_size)
-        _validate_pos_int("publish_concurrency", publish_concurrency)
-        _validate_opt_ttl(lease_ttl)
-
-        should_run, target_streams = self._resolve_target_streams(
-            ledger_id, stream_keys, pending_only=pending_only
-        )
-        if not should_run:
-            return True
+        validate_pos_int("batch_size", batch_size)
+        validate_pos_int("stream_batch_size", stream_batch_size)
+        validate_pos_int("publish_concurrency", publish_concurrency)
+        validate_pos_float("lease_ttl", lease_ttl, allow_none=True)
 
         effective_ttl = (self._lease_ttl if lease_ttl is None else lease_ttl) if use_lease else None
         had_failures = False
         excluded: set[str] = set()
-        iter_batches = getattr(self._storage, "iter_unpublished_batches", None)
-        discovery = dict(limit=batch_size, stream_keys=target_streams, exclude_streams=excluded)
-        batches = iter_batches(ledger_id, **discovery) if callable(iter_batches) else None
         sem = asyncio.Semaphore(publish_concurrency)
 
         async def _publish_one(sk: str, ver: int, raw_entry: StoredEntry) -> tuple[str, int, bool]:
@@ -264,15 +198,13 @@ class Outbox:
             if drop_queue:
                 active_queues.pop(sk, None)
 
-        while True:
+        async for docs in self._storage.iter_unpublished_batches(
+            ledger_id,
+            limit=batch_size,
+            stream_keys=stream_keys,
+            exclude_streams=excluded,
+        ):
             prev_excluded = len(excluded)
-            docs = await (
-                anext(batches, [])
-                if batches is not None
-                else self._storage.list_unpublished(ledger_id, **discovery)
-            )
-            if not docs:
-                break
 
             by_stream: dict[str, list[tuple[int, StoredEntry]]] = defaultdict(list)
             for raw in docs:
@@ -336,41 +268,7 @@ class Outbox:
                     )
                 )
 
-            if batches is None and len(docs) < batch_size:
-                break
             if batch_marked == 0 and len(excluded) == prev_excluded:
                 break
 
         return not had_failures
-
-    async def wait_for_work(
-        self,
-        stop_event: asyncio.Event,
-        timeout: float,
-        *,
-        allow_wake: bool = True,
-        coalesce: float = 0.0,
-    ) -> Literal["stop", "wake", "timeout"]:
-        """Wait for stop_event, a notify() wake, or timeout, optionally coalescing bursts."""
-        if not allow_wake:
-            return "stop" if await _wait_event(stop_event, timeout) else "timeout"
-        stop_t = asyncio.create_task(stop_event.wait())
-        wake_t = asyncio.create_task(self._wake.wait())
-        try:
-            done, _ = await asyncio.wait(
-                (stop_t, wake_t), timeout=timeout, return_when=asyncio.FIRST_COMPLETED
-            )
-            if stop_t in done:
-                return "stop"
-            if wake_t not in done:
-                return "timeout"
-        finally:
-            for task in (stop_t, wake_t):
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(stop_t, wake_t, return_exceptions=True)
-
-        self._wake.clear()
-        if coalesce > 0 and await _wait_event(stop_event, coalesce):
-            return "stop"
-        return "wake"

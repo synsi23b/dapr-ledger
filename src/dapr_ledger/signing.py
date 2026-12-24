@@ -5,7 +5,7 @@ import logging
 import os
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -54,6 +54,19 @@ def is_supported_algorithm(algorithm: str, key_resolver: KeyResolver) -> bool:
     """Return True when algorithm is accepted by key_resolver."""
     return algorithm == "ES256" or (
         algorithm == UNSIGNED_ALGORITHM and isinstance(key_resolver, NoopKeyResolver)
+    )
+
+
+def is_authorized_signer(
+    key_id: str,
+    algorithm: str,
+    key_resolver: KeyResolver,
+    *,
+    allowed_key_ids: Collection[str] | None = None,
+) -> bool:
+    """Return True when key_id is allowed and algorithm is supported by key_resolver."""
+    return (allowed_key_ids is None or key_id in allowed_key_ids) and is_supported_algorithm(
+        algorithm, key_resolver
     )
 
 

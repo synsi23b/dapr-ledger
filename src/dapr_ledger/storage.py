@@ -2,16 +2,25 @@ from __future__ import annotations
 
 import json
 import logging
-import math
-from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from abc import ABC, abstractmethod
+from collections.abc import (
+    AsyncIterator,
+    Callable,
+    Collection,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Protocol, TypeVar
+from itertools import zip_longest
+from typing import Any, Protocol, TypeVar, cast
 from urllib.parse import quote
 
 from pydantic import BaseModel, ValidationError
 
-from dapr_ledger._internal import normalize_timestamp
+from dapr_ledger._internal import normalize_timestamp, validate_pos_float, validate_pos_int
 from dapr_ledger.errors import ConcurrentWriteError, LedgerTamperedError, StorageUnavailableError
 from dapr_ledger.models import (
     CheckpointRecord,
@@ -162,7 +171,21 @@ def deserialize_stored_entry(raw: Mapping[str, Any]) -> StoredEntry:
             continue
         canon = _COMPACT_TO_CANON.get(key, key)
         if canon in data:
-            return {"version": data.get("version"), "corrupted_duplicate_alias": True}
+            sk = (
+                data["stream_key"]
+                if "stream_key" in data
+                else (raw["stream_key"] if "stream_key" in raw else raw.get("sk"))
+            )
+            ver = (
+                data["version"]
+                if "version" in data
+                else (raw["version"] if "version" in raw else raw.get("v"))
+            )
+            return {
+                "stream_key": sk,
+                "version": ver,
+                "corrupted_duplicate_alias": True,
+            }
         data[canon] = val
     if "prev_hash" not in data and "entry_hash" in data:
         data["prev_hash"] = None
@@ -240,19 +263,23 @@ def deserialize_stream_snapshot(
     return snap
 
 
-class LedgerStorage(Protocol):
+class LedgerStorage(ABC):
     """Persistence seam for Ledger Streams."""
 
+    @abstractmethod
     async def ensure_indexes(self, ledger_id: str) -> None: ...
 
+    @abstractmethod
     async def append_entry(
         self, ledger_id: str, record: StoredLedgerEntry
     ) -> StoredLedgerEntry: ...
 
+    @abstractmethod
     async def mark_published(
         self, ledger_id: str, stream_key: str, versions: int | Sequence[int]
     ) -> None: ...
 
+    @abstractmethod
     async def list_unpublished(
         self,
         ledger_id: str,
@@ -262,6 +289,29 @@ class LedgerStorage(Protocol):
         exclude_streams: Collection[str] | None = None,
     ) -> list[StoredEntry]: ...
 
+    async def iter_unpublished_batches(
+        self,
+        ledger_id: str,
+        *,
+        limit: int | None,
+        stream_keys: Sequence[str] | None = None,
+        exclude_streams: Collection[str] = (),
+    ) -> AsyncIterator[list[StoredEntry]]:
+        """Yield unpublished Entry batches until exhausted; observes live exclude_streams."""
+        while True:
+            docs = await self.list_unpublished(
+                ledger_id,
+                limit=limit,
+                stream_keys=stream_keys,
+                exclude_streams=exclude_streams,
+            )
+            if not docs:
+                return
+            yield docs
+            if limit is None or len(docs) < limit:
+                return
+
+    @abstractmethod
     async def try_acquire_stream_lease(
         self,
         ledger_id: str,
@@ -271,8 +321,10 @@ class LedgerStorage(Protocol):
         ttl_seconds: float = 15.0,
     ) -> bool: ...
 
+    @abstractmethod
     async def get_latest(self, ledger_id: str, stream_key: str) -> StoredEntry | None: ...
 
+    @abstractmethod
     async def get_history(
         self,
         ledger_id: str,
@@ -283,12 +335,15 @@ class LedgerStorage(Protocol):
         limit: int | None = None,
     ) -> list[StoredEntry]: ...
 
+    @abstractmethod
     async def put_snapshot(self, ledger_id: str, snapshot: StreamSnapshot) -> None: ...
 
+    @abstractmethod
     async def get_latest_snapshot(
         self, ledger_id: str, stream_key: str
     ) -> StreamSnapshot | None: ...
 
+    @abstractmethod
     async def list_stream_keys(self, ledger_id: str) -> list[str]: ...
 
 
@@ -599,8 +654,7 @@ def resolve_unpublished_filter(
     exclude_streams: Collection[str] | None,
 ) -> tuple[list[str] | None, frozenset[str]]:
     """Validate limit >= 1 and normalize (stream_keys, exclude_streams)."""
-    if limit is not None and (isinstance(limit, bool) or limit < 1):
-        raise ValueError("limit must be >= 1")
+    validate_pos_int("limit", limit, allow_none=True)
     excluded = frozenset(exclude_streams) if exclude_streams else frozenset()
     if stream_keys is not None:
         return sorted({s for s in stream_keys if s not in excluded}), excluded
@@ -609,45 +663,28 @@ def resolve_unpublished_filter(
 
 def validate_lease_request(owner: str, ttl_seconds: float) -> None:
     """Validate Stream Lease owner and finite positive TTL."""
-    if (
-        isinstance(ttl_seconds, bool)
-        or not isinstance(ttl_seconds, (int, float))
-        or not math.isfinite(ttl_seconds)
-        or ttl_seconds <= 0
-    ):
-        raise ValueError("ttl_seconds must be finite and > 0")
+    validate_pos_float("ttl_seconds", ttl_seconds)
     if not isinstance(owner, str) or not owner.strip():
         raise ValueError("owner is required")
 
 
-def select_unpublished_versions(
-    behind: Sequence[tuple[str, int, PublishCursor]],
+_TItem = TypeVar("_TItem")
+_ROUND_ROBIN_SENTINEL = object()
+
+
+def interleave_round_robin(
+    groups: Sequence[Sequence[_TItem]],
     *,
-    limit: int | None,
-) -> list[tuple[str, int]]:
-    """Select unpublished (stream_key, version) pairs, round-robin when limit is set."""
-    pairs: list[tuple[str, int]] = []
+    limit: int | None = None,
+) -> list[_TItem]:
+    """Flatten groups stream-by-stream when limit is None, or round-robin up to limit."""
     if limit is None:
-        for sk, head_ver, cur in behind:
-            pairs.extend(
-                (sk, v)
-                for v in range(cur.published_through + 1, head_ver + 1)
-                if v not in cur.extra
-            )
-        return pairs
-    active = [[sk, cur.published_through + 1, head_ver, cur.extra] for sk, head_ver, cur in behind]
-    while active and len(pairs) < limit:
-        next_active: list[list[Any]] = []
-        for state in active:
-            sk, cur_v, head_ver, extra = state
-            while cur_v <= head_ver and cur_v in extra:
-                cur_v += 1
-            if cur_v <= head_ver:
-                pairs.append((sk, cur_v))
-                state[1] = cur_v + 1
-                if state[1] <= head_ver:
-                    next_active.append(state)
-                if len(pairs) >= limit:
-                    break
-        active = next_active
-    return pairs
+        return [item for group in groups for item in group]
+    out: list[_TItem] = []
+    for wave in zip_longest(*groups, fillvalue=_ROUND_ROBIN_SENTINEL):
+        for item in wave:
+            if item is not _ROUND_ROBIN_SENTINEL:
+                out.append(cast(_TItem, item))
+                if len(out) >= limit:
+                    return out
+    return out

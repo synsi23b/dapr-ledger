@@ -8,9 +8,11 @@ from collections.abc import Callable, Collection, Sequence
 from types import TracebackType
 from typing import Any, Self
 
+from dapr_ledger._internal import validate_pos_int
 from dapr_ledger.errors import ConcurrentWriteError
 from dapr_ledger.models import StoredLedgerEntry, StreamSnapshot, validate_identifier
 from dapr_ledger.storage import (
+    LedgerStorage,
     PublishCursor,
     StoredEntry,
     deserialize_stored_entry,
@@ -74,7 +76,7 @@ def _row_to_stored_entry(row: tuple[Any, ...]) -> StoredEntry:
     return deserialize_stored_entry(data)
 
 
-class PostgresLedgerStorage:
+class PostgresLedgerStorage(LedgerStorage):
     """Transactional PostgreSQL LedgerStorage with immutable entries and two-head cursors.
 
     Persists immutable entries in `{schema}.{table_prefix}_entries` and snapshots in
@@ -510,8 +512,7 @@ class PostgresLedgerStorage:
     ) -> list[StoredEntry]:
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
         stream_key = validate_identifier(stream_key, field_name="stream_key")
-        if limit is not None and limit < 1:
-            raise ValueError("limit must be >= 1")
+        validate_pos_int("limit", limit, allow_none=True)
         if max_version is not None and max_version < min_version:
             return []
         sql, _, _ = _require_psycopg()

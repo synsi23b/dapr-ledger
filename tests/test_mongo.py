@@ -663,11 +663,20 @@ class TestCompactEntryStorageCodec(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(compact_v2["ph"], "a" * 64)
         self.assertEqual(deserialize_stored_entry({**compact_v2, "_id": "oid-1"}), v2)
 
-        # Colliding compact + verbose alias fails closed and is rejected by verify_chain
+        # Colliding compact + verbose alias preserves identity and is rejected by verify_chain
         collided = {**compact_v2, "schema_version": 99}
         decoded_bad = deserialize_stored_entry(collided)
         self.assertIsInstance(decoded_bad, dict)
         self.assertTrue(decoded_bad["corrupted_duplicate_alias"])  # type: ignore[index]
+        self.assertEqual(decoded_bad["stream_key"], "ord-1")  # type: ignore[index]
+        self.assertEqual(decoded_bad["version"], 2)  # type: ignore[index]
+        # Identity keys appearing after the colliding alias are also preserved
+        collided_late = {"sv": 1, "schema_version": 2, "sk": "late-sk", "v": 7}
+        decoded_late = deserialize_stored_entry(collided_late)
+        self.assertEqual(
+            decoded_late,
+            {"stream_key": "late-sk", "version": 7, "corrupted_duplicate_alias": True},
+        )
         with tempfile.TemporaryDirectory() as tmp:
             signer = LocalSigner(Path(tmp) / "k.pem")
             resolver = LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})

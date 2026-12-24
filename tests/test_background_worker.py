@@ -783,7 +783,7 @@ class TestProducerBackgroundWorker(unittest.IsolatedAsyncioTestCase):
             "enforce",
             side_effect=LedgerPolicyError("seal mismatch"),
         ) as mock_enforce:
-            self.assertTrue(await worker._run_op("flush", ledger, pending_only=True))
+            self.assertTrue(await worker._run_op("flush", ledger))
             mock_enforce.assert_awaited_once()
         self.assertEqual(worker.stats.errors, 1)
         self.assertEqual(len(errors), 1)
@@ -791,6 +791,82 @@ class TestProducerBackgroundWorker(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(errors[0][2], LedgerPolicyError)
         self.assertEqual(pub.events, [])
         await rt.close()
+
+    async def test_outbox_wake_tracker_and_configure_validation(self) -> None:
+        import dapr_ledger.registry as registry_mod
+
+        wake = registry_mod._OutboxWake()
+        self.assertEqual(wake.take_target_streams("orders", None, local_only=True), (False, None))
+        wake.record("orders", "s1")
+        self.assertEqual(
+            wake.take_target_streams("orders", ["other"], local_only=True), (False, [])
+        )
+        wake.record("orders", "s1")
+        self.assertEqual(
+            wake.take_target_streams("orders", ["s1", "s2"], local_only=True), (True, ["s1"])
+        )
+        wake.record("orders", "s1")
+        self.assertEqual(wake.take_target_streams("orders", None, local_only=False), (True, None))
+        LedgerRuntime()._on_entry_appended("orders", "s1")
+
+        orig_cap = registry_mod._MAX_PENDING_STREAMS
+        try:
+            registry_mod._MAX_PENDING_STREAMS = 1
+            wake.record("orders", "s1")
+            wake.record("orders", "s2")
+            wake.record("orders", "s3")
+        finally:
+            registry_mod._MAX_PENDING_STREAMS = orig_cap
+        self.assertEqual(wake.take_target_streams("orders", None, local_only=True), (True, None))
+
+        stop = asyncio.Event()
+        self.assertEqual(await wake.wait(stop, 0.01, allow_wake=False), "timeout")
+        wake.record("orders", "s1")
+        self.assertEqual(await wake.wait(stop, 1.0, allow_wake=True, coalesce=0.01), "wake")
+        self.assertEqual(await wake.wait(stop, 0.01, allow_wake=True), "timeout")
+
+        wake.record("orders", "s1")
+        stop_during_coalesce = asyncio.Event()
+
+        async def _set_stop() -> None:
+            await asyncio.sleep(0.01)
+            stop_during_coalesce.set()
+
+        t = asyncio.create_task(_set_stop())
+        self.assertEqual(
+            await wake.wait(stop_during_coalesce, 1.0, allow_wake=True, coalesce=0.5),
+            "stop",
+        )
+        await t
+
+        stop.set()
+        self.assertEqual(await wake.wait(stop, 1.0, allow_wake=False), "stop")
+        self.assertEqual(await wake.wait(stop, 1.0, allow_wake=True), "stop")
+
+        storage = InMemoryLedgerStorage()
+        pub = InMemoryEventPublisher()
+        with self.assertRaisesRegex(ValueError, "allowed_key_ids"):
+            LedgerRuntime.create(
+                app_id="cfg-val",
+                storage=storage,
+                signer=self.signer,
+                publisher=pub,
+                allowed_key_ids=[],
+            )
+        for bad_kw in (
+            {"outbox_interval": True},
+            {"attest_interval": False},
+            {"outbox_lease_ttl": True},
+            {"snapshot_interval": True},
+        ):
+            with self.assertRaises(ValueError):
+                LedgerRuntime.create(
+                    app_id="cfg-val",
+                    storage=storage,
+                    signer=self.signer,
+                    publisher=pub,
+                    **bad_kw,  # type: ignore[arg-type]
+                )
 
 
 if __name__ == "__main__":

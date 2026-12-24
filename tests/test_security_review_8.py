@@ -984,7 +984,7 @@ class TestSecurityReview8(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_f8_outbox_lease_cache_pre_gather_and_bounded_pruning(self) -> None:
-        from dapr_ledger.outbox import _MAX_PENDING_STREAMS, Outbox
+        from dapr_ledger.outbox import _MAX_LEASE_CACHE, Outbox
 
         now = [100.0]
         store = InMemoryLedgerStorage()
@@ -996,12 +996,12 @@ class TestSecurityReview8(unittest.IsolatedAsyncioTestCase):
 
         store.try_acquire_stream_lease = _slow_try  # type: ignore[method-assign]
         outbox = Outbox(store, InMemoryEventPublisher(), app_id="app1", clock=lambda: now[0])
-        for i in range(_MAX_PENDING_STREAMS + 3):
+        for i in range(_MAX_LEASE_CACHE + 3):
             outbox._lease_cache[("orders", f"old{i}")] = (50.0 if i < 2 else 102.0, 15.0)
         start = now[0]
         await outbox._acquire_leases("orders", {"s1": []}, ttl_seconds=15.0)
         self.assertEqual(outbox._lease_cache[("orders", "s1")][0], start + 10.0)
-        self.assertLessEqual(len(outbox._lease_cache), _MAX_PENDING_STREAMS)
+        self.assertLessEqual(len(outbox._lease_cache), _MAX_LEASE_CACHE)
         # Pruning expired entries alone brings cache back within cap
         outbox._lease_cache[("orders", "expired1")] = (50.0, 15.0)
         await outbox._acquire_leases("orders", {"s2": []}, ttl_seconds=15.0)

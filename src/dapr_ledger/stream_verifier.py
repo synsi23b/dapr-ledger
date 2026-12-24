@@ -9,7 +9,7 @@ from typing import Any, Generic, Literal, TypeVar
 
 from pydantic import ValidationError
 
-from dapr_ledger._internal import normalize_timestamp
+from dapr_ledger._internal import normalize_allowed_key_ids, normalize_timestamp, validate_pos_int
 from dapr_ledger.errors import LedgerRollbackError, LedgerTamperedError
 from dapr_ledger.models import (
     LedgerEntry,
@@ -18,7 +18,7 @@ from dapr_ledger.models import (
     VerifiedLedgerEntry,
 )
 from dapr_ledger.schema import LedgerSchema, extract_schema_version
-from dapr_ledger.signing import KeyResolver, is_supported_algorithm
+from dapr_ledger.signing import KeyResolver, is_authorized_signer
 from dapr_ledger.storage import (
     LedgerStorage,
     StoredEntry,
@@ -101,15 +101,8 @@ class StreamVerifier(Generic[TPayload]):
         verified_heads: Mapping[str, StreamHeadRef] | None = None,
         max_read_attempts: int = 4,
     ) -> None:
-        if max_read_attempts < 1:
-            raise ValueError("max_read_attempts must be >= 1")
-        if allowed_key_ids is not None:
-            allowed_set = frozenset(allowed_key_ids)
-            if not allowed_set:
-                raise ValueError("allowed_key_ids cannot be empty when specified")
-            self._allowed_key_ids: frozenset[str] | None = allowed_set
-        else:
-            self._allowed_key_ids = None
+        validate_pos_int("max_read_attempts", max_read_attempts)
+        self._allowed_key_ids: frozenset[str] | None = normalize_allowed_key_ids(allowed_key_ids)
 
         self._storage = storage
         self._app_id = app_id
@@ -499,9 +492,12 @@ class StreamVerifier(Generic[TPayload]):
         stored = await write(version, prev_hash)
         head = (stored.version, stored.entry_hash)
         self._remember_head(stream_key, head)
-        signer_ok = (
-            self._allowed_key_ids is None or stored.key_id in self._allowed_key_ids
-        ) and is_supported_algorithm(stored.algorithm, self._key_resolver)
+        signer_ok = is_authorized_signer(
+            stored.key_id,
+            stored.algorithm,
+            self._key_resolver,
+            allowed_key_ids=self._allowed_key_ids,
+        )
         verified = (
             signer_ok
             and tail_verified
