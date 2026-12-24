@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
@@ -13,7 +14,54 @@ from dapr_ledger.allowlist import AllowlistPolicy
 from dapr_ledger.dapr_http import ENV_API_TOKEN as ENV_API_TOKEN
 from dapr_ledger.dapr_http import resolve_dapr_api_token as resolve_dapr_api_token
 from dapr_ledger.dapr_http import resolve_dapr_http_url as resolve_dapr_http_url
+from dapr_ledger.dapr_http import validate_dapr_url as validate_dapr_url
 from dapr_ledger.signing import KeyResolver, LocalPemKeyResolver, LocalSigner, NoopKeyResolver
+
+
+@dataclass(frozen=True)
+class ReceiverClientConfig:
+    """Resolved HTTP URL and auth settings for CheckpointReceiverClient."""
+
+    receiver_url: str
+    bearer_token: str | None = None
+    entra_scope: str | None = None
+    actor: str = "dapr-ledger-reconcile"
+    roles: str | None = None
+
+
+def resolve_receiver_client_config(
+    environ: Mapping[str, str] | None = None,
+    *,
+    receiver_url: str | None = None,
+    bearer_token: str | None = None,
+    entra_scope: str | None = None,
+    actor: str | None = None,
+    roles: str | None = None,
+    default_url: str = "http://localhost:8000",
+    default_actor: str = "dapr-ledger-reconcile",
+) -> ReceiverClientConfig:
+    """Resolve CheckpointReceiverClient URL and auth settings from overrides or env."""
+    env = os.environ if environ is None else environ
+    raw_url = (
+        receiver_url
+        if receiver_url is not None
+        else (env.get("RECEIVER_URL", "").strip() or default_url)
+    )
+    raw_token = (
+        bearer_token if bearer_token is not None else env.get("RECEIVER_BEARER_TOKEN", "")
+    ).strip()
+    raw_scope = (
+        entra_scope if entra_scope is not None else env.get("RECEIVER_ENTRA_SCOPE", "")
+    ).strip()
+    raw_actor = (actor if actor is not None else env.get("RECEIVER_ACTOR", "")).strip()
+    raw_roles = (roles if roles is not None else env.get("RECEIVER_ROLES", "")).strip()
+    return ReceiverClientConfig(
+        receiver_url=validate_dapr_url(raw_url.rstrip("/")),
+        bearer_token=raw_token or None,
+        entra_scope=raw_scope or None,
+        actor=raw_actor or default_actor,
+        roles=raw_roles or None,
+    )
 
 
 def resolve_key_resolver_backend(

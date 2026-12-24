@@ -519,6 +519,45 @@ class TestReferenceFastApiApp(unittest.TestCase):
             self.assertIsInstance(st_no_token, DaprStateCheckpointStorage)
             self.assertIsNone(st_no_token._http.api_token)
 
+        # Shared resolve_receiver_client_config covers defaults, env, and overrides
+        from dapr_ledger.config import resolve_receiver_client_config
+
+        rx_default = resolve_receiver_client_config({}, default_actor="ledger-cli")
+        self.assertEqual(rx_default.receiver_url, "http://localhost:8000")
+        self.assertEqual(rx_default.actor, "ledger-cli")
+        self.assertIsNone(rx_default.bearer_token)
+        self.assertIsNone(rx_default.entra_scope)
+        self.assertIsNone(rx_default.roles)
+
+        rx_env = resolve_receiver_client_config(
+            {
+                "RECEIVER_URL": "https://rx.example.com/",
+                "RECEIVER_BEARER_TOKEN": " tok ",
+                "RECEIVER_ENTRA_SCOPE": " api://rx/.default ",
+                "RECEIVER_ACTOR": " svc-actor ",
+                "RECEIVER_ROLES": " Reader ",
+            }
+        )
+        self.assertEqual(rx_env.receiver_url, "https://rx.example.com")
+        self.assertEqual(rx_env.bearer_token, "tok")
+        self.assertEqual(rx_env.entra_scope, "api://rx/.default")
+        self.assertEqual(rx_env.actor, "svc-actor")
+        self.assertEqual(rx_env.roles, "Reader")
+
+        rx_ov = resolve_receiver_client_config(
+            {"RECEIVER_BEARER_TOKEN": "env-tok", "RECEIVER_ACTOR": "env-actor"},
+            receiver_url="http://127.0.0.1:9000/",
+            bearer_token="  ",
+            entra_scope="scope-ov",
+            actor="actor-ov",
+            roles="role-ov",
+        )
+        self.assertEqual(rx_ov.receiver_url, "http://127.0.0.1:9000")
+        self.assertIsNone(rx_ov.bearer_token)
+        self.assertEqual(rx_ov.entra_scope, "scope-ov")
+        self.assertEqual(rx_ov.actor, "actor-ov")
+        self.assertEqual(rx_ov.roles, "role-ov")
+
         # File storage auto-detection via CHECKPOINT_DIR / CHECKPOINT_WORM_FILE and prod startup
         with tempfile.TemporaryDirectory() as tmp:
             cp_dir = Path(tmp) / "cp-state"

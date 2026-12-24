@@ -7,6 +7,7 @@ import os
 from collections.abc import AsyncIterator, Callable, Collection, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -22,13 +23,18 @@ from dapr_ledger import (
     LocalPemKeyResolver,
     LocalSigner,
     Reconciler,
+    verify_worm_azure_blob,
+    verify_worm_jsonl,
 )
-from dapr_ledger._internal import utc_now_iso
 from dapr_ledger.config import (
     ENV_API_TOKEN,
+    build_allowlist_policy,
+    build_key_resolver,
     resolve_app_id,
     resolve_dapr_api_token,
     resolve_dapr_http_url,
+    resolve_receiver_client_config,
+    split_env_csv,
 )
 from dapr_ledger.dapr_http import validate_dapr_url, validate_path_segment
 from dapr_ledger.errors import StorageUnavailableError
@@ -36,6 +42,10 @@ from dapr_ledger.models import validate_identifier
 from dapr_ledger.receiver_client import CheckpointReceiverClient
 from dapr_ledger.signing import KeyResolver
 from dapr_ledger.worm import OfflineWormReader
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
 def _open_receiver(
@@ -104,6 +114,15 @@ class CliConfig:
         env = os.environ if environ is None else environ
         ov = dict(overrides) if overrides else {}
         pub_export_raw = env.get("PUBLIC_KEY_EXPORT_PATH", "").strip()
+        rx_cfg = resolve_receiver_client_config(
+            env,
+            receiver_url=ov.get("receiver_url"),
+            bearer_token=ov.get("receiver_bearer_token"),
+            entra_scope=ov.get("receiver_entra_scope"),
+            actor=ov.get("receiver_actor"),
+            roles=ov.get("receiver_roles"),
+            default_actor="ledger-cli",
+        )
         return cls(
             dapr_http_url=(
                 ov["dapr_http_url"] if "dapr_http_url" in ov else resolve_dapr_http_url(environ=env)
@@ -149,31 +168,11 @@ class CliConfig:
                 if "public_key_export_path" in ov
                 else (Path(pub_export_raw) if pub_export_raw else None)
             ),
-            receiver_url=(
-                ov["receiver_url"]
-                if "receiver_url" in ov
-                else (env.get("RECEIVER_URL", "").strip() or "http://localhost:8000").rstrip("/")
-            ),
-            receiver_actor=(
-                ov["receiver_actor"]
-                if "receiver_actor" in ov
-                else (env.get("RECEIVER_ACTOR", "").strip() or "ledger-cli")
-            ),
-            receiver_bearer_token=(
-                ov["receiver_bearer_token"]
-                if "receiver_bearer_token" in ov
-                else (env.get("RECEIVER_BEARER_TOKEN", "").strip() or None)
-            ),
-            receiver_entra_scope=(
-                ov["receiver_entra_scope"]
-                if "receiver_entra_scope" in ov
-                else (env.get("RECEIVER_ENTRA_SCOPE", "").strip() or None)
-            ),
-            receiver_roles=(
-                ov["receiver_roles"]
-                if "receiver_roles" in ov
-                else (env.get("RECEIVER_ROLES", "").strip() or None)
-            ),
+            receiver_url=rx_cfg.receiver_url,
+            receiver_actor=rx_cfg.actor,
+            receiver_bearer_token=rx_cfg.bearer_token,
+            receiver_entra_scope=rx_cfg.entra_scope,
+            receiver_roles=rx_cfg.roles,
             timeout_seconds=(
                 ov["timeout_seconds"]
                 if "timeout_seconds" in ov
@@ -340,7 +339,7 @@ async def op_loop(
             tick += 1
             payload = dict(payload_template)
             payload["seq"] = tick
-            payload["sent_at"] = utc_now_iso()
+            payload["sent_at"] = _utc_now_iso()
             try:
                 entry = await append_entry(
                     ctx.ledger,
@@ -640,3 +639,73 @@ async def op_reconcile(
         transport=transport,
     ) as ctx:
         return await _run_with_storage(ctx.storage, resolver, ctx.ledger)
+
+
+async def op_verify_worm(
+    *,
+    jsonl: Path | None = None,
+    azure_connection_string: str | None = None,
+    azure_account_url: str | None = None,
+    checkpoints_container: str = "checkpoints",
+    public_key: Path | None = None,
+    key_vault_allowed_hosts: str | None = None,
+    unsigned: bool = False,
+    allowed_key_ids: Collection[str] | None = None,
+    allowlist_path: Path | None = None,
+    app_id: str | None = None,
+    ledger_id: str | None = None,
+    stream_key: str | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Verify stored WORM checkpoints offline (JSONL or Azure Blob) using public keys."""
+    policy = build_allowlist_policy({}, allowlist_path=allowlist_path, optional=True)
+    hosts = split_env_csv(key_vault_allowed_hosts)
+    if unsigned:
+        if hosts or public_key is not None:
+            raise ValueError(
+                "--unsigned cannot be combined with --public-key or --key-vault-allowed-hosts"
+            )
+        backend = "none"
+    elif hosts and public_key is not None:
+        raise ValueError("--public-key cannot be combined with --key-vault-allowed-hosts")
+    elif not hosts and public_key is None:
+        raise ValueError(
+            "--public-key, --key-vault-allowed-hosts, or --unsigned is required for verify-worm"
+        )
+    else:
+        backend = "azure" if hosts else "local"
+    owns_close = bool(hosts)
+    resolver: KeyResolver = build_key_resolver(
+        backend=backend,
+        public_key_path=public_key,
+        allowed_vault_hosts=hosts,
+    )
+
+    try:
+        if jsonl is not None:
+            report = await verify_worm_jsonl(
+                jsonl,
+                key_resolver=resolver,
+                policy=policy,
+                app_id=app_id,
+                ledger_id=ledger_id,
+                stream_key=stream_key,
+                allowed_key_ids=allowed_key_ids,
+            )
+        else:
+            report = await verify_worm_azure_blob(
+                connection_string=azure_connection_string,
+                account_url=azure_account_url,
+                checkpoints_container=checkpoints_container,
+                key_resolver=resolver,
+                policy=policy,
+                app_id=app_id,
+                ledger_id=ledger_id,
+                stream_key=stream_key,
+                allowed_key_ids=allowed_key_ids,
+            )
+    finally:
+        if owns_close:
+            close_fn = getattr(resolver, "close", None)
+            if callable(close_fn):
+                await close_fn()
+    return (0 if report.valid else 2), report.model_dump(mode="json")

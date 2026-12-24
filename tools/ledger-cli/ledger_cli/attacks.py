@@ -2,13 +2,13 @@ from __future__ import annotations
 
 import base64
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx2
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, utils
 from dapr_ledger import LocalSigner, __version__
-from dapr_ledger._internal import normalize_timestamp, utc_now_iso
 from dapr_ledger.dapr_http import DaprHttpClient
 from dapr_ledger.dapr_state import (
     state_entry_key,
@@ -42,6 +42,10 @@ class _EphemeralSigner:
         der_sig = self._private_key.sign(digest, ec.ECDSA(utils.Prehashed(hashes.SHA256())))
         r, s = utils.decode_dss_signature(der_sig)
         return r.to_bytes(32, "big") + s.to_bytes(32, "big")
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
 def _open_dapr_http(
@@ -97,6 +101,41 @@ async def _sign_entry_event(
     )
 
 
+async def _publish_forged(
+    cfg: CliConfig, body: dict[str, Any], *, transport: httpx2.AsyncBaseTransport | None
+) -> None:
+    async with _open_dapr_http(cfg, transport=transport) as raw:
+        await raw.publish(cfg.pubsub, cfg.topic, body)
+
+
+async def _build_signed_event(
+    cfg: CliConfig,
+    *,
+    stream: str,
+    version: int,
+    prev_hash: str | None,
+    payload: dict[str, Any],
+    actor: str,
+    notes: str,
+    signer: LocalSigner | _EphemeralSigner,
+    app_id: str | None = None,
+    ledger_id: str | None = None,
+) -> LedgerEntryAppendedEvent:
+    entry_data = LedgerEntryData(
+        app_id=cfg.app_id if app_id is None else app_id,
+        ledger_id=cfg.ledger_id if ledger_id is None else ledger_id,
+        ledger_module_version=__version__,
+        stream_key=stream,
+        version=version,
+        actor=actor,
+        notes=notes,
+        timestamp=_utc_now_iso(),
+        prev_hash=prev_hash,
+        payload=payload,
+    )
+    return await _sign_entry_event(entry_data, signer)
+
+
 async def _latest_or_none(
     cfg: CliConfig, stream: str, *, transport: httpx2.AsyncBaseTransport | None
 ) -> dict[str, Any] | None:
@@ -142,26 +181,21 @@ async def attack_bad_signature(
     latest = await _latest_or_none(cfg, stream, transport=transport)
     target_ver, prev_hash = _next_entry_fields(latest, version_override=version)
     signer = LocalSigner(cfg.key_path)
-    entry_data = LedgerEntryData(
-        app_id=cfg.app_id,
-        ledger_id=cfg.ledger_id,
-        ledger_module_version=__version__,
-        stream_key=stream,
+    event = await _build_signed_event(
+        cfg,
+        stream=stream,
         version=target_ver,
-        actor=actor,
-        notes=notes,
-        timestamp=utc_now_iso(),
         prev_hash=prev_hash,
         payload=payload or {"attack": "bad-signature", "seq": target_ver},
+        actor=actor,
+        notes=notes,
+        signer=signer,
     )
-    event = await _sign_entry_event(entry_data, signer)
     raw_sig = bytearray(base64.b64decode(event.signature))
     raw_sig[0] ^= 0xFF
     forged = event.model_dump(mode="json")
     forged["signature"] = base64.b64encode(bytes(raw_sig)).decode("ascii")
-
-    async with _open_dapr_http(cfg, transport=transport) as raw:
-        await raw.publish(cfg.pubsub, cfg.topic, forged)
+    await _publish_forged(cfg, forged, transport=transport)
 
     return AttackResult(
         scenario="bad-signature",
@@ -189,24 +223,19 @@ async def attack_tamper_hash(
     latest = await _latest_or_none(cfg, stream, transport=transport)
     target_ver, prev_hash = _next_entry_fields(latest, version_override=version)
     signer = LocalSigner(cfg.key_path)
-    entry_data = LedgerEntryData(
-        app_id=cfg.app_id,
-        ledger_id=cfg.ledger_id,
-        ledger_module_version=__version__,
-        stream_key=stream,
+    event = await _build_signed_event(
+        cfg,
+        stream=stream,
         version=target_ver,
-        actor=actor,
-        notes=notes,
-        timestamp=utc_now_iso(),
         prev_hash=prev_hash,
         payload=payload or {"amount": 10},
+        actor=actor,
+        notes=notes,
+        signer=signer,
     )
-    event = await _sign_entry_event(entry_data, signer)
     forged = event.model_dump(mode="json")
     forged["entry"]["payload"]["tampered"] = True
-
-    async with _open_dapr_http(cfg, transport=transport) as raw:
-        await raw.publish(cfg.pubsub, cfg.topic, forged)
+    await _publish_forged(cfg, forged, transport=transport)
 
     return AttackResult(
         scenario="tamper-hash",
@@ -234,22 +263,17 @@ async def attack_untrusted_key(
     latest = await _latest_or_none(cfg, stream, transport=transport)
     target_ver, prev_hash = _next_entry_fields(latest, version_override=version)
     rogue = _EphemeralSigner()
-    entry_data = LedgerEntryData(
-        app_id=cfg.app_id,
-        ledger_id=cfg.ledger_id,
-        ledger_module_version=__version__,
-        stream_key=stream,
+    event = await _build_signed_event(
+        cfg,
+        stream=stream,
         version=target_ver,
-        actor=actor,
-        notes=notes,
-        timestamp=utc_now_iso(),
         prev_hash=prev_hash,
         payload=payload or {"attack": "untrusted-key"},
+        actor=actor,
+        notes=notes,
+        signer=rogue,
     )
-    event = await _sign_entry_event(entry_data, rogue)
-
-    async with _open_dapr_http(cfg, transport=transport) as raw:
-        await raw.publish(cfg.pubsub, cfg.topic, event.model_dump(mode="json"))
+    await _publish_forged(cfg, event.model_dump(mode="json"), transport=transport)
 
     return AttackResult(
         scenario="untrusted-key",
@@ -279,22 +303,19 @@ async def attack_spoof_app(
     signer = LocalSigner(cfg.key_path)
     target_ver = version or 1
     claimed_ledger = target_ledger or cfg.ledger_id
-    entry_data = LedgerEntryData(
-        app_id=target_app,
-        ledger_id=claimed_ledger,
-        ledger_module_version=__version__,
-        stream_key=stream,
+    event = await _build_signed_event(
+        cfg,
+        stream=stream,
         version=target_ver,
-        actor=actor,
-        notes=notes,
-        timestamp=utc_now_iso(),
         prev_hash=None if target_ver == 1 else "a" * 64,
         payload=payload or {"attack": "spoof-app", "target_app": target_app},
+        actor=actor,
+        notes=notes,
+        signer=signer,
+        app_id=target_app,
+        ledger_id=claimed_ledger,
     )
-    event = await _sign_entry_event(entry_data, signer)
-
-    async with _open_dapr_http(cfg, transport=transport) as raw:
-        await raw.publish(cfg.pubsub, cfg.topic, event.model_dump(mode="json"))
+    await _publish_forged(cfg, event.model_dump(mode="json"), transport=transport)
 
     return AttackResult(
         scenario="spoof-app",
@@ -338,22 +359,18 @@ async def attack_fork(
 
         target_ver = int(target_doc["version"])
         prev_hash = target_doc.get("prev_hash")
-        entry_data = LedgerEntryData(
-            app_id=cfg.app_id,
-            ledger_id=cfg.ledger_id,
-            ledger_module_version=__version__,
-            stream_key=stream,
+        event = await _build_signed_event(
+            cfg,
+            stream=stream,
             version=target_ver,
-            actor=actor,
-            notes=notes,
-            timestamp=utc_now_iso(),
             prev_hash=prev_hash,
             payload=payload or {"forked": True, "original_hash": target_doc["entry_hash"]},
+            actor=actor,
+            notes=notes,
+            signer=ctx.signer,
         )
-        event = await _sign_entry_event(entry_data, ctx.signer)
 
-    async with _open_dapr_http(cfg, transport=transport) as raw:
-        await raw.publish(cfg.pubsub, cfg.topic, event.model_dump(mode="json"))
+    await _publish_forged(cfg, event.model_dump(mode="json"), transport=transport)
 
     return AttackResult(
         scenario="fork",
@@ -384,22 +401,17 @@ async def attack_prev_hash_mismatch(
         )
     next_ver = int(latest["version"]) + 1
     signer = LocalSigner(cfg.key_path)
-    entry_data = LedgerEntryData(
-        app_id=cfg.app_id,
-        ledger_id=cfg.ledger_id,
-        ledger_module_version=__version__,
-        stream_key=stream,
+    event = await _build_signed_event(
+        cfg,
+        stream=stream,
         version=next_ver,
-        actor=actor,
-        notes=notes,
-        timestamp=utc_now_iso(),
         prev_hash="0" * 64,
         payload=payload or {"attack": "prev-hash-mismatch"},
+        actor=actor,
+        notes=notes,
+        signer=signer,
     )
-    event = await _sign_entry_event(entry_data, signer)
-
-    async with _open_dapr_http(cfg, transport=transport) as raw:
-        await raw.publish(cfg.pubsub, cfg.topic, event.model_dump(mode="json"))
+    await _publish_forged(cfg, event.model_dump(mode="json"), transport=transport)
 
     return AttackResult(
         scenario="prev-hash-mismatch",
@@ -431,22 +443,17 @@ async def attack_version_gap(
     base_ver = int(latest["version"]) if latest is not None else 0
     target_ver = base_ver + skip
     signer = LocalSigner(cfg.key_path)
-    entry_data = LedgerEntryData(
-        app_id=cfg.app_id,
-        ledger_id=cfg.ledger_id,
-        ledger_module_version=__version__,
-        stream_key=stream,
+    event = await _build_signed_event(
+        cfg,
+        stream=stream,
         version=target_ver,
-        actor=actor,
-        notes=notes,
-        timestamp=utc_now_iso(),
         prev_hash="b" * 64,
         payload=payload or {"attack": "version-gap", "skipped_to": target_ver},
+        actor=actor,
+        notes=notes,
+        signer=signer,
     )
-    event = await _sign_entry_event(entry_data, signer)
-
-    async with _open_dapr_http(cfg, transport=transport) as raw:
-        await raw.publish(cfg.pubsub, cfg.topic, event.model_dump(mode="json"))
+    await _publish_forged(cfg, event.model_dump(mode="json"), transport=transport)
 
     return AttackResult(
         scenario="version-gap",
@@ -595,7 +602,7 @@ async def attack_rollback_storage(
                 post_append = {
                     "version": entry.version,
                     "entry_hash": entry.entry_hash,
-                    "timestamp": normalize_timestamp(entry.timestamp),
+                    "timestamp": entry.model_dump(mode="json")["timestamp"],
                 }
 
     outcomes: list[str] = ["Producer state rolled back"]
@@ -642,9 +649,7 @@ async def attack_malformed(
     }
     if extra_bytes > 0:
         junk_body["padding"] = "X" * extra_bytes
-
-    async with _open_dapr_http(cfg, transport=transport) as raw:
-        await raw.publish(cfg.pubsub, cfg.topic, junk_body)
+    await _publish_forged(cfg, junk_body, transport=transport)
 
     return AttackResult(
         scenario="malformed",

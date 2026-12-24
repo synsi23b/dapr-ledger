@@ -21,12 +21,12 @@ from dapr_ledger.config import (
     resolve_app_id,
     resolve_dapr_api_token,
     resolve_key_resolver_backend,
+    resolve_receiver_client_config,
     split_env_csv,
 )
 from dapr_ledger.dapr_http import (
     DaprHttpClient,
     resolve_dapr_http_url,
-    validate_dapr_url,
     validate_path_segment,
 )
 from dapr_ledger.dapr_state import DaprStateLedgerStorage
@@ -513,14 +513,16 @@ class ReconcileGateConfig:
             resolve_dapr_http_url(args.dapr_url, environ=env) if has_dapr_sidecar else None
         )
 
+        rx_cfg = resolve_receiver_client_config(
+            env,
+            receiver_url=args.receiver_url,
+            bearer_token=args.receiver_bearer_token,
+            entra_scope=args.receiver_entra_scope,
+            actor=args.receiver_actor,
+            roles=args.receiver_roles,
+        )
         receiver_url = (
-            validate_dapr_url(args.receiver_url)
-            if args.receiver_url
-            else (
-                validate_dapr_url(env.get("RECEIVER_URL", "").strip() or "http://localhost:8000")
-                if worm_source == "receiver"
-                else None
-            )
+            rx_cfg.receiver_url if (args.receiver_url or worm_source == "receiver") else None
         )
         http_timeout = (
             args.http_timeout
@@ -654,18 +656,10 @@ class ReconcileGateConfig:
             watermark_statestore=watermark_statestore,
             watermark_key_prefix=watermark_key_prefix,
             receiver_url=receiver_url,
-            receiver_bearer_token=(
-                args.receiver_bearer_token or env.get("RECEIVER_BEARER_TOKEN", "").strip() or None
-            ),
-            receiver_entra_scope=(
-                args.receiver_entra_scope or env.get("RECEIVER_ENTRA_SCOPE", "").strip() or None
-            ),
-            receiver_actor=(
-                args.receiver_actor
-                or env.get("RECEIVER_ACTOR", "").strip()
-                or "dapr-ledger-reconcile"
-            ),
-            receiver_roles=(args.receiver_roles or env.get("RECEIVER_ROLES", "").strip() or None),
+            receiver_bearer_token=rx_cfg.bearer_token,
+            receiver_entra_scope=rx_cfg.entra_scope,
+            receiver_actor=rx_cfg.actor,
+            receiver_roles=rx_cfg.roles,
             http_timeout=http_timeout,
             http_retries=http_retries,
             worm_jsonl=worm_jsonl,

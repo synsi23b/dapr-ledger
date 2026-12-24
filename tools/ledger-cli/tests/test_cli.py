@@ -192,20 +192,19 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
 
         from unittest.mock import AsyncMock, patch
 
-        args = cli.build_parser().parse_args(["retry-unpublished"])
         with patch.object(
             cli,
             "op_retry_unpublished",
             AsyncMock(return_value={"app_id": "a", "ledger_id": "l", "flushed": True}),
         ):
-            code, payload = await cli._dispatch(args, self.cfg)
+            code, payload = await cli.run_cli(["retry-unpublished"], config=self.cfg)
         self.assertEqual((code, payload["flushed"]), (0, True))
         with patch.object(
             cli,
             "op_retry_unpublished",
             AsyncMock(return_value={"app_id": "a", "ledger_id": "l", "flushed": False}),
         ):
-            code, payload = await cli._dispatch(args, self.cfg)
+            code, payload = await cli.run_cli(["retry-unpublished"], config=self.cfg)
         self.assertEqual((code, payload["flushed"]), (1, False))
 
     async def test_non_halting_attacks(self) -> None:
@@ -554,8 +553,7 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
                 transport=tr,
             )
 
-            parser = cli.build_parser()
-            args = parser.parse_args(
+            rc, out = await cli.run_cli(
                 [
                     "--json",
                     "verify-worm",
@@ -565,9 +563,9 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
                     str(self.pub_path),
                     "--allowlist-path",
                     str(allowlist_path),
-                ]
+                ],
+                config=self.cfg,
             )
-            rc, out = await cli._dispatch(args, self.cfg)
             self.assertEqual(rc, 0)
             self.assertTrue(out["valid"])
             self.assertEqual(out["total_records"], 2)
@@ -575,7 +573,19 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
             # Corrupt WORM log -> exit code 2
             with file_cp.checkpoints_path.open("ab") as fh:
                 fh.write(b"{broken-line\n")
-            rc_bad, out_bad = await cli._dispatch(args, self.cfg)
+            rc_bad, out_bad = await cli.run_cli(
+                [
+                    "--json",
+                    "verify-worm",
+                    "--jsonl",
+                    str(file_cp.checkpoints_path),
+                    "--public-key",
+                    str(self.pub_path),
+                    "--allowlist-path",
+                    str(allowlist_path),
+                ],
+                config=self.cfg,
+            )
             self.assertEqual(rc_bad, 2)
             self.assertFalse(out_bad["valid"])
 
@@ -938,22 +948,21 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
         from ledger_cli.client import open_ledger_context
 
         # 1. Missing allowlist fails before AzureKeyVaultKeyResolver is instantiated
-        ns = cli.build_parser().parse_args(
-            [
-                "verify-worm",
-                "--jsonl",
-                "dummy.jsonl",
-                "--key-vault-allowed-hosts",
-                "vault.vault.azure.net",
-                "--allowlist-path",
-                "/nonexistent/allowlist.json",
-            ]
-        )
         with (
             patch("dapr_ledger.azure.AzureKeyVaultKeyResolver") as mock_kv,
             self.assertRaises((OSError, ValueError)),
         ):
-            await cli._run_verify_worm(ns)
+            await cli.run_cli(
+                [
+                    "verify-worm",
+                    "--jsonl",
+                    "dummy.jsonl",
+                    "--key-vault-allowed-hosts",
+                    "vault.vault.azure.net",
+                    "--allowlist-path",
+                    "/nonexistent/allowlist.json",
+                ]
+            )
         mock_kv.assert_not_called()
 
         # 2. open_ledger_context closes storage even when publisher.close raises
@@ -1004,15 +1013,28 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
                     transport=self.dapr.transport(),
                 )
 
-        # 3. _resolve_config overrides bad env vars, and verify-worm runs completely offline
+        # 3. resolve_config overrides bad env vars, and verify-worm runs completely offline
         prev_port = os.environ.get("DAPR_HTTP_PORT")
         os.environ["DAPR_HTTP_PORT"] = "not-a-port"
         try:
             args_ov = cli.build_parser().parse_args(
-                ["--dapr-url", "http://localhost:3500", "key-info"]
+                [
+                    "--dapr-url",
+                    "http://localhost:3500",
+                    "--receiver-bearer-token",
+                    "cli-tok",
+                    "--receiver-entra-scope",
+                    "api://rx/.default",
+                    "--receiver-roles",
+                    "Ledger.Reader",
+                    "key-info",
+                ]
             )
-            cfg_ov = cli._resolve_config(args_ov)
+            cfg_ov = cli.resolve_config(args_ov)
             self.assertEqual(cfg_ov.dapr_http_url, "http://localhost:3500")
+            self.assertEqual(cfg_ov.receiver_bearer_token, "cli-tok")
+            self.assertEqual(cfg_ov.receiver_entra_scope, "api://rx/.default")
+            self.assertEqual(cfg_ov.receiver_roles, "Ledger.Reader")
 
             with tempfile.TemporaryDirectory() as wtmp:
                 empty_jsonl = Path(wtmp) / "empty.jsonl"
@@ -1063,6 +1085,24 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
         )
         with self.assertRaisesRegex(ValueError, "not found"):
             await attack_tamper_storage(self.cfg, stream="edge-s", version=99, transport=tr)
+
+        from ledger_cli.attacks import _next_entry_fields
+
+        self.assertEqual(_next_entry_fields(None, version_override=None), (1, None))
+        self.assertEqual(_next_entry_fields(None, version_override=1), (1, None))
+        self.assertEqual(_next_entry_fields(None, version_override=3), (3, "f" * 64))
+        self.assertEqual(
+            _next_entry_fields(
+                {"version": 2, "entry_hash": "h2", "prev_hash": "h1"}, version_override=3
+            ),
+            (3, "h2"),
+        )
+        self.assertEqual(
+            _next_entry_fields(
+                {"version": 2, "entry_hash": "h2", "prev_hash": "h1"}, version_override=2
+            ),
+            (2, "h1"),
+        )
         tamper_res = await attack_tamper_storage(
             self.cfg, stream="edge-s", version=1, payload={"override": True}, transport=tr
         )
@@ -1137,17 +1177,15 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
         worm_path.write_text(
             c1.model_dump_json() + "\n" + c2.model_dump_json() + "\n", encoding="utf-8"
         )
-        rc_ok, vw_res = await cli._dispatch(
-            cli.build_parser().parse_args(
-                [
-                    "verify-worm",
-                    "--jsonl",
-                    str(worm_path),
-                    "--public-key",
-                    str(self.pub_path),
-                ]
-            ),
-            self.cfg,
+        rc_ok, vw_res = await cli.run_cli(
+            [
+                "verify-worm",
+                "--jsonl",
+                str(worm_path),
+                "--public-key",
+                str(self.pub_path),
+            ],
+            config=self.cfg,
         )
         self.assertEqual(rc_ok, 0)
         self.assertTrue(vw_res["valid"])
@@ -1250,26 +1288,22 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
 
         # Halted stream with in-sync producer must return exit code 2 unless cutover_to is given
         with patch("ledger_cli.cli.op_reconcile", new=AsyncMock(return_value=res)):
-            rc_halted, _ = await cli._dispatch(
-                cli.build_parser().parse_args(
-                    ["reconcile", "--stream", "h-s1", "--worm-jsonl", str(cp_path)]
-                ),
-                self.cfg,
+            rc_halted, _ = await cli.run_cli(
+                ["reconcile", "--stream", "h-s1", "--worm-jsonl", str(cp_path)],
+                config=self.cfg,
             )
             self.assertEqual(rc_halted, 2)
-            rc_cut, _ = await cli._dispatch(
-                cli.build_parser().parse_args(
-                    [
-                        "reconcile",
-                        "--stream",
-                        "h-s1",
-                        "--worm-jsonl",
-                        str(cp_path),
-                        "--cutover-to",
-                        "h-s1-e2",
-                    ]
-                ),
-                self.cfg,
+            rc_cut, _ = await cli.run_cli(
+                [
+                    "reconcile",
+                    "--stream",
+                    "h-s1",
+                    "--worm-jsonl",
+                    str(cp_path),
+                    "--cutover-to",
+                    "h-s1-e2",
+                ],
+                config=self.cfg,
             )
             self.assertEqual(rc_cut, 0)
 
@@ -1396,54 +1430,99 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
         await ldg.append({"stream_key": "u1", "x": 1}, actor="a", notes="v1")
         await ldg.flush()
 
-        rc_ok, res_ok = await cli._dispatch(
-            cli.build_parser().parse_args(["verify-worm", "--jsonl", str(worm_path), "--unsigned"]),
-            self.cfg,
+        rc_ok, res_ok = await cli.run_cli(
+            ["verify-worm", "--jsonl", str(worm_path), "--unsigned"],
+            config=self.cfg,
         )
         self.assertEqual(rc_ok, 0)
         self.assertTrue(res_ok["valid"])
 
         with self.assertRaisesRegex(ValueError, "cannot be combined"):
-            await cli._dispatch(
-                cli.build_parser().parse_args(
-                    [
-                        "verify-worm",
-                        "--jsonl",
-                        str(worm_path),
-                        "--unsigned",
-                        "--public-key",
-                        str(self.pub_path),
-                    ]
-                ),
-                self.cfg,
+            await cli.run_cli(
+                [
+                    "verify-worm",
+                    "--jsonl",
+                    str(worm_path),
+                    "--unsigned",
+                    "--public-key",
+                    str(self.pub_path),
+                ],
+                config=self.cfg,
             )
 
         with self.assertRaisesRegex(ValueError, "cannot be combined"):
-            await cli._dispatch(
-                cli.build_parser().parse_args(
-                    [
-                        "verify-worm",
-                        "--jsonl",
-                        str(worm_path),
-                        "--public-key",
-                        str(self.pub_path),
-                        "--key-vault-allowed-hosts",
-                        "vault.vault.azure.net",
-                    ]
-                ),
-                self.cfg,
+            await cli.run_cli(
+                [
+                    "verify-worm",
+                    "--jsonl",
+                    str(worm_path),
+                    "--public-key",
+                    str(self.pub_path),
+                    "--key-vault-allowed-hosts",
+                    "vault.vault.azure.net",
+                ],
+                config=self.cfg,
             )
 
         bad_path = Path(self._tmp.name) / "unsigned_bad.jsonl"
         raw_obj = json.loads(worm_path.read_text(encoding="utf-8").strip())
         raw_obj["entry"]["payload"]["x"] = 999
         bad_path.write_text(json.dumps(raw_obj) + "\n", encoding="utf-8")
-        rc_bad, res_bad = await cli._dispatch(
-            cli.build_parser().parse_args(["verify-worm", "--jsonl", str(bad_path), "--unsigned"]),
-            self.cfg,
+        rc_bad, res_bad = await cli.run_cli(
+            ["verify-worm", "--jsonl", str(bad_path), "--unsigned"],
+            config=self.cfg,
         )
         self.assertEqual(rc_bad, 2)
         self.assertFalse(res_bad["valid"])
+
+        # Missing key source raises ValueError; Azure Blob path closes owned resolver
+        with self.assertRaisesRegex(ValueError, "required for verify-worm"):
+            await cli.run_cli(["verify-worm", "--jsonl", str(worm_path)])
+
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        fake_resolver = MagicMock()
+        fake_resolver.close = AsyncMock()
+        fake_report = MagicMock(valid=True)
+        fake_report.model_dump.return_value = {"valid": True}
+        with (
+            patch("ledger_cli.client.build_key_resolver", return_value=fake_resolver),
+            patch(
+                "ledger_cli.client.verify_worm_azure_blob",
+                new=AsyncMock(return_value=fake_report),
+            ),
+        ):
+            rc_az, res_az = await cli.run_cli(
+                [
+                    "verify-worm",
+                    "--azure-account-url",
+                    "https://acct.blob.core.windows.net",
+                    "--key-vault-allowed-hosts",
+                    "vault.vault.azure.net",
+                ]
+            )
+        self.assertEqual(rc_az, 0)
+        self.assertTrue(res_az["valid"])
+        fake_resolver.close.assert_awaited_once()
+
+        # Also cover resolver without close() in finally block
+        with (
+            patch("ledger_cli.client.build_key_resolver", return_value=object()),
+            patch(
+                "ledger_cli.client.verify_worm_azure_blob",
+                new=AsyncMock(return_value=fake_report),
+            ),
+        ):
+            rc_nc, _ = await cli.run_cli(
+                [
+                    "verify-worm",
+                    "--azure-account-url",
+                    "https://acct.blob.core.windows.net",
+                    "--key-vault-allowed-hosts",
+                    "vault.vault.azure.net",
+                ]
+            )
+        self.assertEqual(rc_nc, 0)
 
 
 if __name__ == "__main__":

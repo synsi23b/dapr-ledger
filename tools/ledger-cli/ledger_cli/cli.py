@@ -10,14 +10,8 @@ from pathlib import Path
 from typing import Any
 
 import httpx2
-from dapr_ledger import (
-    LedgerRollbackError,
-    LedgerTamperedError,
-    verify_worm_azure_blob,
-    verify_worm_jsonl,
-)
-from dapr_ledger.config import build_allowlist_policy, build_key_resolver, split_env_csv
-from dapr_ledger.signing import KeyResolver
+from dapr_ledger import LedgerRollbackError, LedgerTamperedError
+from dapr_ledger.config import build_allowlist_policy
 
 from ledger_cli import __version__
 from ledger_cli.attacks import (
@@ -43,6 +37,7 @@ from ledger_cli.client import (
     op_reconcile,
     op_retry_unpublished,
     op_verify,
+    op_verify_worm,
     parse_payload,
 )
 
@@ -66,6 +61,9 @@ def _add_global_options(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--receiver-url", help="Checkpoint Receiver URL (default: localhost:8000)")
     parser.add_argument("--receiver-actor", help="Actor header for receiver read API")
+    parser.add_argument("--receiver-bearer-token", help="Bearer token for receiver read API")
+    parser.add_argument("--receiver-entra-scope", help="Entra scope for receiver read API")
+    parser.add_argument("--receiver-roles", help="Roles header for receiver read API")
     parser.add_argument("--timeout", type=float, help="HTTP timeout in seconds")
     parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
 
@@ -356,7 +354,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _resolve_config(args: argparse.Namespace) -> CliConfig:
+def resolve_config(args: argparse.Namespace) -> CliConfig:
     overrides: dict[str, Any] = {}
     if args.dapr_url is not None:
         overrides["dapr_http_url"] = args.dapr_url.rstrip("/")
@@ -380,6 +378,12 @@ def _resolve_config(args: argparse.Namespace) -> CliConfig:
         overrides["receiver_url"] = args.receiver_url.rstrip("/")
     if args.receiver_actor is not None:
         overrides["receiver_actor"] = args.receiver_actor
+    if args.receiver_bearer_token is not None:
+        overrides["receiver_bearer_token"] = args.receiver_bearer_token
+    if args.receiver_entra_scope is not None:
+        overrides["receiver_entra_scope"] = args.receiver_entra_scope
+    if args.receiver_roles is not None:
+        overrides["receiver_roles"] = args.receiver_roles
     if args.timeout is not None:
         overrides["timeout_seconds"] = args.timeout
     return CliConfig.from_env(overrides=overrides)
@@ -447,61 +451,6 @@ async def _run_loop(args: argparse.Namespace, cfg: CliConfig) -> dict[str, Any]:
             loop.remove_signal_handler(sig)
 
 
-async def _run_verify_worm(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
-    policy = build_allowlist_policy({}, allowlist_path=args.allowlist_path, optional=True)
-    hosts = split_env_csv(args.key_vault_allowed_hosts)
-    if args.unsigned:
-        if hosts or args.public_key is not None:
-            raise ValueError(
-                "--unsigned cannot be combined with --public-key or --key-vault-allowed-hosts"
-            )
-        backend = "none"
-    elif hosts and args.public_key is not None:
-        raise ValueError("--public-key cannot be combined with --key-vault-allowed-hosts")
-    elif not hosts and args.public_key is None:
-        raise ValueError(
-            "--public-key, --key-vault-allowed-hosts, or --unsigned is required for verify-worm"
-        )
-    else:
-        backend = "azure" if hosts else "local"
-    owns_close = bool(hosts)
-    resolver: KeyResolver = build_key_resolver(
-        backend=backend,
-        public_key_path=args.public_key,
-        allowed_vault_hosts=hosts,
-    )
-
-    try:
-        if args.jsonl is not None:
-            report = await verify_worm_jsonl(
-                args.jsonl,
-                key_resolver=resolver,
-                policy=policy,
-                app_id=args.filter_app_id,
-                ledger_id=args.filter_ledger_id,
-                stream_key=args.stream,
-                allowed_key_ids=args.allowed_key_ids,
-            )
-        else:
-            report = await verify_worm_azure_blob(
-                connection_string=args.azure_connection_string,
-                account_url=args.azure_account_url,
-                checkpoints_container=args.checkpoints_container,
-                key_resolver=resolver,
-                policy=policy,
-                app_id=args.filter_app_id,
-                ledger_id=args.filter_ledger_id,
-                stream_key=args.stream,
-                allowed_key_ids=args.allowed_key_ids,
-            )
-    finally:
-        if owns_close:
-            close_fn = getattr(resolver, "close", None)
-            if callable(close_fn):
-                await close_fn()
-    return (0 if report.valid else 2), report.model_dump(mode="json")
-
-
 async def _dispatch(args: argparse.Namespace, cfg: CliConfig) -> tuple[int, Any]:
     cmd = args.command
     if cmd == "append":
@@ -531,8 +480,6 @@ async def _dispatch(args: argparse.Namespace, cfg: CliConfig) -> tuple[int, Any]
         return (0 if res["flushed"] else 1), res
     if cmd == "key-info":
         return 0, op_key_info(cfg)
-    if cmd == "verify-worm":
-        return await _run_verify_worm(args)
     if cmd == "reconcile":
         rec_policy = build_allowlist_policy({}, allowlist_path=args.allowlist_path, optional=True)
         res = await op_reconcile(
@@ -651,15 +598,41 @@ async def _dispatch(args: argparse.Namespace, cfg: CliConfig) -> tuple[int, Any]
     raise ValueError(f"Unknown command: {cmd!r}")
 
 
+async def _run_parsed(
+    args: argparse.Namespace, *, config: CliConfig | None = None
+) -> tuple[int, Any]:
+    if args.command == "verify-worm":
+        return await op_verify_worm(
+            jsonl=args.jsonl,
+            azure_connection_string=args.azure_connection_string,
+            azure_account_url=args.azure_account_url,
+            checkpoints_container=args.checkpoints_container,
+            public_key=args.public_key,
+            key_vault_allowed_hosts=args.key_vault_allowed_hosts,
+            unsigned=args.unsigned,
+            allowed_key_ids=args.allowed_key_ids,
+            allowlist_path=args.allowlist_path,
+            app_id=args.filter_app_id,
+            ledger_id=args.filter_ledger_id,
+            stream_key=args.stream,
+        )
+    cfg = config if config is not None else resolve_config(args)
+    return await _dispatch(args, cfg)
+
+
+async def run_cli(
+    argv: Sequence[str] | None = None, *, config: CliConfig | None = None
+) -> tuple[int, Any]:
+    """Parse CLI arguments and execute the command asynchronously, returning (exit_code, output)."""
+    args = build_parser().parse_args(argv)
+    return await _run_parsed(args, config=config)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        if args.command == "verify-worm":
-            exit_code, output = asyncio.run(_run_verify_worm(args))
-        else:
-            cfg = _resolve_config(args)
-            exit_code, output = asyncio.run(_dispatch(args, cfg))
+        exit_code, output = asyncio.run(_run_parsed(args))
     except (LedgerTamperedError, LedgerRollbackError) as exc:
         err = {"error": type(exc).__name__, "detail": str(exc), "reasons": exc.reasons}
         print(json.dumps(err, indent=2), file=sys.stderr)
