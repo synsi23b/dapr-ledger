@@ -254,6 +254,117 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(res.action, "SUCCESS", sk)
                 self.assertIsNotNone(await cp_any.get_checkpoint(APP, LEDGER, sk, 1))
 
+    async def test_f3_rewound_cursor_before_chain_reset_recovers_without_halt_or_dup_incident(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            signer = LocalSigner(Path(td) / "k.pem")
+            resolver = LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
+            policy = AllowlistPolicy(
+                AllowlistConfig(
+                    apps={
+                        APP: AppAllowlistEntry(
+                            ledgers=[LEDGER],
+                            chain_reset_ledgers=[LEDGER],
+                            key_ids=[signer.key_id],
+                        )
+                    }
+                )
+            )
+            prod = InMemoryLedgerStorage()
+            pub = InMemoryEventPublisher()
+            cp = InMemoryCheckpointStorage()
+            ledger = Ledger(
+                app_id=APP,
+                ledger_id=LEDGER,
+                stream_key="stream_key",
+                storage=prod,
+                signer=signer,
+                publisher=pub,
+                on_tamper="continue",
+            )
+            rx = CheckpointReceiver(storage=cp, key_resolver=resolver, policy=policy)
+            await ledger.append({"seq": 1}, actor="alice", notes="v1", stream_key=STREAM)
+            await ledger.flush()
+            self.assertEqual(
+                (await rx.handle_event(pub.events[0].model_dump(mode="json"))).action, "SUCCESS"
+            )
+
+            # Tamper v1 in producer DB so v2 is a legitimate Chain Reset (prev_hash=None)
+            prod.docs[LEDGER][0]["notes"] = "tampered"
+            await ledger.append({"seq": 2}, actor="alice", notes="v2-reset", stream_key=STREAM)
+            await ledger.flush()
+            ev2_raw = pub.events[1].model_dump(mode="json")
+            self.assertEqual((await rx.handle_event(ev2_raw)).action, "SUCCESS")
+            reset_incs = [
+                i for i in await cp.list_incidents() if i.reason.startswith("chain_reset_detected:")
+            ]
+            self.assertEqual(len(reset_incs), 1)
+
+            cp1 = await cp.get_checkpoint(APP, LEDGER, STREAM, 1)
+            assert cp1 is not None
+
+            # 1) While still opted-in, rewind mutable cursor to v1 -> redelivering v2 recovers
+            #    without emitting a duplicate chain_reset_detected incident.
+            _, cur_etag = await cp.get_cursor(APP, LEDGER, STREAM)
+            await cp.put_cursor(active_cursor(cp1), cur_etag)
+            res_opt = await rx.handle_event(ev2_raw)
+            self.assertEqual(res_opt.action, "SUCCESS")
+            self.assertEqual(res_opt.detail, "recovered_existing_checkpoint")
+            reset_incs_after = [
+                i for i in await cp.list_incidents() if i.reason.startswith("chain_reset_detected:")
+            ]
+            self.assertEqual(len(reset_incs_after), 1)
+
+            # 2) Seal the ledger (remove chain_reset_ledgers), rewind cursor to v1 -> redelivering
+            #    already-checkpointed v2 must recover instead of halting with prev_hash_mismatch.
+            policy.config = AllowlistConfig(
+                apps={APP: AppAllowlistEntry(ledgers=[LEDGER], key_ids=[signer.key_id])}
+            )
+            _, cur_etag = await cp.get_cursor(APP, LEDGER, STREAM)
+            await cp.put_cursor(active_cursor(cp1), cur_etag)
+            res_sealed = await rx.handle_event(ev2_raw)
+            self.assertEqual(res_sealed.action, "SUCCESS")
+            self.assertEqual(res_sealed.detail, "recovered_existing_checkpoint")
+            self.assertIsNone(await cp.get_halt(APP, LEDGER, STREAM))
+
+            # 3) Conflicting v2 with wrong prev_hash against existing WORM v2 -> fork_detected:v2
+            #    (both matching and mismatched prev_checkpoint_hash on existing WORM v2)
+            fork_prod = InMemoryLedgerStorage()
+            fork_pub = InMemoryEventPublisher()
+            fork_ledger = Ledger(
+                app_id=APP,
+                ledger_id=LEDGER,
+                stream_key="stream_key",
+                storage=fork_prod,
+                signer=signer,
+                publisher=fork_pub,
+            )
+            await fork_ledger.append({"seq": 10}, actor="bob", notes="alt1", stream_key=STREAM)
+            await fork_ledger.append({"seq": 20}, actor="bob", notes="alt2", stream_key=STREAM)
+            await fork_ledger.flush()
+            fork_v2 = fork_pub.events[1].model_dump(mode="json")
+
+            _, cur_etag = await cp.get_cursor(APP, LEDGER, STREAM)
+            await cp.put_cursor(active_cursor(cp1), cur_etag)
+            res_fork = await rx.handle_event(fork_v2)
+            self.assertEqual(res_fork.action, "DROP")
+            self.assertEqual(res_fork.detail, "fork_detected:v2")
+
+            # Also cover existing.prev_checkpoint_hash != prev_cp.checkpoint_hash branch
+            cp_alt = InMemoryCheckpointStorage()
+            rx_alt = CheckpointReceiver(storage=cp_alt, key_resolver=resolver, policy=policy)
+            await cp_alt.put_checkpoint_if_absent(cp1)
+            cp2_existing = await cp.get_checkpoint(APP, LEDGER, STREAM, 2)
+            assert cp2_existing is not None
+            await cp_alt.put_checkpoint_if_absent(
+                cp2_existing.model_copy(update={"prev_checkpoint_hash": "0" * 64})
+            )
+            await cp_alt.put_cursor(active_cursor(cp1), None)
+            res_fork2 = await rx_alt.handle_event(fork_v2)
+            self.assertEqual(res_fork2.action, "DROP")
+            self.assertEqual(res_fork2.detail, "fork_detected:v2")
+
 
 if __name__ == "__main__":
     unittest.main()
