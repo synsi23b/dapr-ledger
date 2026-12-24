@@ -1688,7 +1688,7 @@ class OfflineWormReader(WormReader):
     """Fail-closed WormReader over offline JSONL WORM storage."""
 
     capabilities: ClassVar[WormReaderCapabilities] = WormReaderCapabilities(
-        supports_tail=False, prefers_full_load=False, can_run_gate=True
+        supports_tail=False, prefers_full_load=True, can_run_gate=True
     )
 
     def __init__(self, loader: Callable[[str, str], Awaitable[None]]) -> None:
@@ -1747,9 +1747,6 @@ class OfflineWormReader(WormReader):
         """Return True iff loaded records for this stream are direct LedgerEntryAppendedEvents."""
         by_ver = self._records.get((app_id, ledger_id, stream_key))
         return bool(by_ver) and isinstance(next(iter(by_ver.values())), LedgerEntryAppendedEvent)
-
-    def prefers_full_load_for(self, app_id: str, ledger_id: str, stream_key: str) -> bool:
-        return self.is_direct_stream(app_id, ledger_id, stream_key)
 
     async def get_stream_records(
         self, app_id: str, ledger_id: str, stream_key: str

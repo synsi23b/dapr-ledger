@@ -22,6 +22,7 @@ from dapr_ledger.models import (
     StreamCursor,
 )
 from dapr_ledger.receiver_client import CheckpointReceiverClient
+from dapr_ledger.reconcile import Reconciler
 from dapr_ledger.reference.config import ReferenceConfig
 from dapr_ledger.signing import LocalPemKeyResolver, LocalSigner, NoopKeyResolver
 from dapr_ledger.testing import (
@@ -29,7 +30,8 @@ from dapr_ledger.testing import (
     InMemoryEventPublisher,
     InMemoryLedgerStorage,
 )
-from dapr_ledger.worm import WormReader
+from dapr_ledger.watermark import FileWatermarkStore, VerificationWatermark
+from dapr_ledger.worm import OfflineWormReader, WormReader, WormReaderCapabilities
 
 
 class TestFinding1UntrustedIncidentIds(unittest.IsolatedAsyncioTestCase):
@@ -333,6 +335,298 @@ class TestFinding3CursorRecoveryAndIsolation(unittest.IsolatedAsyncioTestCase):
         ) as client:
             with self.assertRaises(StorageUnavailableError):
                 await client.get_cursor("app1", "orders", "s1")
+
+
+class _TailWormReader(_DictWormReader):
+    capabilities = WormReaderCapabilities(
+        supports_tail=True, prefers_full_load=False, can_run_gate=True
+    )
+
+    async def list_stream_keys(self, app_id: str, ledger_id: str) -> list[str]:
+        return sorted(
+            {sk for (a, lid, sk) in self._storage.cursors if (a, lid) == (app_id, ledger_id)}
+        )
+
+    async def load_stream_tail(
+        self,
+        app_id: str,
+        ledger_id: str,
+        stream_key: str,
+        *,
+        after_version: int,
+        through_version: int,
+    ):
+        recs = []
+        for ver in range(after_version + 1, through_version + 1):
+            rec = await self._storage.get_checkpoint(app_id, ledger_id, stream_key, ver)
+            if rec is not None:
+                recs.append(rec)
+        return recs, []
+
+
+class TestFinding4OfflineAndChainReset(unittest.IsolatedAsyncioTestCase):
+    async def test_offline_worm_reader_always_prefers_full_load(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cp_path = Path(tmp) / "checkpoints.jsonl"
+            cp_path.write_text("", encoding="utf-8")
+            reader = OfflineWormReader.from_jsonl(cp_path)
+            self.assertTrue(reader.capabilities.prefers_full_load)
+            self.assertTrue(reader.prefers_full_load_for("app1", "orders", "s1"))
+
+    async def test_incremental_gate_loads_worm_tail_first_and_allows_worm_chain_reset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            signer = LocalSigner(Path(tmp) / "k.pem")
+            resolver = LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
+            prod = InMemoryLedgerStorage()
+            pub = InMemoryEventPublisher()
+            cp = InMemoryCheckpointStorage()
+            policy = AllowlistPolicy(
+                AllowlistConfig(
+                    apps={
+                        "app1": AppAllowlistEntry(
+                            ledgers=["orders"],
+                            key_ids=[signer.key_id],
+                            chain_reset_ledgers=["orders"],
+                        )
+                    }
+                )
+            )
+            rx = CheckpointReceiver(storage=cp, key_resolver=resolver, policy=policy)
+            ledger = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="stream_key",
+                storage=prod,
+                signer=signer,
+                publisher=pub,
+                key_resolver=resolver,
+                on_tamper="continue",
+            )
+            await ledger.append({"n": 1}, actor="u", notes="v1", stream_key="s1")
+            await ledger.flush()
+            res1 = await rx.handle_event(pub.events[-1].model_dump(mode="json"))
+            self.assertEqual(res1.action, "SUCCESS", res1.detail)
+            cp1 = await cp.get_checkpoint("app1", "orders", "s1", 1)
+            assert cp1 is not None
+
+            # Record watermark at v1
+            wm_store = FileWatermarkStore(Path(tmp) / "watermarks")
+            await wm_store.put_watermark(
+                VerificationWatermark(
+                    app_id="app1",
+                    ledger_id="orders",
+                    stream_key="s1",
+                    verified_version=1,
+                    verified_entry_hash=cp1.entry_hash,
+                    verified_checkpoint_hash=cp1.checkpoint_hash,
+                    verified_at="2026-01-01T00:00:00Z",
+                )
+            )
+
+            # Tamper v1 in producer storage and append a Chain Reset v2
+            prod.docs["orders"][0]["notes"] = "tampered-v1"
+            await ledger.append({"n": 2}, actor="u", notes="reset-v2", stream_key="s1")
+            await ledger.flush()
+            res2 = await rx.handle_event(pub.events[-1].model_dump(mode="json"))
+            self.assertEqual(res2.action, "SUCCESS", res2.detail)
+
+            tail_reader = _TailWormReader(cp)
+            reconciler = Reconciler(
+                app_id="app1",
+                producer_storage=prod,
+                worm_reader=tail_reader,
+                key_resolver=resolver,
+                policy=policy,
+                watermark_store=wm_store,
+            )
+            res_gate = await reconciler.run_gate(["orders"], mode="verify")
+            self.assertTrue(res_gate.ok, res_gate.ledgers[0].streams)
+            updated_wm = await wm_store.get_watermark("app1", "orders", "s1")
+            assert updated_wm is not None
+            self.assertEqual(updated_wm.verified_version, 2)
+
+            # Also verify reset_at_next on incremental gate (v3 is uncheckpointed Chain Reset)
+            prod.docs["orders"][1]["notes"] = "tampered-v2"
+            await ledger.append({"n": 3}, actor="u", notes="reset-v3", stream_key="s1")
+            await ledger.flush()
+            replay_pub = InMemoryEventPublisher()
+            res_next = await Reconciler(
+                app_id="app1",
+                producer_storage=prod,
+                worm_reader=tail_reader,
+                key_resolver=resolver,
+                policy=policy,
+                publisher=replay_pub,
+                watermark_store=wm_store,
+            ).run_gate(["orders"], mode="verify")
+            self.assertTrue(res_next.ok, res_next.ledgers[0].streams)
+            self.assertEqual(res_next.ledgers[0].streams[0].replayed_versions, [3])
+
+            # Full-load gate with accepted WORM chain reset supersedes earlier producer tamper
+            res_full = await Reconciler(
+                app_id="app1",
+                producer_storage=prod,
+                worm_reader=tail_reader,
+                key_resolver=resolver,
+                policy=policy,
+            ).run_gate(["orders"], mode="verify", full_verify=True)
+            self.assertTrue(res_full.ok, res_full.ledgers[0].streams)
+
+            # Ingest v3 so prod_ver == worm_ver with reset_superseded -> in_sync
+            res3 = await rx.handle_event(pub.events[-1].model_dump(mode="json"))
+            self.assertEqual(res3.action, "SUCCESS", res3.detail)
+            res_full_sync = await Reconciler(
+                app_id="app1",
+                producer_storage=prod,
+                worm_reader=tail_reader,
+                key_resolver=resolver,
+                policy=policy,
+            ).run_gate(["orders"], mode="verify", full_verify=True)
+            self.assertTrue(res_full_sync.ok, res_full_sync.ledgers[0].streams)
+            self.assertEqual(res_full_sync.ledgers[0].streams[0].status, "in_sync")
+
+            # Incremental with wm at v1 skips superseded v2 in worm_by_ver (ver < verify_start)
+            res_inc_reset = await Reconciler(
+                app_id="app1",
+                producer_storage=prod,
+                worm_reader=tail_reader,
+                key_resolver=resolver,
+                policy=policy,
+                watermark_store=wm_store,
+            ).run_gate(["orders"], mode="verify")
+            self.assertTrue(res_inc_reset.ok, res_inc_reset.ledgers[0].streams)
+
+            # Full-load gate catches vanishing producer head (empty WORM -> missing_version)
+            class _VanishingProd(InMemoryLedgerStorage):
+                async def get_history(self, *args, **kwargs):
+                    return []
+
+            van = _VanishingProd()
+            van.docs["orders"] = list(prod.docs["orders"])
+            empty_cp = InMemoryCheckpointStorage()
+            res_van = await Reconciler(
+                app_id="app1",
+                producer_storage=van,
+                worm_reader=_TailWormReader(empty_cp),
+                key_resolver=resolver,
+                policy=policy,
+            ).run_gate(["orders"], mode="verify", full_verify=True)
+            self.assertFalse(res_van.ok)
+            self.assertEqual(res_van.ledgers[0].streams[0].status, "tampered")
+
+            # Incremental gate catches missing WORM version in producer (ver not in prod_by_ver)
+            # when producer has v1 and v3 (v2 deleted in producer, WORM has v1..v3 with v2 reset)
+            del_v2_prod = InMemoryLedgerStorage()
+            del_v2_prod.docs["orders"] = [d for d in prod.docs["orders"] if d["version"] != 2]
+            del_v2_wm = FileWatermarkStore(Path(tmp) / "watermarks_del")
+            await del_v2_wm.put_watermark(
+                VerificationWatermark(
+                    app_id="app1",
+                    ledger_id="orders",
+                    stream_key="s1",
+                    verified_version=1,
+                    verified_entry_hash=cp1.entry_hash,
+                    verified_checkpoint_hash=cp1.checkpoint_hash,
+                    verified_at="2026-01-01T00:00:00Z",
+                )
+            )
+            res_del_v2 = await Reconciler(
+                app_id="app1",
+                producer_storage=del_v2_prod,
+                worm_reader=tail_reader,
+                key_resolver=resolver,
+                policy=policy,
+                watermark_store=del_v2_wm,
+            ).run_gate(["orders"], mode="verify")
+            self.assertTrue(res_del_v2.ok, res_del_v2.ledgers[0].streams)
+
+            # Exercise `ver < verify_start` directly with wm at v1 and WORM containing v2 + reset v3
+            wm_v1_again = FileWatermarkStore(Path(tmp) / "watermarks_v1")
+            await wm_v1_again.put_watermark(
+                VerificationWatermark(
+                    app_id="app1",
+                    ledger_id="orders",
+                    stream_key="s1",
+                    verified_version=1,
+                    verified_entry_hash=cp1.entry_hash,
+                    verified_checkpoint_hash=cp1.checkpoint_hash,
+                    verified_at="2026-01-01T00:00:00Z",
+                )
+            )
+            res_skip = await Reconciler(
+                app_id="app1",
+                producer_storage=prod,
+                worm_reader=tail_reader,
+                key_resolver=resolver,
+                policy=policy,
+                watermark_store=wm_v1_again,
+            ).run_gate(["orders"], mode="verify")
+            self.assertTrue(res_skip.ok, res_skip.ledgers[0].streams)
+
+            # Exercise fast-path (prefers_full_load=False, supports_tail=False) branches
+            class _FastWormReader(_DictWormReader):
+                capabilities = WormReaderCapabilities(
+                    supports_tail=False, prefers_full_load=False, can_run_gate=True
+                )
+
+                async def list_stream_keys(self, app_id: str, ledger_id: str) -> list[str]:
+                    return ["s1"]
+
+            fast_reader = _FastWormReader(cp)
+            # 1) Fast path with tampered producer policy snapshot -> policy_reasons
+            from dapr_ledger.models import POLICY_STREAM_KEY
+
+            bad_pol_prod = InMemoryLedgerStorage()
+            bad_pol_prod.docs["orders"] = list(prod.docs["orders"])
+            snap = prod.snapshots[("orders", POLICY_STREAM_KEY)]
+            bad_pol_prod.snapshots[("orders", POLICY_STREAM_KEY)] = snap.model_copy(
+                update={"signature": "A" * 88}
+            )
+            res_fast_pol = await Reconciler(
+                app_id="app1",
+                producer_storage=bad_pol_prod,
+                worm_reader=fast_reader,
+                key_resolver=resolver,
+                policy=policy,
+            ).run_gate(["orders"], mode="verify")
+            self.assertFalse(res_fast_pol.ok)
+
+            # 2) Fast path with prod_ver == worm_ver and tampered producer entry -> tampered
+            tamp_prod = InMemoryLedgerStorage()
+            tamp_prod.docs["orders"] = [dict(d) for d in prod.docs["orders"]]
+            tamp_prod.docs["orders"][-1]["notes"] = "tampered"
+            res_fast_tamp = await Reconciler(
+                app_id="app1",
+                producer_storage=tamp_prod,
+                worm_reader=fast_reader,
+                key_resolver=resolver,
+                policy=policy,
+            ).run_gate(["orders"], mode="verify")
+            self.assertFalse(res_fast_tamp.ok)
+
+            # 3) Fast path _verify_producer_slice with mismatched reset candidate v3
+            fake_reset_prod = InMemoryLedgerStorage()
+            fake_reset_prod.docs["orders"] = [dict(d) for d in prod.docs["orders"]]
+            fake_reset_prod.docs["orders"][2] = {
+                **fake_reset_prod.docs["orders"][2],
+                "prev_hash": None,
+                "allow_chain_reset": True,
+                "entry_hash": "f" * 64,
+            }
+            _, slice_reasons, _ = await Reconciler(
+                app_id="app1",
+                producer_storage=fake_reset_prod,
+                worm_reader=fast_reader,
+                key_resolver=resolver,
+                policy=policy,
+            )._verify_producer_slice(
+                "orders",
+                "s1",
+                worm_reader=fast_reader,
+                worm_ver=3,
+                can_reset_ahead=True,
+            )
+            self.assertTrue(slice_reasons)
 
 
 if __name__ == "__main__":
