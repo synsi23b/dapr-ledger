@@ -83,6 +83,7 @@ class ReferenceConfig:
     checkpoint_dir: Path = Path("/data/checkpoint-store")
     checkpoint_worm_file: Path | None = None
     checkpoint_incidents_file: Path | None = None
+    checkpoint_policies_file: Path | None = None
     dapr_statestore_name: str = "statestore"
     dapr_http_url: str | None = None
     dapr_api_token: str | None = None
@@ -118,12 +119,13 @@ class ReferenceConfig:
         checkpoint_dir_raw = env.get("CHECKPOINT_DIR", "").strip()
         worm_file_raw = env.get("CHECKPOINT_WORM_FILE", "").strip()
         incidents_file_raw = env.get("CHECKPOINT_INCIDENTS_FILE", "").strip()
+        policies_file_raw = env.get("CHECKPOINT_POLICIES_FILE", "").strip()
         statestore = env.get("DAPR_STATESTORE_NAME", "").strip()
         storage_backend = env.get("CHECKPOINT_STORAGE_BACKEND", "").strip().lower()
         if not storage_backend:
             if conn_str or account_url:
                 storage_backend = "azure"
-            elif checkpoint_dir_raw or worm_file_raw:
+            elif checkpoint_dir_raw or worm_file_raw or incidents_file_raw or policies_file_raw:
                 storage_backend = "file"
             elif statestore:
                 storage_backend = "dapr"
@@ -194,6 +196,7 @@ class ReferenceConfig:
             checkpoint_dir=Path(checkpoint_dir_raw or "/data/checkpoint-store"),
             checkpoint_worm_file=Path(worm_file_raw) if worm_file_raw else None,
             checkpoint_incidents_file=Path(incidents_file_raw) if incidents_file_raw else None,
+            checkpoint_policies_file=Path(policies_file_raw) if policies_file_raw else None,
             dapr_statestore_name=validate_path_segment(statestore or "statestore", "statestore"),
             dapr_http_url=dapr_http_url,
             dapr_api_token=resolve_dapr_api_token(environ=env),
@@ -246,6 +249,7 @@ class ReferenceConfig:
                 self.checkpoint_dir,
                 checkpoints_path=self.checkpoint_worm_file,
                 incidents_path=self.checkpoint_incidents_file,
+                policies_path=self.checkpoint_policies_file,
             )
         if self.storage_backend == "dapr":
             return DaprStateCheckpointStorage(

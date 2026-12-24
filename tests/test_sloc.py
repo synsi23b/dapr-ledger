@@ -45,7 +45,7 @@ ADAPTER_SLOC_BUDGET: dict[str, int] = {
     "config.py": 131,
     "dapr_state.py": 668,
     "fastapi.py": 128,
-    "file_storage.py": 512,
+    "file_storage.py": 524,
     "mongo.py": 483,
     "postgres.py": 543,
     "receiver_client.py": 327,
