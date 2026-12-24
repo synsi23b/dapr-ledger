@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import asyncio
+import importlib.util
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -868,6 +872,69 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(out.action, "DROP")
             self.assertIsNotNone(await cp.get_halt(APP, LEDGER, "s-default"))
             self.assertIsNotNone(await cp.get_halt(APP, LEDGER, "s-pin"))
+
+    async def test_f10_playground_run_sh_port_validation_and_coordinator_http_400(self) -> None:
+        repo_root = Path(__file__).resolve().parents[1]
+        run_sh = repo_root / "playground" / "loadtest_dapr_store_combined" / "run.sh"
+        env = {**os.environ, "LOADTEST_CONTROL_PORT": "8093' + __import__('os').system('echo PWN')"}
+        proc = subprocess.run(  # noqa: S603
+            ["bash", str(run_sh), "--help"],  # noqa: S607
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("LOADTEST_CONTROL_PORT", proc.stderr)
+
+        # Both loadtest coordinators return HTTP 400 and close writer on malformed /report body
+        for rel in (
+            "playground/loadtest/coordinator.py",
+            "playground/loadtest_dapr_store_combined/coordinator.py",
+        ):
+            spec = importlib.util.spec_from_file_location("coord_mod", repo_root / rel)
+            assert spec is not None and spec.loader is not None
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = mod
+            spec.loader.exec_module(mod)
+            coord = mod.Coordinator(mod.CoordinatorConfig.from_env())
+            coord.slots["w1"] = mod.WorkerSlot(
+                worker_id="w1", slot_index=0, stream_start=1, stream_count=1, boot_id="b1"
+            )
+            bad_body = json.dumps(
+                {
+                    "worker_id": "w1",
+                    "boot_id": "b1",
+                    "report_seq": 1,
+                    "step_deltas": [{}],
+                }
+            ).encode()
+            req = (
+                f"POST /report HTTP/1.1\r\nContent-Length: {len(bad_body)}\r\n\r\n".encode()
+                + bad_body
+            )
+            reader = asyncio.StreamReader()
+            reader.feed_data(req)
+            reader.feed_eof()
+
+            class _FakeWriter:
+                def __init__(self) -> None:
+                    self.buf = bytearray()
+                    self.closed = False
+
+                def write(self, data: bytes) -> None:
+                    self.buf.extend(data)
+
+                async def drain(self) -> None:
+                    return None
+
+                def close(self) -> None:
+                    self.closed = True
+
+            writer = _FakeWriter()
+            await coord._handle_http(reader, writer)  # type: ignore[arg-type]
+            self.assertTrue(writer.closed)
+            self.assertTrue(writer.buf.startswith(b"HTTP/1.1 400 Bad Request"))
 
 
 if __name__ == "__main__":

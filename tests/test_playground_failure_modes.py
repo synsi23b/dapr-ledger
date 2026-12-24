@@ -142,6 +142,26 @@ class TestFailureModesHelpers(unittest.IsolatedAsyncioTestCase):
                 cfg.expected_start_versions.get("playground-producer/demo_ledger/*"), "any"
             )
 
+            # Preserves allow_unsigned=True and chain_reset_ledgers across key additions
+            cfg.apps["playground-producer"] = cfg.apps["playground-producer"].model_copy(
+                update={"allow_unsigned": True, "chain_reset_ledgers": ["demo_ledger"]}
+            )
+            allowlist_path.write_text(cfg.model_dump_json(indent=2), encoding="utf-8")
+            lab_helper.add_key_to_allowlist(
+                key_path=p / "k3.pem",
+                public_key_export=p / "pub" / "k3.pub.pem",
+                allowlist_path=allowlist_path,
+                app_id="playground-producer",
+                ledger_id="demo_ledger",
+            )
+            cfg_after = AllowlistConfig.model_validate_json(
+                allowlist_path.read_text(encoding="utf-8")
+            )
+            self.assertTrue(cfg_after.apps["playground-producer"].allow_unsigned)
+            self.assertEqual(
+                cfg_after.apps["playground-producer"].chain_reset_ledgers, ["demo_ledger"]
+            )
+
     async def test_fm8_storage_lock_and_unlock(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             worm_dir = Path(td) / "worm"
