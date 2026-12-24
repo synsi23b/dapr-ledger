@@ -223,7 +223,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--incidents-container", help="Azure WORM incidents container")
     parser.add_argument(
         "--key-resolver-backend",
-        choices=("local", "azure"),
+        choices=("local", "azure", "none"),
         help="KeyResolver backend (default: KEY_RESOLVER_BACKEND or auto-detect)",
     )
     parser.add_argument("--public-key-path", type=Path, help="Local public PEM file or directory")
@@ -295,7 +295,7 @@ class ReconcileGateConfig:
     azure_connection_string: str | None
     checkpoints_container: str
     incidents_container: str
-    key_resolver_backend: Literal["local", "azure"]
+    key_resolver_backend: Literal["local", "azure", "none"]
     public_key_path: Path | None
     signing_key_path: Path | None
     key_vault_allowed_hosts: tuple[str, ...]
@@ -848,6 +848,11 @@ async def open_gate_resources(
                 )
             stack.push_async_callback(close_resource, worm_reader)
 
+            if cfg.key_resolver_backend == "none" and cfg.worm_source == "receiver":
+                logger.warning(
+                    "KEY_RESOLVER_BACKEND=none disables signature verification; "
+                    "use only with RBAC-protected Direct-to-WORM"
+                )
             key_resolver = build_key_resolver(
                 backend=cfg.key_resolver_backend,
                 public_key_path=cfg.public_key_path,

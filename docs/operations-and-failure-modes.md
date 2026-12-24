@@ -123,6 +123,8 @@ In Mode B, follow these steps in order:
 3. Deploy the producer pods configured to sign new entries with the new key version.
 4. Set retired Key Vault key versions to disabled rather than deleted so that historical public keys remain readable.
 
+In Mode B, you can also omit signing keys and Key Vault when Azure RBAC strictly controls write access to each WORM container. Pass `signer=NoopSigner()` or `signer=None` on producers, set `KEY_RESOLVER_BACKEND=none` on the cron job, and set `allow_unsigned: true` in the allowlist. This keeps hash-chain tamper detection without cryptographic signatures. Do not use unsigned mode in Mode A Pub/Sub.
+
 ### Database roles, WORM permissions, and daily monitoring
 
 Producer services never update or delete ledger rows during normal operation. Database administrators must create the runtime database account with `SELECT` and `INSERT` (or MongoDB `find` and `insert`) permissions on ledger tables only. Operational head and cursor tables accept `SELECT`, `INSERT`, and `UPDATE` without `DELETE`.

@@ -246,7 +246,7 @@ dapr_ledger.configure(
 )
 ```
 
-You can also use `DaprStateWormPublisher` for Dapr state stores or `FileWormPublisher` for append-only local JSONL files. Read [Library classes and usage](docs/library-classes-and-usage.md) for isolated runtimes (`LedgerRuntime.create`), multi-version schemas, snapshots, and paginated history.
+You can also use `DaprStateWormPublisher` for Dapr state stores or `FileWormPublisher` for append-only local JSONL files. For RBAC-protected Direct-to-WORM deployments, you can skip Key Vault entirely. Pass `signer=NoopSigner()` or `signer=None` on the producer. Set `KEY_RESOLVER_BACKEND=none` on the cron job, and set `allow_unsigned: true` in the allowlist. Do not use unsigned mode with Mode A Pub/Sub. Read [Library classes and usage](docs/library-classes-and-usage.md) for isolated runtimes (`LedgerRuntime.create`), multi-version schemas, snapshots, and paginated history.
 
 ## Storage, reads, and tamper protection
 

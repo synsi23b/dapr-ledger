@@ -1375,6 +1375,60 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
                 transport=httpx2.MockTransport(lambda _r: httpx2.Response(503)),
             )
 
+    async def test_verify_worm_unsigned_cli(self) -> None:
+        import json
+
+        from dapr_ledger import Ledger, NoopSigner
+        from dapr_ledger.testing import InMemoryLedgerStorage
+        from dapr_ledger.worm_publisher import FileWormPublisher
+
+        worm_path = Path(self._tmp.name) / "unsigned.jsonl"
+        prod = InMemoryLedgerStorage()
+        pub = FileWormPublisher(worm_path)
+        ldg = Ledger(
+            app_id=self.cfg.app_id,
+            ledger_id=self.cfg.ledger_id,
+            stream_key="stream_key",
+            storage=prod,
+            signer=NoopSigner(),
+            publisher=pub,
+        )
+        await ldg.append({"stream_key": "u1", "x": 1}, actor="a", notes="v1")
+        await ldg.flush()
+
+        rc_ok, res_ok = await cli._dispatch(
+            cli.build_parser().parse_args(["verify-worm", "--jsonl", str(worm_path), "--unsigned"]),
+            self.cfg,
+        )
+        self.assertEqual(rc_ok, 0)
+        self.assertTrue(res_ok["valid"])
+
+        with self.assertRaisesRegex(ValueError, "cannot be combined"):
+            await cli._dispatch(
+                cli.build_parser().parse_args(
+                    [
+                        "verify-worm",
+                        "--jsonl",
+                        str(worm_path),
+                        "--unsigned",
+                        "--public-key",
+                        str(self.pub_path),
+                    ]
+                ),
+                self.cfg,
+            )
+
+        bad_path = Path(self._tmp.name) / "unsigned_bad.jsonl"
+        raw_obj = json.loads(worm_path.read_text(encoding="utf-8").strip())
+        raw_obj["entry"]["payload"]["x"] = 999
+        bad_path.write_text(json.dumps(raw_obj) + "\n", encoding="utf-8")
+        rc_bad, res_bad = await cli._dispatch(
+            cli.build_parser().parse_args(["verify-worm", "--jsonl", str(bad_path), "--unsigned"]),
+            self.cfg,
+        )
+        self.assertEqual(rc_bad, 2)
+        self.assertFalse(res_bad["valid"])
+
 
 if __name__ == "__main__":
     unittest.main()

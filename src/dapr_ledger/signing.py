@@ -15,6 +15,7 @@ from cryptography.hazmat.primitives.asymmetric import ec, utils
 
 from dapr_ledger._internal import _MISSING, FailClosedReloader, stat_fingerprint
 from dapr_ledger.errors import KeyNotFoundError
+from dapr_ledger.models import UNSIGNED_ALGORITHM, UNSIGNED_KEY_ID
 
 logger = logging.getLogger(__name__)
 
@@ -22,13 +23,38 @@ logger = logging.getLogger(__name__)
 class Signer(Protocol):
     key_id: str
     algorithm: str
-    public_key: ec.EllipticCurvePublicKey
+    public_key: ec.EllipticCurvePublicKey | None
 
     async def sign(self, digest: bytes) -> bytes: ...
 
 
 class KeyResolver(Protocol):
     async def get_public_key(self, key_id: str) -> ec.EllipticCurvePublicKey: ...
+
+
+class NoopSigner:
+    """Unsigned signer for RBAC-protected Direct-to-WORM hash-chain mode."""
+
+    algorithm: str = UNSIGNED_ALGORITHM
+    key_id: str = UNSIGNED_KEY_ID
+    public_key: ec.EllipticCurvePublicKey | None = None
+
+    async def sign(self, digest: bytes) -> bytes:
+        return b""
+
+
+class NoopKeyResolver:
+    """Sentinel KeyResolver enabling unsigned hash-chain verification."""
+
+    async def get_public_key(self, key_id: str) -> ec.EllipticCurvePublicKey:
+        raise KeyNotFoundError(f"NoopKeyResolver has no public keys for {key_id!r}")
+
+
+def is_supported_algorithm(algorithm: str, key_resolver: KeyResolver) -> bool:
+    """Return True when algorithm is accepted by key_resolver."""
+    return algorithm == "ES256" or (
+        algorithm == UNSIGNED_ALGORITHM and isinstance(key_resolver, NoopKeyResolver)
+    )
 
 
 def compute_local_key_id(public_key: ec.EllipticCurvePublicKey) -> tuple[str, bytes]:
@@ -48,7 +74,7 @@ class SignerKeyResolver:
         self._signer = signer
 
     async def get_public_key(self, key_id: str) -> ec.EllipticCurvePublicKey:
-        if key_id != self._signer.key_id:
+        if key_id != self._signer.key_id or self._signer.public_key is None:
             raise KeyNotFoundError(f"Signing key {key_id!r} does not match active signer")
         return self._signer.public_key
 

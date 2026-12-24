@@ -20,6 +20,8 @@ from dapr_ledger.allowlist import AllowlistDenialReason, AllowlistPolicy
 from dapr_ledger.errors import KeyNotFoundError
 from dapr_ledger.jcs import canonicalize
 from dapr_ledger.models import (
+    UNSIGNED_ALGORITHM,
+    UNSIGNED_KEY_ID,
     CheckpointRecord,
     HeadAttestationData,
     HeadAttestationEvent,
@@ -35,7 +37,7 @@ from dapr_ledger.schema import (
     UnregisteredSchemaVersionError,
     extract_schema_version,
 )
-from dapr_ledger.signing import KeyResolver
+from dapr_ledger.signing import KeyResolver, is_supported_algorithm
 from dapr_ledger.storage import stored_entry_to_dict
 
 logger = logging.getLogger(__name__)
@@ -279,12 +281,16 @@ async def _verify_digest(
     allowed_key_ids: Collection[str] | None = None,
 ) -> EntryVerificationResult:
     computed_hash = digest.hex()
-    if algorithm != "ES256":
+    if not is_supported_algorithm(algorithm, key_resolver):
         return EntryVerificationResult(computed_hash, digest, ["unsupported_algorithm"])
     if claimed_hash != computed_hash:
         return EntryVerificationResult(computed_hash, digest, [hash_mismatch_reason])
     if allowed_key_ids is not None and key_id not in allowed_key_ids:
         return EntryVerificationResult(computed_hash, digest, ["unauthorized_key_id"])
+    if algorithm == UNSIGNED_ALGORITHM:
+        reason = "unknown_signing_key" if key_id != UNSIGNED_KEY_ID else ""
+        reason = reason or ("signature_invalid" if signature else "")
+        return EntryVerificationResult(computed_hash, digest, [reason] if reason else [])
     try:
         pub_key = await key_resolver.get_public_key(key_id)
     except KeyNotFoundError:
@@ -650,7 +656,7 @@ async def verify_incoming_entry(
     entry = event.entry
     if ledger_ids is not None and entry.ledger_id not in ledger_ids:
         return IgnoredEvent(detail="ignored_ledger", raw_event=raw_event)
-    if event.event_version != 1 or event.algorithm != "ES256":
+    if event.event_version != 1 or not is_supported_algorithm(event.algorithm, key_resolver):
         return _reject(
             DropReason.UNSUPPORTED_VERSION_OR_ALGORITHM,
             "unsupported_event_version_or_algorithm",
@@ -713,7 +719,7 @@ async def verify_incoming_attestation(
     data = event.attestation
     if ledger_ids is not None and data.ledger_id not in ledger_ids:
         return IgnoredEvent(detail="ignored_ledger", raw_event=raw_event)
-    if event.event_version != 1 or event.algorithm != "ES256":
+    if event.event_version != 1 or not is_supported_algorithm(event.algorithm, key_resolver):
         return _reject(
             DropReason.UNSUPPORTED_VERSION_OR_ALGORITHM,
             "attestation_rejected:unsupported_attestation_version_or_algorithm",

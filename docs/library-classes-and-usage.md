@@ -44,6 +44,8 @@ Use this table as a table of contents for the library classes. Each row links to
 | [SignerKeyResolver](#localsigner-and-localpemkeyresolver) | `dapr_ledger.signing.SignerKeyResolver` | Resolves only the active public key held by one `Signer` instance. |
 | [AzureKeyVaultSigner](#azurekeyvaultsigner-and-azurekeyvaultkeyresolver) | `dapr_ledger.azure.AzureKeyVaultSigner` | Signs digests with ES256 through Azure Key Vault (`dapr-ledger[azure]`). |
 | [AzureKeyVaultKeyResolver](#azurekeyvaultsigner-and-azurekeyvaultkeyresolver) | `dapr_ledger.azure.AzureKeyVaultKeyResolver` | Resolves versioned ES256 public keys from allowlisted Azure Key Vault hosts (`dapr-ledger[azure]`). |
+| [NoopSigner](#noopsigner-and-noopkeyresolver) | `dapr_ledger.NoopSigner` | Produces unsigned hash-chain entries (`algorithm="none"`) for RBAC-protected Direct-to-WORM. |
+| [NoopKeyResolver](#noopsigner-and-noopkeyresolver) | `dapr_ledger.NoopKeyResolver` | Enables unsigned hash-chain inspection when `KEY_RESOLVER_BACKEND=none`. |
 | [LedgerSubscriber](#ledgersubscriber-and-daprpubsubroute) | `dapr_ledger.LedgerSubscriber` | Consumes ledger topic events using public keys and dispatches typed payloads. |
 | [DaprPubSubRoute](#ledgersubscriber-and-daprpubsubroute) | `dapr_ledger.fastapi.DaprPubSubRoute` | Binds a Dapr Pub/Sub topic route to a `LedgerSubscriber` or `CheckpointReceiver` (`dapr-ledger[fastapi]`). |
 | [AllowlistPolicy](#allowlistpolicy-and-allowlistconfig) | `dapr_ledger.AllowlistPolicy` | Authorizes apps, ledgers, signing keys, and stream start-version pins. |
@@ -159,6 +161,8 @@ Signers implement the `Signer` protocol to produce 64-byte ES256 (`IEEE P1363`) 
 | `AzureKeyVaultKeyResolver` | `get_public_key(key_id)` | Fetch and cache a P-256 public key from an allowlisted vault. |
 | `AzureKeyVaultKeyResolver` | `create_unsafe(*, key_client_factory=None, allowed_key_names=None)` | Build a resolver that accepts any HTTPS host (tests only). |
 | `AzureKeyVaultKeyResolver` | `close()` | Close cached Key Vault clients and credentials. |
+| `NoopSigner` | `sign(digest)` | Return empty bytes (`b""`) for unsigned hash-chain entries. |
+| `NoopKeyResolver` | `get_public_key(key_id)` | Always raise `KeyNotFoundError`. Enables unsigned mode via type identity. |
 
 ### Subscriber, allowlist, receiver, and FastAPI methods
 
@@ -606,6 +610,28 @@ print("resolved Key Vault key:", signer.key_id, pub_key.curve.name)
 
 await signer.close()
 await resolver.close()
+```
+
+### NoopSigner and NoopKeyResolver
+
+Use `NoopSigner` and `NoopKeyResolver` only in Mode B (Direct-to-WORM) when cloud RBAC locks who can write to each WORM container. Producers can pass `signer=NoopSigner()` or `signer=None` to `Ledger`, `LedgerRuntime.create`, or `dapr_ledger.configure`. Omitting `signer` still raises `TypeError`.
+
+In the allowlist, set `"allow_unsigned": true` on the app entry instead of putting `"none"` inside `key_ids`. Non-`NoopKeyResolver` instances always reject `algorithm="none"` with `unsupported_algorithm`. The Mode A Pub/Sub receiver refuses to start with `NoopKeyResolver`, `KEY_RESOLVER_BACKEND=none`, or `allow_unsigned: true` unless `DAPR_LEDGER_INSECURE_DEV=1` is set.
+
+```python
+from dapr_ledger import LedgerRuntime, NoopKeyResolver, NoopSigner
+from dapr_ledger.models import AllowlistConfig, AppAllowlistEntry
+
+policy_cfg = AllowlistConfig(
+    apps={"orders-api": AppAllowlistEntry(ledgers=["orders"], allow_unsigned=True)}
+)
+rt = LedgerRuntime.create(
+    storage=storage,
+    signer=NoopSigner(),
+    publisher=worm_publisher,
+    attest_interval=None,
+)
+resolver = NoopKeyResolver()
 ```
 
 ### LedgerSubscriber and DaprPubSubRoute

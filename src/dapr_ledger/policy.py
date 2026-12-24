@@ -21,7 +21,7 @@ from dapr_ledger.models import (
     StreamSnapshot,
     StreamSnapshotData,
 )
-from dapr_ledger.signing import KeyResolver, Signer
+from dapr_ledger.signing import KeyResolver, Signer, is_supported_algorithm
 from dapr_ledger.storage import CheckpointStorage, LedgerStorage, inspect_stored_entry
 from dapr_ledger.verification import (
     canonical_snapshot_digest,
@@ -191,7 +191,7 @@ class ProducerChainResetSeal:
     def _signer_authorized(self) -> bool:
         return (
             self._allowed_key_ids is None or self._signer.key_id in self._allowed_key_ids
-        ) and self._signer.algorithm == "ES256"
+        ) and is_supported_algorithm(self._signer.algorithm, self._key_resolver)
 
     async def _read_state(self) -> _PersistedState:
         return await _read_producer_policy_state(

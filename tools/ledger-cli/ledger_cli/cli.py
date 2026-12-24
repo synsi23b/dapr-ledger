@@ -171,6 +171,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Comma-separated Azure Key Vault hosts when verifying Key Vault key IDs",
     )
     p_vw.add_argument(
+        "--unsigned",
+        action="store_true",
+        help="Verify hash chain only without signatures (for NoopSigner Direct-to-WORM logs)",
+    )
+    p_vw.add_argument(
         "--allowed-key-id",
         action="append",
         dest="allowed_key_ids",
@@ -445,11 +450,21 @@ async def _run_loop(args: argparse.Namespace, cfg: CliConfig) -> dict[str, Any]:
 async def _run_verify_worm(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     policy = build_allowlist_policy({}, allowlist_path=args.allowlist_path, optional=True)
     hosts = split_env_csv(args.key_vault_allowed_hosts)
-    if not hosts and args.public_key is None:
-        raise ValueError("--public-key or --key-vault-allowed-hosts is required for verify-worm")
+    if args.unsigned:
+        if hosts or args.public_key is not None:
+            raise ValueError(
+                "--unsigned cannot be combined with --public-key or --key-vault-allowed-hosts"
+            )
+        backend = "none"
+    elif not hosts and args.public_key is None:
+        raise ValueError(
+            "--public-key, --key-vault-allowed-hosts, or --unsigned is required for verify-worm"
+        )
+    else:
+        backend = "azure" if hosts else "local"
     owns_close = bool(hosts)
     resolver: KeyResolver = build_key_resolver(
-        backend="azure" if hosts else "local",
+        backend=backend,
         public_key_path=args.public_key,
         allowed_vault_hosts=hosts,
     )

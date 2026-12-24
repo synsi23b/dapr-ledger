@@ -15,6 +15,8 @@ _IDENTIFIER_RE = re.compile(r"\A[A-Za-z0-9._-]{1,128}\Z")
 POLICY_STREAM_KEY = "system.policy"
 POLICY_OPT_IN_HASH = "policy:chain_reset_opt_in"
 POLICY_SEALED_HASH = "policy:chain_reset_sealed"
+UNSIGNED_ALGORITHM = "none"
+UNSIGNED_KEY_ID = "none"
 LedgerPolicyMarker = Literal["opt_in", "sealed"]
 
 
@@ -73,7 +75,7 @@ class LedgerEntryAppendedEvent(BaseModel):
     entry_hash: str = Field(..., min_length=1, max_length=128)
     key_id: str = Field(..., min_length=1, max_length=512)
     algorithm: str = Field(..., min_length=1, max_length=32)
-    signature: str = Field(..., min_length=1, max_length=512)
+    signature: str = Field(..., max_length=512)
 
 
 HEAD_ATTESTATION_TYPE = "dapr-ledger/head-attestation/v1"
@@ -102,7 +104,7 @@ class StreamSnapshot(BaseModel):
     snapshot_hash: str = Field(..., min_length=1, max_length=128)
     key_id: str = Field(..., min_length=1, max_length=512)
     algorithm: str = Field(..., min_length=1, max_length=32)
-    signature: str = Field(..., min_length=1, max_length=512)
+    signature: str = Field(..., max_length=512)
 
 
 class StreamHead(BaseModel):
@@ -137,7 +139,7 @@ class HeadAttestationEvent(BaseModel):
     attestation_hash: str = Field(..., min_length=1, max_length=128)
     key_id: str = Field(..., min_length=1, max_length=512)
     algorithm: str = Field(..., min_length=1, max_length=32)
-    signature: str = Field(..., min_length=1, max_length=512)
+    signature: str = Field(..., max_length=512)
 
 
 class StoredLedgerEntry(BaseModel):
@@ -264,6 +266,7 @@ class AppAllowlistEntry(BaseModel):
     ledgers: list[str] = Field(default_factory=list)
     chain_reset_ledgers: list[str] = Field(default_factory=list)
     key_ids: list[str] = Field(default_factory=list)
+    allow_unsigned: bool = Field(default=False, strict=True)
 
 
 StartVersionPin = Annotated[int, Field(strict=True, ge=1, le=MAX_SAFE_INT)] | Literal["any"]
@@ -288,6 +291,10 @@ class AllowlistConfig(BaseModel):
                         f"chain_reset_ledgers entry {reset_ledger!r} for app {app_id!r} "
                         "must also appear in ledgers"
                     )
+            if UNSIGNED_KEY_ID in entry.key_ids:
+                raise ValueError(
+                    f"app {app_id!r} key_ids cannot include 'none'; use allow_unsigned=True"
+                )
         for pattern in self.expected_start_versions:
             parts = pattern.split("/")
             if len(parts) != 3:

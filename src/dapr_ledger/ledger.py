@@ -37,7 +37,7 @@ from dapr_ledger.outbox import (
 from dapr_ledger.policy import ProducerChainResetSeal
 from dapr_ledger.publisher import EventPublisher
 from dapr_ledger.schema import LedgerSchema, SchemaSpec
-from dapr_ledger.signing import KeyResolver, Signer, SignerKeyResolver
+from dapr_ledger.signing import KeyResolver, NoopKeyResolver, NoopSigner, Signer, SignerKeyResolver
 from dapr_ledger.storage import LedgerStorage, extract_stored_head
 from dapr_ledger.stream_verifier import StreamHeadRef as StreamHeadRef
 from dapr_ledger.stream_verifier import StreamVerifier
@@ -86,7 +86,7 @@ class Ledger(Generic[TPayload]):
         ledger_id: str,
         stream_key: str,
         storage: LedgerStorage,
-        signer: Signer,
+        signer: Signer | None,
         publisher: EventPublisher,
         schema: SchemaSpec | None = None,
         schema_version: int | None = None,
@@ -102,9 +102,11 @@ class Ledger(Generic[TPayload]):
         self.app_id = validate_identifier(app_id, field_name="app_id")
         self.ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
         self.stream_key = self._validate_stream_key_field(stream_key, schemas.active)
+        s: Signer = NoopSigner() if signer is None else signer
         self._storage = storage
-        self._signer = signer
-        self._key_resolver = key_resolver or SignerKeyResolver(signer)
+        self._signer = s
+        default_kr = NoopKeyResolver() if isinstance(s, NoopSigner) else SignerKeyResolver(s)
+        self._key_resolver = key_resolver or default_kr
         if allowed_key_ids is not None:
             allowed_set = frozenset(allowed_key_ids)
             if not allowed_set:
@@ -137,7 +139,7 @@ class Ledger(Generic[TPayload]):
             storage,
             app_id=self.app_id,
             ledger_id=self.ledger_id,
-            signer=signer,
+            signer=s,
             key_resolver=self._key_resolver,
             on_tamper=on_tamper,
             allowed_key_ids=self._allowed_key_ids,

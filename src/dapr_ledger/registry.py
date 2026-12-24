@@ -22,7 +22,7 @@ from dapr_ledger.models import validate_identifier
 from dapr_ledger.outbox import Outbox
 from dapr_ledger.publisher import DaprEventPublisher, EventPublisher
 from dapr_ledger.schema import SchemaSpec
-from dapr_ledger.signing import KeyResolver, Signer
+from dapr_ledger.signing import KeyResolver, NoopSigner, Signer
 from dapr_ledger.storage import LedgerStorage
 from dapr_ledger.version import __version__
 
@@ -311,7 +311,7 @@ class LedgerRuntime:
         cls,
         *,
         storage: LedgerStorage,
-        signer: Signer,
+        signer: Signer | None,
         **kwargs: Unpack[_ConfigureOptions],
     ) -> LedgerRuntime:
         """Create and configure an isolated LedgerRuntime with transactional storage."""
@@ -361,7 +361,7 @@ class LedgerRuntime:
         self,
         *,
         storage: LedgerStorage,
-        signer: Signer,
+        signer: Signer | None,
         app_id: str | None = None,
         publisher: EventPublisher | None = None,
         pubsub: str = "pubsub",
@@ -398,13 +398,16 @@ class LedgerRuntime:
             pubsub_name=pubsub,
             api_token=dapr_api_token,
         )
+        resolved_signer: Signer = NoopSigner() if signer is None else signer
+        if isinstance(resolved_signer, NoopSigner):
+            logger.warning("Configuring LedgerRuntime with NoopSigner (unsigned hash-chain only)")
         prev_cfg, prev_worker = self._config, self._worker
         self._worker = None
         self._worker_stopped_by_user = False
         self._config = _RuntimeConfig(
             app_id=resolved_app_id,
             storage=storage,
-            signer=signer,
+            signer=resolved_signer,
             publisher=resolved_publisher,
             topic=topic,
             ledger_module_version=ledger_module_version,

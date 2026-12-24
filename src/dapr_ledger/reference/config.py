@@ -22,7 +22,7 @@ from dapr_ledger.dapr_http import validate_path_segment
 from dapr_ledger.dapr_state import DaprStateCheckpointStorage
 from dapr_ledger.file_storage import FileCheckpointStorage
 from dapr_ledger.reference.auth import Authenticator
-from dapr_ledger.signing import KeyResolver
+from dapr_ledger.signing import KeyResolver, NoopKeyResolver
 from dapr_ledger.storage import CheckpointStorage
 from dapr_ledger.testing import InMemoryCheckpointStorage
 
@@ -56,6 +56,15 @@ def insecure_settings(
         problems.append("no KEY_VAULT_ALLOWED_HOSTS (required when KEY_RESOLVER_BACKEND=azure)")
     if key_resolver is not None and getattr(key_resolver, "allowed_vault_hosts", "ok") is None:
         problems.append("unsafe Key Vault resolver (allowed_vault_hosts unset)")
+    if (key_resolver is None and key_resolver_backend == "none") or isinstance(
+        key_resolver, NoopKeyResolver
+    ):
+        problems.append(
+            "unsigned mode (KEY_RESOLVER_BACKEND=none / NoopKeyResolver) "
+            "is unsafe for Pub/Sub receiver"
+        )
+    if policy is not None and any(e.allow_unsigned for e in policy.config.apps.values()):
+        problems.append("allowlist sets allow_unsigned=true (unsafe for Pub/Sub receiver)")
     if policy is not None and policy.config.allow_all_local and not policy.config.apps:
         problems.append("allow_all_local policy accepts any producer")
     return problems

@@ -13,7 +13,7 @@ from dapr_ledger.allowlist import AllowlistPolicy
 from dapr_ledger.dapr_http import ENV_API_TOKEN as ENV_API_TOKEN
 from dapr_ledger.dapr_http import resolve_dapr_api_token as resolve_dapr_api_token
 from dapr_ledger.dapr_http import resolve_dapr_http_url as resolve_dapr_http_url
-from dapr_ledger.signing import KeyResolver, LocalPemKeyResolver, LocalSigner
+from dapr_ledger.signing import KeyResolver, LocalPemKeyResolver, LocalSigner, NoopKeyResolver
 
 
 def resolve_key_resolver_backend(
@@ -22,15 +22,15 @@ def resolve_key_resolver_backend(
     environ: Mapping[str, str] | None = None,
     allowed_vault_hosts: Sequence[str] = (),
     auto_detect_azure: bool = False,
-) -> Literal["local", "azure"]:
-    """Resolve and validate the KeyResolver backend ('local' or 'azure')."""
+) -> Literal["local", "azure", "none"]:
+    """Resolve and validate the KeyResolver backend ('local', 'azure', or 'none')."""
     env = os.environ if environ is None else environ
     raw = (
         (backend.strip().lower() if backend is not None else "")
         or env.get("KEY_RESOLVER_BACKEND", "").strip().lower()
         or ("azure" if auto_detect_azure and allowed_vault_hosts else "local")
     )
-    if raw not in ("local", "azure"):
+    if raw not in ("local", "azure", "none"):
         raise ValueError(f"Unsupported KEY_RESOLVER_BACKEND: {raw!r}")
     return raw  # type: ignore[return-value]
 
@@ -45,7 +45,9 @@ def build_key_resolver(
     reload_interval_seconds: float | None = None,
     allow_unsafe_azure: bool = False,
 ) -> KeyResolver:
-    """Construct the configured KeyResolver adapter for local PEM or Azure Key Vault."""
+    """Construct the configured KeyResolver adapter for local PEM, Key Vault, or unsigned mode."""
+    if backend == "none":
+        return NoopKeyResolver()
     if backend == "azure":
         from dapr_ledger.azure import AzureKeyVaultKeyResolver
 
@@ -66,7 +68,7 @@ def build_key_resolver(
         return LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
     raise ValueError(
         "KeyResolver requires --public-key-path / LOCAL_PUBLIC_KEY_PATH, "
-        "--signing-key-path / SIGNING_KEY_PATH, or KEY_RESOLVER_BACKEND=azure"
+        "--signing-key-path / SIGNING_KEY_PATH, or KEY_RESOLVER_BACKEND=azure|none"
     )
 
 

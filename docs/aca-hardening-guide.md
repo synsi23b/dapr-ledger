@@ -205,3 +205,5 @@ Assign separate Managed Identities to the producer app and the cron job:
 - Cron job identity: grant `Storage Blob Data Reader` on the WORM container and `Storage Blob Data Contributor` on the separate mutable `reconcile-state` watermark container. Also grant Key Vault public-key read permission and read-only access on the producer database.
 
 If the cron job uses a Dapr sidecar (for `DaprStateLedgerStorage`, `WORM_SOURCE=dapr`, or `RECONCILE_WATERMARK_BACKEND=dapr`), set `DAPR_SHUTDOWN_ON_EXIT=1` (or pass `--shutdown-dapr-sidecar`). That flag tells `daprd` to exit when the job finishes so the job does not hang. If the cron job connects directly to PostgreSQL or MongoDB without Dapr, build the image with `--build-arg EXTRAS=azure,fastapi,postgres` or `--build-arg EXTRAS=azure,fastapi,mongo`.
+
+If you trust Azure RBAC to control who can write to each WORM container, you can omit Key Vault in Mode B. Pass `signer=NoopSigner()` or `signer=None` on the producer app, set `KEY_RESOLVER_BACKEND=none` on the cron job, and set `allow_unsigned: true` in the allowlist. Keep the container-scoped `Storage Blob Data Contributor` and locked immutability policy in place.

@@ -18,7 +18,7 @@ from dapr_ledger.models import (
     VerifiedLedgerEntry,
 )
 from dapr_ledger.schema import LedgerSchema, extract_schema_version
-from dapr_ledger.signing import KeyResolver
+from dapr_ledger.signing import KeyResolver, is_supported_algorithm
 from dapr_ledger.storage import (
     LedgerStorage,
     StoredEntry,
@@ -501,7 +501,7 @@ class StreamVerifier(Generic[TPayload]):
         self._remember_head(stream_key, head)
         signer_ok = (
             self._allowed_key_ids is None or stored.key_id in self._allowed_key_ids
-        ) and stored.algorithm == "ES256"
+        ) and is_supported_algorithm(stored.algorithm, self._key_resolver)
         verified = (
             signer_ok
             and tail_verified

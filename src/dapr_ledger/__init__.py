@@ -52,7 +52,7 @@ from dapr_ledger.schema import (
     SchemaSpec,
     UnregisteredSchemaVersionError,
 )
-from dapr_ledger.signing import LocalPemKeyResolver, LocalSigner
+from dapr_ledger.signing import LocalPemKeyResolver, LocalSigner, NoopKeyResolver, NoopSigner
 from dapr_ledger.subscriber import DeliveryResult, DroppedEvent, DropReason, LedgerSubscriber
 from dapr_ledger.version import __version__
 from dapr_ledger.worm import (
@@ -97,6 +97,8 @@ __all__ = [
     "LocalPemKeyResolver",
     "LocalSigner",
     "MAX_SCHEMA_VERSION",
+    "NoopKeyResolver",
+    "NoopSigner",
     "NullPublisher",
     "Outbox",
     "ProcessResult",

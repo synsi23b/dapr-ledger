@@ -17,7 +17,7 @@ from dapr_ledger._internal import (
     parse_reload_interval,
     stat_fingerprint,
 )
-from dapr_ledger.models import AllowlistConfig
+from dapr_ledger.models import UNSIGNED_KEY_ID, AllowlistConfig
 
 logger = logging.getLogger(__name__)
 
@@ -128,7 +128,7 @@ class AllowlistPolicy:
                 AllowlistDenialReason.UNAUTHORIZED_LEDGER_ID,
                 f"unauthorized_ledger_id:{app_id}/{ledger_id}",
             )
-        if key_id not in entry.key_ids:
+        if not (entry.allow_unsigned if key_id == UNSIGNED_KEY_ID else key_id in entry.key_ids):
             return AllowlistDecision.deny(
                 AllowlistDenialReason.UNAUTHORIZED_KEY_ID,
                 f"unauthorized_key_id:{_cap_str(key_id) or ''}",
