@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
 import tempfile
@@ -34,6 +35,7 @@ from dapr_ledger._internal import close_resource, close_resources  # noqa: E402
 from dapr_ledger.dapr_http import (  # noqa: E402
     ENV_API_TOKEN,
     DaprHttpClient,
+    first_write_item,
     inject_trace_headers,
     resolve_dapr_api_token,
     resolve_dapr_http_url,
@@ -626,6 +628,69 @@ class TestDaprHttpFeatures(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "first"):
             await close_resources(_BoomClose("first"), _BoomClose("second"), _SyncClose())
         self.assertEqual(events, ["boom:first", "boom:second", "sync_close"])
+
+    async def test_first_write_item_state_update_cas_and_bulk_get_chunking(self) -> None:
+        self.assertEqual(
+            first_write_item("k", {"v": 1}),
+            {
+                "key": "k",
+                "value": {"v": 1},
+                "options": {"concurrency": "first-write", "consistency": "strong"},
+            },
+        )
+        self.assertEqual(first_write_item("k", 1, "e1")["etag"], "e1")
+
+        attempts = 0
+        bulk_chunks: list[list[str]] = []
+
+        def _handler(request: httpx2.Request) -> httpx2.Response:
+            nonlocal attempts
+            if request.method == "GET" and request.url.path.endswith("/cas"):
+                return httpx2.Response(200, json=["a"], headers={"etag": "e1"})
+            if request.method == "POST" and request.url.path == "/v1.0/state/statestore":
+                attempts += 1
+                if attempts == 1:
+                    return httpx2.Response(412)
+                return httpx2.Response(204)
+            if request.method == "POST" and request.url.path.endswith("/bulk"):
+                keys = json.loads(request.content)["keys"]
+                bulk_chunks.append(keys)
+                if "err" in keys:
+                    return httpx2.Response(200, json=[{"key": "err", "error": "boom"}])
+                return httpx2.Response(200, json=[{"key": k, "data": {"k": k}} for k in keys])
+            return httpx2.Response(404)
+
+        async with DaprHttpClient(
+            dapr_http_url="http://dapr:3500",
+            transport=httpx2.MockTransport(_handler),
+        ) as http:
+            with self.assertRaisesRegex(ValueError, "max_retries must be >= 1"):
+                await http.state_update_cas("statestore", "cas", lambda x: x, max_retries=0)
+            with self.assertRaisesRegex(ValueError, "chunk_size must be >= 1"):
+                await http.state_bulk_get("statestore", ["k1"], chunk_size=0)
+
+            self.assertFalse(await http.state_update_cas("statestore", "cas", lambda _x: None))
+            self.assertTrue(
+                await http.state_update_cas(
+                    "statestore", "cas", lambda x: [*(x or []), "b"], max_retries=3
+                )
+            )
+            self.assertEqual(attempts, 2)
+
+            with patch.object(http, "state_save", side_effect=PreconditionFailedError("conflict")):
+                with self.assertRaises(PreconditionFailedError):
+                    await http.state_update_cas(
+                        "statestore", "cas", lambda _x: ["z"], max_retries=2
+                    )
+
+            merged = await http.state_bulk_get(
+                "statestore", ["k1", "k2", "k3", "k4", "k5"], chunk_size=2
+            )
+            self.assertEqual(bulk_chunks, [["k1", "k2"], ["k3", "k4"], ["k5"]])
+            self.assertEqual(sorted(merged.keys()), ["k1", "k2", "k3", "k4", "k5"])
+
+            with self.assertRaisesRegex(StorageUnavailableError, "bulk_get failed"):
+                await http.state_bulk_get("statestore", ["k1", "k2", "err"], chunk_size=2)
 
 
 if __name__ == "__main__":

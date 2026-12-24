@@ -337,9 +337,9 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
                 nonlocal closed_cred
                 closed_cred = True
 
-        az._credential = _FakeCred()
+        az._blobs._credential = _FakeCred()
         await az.close()
-        self.assertTrue(svc.closed and closed_cred)
+        self.assertTrue(not svc.closed and closed_cred)
 
     async def test_f4_attestation_detects_rollback_below_start_version(self) -> None:
         led = Ledger(

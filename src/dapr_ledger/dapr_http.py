@@ -107,6 +107,18 @@ def inject_trace_headers(headers: dict[str, str]) -> None:
         return
 
 
+def first_write_item(key: str, value: Any, etag: str | None = None) -> dict[str, Any]:
+    """Build a Dapr state save item enforcing first-write concurrency and strong consistency."""
+    item: dict[str, Any] = {
+        "key": key,
+        "value": value,
+        "options": {"concurrency": "first-write", "consistency": "strong"},
+    }
+    if etag is not None:
+        item["etag"] = etag
+    return item
+
+
 class DaprHttpClient:
     """Deep Dapr v1.0 HTTP client owning pooling, headers, requests, and state error mapping."""
 
@@ -338,7 +350,7 @@ class DaprHttpClient:
         store_name: str,
         items: list[dict[str, Any]],
         *,
-        metadata: dict[str, str] | None = None,
+        metadata: Mapping[str, str] | None = None,
     ) -> None:
         await self._state_request(
             "POST",
@@ -347,6 +359,33 @@ class DaprHttpClient:
             json=items,
             params=self._state_params(metadata),
         )
+
+    async def state_update_cas(
+        self,
+        store_name: str,
+        key: str,
+        mutate: Callable[[Any | None], Any | None],
+        *,
+        metadata: Mapping[str, str] | None = None,
+        max_retries: int = 5,
+    ) -> bool:
+        """Apply a conditional ETag compare-and-swap update; return False if mutate skips."""
+        if max_retries < 1:
+            raise ValueError("max_retries must be >= 1")
+        for attempt in range(max_retries):
+            raw, etag = await self.state_get(store_name, key, metadata=metadata)
+            updated = mutate(raw)
+            if updated is None:
+                return False
+            try:
+                await self.state_save(
+                    store_name, [first_write_item(key, updated, etag)], metadata=metadata
+                )
+                return True
+            except PreconditionFailedError:
+                if attempt == max_retries - 1:
+                    raise
+        return False  # pragma: no cover
 
     async def state_delete(
         self,
@@ -384,49 +423,81 @@ class DaprHttpClient:
         *,
         consistency: str | None = "strong",
         metadata: Mapping[str, str] | None = None,
+        chunk_size: int = 100,
     ) -> dict[str, Any]:
+        if chunk_size < 1:
+            raise ValueError("chunk_size must be >= 1")
         if not keys:
             return {}
-        resp = await self._state_request(
-            "POST",
-            f"{self._state_base(store_name)}/bulk",
-            action="bulk_get",
-            json={"keys": keys, "parallelism": 10},
-            params=self._state_params(metadata, consistency),
-        )
-        try:
-            items = resp.json()
-        except ValueError as exc:
-            raise StorageUnavailableError(f"Invalid JSON from Dapr state bulk_get: {exc}") from exc
-        if not isinstance(items, list):
-            raise StorageUnavailableError("Expected list from Dapr state bulk_get")
+        base = f"{self._state_base(store_name)}/bulk"
+        params = self._state_params(metadata, consistency)
         out: dict[str, Any] = {}
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            if item.get("error"):
+        for start in range(0, len(keys), chunk_size):
+            chunk = keys[start : start + chunk_size]
+            resp = await self._state_request(
+                "POST",
+                base,
+                action="bulk_get",
+                json={"keys": chunk, "parallelism": 10},
+                params=params,
+            )
+            try:
+                items = resp.json()
+            except ValueError as exc:
                 raise StorageUnavailableError(
-                    f"Dapr state bulk_get failed for key {item.get('key')!r}: {item['error']}"
-                )
-            key = item.get("key")
-            if isinstance(key, str) and "data" in item and item["data"] is not None:
-                data = item["data"]
-                if isinstance(data, (bytes, bytearray)):
-                    try:
-                        data = json.loads(data.decode("utf-8"))
-                    except (UnicodeDecodeError, ValueError) as exc:
-                        raise StorageUnavailableError(
-                            f"Invalid UTF-8/JSON in Dapr state bulk_get for key {key!r}: {exc}"
-                        ) from exc
-                out[key] = data
+                    f"Invalid JSON from Dapr state bulk_get: {exc}"
+                ) from exc
+            if not isinstance(items, list):
+                raise StorageUnavailableError("Expected list from Dapr state bulk_get")
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("error"):
+                    raise StorageUnavailableError(
+                        f"Dapr state bulk_get failed for key {item.get('key')!r}: {item['error']}"
+                    )
+                key = item.get("key")
+                if isinstance(key, str) and "data" in item and item["data"] is not None:
+                    data = item["data"]
+                    if isinstance(data, (bytes, bytearray)):
+                        try:
+                            data = json.loads(data.decode("utf-8"))
+                        except (UnicodeDecodeError, ValueError) as exc:
+                            raise StorageUnavailableError(
+                                f"Invalid UTF-8/JSON in Dapr state bulk_get for key {key!r}: {exc}"
+                            ) from exc
+                    out[key] = data
         return out
 
 
-class _DaprClientMixin:
-    """Shared async lifecycle methods for Dapr adapters backed by DaprHttpClient."""
+class DaprClientMixin:
+    """Shared init and async lifecycle methods for Dapr adapters backed by DaprHttpClient."""
 
     _http: DaprHttpClient
     _owns_http: bool = True
+
+    def _init_dapr_client(
+        self,
+        *,
+        dapr_http_url: str | None = None,
+        api_token: ApiTokenArg = ENV_API_TOKEN,
+        timeout_seconds: float = 5.0,
+        client: httpx2.AsyncClient | None = None,
+        transport: httpx2.AsyncBaseTransport | None = None,
+        http: DaprHttpClient | None = None,
+    ) -> None:
+        self._owns_http = http is None
+        self._http = (
+            http
+            if http is not None
+            else DaprHttpClient(
+                dapr_http_url=dapr_http_url,
+                api_token=api_token,
+                timeout_seconds=timeout_seconds,
+                client=client,
+                transport=transport,
+            )
+        )
 
     async def close(self) -> None:
         """Close any internally owned HTTP client."""

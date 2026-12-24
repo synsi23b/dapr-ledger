@@ -5,7 +5,7 @@ import inspect
 import logging
 import re
 from collections.abc import Callable, Iterable
-from typing import Any
+from typing import Any, Self
 from urllib.parse import urlparse
 
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -44,7 +44,7 @@ from dapr_ledger.storage import (
 )
 
 logger = logging.getLogger(__name__)
-_LIST_DOWNLOAD_CONCURRENCY = 16
+DEFAULT_BLOB_CONCURRENCY = 16
 _KV_SEGMENT_RE = re.compile(r"\A[A-Za-z0-9_-]{1,128}\Z")
 
 
@@ -60,7 +60,8 @@ def _require_azure_keyvault():
     return DefaultAzureCredential, KeyClient, CryptographyClient, SignatureAlgorithm
 
 
-def _is_azure_error(exc: Exception, *names: str) -> bool:
+def is_azure_error(exc: Exception, *names: str) -> bool:
+    """Return True if exc matches any named Azure SDK exception class."""
     try:
         from azure.core import exceptions as azure_exceptions
 
@@ -71,6 +72,19 @@ def _is_azure_error(exc: Exception, *names: str) -> bool:
     except ImportError:
         pass
     return any(base.__name__ in names for base in type(exc).__mro__)
+
+
+def is_blob_conflict(exc: Exception) -> bool:
+    """Return True if exc represents an Azure Blob precondition or already-exists conflict."""
+    return (
+        is_azure_error(exc, "ResourceExistsError", "ResourceModifiedError")
+        or (
+            is_azure_error(exc, "HttpResponseError")
+            and getattr(exc, "status_code", None) in (409, 412)
+        )
+        or "BlobAlreadyExists" in str(exc)
+        or "ConditionNotMet" in str(exc)
+    )
 
 
 def _close_on_init_error(*objs: Any) -> None:
@@ -92,7 +106,8 @@ def _close_on_init_error(*objs: Any) -> None:
             logger.debug("Ignoring close error during init cleanup: %s", exc)
 
 
-def _if_not_modified_match_condition() -> Any:
+def if_not_modified_match_condition() -> Any:
+    """Return Azure MatchConditions.IfNotModified, or a string fallback without azure-core."""
     try:
         from azure.core import MatchConditions
 
@@ -333,9 +348,9 @@ class AzureKeyVaultKeyResolver:
         try:
             kv_key = await asyncio.to_thread(client.get_key, key_name, version=key_version)
         except Exception as exc:
-            if _is_azure_error(exc, "ResourceNotFoundError"):
+            if is_azure_error(exc, "ResourceNotFoundError"):
                 raise KeyNotFoundError(f"Key Vault key not found: {key_id}") from exc
-            if _is_azure_error(exc, "HttpResponseError"):
+            if is_azure_error(exc, "HttpResponseError"):
                 if getattr(exc, "status_code", None) in (403, 404):
                     raise KeyNotFoundError(f"Key Vault key inaccessible: {key_id}") from exc
                 raise KeyResolutionTransientError(f"Key Vault error for {key_id}: {exc}") from exc
@@ -381,6 +396,175 @@ def _open_blob_service_client(
     raise ValueError("Either connection_string, account_url, or blob_service_client is required")
 
 
+class AzureBlobClient:
+    """Deep Azure Blob helper owning client lifecycle, concurrency, and error mapping."""
+
+    def __init__(
+        self,
+        *,
+        connection_string: str | None = None,
+        account_url: str | None = None,
+        blob_service_client: Any = None,
+        concurrency: int = DEFAULT_BLOB_CONCURRENCY,
+        caller_name: str = "AzureBlobClient",
+    ) -> None:
+        if concurrency < 1:
+            raise ValueError("concurrency must be >= 1")
+        self._service, self._credential, self._owns_service = _open_blob_service_client(
+            connection_string=connection_string,
+            account_url=account_url,
+            blob_service_client=blob_service_client,
+            caller_name=caller_name,
+        )
+        self.concurrency = concurrency
+
+    @property
+    def service(self) -> Any:
+        """Return the underlying BlobServiceClient for container-level operations."""
+        return self._service
+
+    async def close(self) -> None:
+        """Close owned Azure client/credential resources, leaving injected clients open."""
+        await close_resources(self._service if self._owns_service else None, self._credential)
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.close()
+
+    async def ensure_container(self, container_name: str) -> None:
+        """Create a container idempotently, mapping unexpected errors to StorageUnavailableError."""
+        container = self._service.get_container_client(container_name)
+        try:
+            await container.create_container()
+        except Exception as exc:
+            if not is_azure_error(exc, "ResourceExistsError"):
+                raise StorageUnavailableError(f"Azure container create failed: {exc}") from exc
+
+    async def download_blob_with_etag(
+        self, container_name: str, blob_name: str, *, label: str = "blob"
+    ) -> tuple[bytes | None, str | None]:
+        """Download a blob's bytes and ETag, returning (None, None) when absent."""
+        blob = self._service.get_blob_client(container_name, blob_name)
+        try:
+            stream = await blob.download_blob()
+            raw = await stream.readall()
+            etag = getattr(getattr(stream, "properties", None), "etag", None)
+            return raw, str(etag) if etag is not None else None
+        except Exception as exc:
+            if is_azure_error(exc, "ResourceNotFoundError"):
+                return None, None
+            raise StorageUnavailableError(f"Failed reading {label}: {exc}") from exc
+
+    async def download_blob(
+        self, container_name: str, blob_name: str, *, label: str = "blob"
+    ) -> bytes | None:
+        """Download a blob's bytes, returning None when absent."""
+        raw, _ = await self.download_blob_with_etag(container_name, blob_name, label=label)
+        return raw
+
+    async def list_blob_names(
+        self,
+        container_name: str,
+        prefix: str,
+        *,
+        label: str = "blobs",
+        ignore_missing_container: bool = False,
+    ) -> list[str]:
+        """List blob names matching `prefix`."""
+        container = self._service.get_container_client(container_name)
+        names: list[str] = []
+        try:
+            async for props in container.list_blobs(name_starts_with=prefix):
+                names.append(props.name)
+        except Exception as exc:
+            if ignore_missing_container and is_azure_error(exc, "ResourceNotFoundError"):
+                return []
+            raise StorageUnavailableError(f"Failed listing {label}: {exc}") from exc
+        return names
+
+    async def download_blobs_with_prefix(
+        self,
+        container_name: str,
+        prefix: str,
+        *,
+        label: str = "blobs",
+        limit: int | None = None,
+        sort: bool = True,
+        reverse: bool = False,
+        ignore_missing_container: bool = False,
+        ignore_missing_blob: bool = False,
+    ) -> list[tuple[str, bytes | None]]:
+        """List blobs under `prefix` and download them concurrently."""
+        names = await self.list_blob_names(
+            container_name,
+            prefix,
+            label=label,
+            ignore_missing_container=ignore_missing_container,
+        )
+        if reverse:
+            names.sort(reverse=True)
+        elif sort:
+            names.sort()
+        target = names[:limit] if limit is not None else names
+        if not target:
+            return []
+        sem = asyncio.Semaphore(self.concurrency)
+
+        async def _download(name: str) -> bytes | None:
+            blob = self._service.get_blob_client(container_name, name)
+            async with sem:
+                try:
+                    stream = await blob.download_blob()
+                    return await stream.readall()
+                except Exception as exc:
+                    if ignore_missing_blob and is_azure_error(exc, "ResourceNotFoundError"):
+                        return None
+                    raise StorageUnavailableError(f"Failed reading blob {name}: {exc}") from exc
+
+        blobs = await asyncio.gather(*(_download(n) for n in target))
+        return list(zip(target, blobs, strict=True))
+
+    async def upload_blob_if_absent(
+        self, container_name: str, blob_name: str, data: bytes, *, label: str = "blob"
+    ) -> None:
+        """Upload a blob only if absent, mapping conflicts to BlobAlreadyExistsError."""
+        blob = self._service.get_blob_client(container_name, blob_name)
+        try:
+            await blob.upload_blob(data, overwrite=False, if_none_match="*")
+        except Exception as exc:
+            if is_blob_conflict(exc):
+                raise BlobAlreadyExistsError(f"{label} already exists: {blob_name}") from exc
+            raise StorageUnavailableError(f"Failed writing {label}: {exc}") from exc
+
+    async def upload_blob_with_etag(
+        self,
+        container_name: str,
+        blob_name: str,
+        data: bytes,
+        etag: str | None,
+        *,
+        label: str = "blob",
+    ) -> None:
+        """Upload a blob conditionally using if-none-match or ETag match."""
+        blob = self._service.get_blob_client(container_name, blob_name)
+        try:
+            if etag is None:
+                await blob.upload_blob(data, overwrite=False, if_none_match="*")
+            else:
+                await blob.upload_blob(
+                    data,
+                    overwrite=True,
+                    etag=etag,
+                    match_condition=if_not_modified_match_condition(),
+                )
+        except Exception as exc:
+            if is_blob_conflict(exc):
+                raise PreconditionFailedError(f"{label} ETag conflict for {blob_name}") from exc
+            raise StorageUnavailableError(f"Failed writing {label}: {exc}") from exc
+
+
 async def download_blobs_with_prefix(
     *,
     container_name: str,
@@ -388,34 +572,21 @@ async def download_blobs_with_prefix(
     connection_string: str | None = None,
     account_url: str | None = None,
     blob_service_client: Any = None,
-    concurrency: int = _LIST_DOWNLOAD_CONCURRENCY,
+    concurrency: int = DEFAULT_BLOB_CONCURRENCY,
     caller_name: str = "download_blobs_with_prefix",
 ) -> list[tuple[str, bytes]]:
     """List blobs matching `prefix` sorted by name and download their bytes concurrently."""
-    service, credential, owns_service = _open_blob_service_client(
+    async with AzureBlobClient(
         connection_string=connection_string,
         account_url=account_url,
         blob_service_client=blob_service_client,
+        concurrency=concurrency,
         caller_name=caller_name,
-    )
-    try:
-        container = service.get_container_client(container_name)
-        blob_names: list[str] = []
-        async for props in container.list_blobs(name_starts_with=prefix):
-            blob_names.append(props.name)
-        blob_names.sort()
-
-        sem = asyncio.Semaphore(concurrency)
-
-        async def _download(name: str) -> tuple[str, bytes]:
-            blob = service.get_blob_client(container_name, name)
-            async with sem:
-                stream = await blob.download_blob()
-                return name, await stream.readall()
-
-        return await asyncio.gather(*(_download(n) for n in blob_names))
-    finally:
-        await close_resources(service if owns_service else None, credential)
+    ) as blobs:
+        pairs = await blobs.download_blobs_with_prefix(
+            container_name, prefix, label=caller_name, sort=True
+        )
+        return [(name, raw) for name, raw in pairs if raw is not None]
 
 
 class AzureBlobCheckpointStorage:
@@ -435,7 +606,7 @@ class AzureBlobCheckpointStorage:
             raise ValueError(
                 "checkpoints_container, incidents_container, and state_container must be distinct"
             )
-        self._service, self._credential, _ = _open_blob_service_client(
+        self._blobs = AzureBlobClient(
             connection_string=connection_string,
             account_url=account_url,
             blob_service_client=blob_service_client,
@@ -446,7 +617,13 @@ class AzureBlobCheckpointStorage:
         self._state_container = state_container
 
     async def close(self) -> None:
-        await close_resources(self._service, self._credential)
+        await self._blobs.close()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.close()
 
     async def ensure_containers(self) -> None:
         for container_name in (
@@ -454,27 +631,18 @@ class AzureBlobCheckpointStorage:
             self._incidents_container,
             self._state_container,
         ):
-            client = self._service.get_container_client(container_name)
-            try:
-                await client.create_container()
-            except Exception as exc:
-                if not _is_azure_error(exc, "ResourceExistsError"):
-                    raise
+            await self._blobs.ensure_container(container_name)
 
     async def get_checkpoint(
         self, app_id: str, ledger_id: str, stream_key: str, version: int
     ) -> CheckpointRecord | None:
-        blob = self._service.get_blob_client(
+        raw = await self._blobs.download_blob(
             self._checkpoints_container,
             checkpoint_blob_name(app_id, ledger_id, stream_key, version),
+            label="checkpoint",
         )
-        try:
-            stream = await blob.download_blob()
-            raw = await stream.readall()
-        except Exception as exc:
-            if _is_azure_error(exc, "ResourceNotFoundError"):
-                return None
-            raise StorageUnavailableError(f"Failed reading checkpoint: {exc}") from exc
+        if raw is None:
+            return None
         try:
             return CheckpointRecord.model_validate_json(raw)
         except ValidationError as exc:
@@ -484,21 +652,17 @@ class AzureBlobCheckpointStorage:
         self, app_id: str, ledger_id: str, stream_key: str
     ) -> CheckpointRecord | None:
         prefix = stream_blob_prefix(app_id, ledger_id, stream_key)
-        container = self._service.get_container_client(self._checkpoints_container)
-        try:
-            names = [props.name async for props in container.list_blobs(name_starts_with=prefix)]
-        except Exception as exc:
-            raise StorageUnavailableError(f"Failed listing checkpoints: {exc}") from exc
+        names = await self._blobs.list_blob_names(
+            self._checkpoints_container, prefix, label="checkpoints"
+        )
         best_name = latest_checkpoint_blob(names, app_id, ledger_id, stream_key)
         if best_name is None:
             return None
-        blob = self._service.get_blob_client(self._checkpoints_container, best_name)
-        try:
-            raw = await (await blob.download_blob()).readall()
-        except Exception as exc:
-            if _is_azure_error(exc, "ResourceNotFoundError"):
-                return None
-            raise StorageUnavailableError(f"Failed reading checkpoint {best_name}: {exc}") from exc
+        raw = await self._blobs.download_blob(
+            self._checkpoints_container, best_name, label=f"checkpoint {best_name}"
+        )
+        if raw is None:
+            return None
         try:
             return CheckpointRecord.model_validate_json(raw)
         except ValidationError as exc:
@@ -511,178 +675,117 @@ class AzureBlobCheckpointStorage:
             record.entry.stream_key,
             record.entry.version,
         )
-        blob = self._service.get_blob_client(self._checkpoints_container, name)
-        try:
-            await blob.upload_blob(
-                record.model_dump_json().encode("utf-8"),
-                overwrite=False,
-                if_none_match="*",
-            )
-        except Exception as exc:
-            if self._is_already_exists_error(exc):
-                raise BlobAlreadyExistsError(f"Checkpoint already exists: {name}") from exc
-            raise StorageUnavailableError(f"Failed writing checkpoint: {exc}") from exc
+        await self._blobs.upload_blob_if_absent(
+            self._checkpoints_container,
+            name,
+            record.model_dump_json().encode("utf-8"),
+            label="checkpoint",
+        )
 
     async def get_cursor(
         self, app_id: str, ledger_id: str, stream_key: str
     ) -> tuple[StreamCursor | None, str | None]:
         name = cursor_blob_name(app_id, ledger_id, stream_key)
-        blob = self._service.get_blob_client(self._state_container, name)
-        try:
-            stream = await blob.download_blob()
-            raw = await stream.readall()
-            etag = stream.properties.etag
-        except Exception as exc:
-            if _is_azure_error(exc, "ResourceNotFoundError"):
-                return None, None
-            raise StorageUnavailableError(f"Failed reading cursor: {exc}") from exc
+        raw, etag = await self._blobs.download_blob_with_etag(
+            self._state_container, name, label="cursor"
+        )
+        if raw is None:
+            return None, None
         cursor = parse_cursor_payload(raw, app_id, ledger_id, stream_key, log=logger, label=name)
         return cursor, etag
 
     async def put_cursor(self, cursor: StreamCursor, etag: str | None) -> None:
         name = cursor_blob_name(cursor.app_id, cursor.ledger_id, cursor.stream_key)
-        blob = self._service.get_blob_client(self._state_container, name)
-        data = cursor.model_dump_json().encode("utf-8")
-        try:
-            if etag is None:
-                await blob.upload_blob(data, overwrite=False, if_none_match="*")
-            else:
-                await blob.upload_blob(
-                    data,
-                    overwrite=True,
-                    etag=etag,
-                    match_condition=_if_not_modified_match_condition(),
-                )
-        except Exception as exc:
-            if _is_azure_error(exc, "ResourceExistsError", "ResourceModifiedError") or (
-                "ConditionNotMet" in str(exc) or "BlobAlreadyExists" in str(exc)
-            ):
-                raise PreconditionFailedError(f"Cursor ETag conflict for {name}") from exc
-            raise StorageUnavailableError(f"Failed writing cursor: {exc}") from exc
-
-    async def _download_blob_bytes(
-        self, container_name: str, blob_name: str, *, sem: asyncio.Semaphore
-    ) -> bytes | None:
-        blob = self._service.get_blob_client(container_name, blob_name)
-        async with sem:
-            try:
-                stream = await blob.download_blob()
-                return await stream.readall()
-            except Exception as exc:
-                if _is_azure_error(exc, "ResourceNotFoundError"):
-                    return None
-                raise StorageUnavailableError(f"Failed reading blob {blob_name}: {exc}") from exc
-
-    async def _fetch_blobs_with_prefix(
-        self,
-        container_name: str,
-        prefix: str,
-        label: str,
-        *,
-        limit: int | None = None,
-        reverse: bool = False,
-    ) -> list[tuple[str, bytes | None]]:
-        container = self._service.get_container_client(container_name)
-        names: list[str] = []
-        try:
-            async for props in container.list_blobs(name_starts_with=prefix):
-                names.append(props.name)
-        except Exception as exc:
-            raise StorageUnavailableError(f"Failed listing {label}: {exc}") from exc
-        if reverse:
-            names.sort(reverse=True)
-        target = names[:limit] if limit is not None else names
-        if not target:
-            return []
-        sem = asyncio.Semaphore(_LIST_DOWNLOAD_CONCURRENCY)
-        blobs = await asyncio.gather(
-            *(self._download_blob_bytes(container_name, n, sem=sem) for n in target)
+        await self._blobs.upload_blob_with_etag(
+            self._state_container,
+            name,
+            cursor.model_dump_json().encode("utf-8"),
+            etag,
+            label="cursor",
         )
-        return list(zip(target, blobs, strict=True))
 
     async def list_cursors(self) -> list[StreamCursor]:
-        pairs = await self._fetch_blobs_with_prefix(self._state_container, "cursors/", "cursors")
-        return parse_cursor_records(pairs, log=logger)
-
-    @staticmethod
-    def _is_already_exists_error(exc: Exception) -> bool:
-        return _is_azure_error(exc, "ResourceExistsError") or (
-            "BlobAlreadyExists" in str(exc) or "ConditionNotMet" in str(exc)
+        pairs = await self._blobs.download_blobs_with_prefix(
+            self._state_container, "cursors/", label="cursors", sort=False, ignore_missing_blob=True
         )
+        return parse_cursor_records(pairs, log=logger)
 
     async def put_incident(self, incident: SecurityIncident) -> None:
         payload = incident.model_dump_json().encode("utf-8")
-        blob = self._service.get_blob_client(
-            self._incidents_container,
-            incident_blob_name(incident.detected_at, incident.incident_id),
-        )
         try:
-            await blob.upload_blob(payload, overwrite=False, if_none_match="*")
-        except Exception as exc:
-            if not self._is_already_exists_error(exc):
-                raise StorageUnavailableError(f"Failed writing incident: {exc}") from exc
-        if sid := halt_stream_id(incident):
-            halt_blob = self._service.get_blob_client(
-                self._incidents_container, halt_blob_name(*sid)
+            await self._blobs.upload_blob_if_absent(
+                self._incidents_container,
+                incident_blob_name(incident.detected_at, incident.incident_id),
+                payload,
+                label="incident",
             )
+        except BlobAlreadyExistsError:
+            pass
+        if sid := halt_stream_id(incident):
             try:
-                await halt_blob.upload_blob(payload, overwrite=False, if_none_match="*")
-            except Exception as exc:
-                if not self._is_already_exists_error(exc):
-                    raise StorageUnavailableError(f"Failed writing halt marker: {exc}") from exc
+                await self._blobs.upload_blob_if_absent(
+                    self._incidents_container, halt_blob_name(*sid), payload, label="halt marker"
+                )
+            except BlobAlreadyExistsError:
+                pass
 
     async def get_halt(
         self, app_id: str, ledger_id: str, stream_key: str
     ) -> SecurityIncident | None:
-        blob = self._service.get_blob_client(
-            self._incidents_container, halt_blob_name(app_id, ledger_id, stream_key)
+        raw = await self._blobs.download_blob(
+            self._incidents_container,
+            halt_blob_name(app_id, ledger_id, stream_key),
+            label="halt marker",
         )
-        try:
-            raw = await (await blob.download_blob()).readall()
-        except Exception as exc:
-            if _is_azure_error(exc, "ResourceNotFoundError"):
-                return None
-            raise StorageUnavailableError(f"Failed reading halt marker: {exc}") from exc
+        if raw is None:
+            return None
         try:
             return SecurityIncident.model_validate_json(raw)
         except ValidationError as exc:
             raise StorageUnavailableError(f"Corrupted halt blob: {exc}") from exc
 
     async def list_halts(self) -> list[SecurityIncident]:
-        pairs = await self._fetch_blobs_with_prefix(self._incidents_container, "halts/", "halts")
+        pairs = await self._blobs.download_blobs_with_prefix(
+            self._incidents_container, "halts/", label="halts", sort=False, ignore_missing_blob=True
+        )
         return parse_incident_records(pairs, label="halt", log=logger)
 
     async def list_incidents(self, limit: int = 100) -> list[SecurityIncident]:
         if validate_incident_limit(limit) == 0:
             return []
-        pairs = await self._fetch_blobs_with_prefix(
-            self._incidents_container, "incidents/", "incidents", limit=limit, reverse=True
+        pairs = await self._blobs.download_blobs_with_prefix(
+            self._incidents_container,
+            "incidents/",
+            label="incidents",
+            limit=limit,
+            reverse=True,
+            ignore_missing_blob=True,
         )
         return parse_incident_records(pairs, log=logger)
 
     async def put_ledger_policy_if_absent(self, record: LedgerPolicyRecord) -> None:
-        blob = self._service.get_blob_client(
-            self._incidents_container,
-            policy_blob_name(record.app_id, record.ledger_id, record.marker),
-        )
         try:
-            await blob.upload_blob(
-                record.model_dump_json().encode("utf-8"), overwrite=False, if_none_match="*"
+            await self._blobs.upload_blob_if_absent(
+                self._incidents_container,
+                policy_blob_name(record.app_id, record.ledger_id, record.marker),
+                record.model_dump_json().encode("utf-8"),
+                label="ledger policy",
             )
-        except Exception as exc:
-            if not self._is_already_exists_error(exc):
-                raise StorageUnavailableError(f"Failed writing ledger policy: {exc}") from exc
+        except BlobAlreadyExistsError:
+            pass
 
     async def get_ledger_policy(self, app_id: str, ledger_id: str) -> frozenset[LedgerPolicyMarker]:
         sem = asyncio.Semaphore(len(LEDGER_POLICY_MARKERS))
-        raws = await asyncio.gather(
-            *(
-                self._download_blob_bytes(
-                    self._incidents_container, policy_blob_name(app_id, ledger_id, marker), sem=sem
+
+        async def _get(marker: LedgerPolicyMarker) -> bytes | None:
+            async with sem:
+                return await self._blobs.download_blob(
+                    self._incidents_container,
+                    policy_blob_name(app_id, ledger_id, marker),
+                    label="ledger policy",
                 )
-                for marker in LEDGER_POLICY_MARKERS
-            )
-        )
+
+        raws = await asyncio.gather(*(_get(marker) for marker in LEDGER_POLICY_MARKERS))
         return parse_ledger_policy_markers(
             dict(zip(LEDGER_POLICY_MARKERS, raws, strict=True)), app_id, ledger_id
         )

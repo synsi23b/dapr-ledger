@@ -383,6 +383,15 @@ class TestSecurityReview8(unittest.IsolatedAsyncioTestCase):
             ) -> dict[str, Any]:
                 return {k: self.data[k] for k in keys if k in self.data}
 
+            async def state_update_cas(
+                self, _store: str, key: str, mutate: Any, **_kw: Any
+            ) -> bool:
+                updated = mutate(self.data.get(key))
+                if updated is None:
+                    return False
+                self.data[key] = updated
+                return True
+
         http = _FakeStateHttp()
         store = DaprStateLedgerStorage(store_name="statestore", http=http)  # type: ignore[arg-type]
         http.data["dapr-ledger:streams:orders"] = [
@@ -853,6 +862,15 @@ class TestSecurityReview8(unittest.IsolatedAsyncioTestCase):
             ) -> dict[str, Any]:
                 return {k: self.data[k] for k in keys if k in self.data}
 
+            async def state_update_cas(
+                self, _store: str, key: str, mutate: Any, **_kw: Any
+            ) -> bool:
+                updated = mutate(self.data.get(key))
+                if updated is None:
+                    return False
+                self.data[key] = updated
+                return True
+
         http = _FakeStateHttp()
         store = DaprStateLedgerStorage(store_name="statestore", http=http)  # type: ignore[arg-type]
         http.data["dapr-ledger:streams:orders"] = [123, None, {}, "existing"]
@@ -884,8 +902,7 @@ class TestSecurityReview8(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(empty_hist, [{"version": None, "missing_head_version": 1010}])
 
         # Non-string entries in cursor/halt/incident indexes do not crash writes
-        cp = DaprStateCheckpointStorage(store_name="statestore")
-        cp._http = http  # type: ignore[assignment]
+        cp = DaprStateCheckpointStorage(store_name="statestore", http=http)  # type: ignore[arg-type]
         http.data[cp._cursors_index_key()] = [123, None, {}]
         http.data[cp._halts_index_key()] = [456, {"bad": 1}]
         http.data[cp._incidents_index_key()] = [789, None]

@@ -31,13 +31,15 @@ from _fake_azure import (  # noqa: E402
 from dapr_ledger._internal import close_resource, close_resources  # noqa: E402
 from dapr_ledger.azure import (  # noqa: E402
     AzureBlobCheckpointStorage,
+    AzureBlobClient,
     AzureKeyVaultKeyResolver,
     AzureKeyVaultSigner,
     _close_on_init_error,
-    _if_not_modified_match_condition,
-    _is_azure_error,
     _jwk_to_ec_public_key,
     _require_azure_keyvault,
+    if_not_modified_match_condition,
+    is_azure_error,
+    is_blob_conflict,
 )
 from dapr_ledger.errors import (  # noqa: E402
     BlobAlreadyExistsError,
@@ -219,7 +221,7 @@ class TestAzureAdapters(unittest.IsolatedAsyncioTestCase):
                 await storage.get_checkpoint("orders", "orders_ledger", "ord-1", 1)
 
             await storage.close()
-            self.assertTrue(svc.closed)
+            self.assertFalse(svc.closed)
 
 
 class TestAzureHelpersAndEdgeCases(unittest.IsolatedAsyncioTestCase):
@@ -239,17 +241,46 @@ class TestAzureHelpersAndEdgeCases(unittest.IsolatedAsyncioTestCase):
 
     async def test_is_azure_error_and_match_condition_fallbacks(self) -> None:
         with patch.dict(sys.modules, {"azure.core": None, "azure.core.exceptions": None}):
-            self.assertTrue(_is_azure_error(ResourceNotFoundError("x"), "ResourceNotFoundError"))
-            self.assertFalse(_is_azure_error(ValueError("x"), "ResourceNotFoundError"))
-            self.assertEqual(_if_not_modified_match_condition(), "IfNotModified")
+            self.assertTrue(is_azure_error(ResourceNotFoundError("x"), "ResourceNotFoundError"))
+            self.assertFalse(is_azure_error(ValueError("x"), "ResourceNotFoundError"))
+            self.assertEqual(if_not_modified_match_condition(), "IfNotModified")
+            self.assertTrue(is_blob_conflict(RuntimeError("ConditionNotMet")))
+            self.assertTrue(is_blob_conflict(RuntimeError("BlobAlreadyExists")))
+            self.assertFalse(is_blob_conflict(ValueError("other")))
 
         try:
             from azure.core import MatchConditions
             from azure.core import exceptions as az_exc
         except ImportError:
             self.skipTest("azure-core not installed")
-        self.assertTrue(_is_azure_error(az_exc.ResourceNotFoundError("x"), "ResourceNotFoundError"))
-        self.assertEqual(_if_not_modified_match_condition(), MatchConditions.IfNotModified)
+        self.assertTrue(is_azure_error(az_exc.ResourceNotFoundError("x"), "ResourceNotFoundError"))
+        self.assertEqual(if_not_modified_match_condition(), MatchConditions.IfNotModified)
+        err412 = az_exc.HttpResponseError("pre")
+        err412.status_code = 412
+        self.assertTrue(is_blob_conflict(err412))
+        err500 = az_exc.HttpResponseError("boom")
+        err500.status_code = 500
+        self.assertFalse(is_blob_conflict(err500))
+
+    async def test_azure_blob_checkpoint_storage_ownership_and_context_manager(self) -> None:
+        with self.assertRaisesRegex(ValueError, "concurrency must be >= 1"):
+            AzureBlobClient(blob_service_client=_FakeBlobServiceClient(), concurrency=0)
+
+        injected = _FakeBlobServiceClient()
+        async with AzureBlobCheckpointStorage(blob_service_client=injected) as storage:
+            await storage.ensure_containers()
+        self.assertFalse(injected.closed)
+
+        owned = _FakeBlobServiceClient()
+        with patch(
+            "azure.storage.blob.aio.BlobServiceClient.from_connection_string",
+            return_value=owned,
+        ):
+            async with AzureBlobCheckpointStorage(
+                connection_string="UseDevelopmentStorage=true"
+            ) as storage:
+                await storage.ensure_containers()
+        self.assertTrue(owned.closed)
 
     async def test_close_resource_and_close_resources(self) -> None:
         events: list[str] = []
@@ -614,13 +645,13 @@ class TestAzureBlobStorageProductionAndErrorPaths(unittest.IsolatedAsyncioTestCa
         storage = AzureBlobCheckpointStorage(blob_service_client=svc)
         await storage.ensure_containers()
 
-        # ensure_containers propagates non-ResourceExistsError
+        # ensure_containers normalizes non-ResourceExistsError to StorageUnavailableError
         class _FailCreateContainer:
             async def create_container(self) -> None:
                 raise PermissionError("forbidden")
 
         with patch.object(svc, "get_container_client", return_value=_FailCreateContainer()):
-            with self.assertRaises(PermissionError):
+            with self.assertRaisesRegex(StorageUnavailableError, "Azure container create failed"):
                 await storage.ensure_containers()
 
         # Empty stream -> None

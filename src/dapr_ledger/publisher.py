@@ -7,8 +7,8 @@ import httpx2
 from dapr_ledger.dapr_http import (
     ENV_API_TOKEN,
     ApiTokenArg,
+    DaprClientMixin,
     DaprHttpClient,
-    _DaprClientMixin,
 )
 from dapr_ledger.models import HeadAttestationEvent, LedgerEntryAppendedEvent
 
@@ -19,7 +19,7 @@ class EventPublisher(Protocol):
     async def publish(self, topic: str, event: PublishableEvent) -> None: ...
 
 
-class DaprEventPublisher(_DaprClientMixin):
+class DaprEventPublisher(DaprClientMixin):
     """Publishes LedgerEntryAppendedEvent instances to a Dapr Pub/Sub HTTP sidecar."""
 
     def __init__(
@@ -34,17 +34,13 @@ class DaprEventPublisher(_DaprClientMixin):
         transport: httpx2.AsyncBaseTransport | None = None,
         http: DaprHttpClient | None = None,
     ) -> None:
-        self._owns_http = http is None
-        self._http = (
-            http
-            if http is not None
-            else DaprHttpClient(
-                dapr_http_url=dapr_http_url,
-                api_token=api_token,
-                timeout_seconds=timeout_seconds,
-                client=client,
-                transport=transport,
-            )
+        self._init_dapr_client(
+            dapr_http_url=dapr_http_url,
+            api_token=api_token,
+            timeout_seconds=timeout_seconds,
+            client=client,
+            transport=transport,
+            http=http,
         )
         self.dapr_http_url = self._http.dapr_http_url
         self.api_token = self._http.api_token

@@ -1139,7 +1139,7 @@ class TestCronVerifierAndReconcileGate(unittest.IsolatedAsyncioTestCase):
         with (
             patch("dapr_ledger.reconcile_io.PostgresLedgerStorage"),
             patch(
-                "dapr_ledger.worm_publisher._open_blob_service_client",
+                "dapr_ledger.azure._open_blob_service_client",
                 return_value=(FakeBlobServiceClient(), None, False),
             ),
         ):

@@ -2,27 +2,19 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
-import tempfile
 import threading
 from pathlib import Path
-from typing import Any, Literal, Protocol, Self
+from typing import Any, Literal, Protocol, Self, cast
 
 import httpx2
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from dapr_ledger._internal import close_resources
-from dapr_ledger.azure import (
-    _LIST_DOWNLOAD_CONCURRENCY,
-    _if_not_modified_match_condition,
-    _is_azure_error,
-    _open_blob_service_client,
-)
+from dapr_ledger.azure import DEFAULT_BLOB_CONCURRENCY, AzureBlobClient
 from dapr_ledger.dapr_http import (
     ENV_API_TOKEN,
     ApiTokenArg,
+    DaprClientMixin,
     DaprHttpClient,
-    _DaprClientMixin,
     validate_path_segment,
 )
 from dapr_ledger.errors import (
@@ -30,14 +22,13 @@ from dapr_ledger.errors import (
     PreconditionFailedError,
     StorageUnavailableError,
 )
-from dapr_ledger.file_storage import _flock_ex, _funlock
+from dapr_ledger.file_storage import atomic_write_bytes, file_lock
 from dapr_ledger.jcs import MAX_SAFE_INT
 from dapr_ledger.models import validate_identifier
 from dapr_ledger.storage import encode_storage_segment, stream_blob_prefix
 
 DEFAULT_WATERMARK_KEY_PREFIX = "dapr-ledger-wm"
 _MAX_CAS_RETRIES = 5
-_BULK_GET_CHUNK = 100
 
 
 class VerificationWatermark(BaseModel):
@@ -128,13 +119,6 @@ def _watermark_map_key(app_id: str, ledger_id: str, stream_key: str) -> str:
     )
 
 
-def _is_blob_conflict(exc: Exception) -> bool:
-    return _is_azure_error(exc, "ResourceExistsError", "ResourceModifiedError") or (
-        _is_azure_error(exc, "HttpResponseError")
-        and getattr(exc, "status_code", None) in (409, 412)
-    )
-
-
 class WatermarkStore(Protocol):
     """Persistence seam for incremental reconciler verification watermarks."""
 
@@ -218,17 +202,8 @@ class FileWatermarkStore:
         return wms
 
     def _with_lock(self, fn: Any) -> Any:
-        with self._lock:
-            self._lock_path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(self._lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-            try:
-                _flock_ex(fd)
-                try:
-                    return fn()
-                finally:
-                    _funlock(fd)
-            finally:
-                os.close(fd)
+        with self._lock, file_lock(self._lock_path):
+            return fn()
 
     def _get_sync(
         self, app_id: str, ledger_id: str, stream_key: str
@@ -261,20 +236,7 @@ class FileWatermarkStore:
                 return
             wms[map_key] = watermark.model_dump(mode="json")
             payload = json.dumps({"format_version": 1, "watermarks": wms}, sort_keys=True)
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp_name = tempfile.mkstemp(
-                prefix=f".{self.path.name}.", suffix=".tmp", dir=self.path.parent
-            )
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    fh.write(payload)
-                    fh.flush()
-                    os.fsync(fh.fileno())
-                os.replace(tmp_name, self.path)
-            except BaseException:
-                if os.path.exists(tmp_name):
-                    os.unlink(tmp_name)
-                raise
+            atomic_write_bytes(self.path, payload.encode("utf-8"))
 
         self._with_lock(_op)
 
@@ -342,29 +304,22 @@ class AzureBlobWatermarkStore:
         account_url: str | None = None,
         container_name: str = "reconcile-state",
         blob_service_client: Any = None,
-        concurrency: int = _LIST_DOWNLOAD_CONCURRENCY,
+        concurrency: int = DEFAULT_BLOB_CONCURRENCY,
     ) -> None:
         clean_container = container_name.strip()
         if not clean_container:
             raise ValueError("container_name is required")
-        if concurrency < 1:
-            raise ValueError("concurrency must be >= 1")
-        self._service, self._credential, self._owns_service = _open_blob_service_client(
+        self._blobs = AzureBlobClient(
             connection_string=connection_string,
             account_url=account_url,
             blob_service_client=blob_service_client,
+            concurrency=concurrency,
             caller_name="AzureBlobWatermarkStore",
         )
         self._container_name = clean_container
-        self._concurrency = concurrency
 
     async def ensure_container(self) -> None:
-        container = self._service.get_container_client(self._container_name)
-        try:
-            await container.create_container()
-        except Exception as exc:
-            if not _is_azure_error(exc, "ResourceExistsError"):
-                raise StorageUnavailableError(f"Azure container create failed: {exc}") from exc
+        await self._blobs.ensure_container(self._container_name)
 
     async def _get_with_etag(
         self, app_id: str, ledger_id: str, stream_key: str
@@ -372,17 +327,12 @@ class AzureBlobWatermarkStore:
         blob_name = stream_blob_prefix(
             app_id, ledger_id, stream_key, namespace="watermarks", leaf=True, validate=True
         )
-        blob = self._service.get_blob_client(self._container_name, blob_name)
-        try:
-            stream = await blob.download_blob()
-            raw = await stream.readall()
-            etag = getattr(getattr(stream, "properties", None), "etag", None)
-        except Exception as exc:
-            if _is_azure_error(exc, "ResourceNotFoundError"):
-                return None, None
-            raise StorageUnavailableError(f"Azure watermark read failed: {exc}") from exc
-        wm = _parse_watermark_strict(raw, app_id, ledger_id, stream_key)
-        return wm, str(etag) if etag is not None else None
+        raw, etag = await self._blobs.download_blob_with_etag(
+            self._container_name, blob_name, label="Azure watermark"
+        )
+        if raw is None:
+            return None, None
+        return _parse_watermark_strict(raw, app_id, ledger_id, stream_key), etag
 
     async def get_watermark(
         self, app_id: str, ledger_id: str, stream_key: str
@@ -402,7 +352,6 @@ class AzureBlobWatermarkStore:
             leaf=True,
             validate=True,
         )
-        blob = self._service.get_blob_client(self._container_name, blob_name)
         payload = watermark.model_dump_json().encode("utf-8")
         for attempt in range(_MAX_CAS_RETRIES):
             existing, etag = await self._get_with_etag(
@@ -411,20 +360,13 @@ class AzureBlobWatermarkStore:
             if not validate_watermark_advance(existing, watermark):
                 return
             try:
-                if etag is None:
-                    await blob.upload_blob(payload, overwrite=False, if_none_match="*")
-                else:
-                    await blob.upload_blob(
-                        payload,
-                        overwrite=True,
-                        etag=etag,
-                        match_condition=_if_not_modified_match_condition(),
-                    )
+                await self._blobs.upload_blob_with_etag(
+                    self._container_name, blob_name, payload, etag, label="Azure watermark"
+                )
                 return
-            except Exception as exc:
-                if _is_blob_conflict(exc) and attempt < _MAX_CAS_RETRIES - 1:
-                    continue
-                raise StorageUnavailableError(f"Azure watermark write failed: {exc}") from exc
+            except PreconditionFailedError as exc:
+                if attempt == _MAX_CAS_RETRIES - 1:
+                    raise StorageUnavailableError(f"Azure watermark write failed: {exc}") from exc
 
     async def list_watermarks(
         self, app_id: str, ledger_id: str
@@ -432,34 +374,17 @@ class AzureBlobWatermarkStore:
         app_clean = validate_identifier(app_id, field_name="app_id")
         ledger_clean = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
         prefix = stream_blob_prefix(app_clean, ledger_clean, namespace="watermarks", validate=True)
-        container = self._service.get_container_client(self._container_name)
-        names: list[str] = []
-        try:
-            async for props in container.list_blobs(name_starts_with=prefix):
-                names.append(props.name)
-        except Exception as exc:
-            if _is_azure_error(exc, "ResourceNotFoundError"):
-                return {}
-            raise StorageUnavailableError(f"Azure watermark list failed: {exc}") from exc
-        if not names:
-            return {}
-        sem = asyncio.Semaphore(self._concurrency)
-
-        async def _fetch(name: str) -> tuple[str, bytes]:
-            blob = self._service.get_blob_client(self._container_name, name)
-            async with sem:
-                stream = await blob.download_blob()
-                return name, await stream.readall()
-
-        try:
-            pairs = await asyncio.gather(*(_fetch(n) for n in sorted(names)))
-        except Exception as exc:
-            raise StorageUnavailableError(f"Azure watermark download failed: {exc}") from exc
-
+        pairs = await self._blobs.download_blobs_with_prefix(
+            self._container_name,
+            prefix,
+            label="Azure watermarks",
+            sort=True,
+            ignore_missing_container=True,
+        )
         out: dict[str, VerificationWatermark] = {}
         for name, raw in pairs:
             try:
-                wm = VerificationWatermark.model_validate_json(raw)
+                wm = VerificationWatermark.model_validate_json(cast(bytes, raw))
             except (ValidationError, ValueError, TypeError) as exc:
                 raise LedgerTamperedError("_watermark", ["corrupted_watermark"]) from exc
             try:
@@ -475,7 +400,7 @@ class AzureBlobWatermarkStore:
         return out
 
     async def close(self) -> None:
-        await close_resources(self._service if self._owns_service else None, self._credential)
+        await self._blobs.close()
 
     async def __aenter__(self) -> Self:
         return self
@@ -484,7 +409,7 @@ class AzureBlobWatermarkStore:
         await self.close()
 
 
-class DaprStateWatermarkStore(_DaprClientMixin):
+class DaprStateWatermarkStore(DaprClientMixin):
     """Mutable Dapr State Store adapter storing per-stream verification watermarks."""
 
     def __init__(
@@ -501,17 +426,13 @@ class DaprStateWatermarkStore(_DaprClientMixin):
     ) -> None:
         self.store_name = validate_path_segment(store_name, "store_name")
         self.key_prefix = key_prefix
-        self._owns_http = http is None
-        self._http = (
-            http
-            if http is not None
-            else DaprHttpClient(
-                dapr_http_url=dapr_http_url,
-                api_token=api_token,
-                timeout_seconds=timeout_seconds,
-                client=client,
-                transport=transport,
-            )
+        self._init_dapr_client(
+            dapr_http_url=dapr_http_url,
+            api_token=api_token,
+            timeout_seconds=timeout_seconds,
+            client=client,
+            transport=transport,
+            http=http,
         )
 
     def _wm_key(self, app_id: str, ledger_id: str, stream_key: str) -> str:
@@ -535,35 +456,30 @@ class DaprStateWatermarkStore(_DaprClientMixin):
 
     async def _register_stream(self, app_id: str, ledger_id: str, stream_key: str) -> None:
         idx_key = self._streams_key(app_id, ledger_id)
-        for attempt in range(_MAX_CAS_RETRIES):
-            raw, etag = await self._http.state_get(self.store_name, idx_key)
+
+        def _add_stream(raw: Any) -> list[str] | None:
             current = [x for x in raw if isinstance(x, str)] if isinstance(raw, list) else []
             if stream_key in current:
-                return
-            updated = sorted({*current, stream_key})
-            item: dict[str, Any] = {"key": idx_key, "value": updated}
-            if etag is not None:
-                item["etag"] = etag
-            item["options"] = {
-                "concurrency": "first-write",
-                "consistency": "strong",
-            }
-            try:
-                await self._http.state_save(self.store_name, [item])
-                return
-            except PreconditionFailedError:
-                if attempt == _MAX_CAS_RETRIES - 1:
-                    raise StorageUnavailableError(
-                        f"Dapr watermark index update conflict: {idx_key}"
-                    ) from None
+                return None
+            return sorted({*current, stream_key})
+
+        try:
+            await self._http.state_update_cas(
+                self.store_name, idx_key, _add_stream, max_retries=_MAX_CAS_RETRIES
+            )
+        except PreconditionFailedError:
+            raise StorageUnavailableError(
+                f"Dapr watermark index update conflict: {idx_key}"
+            ) from None
 
     async def put_watermark(self, watermark: VerificationWatermark) -> None:
         validate_watermark_identity(
             watermark, watermark.app_id, watermark.ledger_id, watermark.stream_key
         )
         key = self._wm_key(watermark.app_id, watermark.ledger_id, watermark.stream_key)
-        for attempt in range(_MAX_CAS_RETRIES):
-            data, etag = await self._http.state_get(self.store_name, key)
+        payload = watermark.model_dump(mode="json")
+
+        def _advance(data: Any) -> dict[str, Any] | None:
             existing = (
                 _parse_watermark_strict(
                     data, watermark.app_id, watermark.ledger_id, watermark.stream_key
@@ -571,27 +487,15 @@ class DaprStateWatermarkStore(_DaprClientMixin):
                 if data is not None
                 else None
             )
-            if not validate_watermark_advance(existing, watermark):
-                await self._register_stream(
-                    watermark.app_id, watermark.ledger_id, watermark.stream_key
-                )
-                return
-            item: dict[str, Any] = {
-                "key": key,
-                "value": watermark.model_dump(mode="json"),
-                "options": {"concurrency": "first-write", "consistency": "strong"},
-            }
-            if etag is not None:
-                item["etag"] = etag
-            try:
-                await self._http.state_save(self.store_name, [item])
-                await self._register_stream(
-                    watermark.app_id, watermark.ledger_id, watermark.stream_key
-                )
-                return
-            except PreconditionFailedError:
-                if attempt == _MAX_CAS_RETRIES - 1:
-                    raise StorageUnavailableError(f"Dapr watermark write conflict: {key}") from None
+            return payload if validate_watermark_advance(existing, watermark) else None
+
+        try:
+            await self._http.state_update_cas(
+                self.store_name, key, _advance, max_retries=_MAX_CAS_RETRIES
+            )
+        except PreconditionFailedError:
+            raise StorageUnavailableError(f"Dapr watermark write conflict: {key}") from None
+        await self._register_stream(watermark.app_id, watermark.ledger_id, watermark.stream_key)
 
     async def list_watermarks(
         self, app_id: str, ledger_id: str
@@ -616,13 +520,11 @@ class DaprStateWatermarkStore(_DaprClientMixin):
             except ValueError as exc:
                 raise LedgerTamperedError("_watermark", ["corrupted_watermark"]) from exc
         stream_keys = sorted(valid_keys)
+        keys = [self._wm_key(app_clean, ledger_clean, sk) for sk in stream_keys]
+        values = await self._http.state_bulk_get(self.store_name, keys)
         out: dict[str, VerificationWatermark] = {}
-        for start in range(0, len(stream_keys), _BULK_GET_CHUNK):
-            chunk = stream_keys[start : start + _BULK_GET_CHUNK]
-            keys = [self._wm_key(app_clean, ledger_clean, sk) for sk in chunk]
-            values = await self._http.state_bulk_get(self.store_name, keys)
-            for sk, key in zip(chunk, keys, strict=True):
-                raw = values.get(key)
-                if raw is not None:
-                    out[sk] = _parse_watermark_strict(raw, app_clean, ledger_clean, sk)
+        for sk, key in zip(stream_keys, keys, strict=True):
+            raw = values.get(key)
+            if raw is not None:
+                out[sk] = _parse_watermark_strict(raw, app_clean, ledger_clean, sk)
         return out

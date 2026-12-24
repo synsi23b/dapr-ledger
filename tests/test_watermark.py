@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+import httpx2
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -30,7 +32,7 @@ from dapr_ledger import (  # noqa: E402
     verify_stream_checkpoints,
 )
 from dapr_ledger.dapr_http import DaprHttpClient  # noqa: E402
-from dapr_ledger.errors import PreconditionFailedError, StorageUnavailableError  # noqa: E402
+from dapr_ledger.errors import StorageUnavailableError  # noqa: E402
 from dapr_ledger.models import (  # noqa: E402
     AllowlistConfig,
     AppAllowlistEntry,
@@ -362,38 +364,39 @@ class TestWatermarkStores(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(sorted(listed.keys()), ["s1", "s2"])
 
         # CAS conflict retries exhaust -> StorageUnavailableError
-        class _AlwaysConflictHttp:
-            async def state_get(self, store: str, key: str):
-                return (None, None)
+        def _always_conflict(request: httpx2.Request) -> httpx2.Response:
+            if request.method == "GET":
+                return httpx2.Response(204)
+            return httpx2.Response(412)
 
-            async def state_save(self, store: str, items: list[dict[str, Any]]):
-                raise PreconditionFailedError("etag")
-
-            async def state_bulk_get(self, store: str, keys: list[str]):
-                return {}
-
-            async def close(self) -> None:
-                return None
-
-        bad_store = DaprStateWatermarkStore(http=_AlwaysConflictHttp())  # type: ignore[arg-type]
-        with self.assertRaises(StorageUnavailableError):
-            await bad_store.put_watermark(_wm(1, "h1"))
+        bad_http = DaprHttpClient(
+            dapr_http_url="http://dapr:3500",
+            transport=httpx2.MockTransport(_always_conflict),
+        )
+        async with DaprStateWatermarkStore(http=bad_http) as bad_store:
+            with self.assertRaises(StorageUnavailableError):
+                await bad_store.put_watermark(_wm(1, "h1"))
+        await bad_http.close()
 
         # Index conflict retries exhaust -> StorageUnavailableError
-        class _IndexConflictHttp:
-            async def state_get(self, store: str, key: str):
-                return (None, None)
+        def _index_conflict(request: httpx2.Request) -> httpx2.Response:
+            if request.method == "GET":
+                return httpx2.Response(204)
+            if request.method == "POST":
+                body = json.loads(request.content)
+                if ":streams:" in body[0]["key"]:
+                    return httpx2.Response(412)
+                return httpx2.Response(204)
+            return httpx2.Response(404)
 
-            async def state_save(self, store: str, items: list[dict[str, Any]]):
-                if ":streams:" in items[0]["key"]:
-                    raise PreconditionFailedError("idx")
-
-            async def close(self) -> None:
-                return None
-
-        idx_store = DaprStateWatermarkStore(http=_IndexConflictHttp())  # type: ignore[arg-type]
-        with self.assertRaises(StorageUnavailableError):
-            await idx_store.put_watermark(_wm(1, "h1"))
+        idx_http = DaprHttpClient(
+            dapr_http_url="http://dapr:3500",
+            transport=httpx2.MockTransport(_index_conflict),
+        )
+        async with DaprStateWatermarkStore(http=idx_http) as idx_store:
+            with self.assertRaises(StorageUnavailableError):
+                await idx_store.put_watermark(_wm(1, "h1"))
+        await idx_http.close()
 
 
 class TestAzureBlobWormReaderAndAnchorVerify(unittest.IsolatedAsyncioTestCase):

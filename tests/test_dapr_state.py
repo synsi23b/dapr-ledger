@@ -24,9 +24,9 @@ from dapr_ledger import (  # noqa: E402
     LocalPemKeyResolver,
     LocalSigner,
 )
+from dapr_ledger.dapr_http import DaprHttpClient  # noqa: E402
 from dapr_ledger.dapr_state import (  # noqa: E402
     _parse_head_version,
-    _update_index_list,
 )
 from dapr_ledger.errors import (  # noqa: E402
     BlobAlreadyExistsError,
@@ -265,15 +265,6 @@ class TestDaprStateEdgeCases(unittest.IsolatedAsyncioTestCase):
                 await storage.list_unpublished("orders", limit=0)
             with self.assertRaisesRegex(ValueError, "limit must be >= 1"):
                 await storage.get_history("orders", "s1", limit=0)
-
-            # _update_index_list exhausts 5 PreconditionFailedError retries and re-raises
-            with patch.object(
-                storage._http,
-                "state_save",
-                side_effect=PreconditionFailedError("always conflict"),
-            ):
-                with self.assertRaises(PreconditionFailedError):
-                    await _update_index_list(storage._http, "statestore", "idx", lambda x: [*x, 1])
 
             rec1 = StoredLedgerEntry(
                 app_id="app",
@@ -632,6 +623,16 @@ class TestDaprStateEdgeCases(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(
                         await st_b.try_acquire_stream_lease("rr", "c", "w2", ttl_seconds=5.0)
                     )
+
+            # DaprStateCheckpointStorage supports shared http= injection and leaves it open
+            shared_http = DaprHttpClient(
+                dapr_http_url="http://dapr:3500", transport=sidecar.transport()
+            )
+            async with DaprStateCheckpointStorage("statestore", http=shared_http) as cp_shared:
+                self.assertIs(cp_shared._http, shared_http)
+                self.assertIsNone(await cp_shared.get_halt("app", "orders", "s1"))
+            await shared_http.state_get("statestore", "still-open")
+            await shared_http.close()
 
 
 if __name__ == "__main__":

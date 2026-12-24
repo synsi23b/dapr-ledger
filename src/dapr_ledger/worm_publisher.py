@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import threading
 from collections.abc import Iterable, Mapping
 from pathlib import Path
@@ -13,32 +12,26 @@ from urllib.parse import unquote
 import httpx2
 from pydantic import ValidationError
 
-from dapr_ledger._internal import close_resources
 from dapr_ledger.azure import (
-    _LIST_DOWNLOAD_CONCURRENCY,
-    _is_azure_error,
-    _open_blob_service_client,
+    DEFAULT_BLOB_CONCURRENCY,
+    AzureBlobClient,
+    is_azure_error,
 )
 from dapr_ledger.dapr_http import (
     ENV_API_TOKEN,
     ApiTokenArg,
+    DaprClientMixin,
     DaprHttpClient,
-    _DaprClientMixin,
+    first_write_item,
     validate_path_segment,
 )
 from dapr_ledger.errors import (
+    BlobAlreadyExistsError,
     LedgerTamperedError,
     PreconditionFailedError,
     StorageUnavailableError,
 )
-from dapr_ledger.file_storage import (
-    _flock_ex,
-    _funlock,
-    _needs_leading_newline,
-    _open_append_fd,
-    _read_slice,
-    _write_all,
-)
+from dapr_ledger.file_storage import IndexedJsonlLog
 from dapr_ledger.models import (
     CheckpointRecord,
     HeadAttestationEvent,
@@ -163,13 +156,6 @@ def _validate_direct_event_match(existing_raw: Any, incoming: LedgerEntryAppende
         raise LedgerTamperedError(e.stream_key, [f"fork_detected:v{e.version}"])
 
 
-def _is_blob_conflict(exc: Exception) -> bool:
-    return _is_azure_error(exc, "ResourceExistsError", "ResourceModifiedError") or (
-        _is_azure_error(exc, "HttpResponseError")
-        and getattr(exc, "status_code", None) in (409, 412)
-    )
-
-
 class AzureBlobWormPublisher:
     """Direct-to-WORM EventPublisher writing immutable event blobs with if_none_match='*'."""
 
@@ -184,7 +170,7 @@ class AzureBlobWormPublisher:
         clean_container = container_name.strip()
         if not clean_container:
             raise ValueError("container_name is required")
-        self._service, self._credential, self._owns_service = _open_blob_service_client(
+        self._blobs = AzureBlobClient(
             connection_string=connection_string,
             account_url=account_url,
             blob_service_client=blob_service_client,
@@ -193,12 +179,7 @@ class AzureBlobWormPublisher:
         self._container_name = clean_container
 
     async def ensure_container(self) -> None:
-        container = self._service.get_container_client(self._container_name)
-        try:
-            await container.create_container()
-        except Exception as exc:
-            if not _is_azure_error(exc, "ResourceExistsError"):
-                raise StorageUnavailableError(f"Azure container create failed: {exc}") from exc
+        await self._blobs.ensure_container(self._container_name)
 
     async def publish(self, topic: str, event: PublishableEvent) -> None:
         if isinstance(event, HeadAttestationEvent):
@@ -206,24 +187,23 @@ class AzureBlobWormPublisher:
         _validate_outgoing_event(event)
         e = event.entry
         blob_name = checkpoint_blob_name(e.app_id, e.ledger_id, e.stream_key, e.version)
-        blob = self._service.get_blob_client(self._container_name, blob_name)
         data = event.model_dump_json().encode("utf-8")
         try:
-            await blob.upload_blob(data, overwrite=False, if_none_match="*")
-        except Exception as exc:
-            if not _is_blob_conflict(exc):
-                raise StorageUnavailableError(f"Azure WORM blob upload failed: {exc}") from exc
-            try:
-                stream = await blob.download_blob()
-                existing_bytes = await stream.readall()
-            except Exception as read_exc:
+            await self._blobs.upload_blob_if_absent(
+                self._container_name, blob_name, data, label="Azure WORM blob"
+            )
+        except BlobAlreadyExistsError:
+            existing_bytes = await self._blobs.download_blob(
+                self._container_name, blob_name, label="Azure WORM blob"
+            )
+            if existing_bytes is None:
                 raise StorageUnavailableError(
-                    f"Azure WORM blob read-after-conflict failed: {read_exc}"
-                ) from read_exc
+                    f"Azure WORM blob vanished after conflict: {blob_name}"
+                ) from None
             _validate_direct_event_match(existing_bytes, event)
 
     async def close(self) -> None:
-        await close_resources(self._service if self._owns_service else None, self._credential)
+        await self._blobs.close()
 
     async def __aenter__(self) -> Self:
         return self
@@ -232,7 +212,7 @@ class AzureBlobWormPublisher:
         await self.close()
 
 
-class DaprStateWormPublisher(_DaprClientMixin):
+class DaprStateWormPublisher(DaprClientMixin):
     """Direct-to-WORM EventPublisher writing strictly write-once keys to a Dapr State Store."""
 
     def __init__(
@@ -249,17 +229,13 @@ class DaprStateWormPublisher(_DaprClientMixin):
     ) -> None:
         self.store_name = validate_path_segment(store_name, "store_name")
         self.key_prefix = key_prefix
-        self._owns_http = http is None
-        self._http = (
-            http
-            if http is not None
-            else DaprHttpClient(
-                dapr_http_url=dapr_http_url,
-                api_token=api_token,
-                timeout_seconds=timeout_seconds,
-                client=client,
-                transport=transport,
-            )
+        self._init_dapr_client(
+            dapr_http_url=dapr_http_url,
+            api_token=api_token,
+            timeout_seconds=timeout_seconds,
+            client=client,
+            transport=transport,
+            http=http,
         )
 
     async def publish(self, topic: str, event: PublishableEvent) -> None:
@@ -272,11 +248,7 @@ class DaprStateWormPublisher(_DaprClientMixin):
         if existing is not None:
             _validate_direct_event_match(existing, event)
             return None
-        item: dict[str, Any] = {
-            "key": key,
-            "value": event.model_dump(mode="json"),
-            "options": {"concurrency": "first-write", "consistency": "strong"},
-        }
+        item = first_write_item(key, event.model_dump(mode="json"))
         try:
             await self._http.state_save(self.store_name, [item])
         except PreconditionFailedError:
@@ -288,6 +260,10 @@ class DaprStateWormPublisher(_DaprClientMixin):
             _validate_direct_event_match(existing, event)
 
 
+class _DuplicateWormEvent(Exception):
+    pass
+
+
 class FileWormPublisher:
     """Direct-to-WORM EventPublisher appending events to a local append-only JSONL log."""
 
@@ -295,66 +271,37 @@ class FileWormPublisher:
         self.path = Path(path)
         self._lock = threading.Lock()
         self._offsets: dict[tuple[str, str, str, int], tuple[int, int]] = {}
-        self._indexed_size = 0
-        self._inode: int | None = None
+        self._log = IndexedJsonlLog(
+            self.path,
+            label="WORM event",
+            parse=parse_worm_record,
+            on_record=self._on_record,
+            on_reset=self._offsets.clear,
+        )
 
-    def _sync_locked(self) -> None:
-        st = self.path.stat()
-        if self._inode is not None and (
-            st.st_ino != self._inode or st.st_size < self._indexed_size
-        ):
-            raise StorageUnavailableError(f"WORM event log was truncated or replaced: {self.path}")
-        self._inode = st.st_ino
-        if st.st_size == self._indexed_size:
-            return
-        pos = self._indexed_size
-        with self.path.open("rb") as fh:
-            fh.seek(pos)
-            while True:
-                line = fh.readline()
-                if not line or not line.endswith(b"\n"):
-                    break
-                stripped = line.strip()
-                if stripped:
-                    lead = len(line) - len(line.lstrip())
-                    try:
-                        rec = parse_worm_record(stripped)
-                    except (ValidationError, ValueError):
-                        logger.warning(
-                            "Skipping corrupted/torn line at offset %d in %s", pos, self.path
-                        )
-                    else:
-                        e = rec.entry
-                        key = (e.app_id, e.ledger_id, e.stream_key, e.version)
-                        self._offsets.setdefault(key, (pos + lead, len(stripped)))
-                pos += len(line)
-        self._indexed_size = pos
+    def _on_record(
+        self, rec: CheckpointRecord | LedgerEntryAppendedEvent, pos: int, length: int
+    ) -> None:
+        e = rec.entry
+        self._offsets.setdefault((e.app_id, e.ledger_id, e.stream_key, e.version), (pos, length))
 
     def _publish_sync(self, event: LedgerEntryAppendedEvent) -> None:
         e = event.entry
         key = (e.app_id, e.ledger_id, e.stream_key, e.version)
         payload = event.model_dump_json().encode("utf-8")
+
+        def _check_duplicate() -> None:
+            if key in self._offsets:
+                off, length = self._offsets[key]
+                _validate_direct_event_match(self._log.read_slice(off, length), event)
+                raise _DuplicateWormEvent
+
         with self._lock:
-            fd = _open_append_fd(self.path)
             try:
-                _flock_ex(fd)
-                try:
-                    self._sync_locked()
-                    if key in self._offsets:
-                        off, length = self._offsets[key]
-                        _validate_direct_event_match(_read_slice(self.path, off, length), event)
-                        return
-                    size = self.path.stat().st_size
-                    prefix = b"\n" if _needs_leading_newline(self.path, size) else b""
-                    _write_all(fd, prefix + payload + b"\n")
-                    st = self.path.stat()
-                    self._inode = st.st_ino
-                    self._offsets[key] = (size + len(prefix), len(payload))
-                    self._indexed_size = st.st_size
-                finally:
-                    _funlock(fd)
-            finally:
-                os.close(fd)
+                off, length = self._log.append(payload, precheck=_check_duplicate)
+            except _DuplicateWormEvent:
+                return
+            self._offsets[key] = (off, length)
 
     async def publish(self, topic: str, event: PublishableEvent) -> None:
         if isinstance(event, HeadAttestationEvent):
@@ -494,7 +441,7 @@ class InMemoryWormPublisher:
         await self.close()
 
 
-class DaprStateWormReader(_DaprClientMixin):
+class DaprStateWormReader(DaprClientMixin):
     """Read-only WormLedgerReader for direct-WORM events in a Dapr State Store."""
 
     def __init__(
@@ -511,17 +458,13 @@ class DaprStateWormReader(_DaprClientMixin):
     ) -> None:
         self.store_name = validate_path_segment(store_name, "store_name")
         self.key_prefix = key_prefix
-        self._owns_http = http is None
-        self._http = (
-            http
-            if http is not None
-            else DaprHttpClient(
-                dapr_http_url=dapr_http_url,
-                api_token=api_token,
-                timeout_seconds=timeout_seconds,
-                client=client,
-                transport=transport,
-            )
+        self._init_dapr_client(
+            dapr_http_url=dapr_http_url,
+            api_token=api_token,
+            timeout_seconds=timeout_seconds,
+            client=client,
+            transport=transport,
+            http=http,
         )
 
     async def get_event(
@@ -677,7 +620,7 @@ class AzureBlobWormReader:
         checkpoints_container: str = "checkpoints",
         incidents_container: str = "incidents",
         blob_service_client: Any = None,
-        concurrency: int = _LIST_DOWNLOAD_CONCURRENCY,
+        concurrency: int = DEFAULT_BLOB_CONCURRENCY,
     ) -> None:
         clean_cp = checkpoints_container.strip()
         clean_inc = incidents_container.strip()
@@ -685,12 +628,11 @@ class AzureBlobWormReader:
             raise ValueError("checkpoints_container is required")
         if not clean_inc:
             raise ValueError("incidents_container is required")
-        if concurrency < 1:
-            raise ValueError("concurrency must be >= 1")
-        self._service, self._credential, self._owns_service = _open_blob_service_client(
+        self._blobs = AzureBlobClient(
             connection_string=connection_string,
             account_url=account_url,
             blob_service_client=blob_service_client,
+            concurrency=concurrency,
             caller_name="AzureBlobWormReader",
         )
         self._checkpoints_container = clean_cp
@@ -707,41 +649,23 @@ class AzureBlobWormReader:
         prefix = stream_blob_prefix(
             app_clean, ledger_clean, namespace="halts", leaf=True, validate=True
         )
-        container = self._service.get_container_client(self._incidents_container)
-        names: list[str] = []
-        try:
-            async for props in container.list_blobs(name_starts_with=prefix):
-                names.append(props.name)
-        except Exception as exc:
-            if _is_azure_error(exc, "ResourceNotFoundError"):
-                self._halts_cache[cache_key] = {}
-                return {}
-            raise StorageUnavailableError(f"Azure halt list failed: {exc}") from exc
+        pairs = await self._blobs.download_blobs_with_prefix(
+            self._incidents_container,
+            prefix,
+            label="halts",
+            sort=True,
+            ignore_missing_container=True,
+        )
         halts: dict[str, SecurityIncident] = {}
-        if names:
-            sem = asyncio.Semaphore(self._concurrency)
-
-            async def _fetch_halt(name: str) -> tuple[str, bytes]:
-                blob = self._service.get_blob_client(self._incidents_container, name)
-                async with sem:
-                    stream = await blob.download_blob()
-                    return name, await stream.readall()
-
+        for name, raw in pairs:
             try:
-                pairs = await asyncio.gather(*(_fetch_halt(n) for n in sorted(names)))
-            except Exception as exc:
-                raise StorageUnavailableError(f"Azure halt download failed: {exc}") from exc
-            for name, raw in pairs:
-                try:
-                    inc = SecurityIncident.model_validate_json(raw)
-                except (ValidationError, ValueError) as exc:
-                    raise LedgerTamperedError("_halt", [f"corrupted_halt_blob:{name}"]) from exc
-                sid = halt_stream_id(inc)
-                if sid is None or name != halt_blob_name(*sid):
-                    raise LedgerTamperedError(
-                        inc.stream_key or "_halt", [f"invalid_halt_blob:{name}"]
-                    )
-                halts.setdefault(sid[2], inc)
+                inc = SecurityIncident.model_validate_json(cast(bytes, raw))
+            except (ValidationError, ValueError) as exc:
+                raise LedgerTamperedError("_halt", [f"corrupted_halt_blob:{name}"]) from exc
+            sid = halt_stream_id(inc)
+            if sid is None or name != halt_blob_name(*sid):
+                raise LedgerTamperedError(inc.stream_key or "_halt", [f"invalid_halt_blob:{name}"])
+            halts.setdefault(sid[2], inc)
         self._halts_cache[cache_key] = halts
         return halts
 
@@ -750,7 +674,7 @@ class AzureBlobWormReader:
         app_clean = validate_identifier(app_id, field_name="app_id")
         ledger_clean = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
         prefix = stream_blob_prefix(app_clean, ledger_clean, validate=True)
-        container = self._service.get_container_client(self._checkpoints_container)
+        container = self._blobs.service.get_container_client(self._checkpoints_container)
         streams: set[str] = set()
         walk_fn = getattr(container, "walk_blobs", None)
         try:
@@ -767,9 +691,7 @@ class AzureBlobWormReader:
                         if seg:
                             streams.add(validate_identifier(unquote(seg), field_name="stream_key"))
         except Exception as exc:
-            if _is_azure_error(exc, "ResourceNotFoundError"):
-                pass
-            else:
+            if not is_azure_error(exc, "ResourceNotFoundError"):
                 raise StorageUnavailableError(f"Azure WORM stream listing failed: {exc}") from exc
         self._halts_cache.pop((app_clean, ledger_clean), None)
         halts = await self._load_halts(app_clean, ledger_clean)
@@ -784,14 +706,11 @@ class AzureBlobWormReader:
         ledger_clean = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
         stream_clean = validate_identifier(stream_key, field_name="stream_key")
         blob_name = checkpoint_blob_name(app_clean, ledger_clean, stream_clean, version)
-        blob = self._service.get_blob_client(self._checkpoints_container, blob_name)
-        try:
-            stream = await blob.download_blob()
-            raw = await stream.readall()
-        except Exception as exc:
-            if _is_azure_error(exc, "ResourceNotFoundError"):
-                return None
-            raise StorageUnavailableError(f"Azure WORM blob read failed: {exc}") from exc
+        raw = await self._blobs.download_blob(
+            self._checkpoints_container, blob_name, label="Azure WORM blob"
+        )
+        if raw is None:
+            return None
         try:
             rec = parse_worm_record(raw)
         except (ValidationError, ValueError) as exc:
@@ -853,34 +772,17 @@ class AzureBlobWormReader:
         ledger_clean = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
         stream_clean = validate_identifier(stream_key, field_name="stream_key")
         prefix = stream_blob_prefix(app_clean, ledger_clean, stream_clean, validate=True)
-        container = self._service.get_container_client(self._checkpoints_container)
-        names: list[str] = []
-        try:
-            async for props in container.list_blobs(name_starts_with=prefix):
-                names.append(props.name)
-        except Exception as exc:
-            if _is_azure_error(exc, "ResourceNotFoundError"):
-                return []
-            raise StorageUnavailableError(f"Azure WORM stream blob list failed: {exc}") from exc
-        if not names:
-            return []
-        sem = asyncio.Semaphore(self._concurrency)
-
-        async def _download(name: str) -> tuple[str, bytes]:
-            blob = self._service.get_blob_client(self._checkpoints_container, name)
-            async with sem:
-                stream = await blob.download_blob()
-                return name, await stream.readall()
-
-        try:
-            pairs = await asyncio.gather(*(_download(n) for n in sorted(names)))
-        except Exception as exc:
-            raise StorageUnavailableError(f"Azure WORM stream download failed: {exc}") from exc
-
+        pairs = await self._blobs.download_blobs_with_prefix(
+            self._checkpoints_container,
+            prefix,
+            label="Azure WORM stream blobs",
+            sort=True,
+            ignore_missing_container=True,
+        )
         by_ver: dict[int, CheckpointRecord | LedgerEntryAppendedEvent] = {}
         for name, raw in pairs:
             try:
-                rec = parse_worm_record(raw)
+                rec = parse_worm_record(cast(bytes, raw))
             except (ValidationError, ValueError) as exc:
                 raise LedgerTamperedError(stream_clean, ["corrupted_checkpoint_blob"]) from exc
             expected = checkpoint_blob_name(
@@ -925,7 +827,7 @@ class AzureBlobWormReader:
         return []
 
     async def close(self) -> None:
-        await close_resources(self._service if self._owns_service else None, self._credential)
+        await self._blobs.close()
 
     async def __aenter__(self) -> Self:
         return self
