@@ -1267,7 +1267,11 @@ class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
             # Active incremental DB vs WORM fork (v3 hash differs)
             # Build a separate fork event with same v3/prev_hash but different payload
             fork_pub = InMemoryWormPublisher()
+            for v in (1, 2):
+                key = ("app1", "orders", "s1", v)
+                fork_pub.events[key] = pub.events[key]
             fork_store = InMemoryLedgerStorage()
+            fork_store.docs["orders"] = [dict(d) for d in store.docs["orders"][:2]]
             fork_ledger = Ledger(
                 app_id="app1",
                 ledger_id="orders",
@@ -1276,8 +1280,6 @@ class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
                 signer=signer,
                 publisher=fork_pub,
             )
-            await _append_n(fork_ledger, "s1", 1, 2)
-            fork_store.docs["orders"] = [dict(d) for d in store.docs["orders"][:2]]
             await fork_ledger.append(
                 {"stream_key": "s1", "seq": 999}, actor="bob", notes="fork", stream_key="s1"
             )
