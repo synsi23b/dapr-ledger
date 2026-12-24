@@ -168,6 +168,92 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(st.tip.entry.version, 3)
             self.assertEqual(cur2.last_version, 2)
 
+    async def test_f2_planted_or_expired_pending_cursor_does_not_freeze_stream_init(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            signer = LocalSigner(Path(td) / "k.pem")
+            resolver = LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
+            prod = InMemoryLedgerStorage()
+            pub = InMemoryEventPublisher()
+            ledger = Ledger(
+                app_id=APP,
+                ledger_id=LEDGER,
+                stream_key="stream_key",
+                storage=prod,
+                signer=signer,
+                publisher=pub,
+            )
+            await ledger.append({"seq": 1}, actor="alice", notes="v1", stream_key="s-pin")
+            await ledger.append({"seq": 1}, actor="alice", notes="v1", stream_key="s-stale")
+            await ledger.append({"seq": 1}, actor="alice", notes="v1", stream_key="s-badts")
+            await ledger.append({"seq": 1}, actor="alice", notes="v1", stream_key="s-future")
+            await ledger.flush()
+            ev_by_stream = {ev.entry.stream_key: ev.model_dump(mode="json") for ev in pub.events}
+
+            # 1) Planted pending cursor with start_version=2 on default pinned-at-1 stream
+            cp_pin = InMemoryCheckpointStorage()
+            rx_pin = CheckpointReceiver(
+                storage=cp_pin,
+                key_resolver=resolver,
+                policy=AllowlistPolicy(
+                    AllowlistConfig(
+                        apps={APP: AppAllowlistEntry(ledgers=[LEDGER], key_ids=[signer.key_id])}
+                    )
+                ),
+            )
+            await cp_pin.put_cursor(
+                StreamCursor(
+                    app_id=APP,
+                    ledger_id=LEDGER,
+                    stream_key="s-pin",
+                    start_version=2,
+                    last_version=0,
+                    last_entry_hash="",
+                    last_checkpoint_hash="",
+                    status="active",
+                    updated_at="2026-12-24T00:00:00Z",
+                ),
+                None,
+            )
+            res_pin = await rx_pin.handle_event(ev_by_stream["s-pin"])
+            self.assertEqual(res_pin.action, "SUCCESS")
+            self.assertIsNotNone(await cp_pin.get_checkpoint(APP, LEDGER, "s-pin", 1))
+
+            # 2) Under expected_start_versions="any": expired, invalid, and far-future reservations
+            #    must be overwritten cleanly rather than freezing initialization forever.
+            cp_any = InMemoryCheckpointStorage()
+            rx_any = CheckpointReceiver(
+                storage=cp_any,
+                key_resolver=resolver,
+                policy=AllowlistPolicy(
+                    AllowlistConfig(
+                        apps={APP: AppAllowlistEntry(ledgers=[LEDGER], key_ids=[signer.key_id])},
+                        expected_start_versions={"*/*/*": "any"},
+                    )
+                ),
+            )
+            for sk, bad_ts in (
+                ("s-stale", "2020-01-01T00:00:00Z"),
+                ("s-badts", "not-a-timestamp"),
+                ("s-future", "9999-01-01T00:00:00Z"),
+            ):
+                await cp_any.put_cursor(
+                    StreamCursor(
+                        app_id=APP,
+                        ledger_id=LEDGER,
+                        stream_key=sk,
+                        start_version=99,
+                        last_version=0,
+                        last_entry_hash="",
+                        last_checkpoint_hash="",
+                        status="active",
+                        updated_at=bad_ts,
+                    ),
+                    None,
+                )
+                res = await rx_any.handle_event(ev_by_stream[sk])
+                self.assertEqual(res.action, "SUCCESS", sk)
+                self.assertIsNotNone(await cp_any.get_checkpoint(APP, LEDGER, sk, 1))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -5,7 +5,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Literal, cast
 
-from dapr_ledger._internal import KeyedAsyncLock, _cap_str, utc_now_iso
+from dapr_ledger._internal import KeyedAsyncLock, _cap_str, parse_utc_timestamp, utc_now_iso
 from dapr_ledger.allowlist import AllowlistPolicy
 from dapr_ledger.attestation import AttestationEvaluator
 from dapr_ledger.errors import (
@@ -57,6 +57,20 @@ class ProcessResult:
 
 
 _TRANSIENT_ERRORS = (StorageUnavailableError, PreconditionFailedError, KeyResolutionTransientError)
+_BASELINE_RESERVATION_TTL_SECONDS = 30.0
+_BASELINE_RESERVATION_SKEW_SECONDS = 5.0
+
+
+def _reservation_active(current: StreamCursor, *, pinned: int | None, now_iso: str) -> bool:
+    if pinned is not None and current.start_version != pinned:
+        return False
+    try:
+        _, now_dt = parse_utc_timestamp(now_iso)
+        _, res_dt = parse_utc_timestamp(current.updated_at)
+    except (TypeError, ValueError):
+        return False
+    age = (now_dt - res_dt).total_seconds()
+    return -_BASELINE_RESERVATION_SKEW_SECONDS <= age <= _BASELINE_RESERVATION_TTL_SECONDS
 
 
 class CheckpointReceiver:
@@ -371,7 +385,16 @@ class CheckpointReceiver:
             current, seen = await self._storage.get_cursor(*stream_id)
             if seen != etag:
                 raise PreconditionFailedError("Concurrent stream initialization")
-            if current and current.status == "active" and current.last_version == 0:
+            if (
+                current
+                and current.status == "active"
+                and current.last_version == 0
+                and _reservation_active(
+                    current,
+                    pinned=self._policy.expected_start_version(*stream_id),
+                    now_iso=now,
+                )
+            ):
                 if current.start_version != start_version:
                     raise PreconditionFailedError("Waiting for reserved stream baseline")
             else:
