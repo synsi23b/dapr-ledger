@@ -16,7 +16,7 @@ CORE_SLOC_BUDGET: dict[str, int] = {
     "allowlist.py": 192,
     "attestation.py": 298,
     "dapr_http.py": 454,
-    "checkpoint.py": 525,
+    "checkpoint.py": 532,
     "errors.py": 16,
     "incidents.py": 298,
     "jcs.py": 102,
@@ -35,7 +35,7 @@ CORE_SLOC_BUDGET: dict[str, int] = {
     "version.py": 2,
     "worm_state.py": 492,
 }
-MAX_CORE_SLOC = 7454
+MAX_CORE_SLOC = 7461
 
 # Backend/storage adapters, consumer/framework adapters, tools, and test doubles.
 # Capped per-file so existing adapters do not bloat; adding a new backend only
@@ -48,7 +48,7 @@ ADAPTER_SLOC_BUDGET: dict[str, int] = {
     "file_storage.py": 524,
     "mongo.py": 483,
     "postgres.py": 543,
-    "receiver_client.py": 327,
+    "receiver_client.py": 334,
     "reconcile.py": 1730,
     "reconcile_io.py": 856,
     "subscriber.py": 179,

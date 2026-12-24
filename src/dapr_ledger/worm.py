@@ -337,17 +337,13 @@ class WormReader:
                             missing.add(ver)
                 else:
                     missing.add(min_rec_start)
-        if halt is None and cursor is not None and cursor.status == "halted":
-            cursor = (
-                synthesize_cursor(
-                    app_id=app_id,
-                    ledger_id=ledger_id,
-                    stream_key=stream_key,
-                    tip=fetched[max(fetched)],
-                )
-                if fetched
-                else None
-            )
+        cursor = synthesize_cursor(
+            app_id=app_id,
+            ledger_id=ledger_id,
+            stream_key=stream_key,
+            tip=fetched[max(fetched)] if fetched else None,
+            halt=halt,
+        )
         return LoadedWormStream(
             records=list(sorted(fetched.values(), key=lambda r: r.entry.version)),
             cursor=cursor,
