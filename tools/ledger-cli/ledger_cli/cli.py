@@ -456,6 +456,8 @@ async def _run_verify_worm(args: argparse.Namespace) -> tuple[int, dict[str, Any
                 "--unsigned cannot be combined with --public-key or --key-vault-allowed-hosts"
             )
         backend = "none"
+    elif hosts and args.public_key is not None:
+        raise ValueError("--public-key cannot be combined with --key-vault-allowed-hosts")
     elif not hosts and args.public_key is None:
         raise ValueError(
             "--public-key, --key-vault-allowed-hosts, or --unsigned is required for verify-worm"

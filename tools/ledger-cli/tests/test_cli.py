@@ -1418,6 +1418,22 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
                 self.cfg,
             )
 
+        with self.assertRaisesRegex(ValueError, "cannot be combined"):
+            await cli._dispatch(
+                cli.build_parser().parse_args(
+                    [
+                        "verify-worm",
+                        "--jsonl",
+                        str(worm_path),
+                        "--public-key",
+                        str(self.pub_path),
+                        "--key-vault-allowed-hosts",
+                        "vault.vault.azure.net",
+                    ]
+                ),
+                self.cfg,
+            )
+
         bad_path = Path(self._tmp.name) / "unsigned_bad.jsonl"
         raw_obj = json.loads(worm_path.read_text(encoding="utf-8").strip())
         raw_obj["entry"]["payload"]["x"] = 999
