@@ -51,9 +51,9 @@ from dapr_ledger.watermark import (
     InMemoryWatermarkStore,
     VerificationWatermark,
 )
+from dapr_ledger.worm import AzureBlobWormReader
 from dapr_ledger.worm_publisher import (
     AzureBlobWormPublisher,
-    AzureBlobWormReader,
     InMemoryWormPublisher,
 )
 from dapr_ledger.worm_state import active_cursor, heal_worm_stream

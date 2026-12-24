@@ -394,29 +394,33 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
                     ]
                 return [(cp_blob, cp1.model_dump_json().encode("utf-8"))]
 
-            az_reader = OfflineWormReader.from_azure_blob(
-                connection_string="UseDevelopmentStorage=true"
-            )
-            with patch(
-                "dapr_ledger.worm.download_blobs_with_prefix",
-                new=AsyncMock(side_effect=fake_download),
+            from dapr_ledger.worm import AzureBlobWormReader
+
+            az_reader = AzureBlobWormReader(blob_service_client=object())
+            with patch.object(
+                az_reader._blobs,
+                "download_blobs_with_prefix",
+                new=AsyncMock(
+                    return_value=[
+                        (
+                            "halts/app1/led1/wrong.json",
+                            bad_halt.model_dump_json().encode("utf-8"),
+                        )
+                    ]
+                ),
             ):
                 with self.assertRaisesRegex(LedgerTamperedError, "invalid_halt_blob:"):
                     await az_reader.get_halt("app1", "led1", "s1")
 
-            async def fake_dup_cp(**kwargs: Any) -> list[tuple[str, bytes]]:
-                raw_cp = cp1.model_dump_json().encode("utf-8")
-                return [(cp_blob, raw_cp), (cp_blob, raw_cp)]
-
-            az_dup = OfflineWormReader.from_azure_blob(
-                connection_string="UseDevelopmentStorage=true"
-            )
-            with patch(
-                "dapr_ledger.worm.download_blobs_with_prefix",
-                new=AsyncMock(side_effect=fake_dup_cp),
+            raw_cp = cp1.model_dump_json().encode("utf-8")
+            az_dup = AzureBlobWormReader(blob_service_client=object())
+            with patch.object(
+                az_dup._blobs,
+                "download_blobs_with_prefix",
+                new=AsyncMock(return_value=[(cp_blob, raw_cp), (cp_blob, raw_cp)]),
             ):
                 with self.assertRaisesRegex(LedgerTamperedError, "duplicate_version:v1"):
-                    await az_dup.get_checkpoint("app1", "led1", "s1", 1)
+                    await az_dup.load_stream_records("app1", "led1", "s1")
 
     async def test_f2_spoofed_mutable_halted_cursor_cannot_freeze_stream_or_suppress_attestation(
         self,
@@ -918,16 +922,10 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
                     patch("dapr_ledger.dapr_http.DaprHttpClient.wait_for_healthz", new=AsyncMock()),
                     patch("dapr_ledger.dapr_http.DaprHttpClient.shutdown", new=AsyncMock()),
                 ):
-                    async with open_gate_resources(cfg_cleared) as (
-                        storage,
-                        publisher,
-                        _worm,
-                        _kr,
-                        _pol,
-                    ):
-                        self.assertIsNone(storage._http.api_token)
-                        assert publisher is not None
-                        self.assertIsNone(publisher.api_token)
+                    async with open_gate_resources(cfg_cleared) as res:
+                        self.assertIsNone(res.storage._http.api_token)
+                        assert res.publisher is not None
+                        self.assertIsNone(res.publisher.api_token)
 
             base_env = {
                 "APP_ID": "app1",

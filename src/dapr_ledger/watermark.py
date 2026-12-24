@@ -304,17 +304,23 @@ class AzureBlobWatermarkStore:
         account_url: str | None = None,
         container_name: str = "reconcile-state",
         blob_service_client: Any = None,
+        blobs: AzureBlobClient | None = None,
         concurrency: int = DEFAULT_BLOB_CONCURRENCY,
     ) -> None:
         clean_container = container_name.strip()
         if not clean_container:
             raise ValueError("container_name is required")
-        self._blobs = AzureBlobClient(
-            connection_string=connection_string,
-            account_url=account_url,
-            blob_service_client=blob_service_client,
-            concurrency=concurrency,
-            caller_name="AzureBlobWatermarkStore",
+        self._owns_blobs = blobs is None
+        self._blobs = (
+            blobs
+            if blobs is not None
+            else AzureBlobClient(
+                connection_string=connection_string,
+                account_url=account_url,
+                blob_service_client=blob_service_client,
+                concurrency=concurrency,
+                caller_name="AzureBlobWatermarkStore",
+            )
         )
         self._container_name = clean_container
 
@@ -400,7 +406,8 @@ class AzureBlobWatermarkStore:
         return out
 
     async def close(self) -> None:
-        await self._blobs.close()
+        if self._owns_blobs:
+            await self._blobs.close()
 
     async def __aenter__(self) -> Self:
         return self

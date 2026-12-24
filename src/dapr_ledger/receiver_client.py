@@ -21,6 +21,7 @@ from dapr_ledger.models import (
     validate_identifier,
 )
 from dapr_ledger.storage import halt_stream_id, validate_incident_limit
+from dapr_ledger.worm import WormReader
 from dapr_ledger.worm_state import resolve_worm_stream
 
 _TRANSIENT_HTTP_STATUSES = frozenset({429, 502, 503, 504})
@@ -59,8 +60,8 @@ def _clean_header_value(raw: str | None, name: str) -> str | None:
     return cleaned
 
 
-class CheckpointReceiverClient:
-    """Unified HTTP client for CheckpointReceiver read endpoints and WormLedgerReader."""
+class CheckpointReceiverClient(WormReader):
+    """Unified HTTP client for CheckpointReceiver read endpoints and WormReader."""
 
     def __init__(
         self,
@@ -274,11 +275,6 @@ class CheckpointReceiverClient:
         ):
             raise StorageUnavailableError("Receiver checkpoint identity does not match request")
         return record
-
-    async def get_latest_checkpoint(
-        self, app_id: str, ledger_id: str, stream_key: str
-    ) -> CheckpointRecord | None:
-        return None
 
     async def get_halt(
         self, app_id: str, ledger_id: str, stream_key: str

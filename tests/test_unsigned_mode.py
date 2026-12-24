@@ -533,8 +533,8 @@ class TestUnsignedEndToEnd(unittest.IsolatedAsyncioTestCase):
                 patch("dapr_ledger.reconcile_io.PostgresLedgerStorage", return_value=fake_pg),
                 self.assertLogs("dapr_ledger.reconcile_io", level="WARNING") as cm,
             ):
-                async with open_gate_resources(cfg_rx) as (_, _, _, kr, _):
-                    self.assertIsInstance(kr, NoopKeyResolver)
+                async with open_gate_resources(cfg_rx) as res:
+                    self.assertIsInstance(res.key_resolver, NoopKeyResolver)
             self.assertTrue(any("disables signature verification" in m for m in cm.output))
 
 

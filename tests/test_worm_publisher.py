@@ -59,18 +59,21 @@ from dapr_ledger.testing import (  # noqa: E402
     InMemoryEventPublisher,
     InMemoryLedgerStorage,
 )
-from dapr_ledger.worm import OfflineWormReader, verify_worm_dapr_state  # noqa: E402
-from dapr_ledger.worm_publisher import (  # noqa: E402
+from dapr_ledger.worm import (  # noqa: E402
     DEFAULT_WORM_KEY_PREFIX,
+    DaprStateWormReader,
+    OfflineWormReader,
+    direct_event_to_checkpoint,
+    parse_worm_record,
+    verify_worm_dapr_state,
+    worm_state_key,
+)
+from dapr_ledger.worm_publisher import (  # noqa: E402
     AzureBlobWormPublisher,
     DaprStateWormPublisher,
-    DaprStateWormReader,
     FileWormPublisher,
     InMemoryWormPublisher,
-    direct_event_to_checkpoint,
     events_equivalent,
-    parse_worm_record,
-    worm_state_key,
 )
 
 
@@ -1087,15 +1090,9 @@ class TestCronVerifierAndReconcileGate(unittest.IsolatedAsyncioTestCase):
                 return_value=httpx2.AsyncClient(transport=sidecar.transport()),
             ),
         ):
-            async with open_gate_resources(cfg_dapr) as (
-                _storage,
-                publisher,
-                worm_reader,
-                _resolver,
-                _policy,
-            ):
-                self.assertIsInstance(publisher, DaprStateWormPublisher)
-                self.assertIsInstance(worm_reader, DaprStateWormReader)
+            async with open_gate_resources(cfg_dapr) as res:
+                self.assertIsInstance(res.publisher, DaprStateWormPublisher)
+                self.assertIsInstance(res.worm_reader, DaprStateWormReader)
 
         # open_gate_resources publisher_backend=file
         worm_file = self.root / "w.jsonl"
@@ -1116,9 +1113,9 @@ class TestCronVerifierAndReconcileGate(unittest.IsolatedAsyncioTestCase):
             environ=base_env,
         )
         with patch("dapr_ledger.reconcile_io.PostgresLedgerStorage"):
-            async with open_gate_resources(cfg_file) as (_s, publisher, worm_reader, _r, _p):
-                self.assertIsInstance(publisher, FileWormPublisher)
-                self.assertIsInstance(worm_reader, OfflineWormReader)
+            async with open_gate_resources(cfg_file) as res:
+                self.assertIsInstance(res.publisher, FileWormPublisher)
+                self.assertIsInstance(res.worm_reader, OfflineWormReader)
 
         # open_gate_resources publisher_backend=azure-blob
         cfg_az = ReconcileGateConfig.from_env_and_args(
@@ -1143,8 +1140,9 @@ class TestCronVerifierAndReconcileGate(unittest.IsolatedAsyncioTestCase):
                 return_value=(FakeBlobServiceClient(), None, False),
             ),
         ):
-            async with open_gate_resources(cfg_az) as (_s, publisher, _w, _r, _p):
-                self.assertIsInstance(publisher, AzureBlobWormPublisher)
+            async with open_gate_resources(cfg_az) as res:
+                self.assertIsInstance(res.publisher, AzureBlobWormPublisher)
+                self.assertIs(res.publisher._blobs, res.worm_reader._blobs)
 
         # Missing required args for explicit publisher backends
         for bad_cfg_args in (

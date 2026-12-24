@@ -12,6 +12,7 @@ from typing import Any, Literal
 
 from dapr_ledger._internal import close_resource
 from dapr_ledger.allowlist import AllowlistPolicy
+from dapr_ledger.azure import AzureBlobClient
 from dapr_ledger.config import (
     ENV_API_TOKEN,
     build_allowlist_policy,
@@ -45,13 +46,16 @@ from dapr_ledger.watermark import (
     FileWatermarkStore,
     WatermarkStore,
 )
-from dapr_ledger.worm import OfflineWormReader
-from dapr_ledger.worm_publisher import (
+from dapr_ledger.worm import (
     DEFAULT_WORM_KEY_PREFIX,
-    AzureBlobWormPublisher,
     AzureBlobWormReader,
-    DaprStateWormPublisher,
     DaprStateWormReader,
+    OfflineWormReader,
+    WormReader,
+)
+from dapr_ledger.worm_publisher import (
+    AzureBlobWormPublisher,
+    DaprStateWormPublisher,
     FileWormPublisher,
 )
 
@@ -690,19 +694,21 @@ class ReconcileGateConfig:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class GateResources:
+    """Opened resources for one pre-start reconciliation gate run."""
+
+    storage: LedgerStorage
+    publisher: EventPublisher | None
+    worm_reader: WormReader
+    key_resolver: KeyResolver
+    policy: AllowlistPolicy | None
+    watermark_store: WatermarkStore | None
+
+
 @asynccontextmanager
-async def open_gate_resources(
-    cfg: ReconcileGateConfig,
-) -> AsyncIterator[
-    tuple[
-        LedgerStorage,
-        EventPublisher | None,
-        WormLedgerReader,
-        KeyResolver,
-        AllowlistPolicy | None,
-    ]
-]:
-    """Open configured storage, publisher, WORM reader, and key resolver, closing cleanly."""
+async def open_gate_resources(cfg: ReconcileGateConfig) -> AsyncIterator[GateResources]:
+    """Open configured storage, publisher, WORM reader, key resolver, and watermark store."""
     async with AsyncExitStack() as stack:
         dapr_http: DaprHttpClient | None = None
         if cfg.has_dapr_sidecar and cfg.dapr_http_url is not None:
@@ -715,6 +721,35 @@ async def open_gate_resources(
         try:
             if dapr_http is not None:
                 await dapr_http.wait_for_healthz(timeout_seconds=cfg.dapr_wait_timeout)
+
+            eff_pub = (
+                (
+                    "dapr-state"
+                    if cfg.worm_source == "dapr"
+                    else ("pubsub" if dapr_http is not None else "none")
+                )
+                if cfg.publisher_backend == "auto"
+                else cfg.publisher_backend
+            )
+            azure_blobs: AzureBlobClient | None = None
+            needs_azure = (
+                eff_pub == "azure-blob"
+                or cfg.worm_source == "azure"
+                or cfg.watermark_backend == "azure"
+            )
+            if needs_azure:
+                if not cfg.azure_account_url and not cfg.azure_connection_string:
+                    raise ValueError(
+                        "Azure backend requires AZURE_STORAGE_ACCOUNT_URL or "
+                        "AZURE_STORAGE_CONNECTION_STRING"
+                    )
+                azure_blobs = AzureBlobClient(
+                    connection_string=cfg.azure_connection_string,
+                    account_url=cfg.azure_account_url,
+                    caller_name="open_gate_resources",
+                )
+                stack.push_async_callback(azure_blobs.close)
+
             storage: LedgerStorage
             if cfg.storage_backend == "postgres":
                 if not cfg.postgres_dsn:
@@ -754,15 +789,6 @@ async def open_gate_resources(
                 storage = dapr_storage
 
             publisher: EventPublisher | None = None
-            eff_pub = (
-                (
-                    "dapr-state"
-                    if cfg.worm_source == "dapr"
-                    else ("pubsub" if dapr_http is not None else "none")
-                )
-                if cfg.publisher_backend == "auto"
-                else cfg.publisher_backend
-            )
             if eff_pub == "pubsub":
                 if dapr_http is None:
                     raise ValueError("publisher_backend=pubsub requires a Dapr sidecar")
@@ -772,14 +798,8 @@ async def open_gate_resources(
                     http=dapr_http,
                 )
             elif eff_pub == "azure-blob":
-                if not cfg.azure_account_url and not cfg.azure_connection_string:
-                    raise ValueError(
-                        "publisher_backend=azure-blob requires AZURE_STORAGE_ACCOUNT_URL or "
-                        "AZURE_STORAGE_CONNECTION_STRING"
-                    )
                 publisher = AzureBlobWormPublisher(
-                    connection_string=cfg.azure_connection_string,
-                    account_url=cfg.azure_account_url,
+                    blobs=azure_blobs,
                     container_name=cfg.checkpoints_container,
                 )
             elif eff_pub == "dapr-state":
@@ -799,7 +819,7 @@ async def open_gate_resources(
             if publisher is not None:
                 stack.push_async_callback(close_resource, publisher)
 
-            worm_reader: WormLedgerReader
+            worm_reader: WormReader
             if cfg.worm_source == "jsonl":
                 if cfg.worm_jsonl is None:
                     raise ValueError(
@@ -809,25 +829,11 @@ async def open_gate_resources(
                     cfg.worm_jsonl, incidents_path=cfg.incidents_jsonl
                 )
             elif cfg.worm_source == "azure":
-                if not cfg.azure_account_url and not cfg.azure_connection_string:
-                    raise ValueError(
-                        "WORM_SOURCE=azure requires AZURE_STORAGE_ACCOUNT_URL or "
-                        "AZURE_STORAGE_CONNECTION_STRING"
-                    )
-                if cfg.watermark_backend != "none" and cfg.mode == "verify" and not cfg.full_verify:
-                    worm_reader = AzureBlobWormReader(
-                        connection_string=cfg.azure_connection_string,
-                        account_url=cfg.azure_account_url,
-                        checkpoints_container=cfg.checkpoints_container,
-                        incidents_container=cfg.incidents_container,
-                    )
-                else:
-                    worm_reader = OfflineWormReader.from_azure_blob(
-                        connection_string=cfg.azure_connection_string,
-                        account_url=cfg.azure_account_url,
-                        checkpoints_container=cfg.checkpoints_container,
-                        incidents_container=cfg.incidents_container,
-                    )
+                worm_reader = AzureBlobWormReader(
+                    blobs=azure_blobs,
+                    checkpoints_container=cfg.checkpoints_container,
+                    incidents_container=cfg.incidents_container,
+                )
             elif cfg.worm_source == "dapr":
                 worm_reader = DaprStateWormReader(
                     store_name=cfg.worm_statestore,
@@ -848,6 +854,30 @@ async def open_gate_resources(
                 )
             stack.push_async_callback(close_resource, worm_reader)
 
+            watermark_store: WatermarkStore | None = None
+            if cfg.watermark_backend == "azure":
+                watermark_store = AzureBlobWatermarkStore(
+                    blobs=azure_blobs,
+                    container_name=cfg.watermark_container,
+                )
+            elif cfg.watermark_backend == "file":
+                if cfg.watermark_file is None:
+                    raise ValueError(
+                        "watermark_backend=file requires --watermark-file or "
+                        "RECONCILE_WATERMARK_FILE"
+                    )
+                watermark_store = FileWatermarkStore(cfg.watermark_file)
+            elif cfg.watermark_backend == "dapr":
+                watermark_store = DaprStateWatermarkStore(
+                    store_name=cfg.watermark_statestore,
+                    dapr_http_url=cfg.dapr_http_url,
+                    api_token=cfg.dapr_api_token,
+                    key_prefix=cfg.watermark_key_prefix,
+                    http=dapr_http,
+                )
+            if watermark_store is not None:
+                stack.push_async_callback(close_resource, watermark_store)
+
             if cfg.key_resolver_backend == "none" and cfg.worm_source == "receiver":
                 logger.warning(
                     "KEY_RESOLVER_BACKEND=none disables signature verification; "
@@ -867,46 +897,14 @@ async def open_gate_resources(
                 optional=True,
             )
 
-            yield storage, publisher, worm_reader, key_resolver, policy
+            yield GateResources(
+                storage=storage,
+                publisher=publisher,
+                worm_reader=worm_reader,
+                key_resolver=key_resolver,
+                policy=policy,
+                watermark_store=watermark_store,
+            )
         finally:
             if cfg.shutdown_dapr_sidecar and dapr_http is not None:
                 await dapr_http.shutdown()
-
-
-@asynccontextmanager
-async def open_watermark_store(
-    cfg: ReconcileGateConfig,
-) -> AsyncIterator[WatermarkStore | None]:
-    """Open the configured verification WatermarkStore (or yield None when disabled)."""
-    if cfg.watermark_backend == "none":
-        yield None
-        return
-    store: WatermarkStore
-    if cfg.watermark_backend == "azure":
-        if not cfg.azure_account_url and not cfg.azure_connection_string:
-            raise ValueError(
-                "watermark_backend=azure requires AZURE_STORAGE_ACCOUNT_URL or "
-                "AZURE_STORAGE_CONNECTION_STRING"
-            )
-        store = AzureBlobWatermarkStore(
-            connection_string=cfg.azure_connection_string,
-            account_url=cfg.azure_account_url,
-            container_name=cfg.watermark_container,
-        )
-    elif cfg.watermark_backend == "file":
-        if cfg.watermark_file is None:
-            raise ValueError(
-                "watermark_backend=file requires --watermark-file or RECONCILE_WATERMARK_FILE"
-            )
-        store = FileWatermarkStore(cfg.watermark_file)
-    else:
-        store = DaprStateWatermarkStore(
-            store_name=cfg.watermark_statestore,
-            dapr_http_url=cfg.dapr_http_url,
-            api_token=cfg.dapr_api_token,
-            key_prefix=cfg.watermark_key_prefix,
-        )
-    try:
-        yield store
-    finally:
-        await close_resource(store)

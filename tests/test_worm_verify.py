@@ -618,10 +618,79 @@ class TestOfflineWormVerifier(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(batch.records), 1)
         self.assertEqual(batch.halts.get(("app1", "orders", "s1")), halt)
 
-        from dapr_ledger.worm import OfflineWormReader
+        from dapr_ledger.worm import AzureBlobWormReader
 
-        async with OfflineWormReader.from_azure_blob(blob_service_client=svc) as reader:
+        async with AzureBlobWormReader(blob_service_client=svc) as reader:
             self.assertIsNotNone(await reader.get_checkpoint("app1", "orders", "s1", 1))
+
+        # Corrupt and misplaced halt blobs recorded as parse_issues in offline batch
+        from _fake_azure import FakeBlobServiceClient
+
+        bad_halt_svc = FakeBlobServiceClient(
+            {
+                "checkpoints": {},
+                "incidents": {
+                    "halts/app1/orders/corrupt.json": b"{bad",
+                    "halts/app1/orders/wrong.json": halt.model_dump_json().encode(),
+                },
+            }
+        )
+        bad_batch = await _load_worm_azure_blob(
+            blob_service_client=bad_halt_svc,
+            app_id="app1",
+            ledger_id="orders",
+            include_halts=True,
+        )
+        self.assertEqual(len(bad_batch.parse_issues), 2)
+
+        # WormReader default contract & CheckpointStorageWormReader
+        from dapr_ledger.worm import CheckpointStorageWormReader, WormReader
+
+        async with WormReader() as base_reader:
+            self.assertIsNone(await base_reader.get_checkpoint("a", "l", "s", 1))
+            with self.assertRaises(NotImplementedError):
+                await base_reader.load_stream_tail(
+                    "a", "l", "s", after_version=0, through_version=1
+                )
+
+        class _MinimalStorage:
+            async def get_checkpoint(self, *_a: Any):
+                return None
+
+            async def get_latest_checkpoint(self, *_a: Any):
+                return None
+
+            async def get_cursor(self, *_a: Any):
+                return None, None
+
+            async def get_halt(self, *_a: Any):
+                return None
+
+        async with CheckpointStorageWormReader(_MinimalStorage()) as wrapped:  # type: ignore[arg-type]
+            self.assertFalse(wrapped.capabilities.can_run_gate)
+            self.assertEqual(await wrapped.list_stream_cursors("a", "l"), [])
+
+        # Reconciler._load_worm with allowlist expected_start_versions="any" (pinned is None)
+        from dapr_ledger.allowlist import AllowlistPolicy
+        from dapr_ledger.models import AllowlistConfig, AppAllowlistEntry
+        from dapr_ledger.reconcile import Reconciler
+        from dapr_ledger.testing import InMemoryLedgerStorage
+
+        any_policy = AllowlistPolicy(
+            AllowlistConfig(
+                apps={"app1": AppAllowlistEntry(ledgers=["orders"], key_ids=["*"])},
+                expected_start_versions={"app1/orders/*": "any"},
+            )
+        )
+        rec = Reconciler(
+            app_id="app1",
+            producer_storage=InMemoryLedgerStorage(),
+            worm_reader=AzureBlobWormReader(blob_service_client=svc),
+            key_resolver=LocalPemKeyResolver(inline_pems={}),
+            policy=any_policy,
+        )
+        loaded = await rec.inspect("orders", "s1")
+        self.assertEqual(loaded.report.stream_key, "s1")
 
 
 if __name__ == "__main__":

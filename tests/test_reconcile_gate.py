@@ -36,6 +36,7 @@ from dapr_ledger.models import AllowlistConfig, AppAllowlistEntry  # noqa: E402
 from dapr_ledger.receiver_client import CheckpointReceiverClient  # noqa: E402
 from dapr_ledger.reconcile import async_main, main  # noqa: E402
 from dapr_ledger.reconcile_io import (  # noqa: E402
+    GateResources,
     ReconcileGateConfig,
     open_gate_resources,
 )
@@ -46,7 +47,7 @@ from dapr_ledger.testing import (  # noqa: E402
     InMemoryLedgerStorage,
 )
 from dapr_ledger.verification import compute_checkpoint_hash  # noqa: E402
-from dapr_ledger.worm import OfflineWormReader  # noqa: E402
+from dapr_ledger.worm import AzureBlobWormReader, OfflineWormReader  # noqa: E402
 
 
 class _ConcurrentConflictStorage(InMemoryLedgerStorage):
@@ -253,7 +254,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 worm_reader=reader,
                 key_resolver=self.resolver,
             )
-            with patch("dapr_ledger.reconcile._MAX_WORM_CHECKPOINT_PROBES", 1):
+            with patch("dapr_ledger.worm.MAX_WORM_PROBES", 1):
                 with self.assertRaisesRegex(StorageUnavailableError, "checkpoint probe limit"):
                     await reconciler.inspect("orders", "s1")
         self.assertEqual(
@@ -602,7 +603,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 "incidents": {},
             }
         )
-        az_reader = OfflineWormReader.from_azure_blob(blob_service_client=fake_blobs)
+        az_reader = AzureBlobWormReader(blob_service_client=fake_blobs)
         rep_az = await Reconciler(
             app_id="app1",
             producer_storage=self.prod_storage,
@@ -619,7 +620,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 "incidents": {},
             }
         )
-        bad_az = OfflineWormReader.from_azure_blob(blob_service_client=bad_blobs)
+        bad_az = AzureBlobWormReader(blob_service_client=bad_blobs)
         with self.assertRaises(LedgerTamperedError):
             await bad_az.list_stream_cursors("app1", "orders")
         await bad_az.close()
@@ -681,10 +682,10 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pg_cfg.storage_backend, "postgres")
         self.assertFalse(pg_cfg.has_dapr_sidecar)
         self.assertFalse(pg_cfg.postgres_auto_create_tables)
-        async with open_gate_resources(pg_cfg) as (storage, publisher, worm_reader, _, _):
-            self.assertEqual(type(storage).__name__, "PostgresLedgerStorage")
-            self.assertIsNone(publisher)
-            self.assertIsInstance(worm_reader, CheckpointReceiverClient)
+        async with open_gate_resources(pg_cfg) as res:
+            self.assertEqual(type(res.storage).__name__, "PostgresLedgerStorage")
+            self.assertIsNone(res.publisher)
+            self.assertIsInstance(res.worm_reader, CheckpointReceiverClient)
 
         # Fake pymongo for mongo config test without requiring pymongo wheel
         fake_pymongo = types.ModuleType("pymongo")
@@ -713,9 +714,9 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mongo_cfg.storage_backend, "mongo")
         self.assertFalse(mongo_cfg.mongo_auto_create_indexes)
         with patch.dict(sys.modules, {"pymongo": fake_pymongo}):
-            async with open_gate_resources(mongo_cfg) as (m_storage, m_pub, _, _, _):
-                self.assertEqual(type(m_storage).__name__, "MongoLedgerStorage")
-                self.assertIsNone(m_pub)
+            async with open_gate_resources(mongo_cfg) as res:
+                self.assertEqual(type(res.storage).__name__, "MongoLedgerStorage")
+                self.assertIsNone(res.publisher)
 
         # 2. End-to-end async_main & main() exit codes (0, 2, 1) with JSONL WORM + InMemory storage
         await self.orders.append({"v": 1}, actor="a", notes="v1", stream_key="cli1")
@@ -728,7 +729,14 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         @contextlib.asynccontextmanager
         async def _fake_open(_cfg: ReconcileGateConfig):
             reader = OfflineWormReader.from_jsonl(cp_file)
-            yield self.prod_storage, self.pub, reader, self.resolver, self.policy
+            yield GateResources(
+                storage=self.prod_storage,
+                publisher=self.pub,
+                worm_reader=reader,
+                key_resolver=self.resolver,
+                policy=self.policy,
+                watermark_store=None,
+            )
 
         with patch("dapr_ledger.reconcile.open_gate_resources", _fake_open):
             code_ok, payload_ok = await async_main(
@@ -966,7 +974,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(await jr.get_halt("app1", "orders", "br1"))
         self.assertIsNotNone((await jr.get_cursor("app1", "orders", "br1"))[0])
 
-        az_halt = OfflineWormReader.from_azure_blob(
+        az_halt = AzureBlobWormReader(
             blob_service_client=_FakeBlobServiceClient(
                 {
                     "checkpoints": {
@@ -1029,14 +1037,14 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             patch("dapr_ledger.dapr_http.DaprHttpClient.shutdown", return_value=True) as mock_sd,
             patch("dapr_ledger.azure.AzureKeyVaultKeyResolver", return_value=self.resolver),
         ):
-            async with open_gate_resources(dapr_cfg) as (st, pub, wr, _, pol):
-                self.assertEqual(type(st).__name__, "DaprStateLedgerStorage")
-                self.assertIsNotNone(pub)
-                assert pub is not None
-                self.assertIs(st._http, pub._http)
-                self.assertIsNone(pub.close_nowait())
-                self.assertIsInstance(wr, OfflineWormReader)
-                self.assertIsNotNone(pol)
+            async with open_gate_resources(dapr_cfg) as res:
+                self.assertEqual(type(res.storage).__name__, "DaprStateLedgerStorage")
+                self.assertIsNotNone(res.publisher)
+                assert res.publisher is not None
+                self.assertIs(res.storage._http, res.publisher._http)
+                self.assertIsNone(res.publisher.close_nowait())
+                self.assertIsInstance(res.worm_reader, AzureBlobWormReader)
+                self.assertIsNotNone(res.policy)
             mock_sd.assert_awaited_once()
 
         # Text output main() on success, exit 2 (tampered), exit 1 (error), and --help (SystemExit)
@@ -1047,12 +1055,13 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
 
         @contextlib.asynccontextmanager
         async def _fake_open_text(_cfg: ReconcileGateConfig):
-            yield (
-                self.prod_storage,
-                self.pub,
-                OfflineWormReader.from_jsonl(cp_clean_file),
-                self.resolver,
-                None,
+            yield GateResources(
+                storage=self.prod_storage,
+                publisher=self.pub,
+                worm_reader=OfflineWormReader.from_jsonl(cp_clean_file),
+                key_resolver=self.resolver,
+                policy=None,
+                watermark_store=None,
             )
 
         self.prod_storage.docs["orders"] = [orig_docs[0]]
@@ -1193,7 +1202,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 cp_valid, incidents_path=bad_inc
             ).list_stream_cursors("app1", "orders")
 
-        bad_halt_blobs = OfflineWormReader.from_azure_blob(
+        bad_halt_blobs = AzureBlobWormReader(
             blob_service_client=_FakeBlobServiceClient(
                 {
                     "checkpoints": {},
@@ -1284,7 +1293,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(await jr.list_stream_cursors("app1", "orders")), 2)
 
         # 3. AzureBlobWormReader get_checkpoint & corrupted checkpoint blob
-        az_ok = OfflineWormReader.from_azure_blob(
+        az_ok = AzureBlobWormReader(
             blob_service_client=_FakeBlobServiceClient(
                 {
                     "checkpoints": {
@@ -1297,7 +1306,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             )
         )
         self.assertIsNotNone(await az_ok.get_checkpoint("app1", "orders", "jl", 1))
-        az_bad_cp = OfflineWormReader.from_azure_blob(
+        az_bad_cp = AzureBlobWormReader(
             blob_service_client=_FakeBlobServiceClient(
                 {
                     "checkpoints": {checkpoint_blob_name("app1", "orders", "jl", 1): b"{bad"},
@@ -1537,8 +1546,8 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             },
         )
         with patch("dapr_ledger.dapr_http.DaprHttpClient.wait_for_healthz", _noop_wait):
-            async with open_gate_resources(cfg_jsonl) as (_st, _pub, worm_reader, _kr, _pol):
-                self.assertIsInstance(worm_reader, OfflineWormReader)
+            async with open_gate_resources(cfg_jsonl) as res:
+                self.assertIsInstance(res.worm_reader, OfflineWormReader)
 
             cfg_no_url = dataclasses.replace(
                 cfg_jsonl,
