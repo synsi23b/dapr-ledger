@@ -36,7 +36,13 @@ from dapr_ledger.watermark import (
     VerificationWatermark,
     validate_watermark_advance,
 )
-from dapr_ledger.worm import OfflineWormReader, WormReader, WormReaderCapabilities
+from dapr_ledger.worm import (
+    OfflineWormReader,
+    WormReader,
+    WormReaderCapabilities,
+    parse_worm_record,
+    probe_stream_tail,
+)
 
 
 class TestFinding1UntrustedIncidentIds(unittest.IsolatedAsyncioTestCase):
@@ -914,6 +920,108 @@ class TestFinding6ForbidUnsignedAndUnusedReceiverUrl(unittest.TestCase):
                 },
             )
             self.assertIsNone(cfg.receiver_url)
+
+
+class TestFinding7WormParsingProbeBudgetAndAzureHalt(unittest.IsolatedAsyncioTestCase):
+    def test_parse_worm_record_converts_recursion_error_to_value_error(self) -> None:
+        from unittest.mock import patch
+
+        with (
+            patch("dapr_ledger.worm.json.loads", side_effect=RecursionError("max depth")),
+            self.assertRaisesRegex(ValueError, "maximum nesting depth"),
+        ):
+            parse_worm_record("{}")
+
+    async def test_probe_stream_tail_enforces_max_probes(self) -> None:
+        async def _always_none(_v: int):
+            return None
+
+        with self.assertRaises(StorageUnavailableError):
+            await probe_stream_tail(_always_none, after_version=0, through_version=5, max_probes=3)
+
+        signer_tmp = tempfile.TemporaryDirectory()
+        try:
+            signer = LocalSigner(Path(signer_tmp.name) / "k.pem")
+            pub = InMemoryEventPublisher()
+            ledger = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="stream_key",
+                storage=InMemoryLedgerStorage(),
+                signer=signer,
+                publisher=pub,
+            )
+            await ledger.append({"n": 1}, actor="u", notes="v1", stream_key="s1")
+            await ledger.flush()
+            ev = pub.events[0]
+
+            calls = 0
+
+            async def _always_ev(_v: int):
+                nonlocal calls
+                calls += 1
+                return ev
+
+            recs, missing = await probe_stream_tail(
+                _always_ev, after_version=0, through_version=1, max_probes=2
+            )
+            self.assertEqual(len(recs), 3)
+            self.assertEqual(missing, [])
+            self.assertEqual(calls, 3)
+        finally:
+            signer_tmp.cleanup()
+
+    async def test_azure_blob_worm_reader_get_halt_point_reads_without_stale_cache(self) -> None:
+        import sys
+
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from _fake_azure import FakeBlobServiceClient
+
+        from dapr_ledger.storage import halt_blob_name
+        from dapr_ledger.worm import AzureBlobWormReader
+
+        svc = FakeBlobServiceClient()
+        reader = AzureBlobWormReader(
+            blob_service_client=svc,
+            checkpoints_container="checkpoints",
+            incidents_container="incidents",
+        )
+        # Prime cache with empty halts via list_stream_keys (and verify _load_halts cache hit)
+        await reader.list_stream_keys("app1", "orders")
+        self.assertEqual(await reader._load_halts("app1", "orders"), {})
+        self.assertIsNone(await reader.get_halt("app1", "orders", "s1"))
+
+        # Write a halt marker directly after cache was populated
+        inc = SecurityIncident(
+            incident_id="h1",
+            detected_at="2026-01-01T00:00:00Z",
+            reason="fork_detected",
+            app_id="app1",
+            ledger_id="orders",
+            stream_key="s1",
+            version=1,
+            halted=True,
+            raw_event={},
+        )
+        blob_name = halt_blob_name("app1", "orders", "s1")
+        incidents = svc.containers.setdefault("incidents", {})
+        incidents[blob_name] = inc.model_dump_json().encode("utf-8")
+
+        # Direct point-read sees the new halt immediately
+        got = await reader.get_halt("app1", "orders", "s1")
+        assert got is not None
+        self.assertEqual(got.incident_id, "h1")
+
+        # Corrupted halt blob -> LedgerTamperedError
+        incidents[blob_name] = b"{bad json"
+        with self.assertRaises(LedgerTamperedError):
+            await reader.get_halt("app1", "orders", "s1")
+
+        # Mismatched halt identity -> LedgerTamperedError
+        wrong = inc.model_copy(update={"stream_key": "other"})
+        incidents[blob_name] = wrong.model_dump_json().encode("utf-8")
+        with self.assertRaises(LedgerTamperedError):
+            await reader.get_halt("app1", "orders", "s1")
 
 
 if __name__ == "__main__":

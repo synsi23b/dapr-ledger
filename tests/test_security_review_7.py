@@ -410,7 +410,7 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
                 ),
             ):
                 with self.assertRaisesRegex(LedgerTamperedError, "invalid_halt_blob:"):
-                    await az_reader.get_halt("app1", "led1", "s1")
+                    await az_reader._load_halts("app1", "led1")
 
             raw_cp = cp1.model_dump_json().encode("utf-8")
             az_dup = AzureBlobWormReader(blob_service_client=object())

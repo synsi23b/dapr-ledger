@@ -1469,6 +1469,15 @@ class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
                 def __init__(self, exc: Exception) -> None:
                     self._exc = exc
 
+                def get_blob_client(self, container: str, blob: str) -> Any:
+                    exc = self._exc
+
+                    class _B:
+                        async def download_blob(self):
+                            raise exc
+
+                    return _B()
+
                 def get_container_client(self, name: str) -> Any:
                     exc = self._exc
 
