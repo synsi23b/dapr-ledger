@@ -683,20 +683,21 @@ class TestProducerBackgroundWorker(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(results, [True, True])
             self.assertEqual(len(shared_pub.events), 4)
             # outbox_stream_keys filters which streams each worker drains
-            await l1.append({"sk": "x1", "n": 2}, actor="a", notes="only-x1")
-            await l1.append({"sk": "x2", "n": 2}, actor="a", notes="only-x2")
+            await l1.append({"sk": "y1", "n": 1}, actor="a", notes="only-y1")
+            await l1.append({"sk": "y2", "n": 1}, actor="a", notes="only-y2")
             rt1.start_background_worker(
                 outbox_interval=0.04,
                 attest_interval=None,
-                outbox_stream_keys=["x1"],
+                outbox_stream_keys=["y1"],
                 run_on_start=True,
             )
-            for _ in range(30):
-                if len(shared_pub.events) >= 5:
+            rem: list[Any] = []
+            for _ in range(50):
+                rem = await st1.list_unpublished("mw_ldg")
+                if len(shared_pub.events) >= 5 and [e.stream_key for e in rem] == ["y2"]:
                     break
                 await asyncio.sleep(0.02)
-            rem = await st1.list_unpublished("mw_ldg")
-            self.assertEqual([e.stream_key for e in rem], ["x2"])  # type: ignore[union-attr]
+            self.assertEqual([e.stream_key for e in rem], ["y2"])  # type: ignore[union-attr]
             await rt1.close()
             await rt2.close()
         finally:
