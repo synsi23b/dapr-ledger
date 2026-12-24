@@ -13,7 +13,7 @@ SRC_DIR = Path(__file__).resolve().parents[1] / "src" / "dapr_ledger"
 CORE_SLOC_BUDGET: dict[str, int] = {
     "__init__.py": 129,
     "_internal.py": 237,
-    "allowlist.py": 192,
+    "allowlist.py": 206,
     "attestation.py": 298,
     "dapr_http.py": 454,
     "checkpoint.py": 532,
@@ -35,14 +35,14 @@ CORE_SLOC_BUDGET: dict[str, int] = {
     "version.py": 2,
     "worm_state.py": 492,
 }
-MAX_CORE_SLOC = 7461
+MAX_CORE_SLOC = 7475
 
 # Backend/storage adapters, consumer/framework adapters, tools, and test doubles.
 # Capped per-file so existing adapters do not bloat; adding a new backend only
 # requires registering its own per-file entry here without raising MAX_CORE_SLOC.
 ADAPTER_SLOC_BUDGET: dict[str, int] = {
     "azure.py": 692,
-    "config.py": 131,
+    "config.py": 134,
     "dapr_state.py": 668,
     "fastapi.py": 128,
     "file_storage.py": 524,
@@ -50,7 +50,7 @@ ADAPTER_SLOC_BUDGET: dict[str, int] = {
     "postgres.py": 543,
     "receiver_client.py": 334,
     "reconcile.py": 1880,
-    "reconcile_io.py": 856,
+    "reconcile_io.py": 858,
     "subscriber.py": 179,
     "testing.py": 293,
     "watermark.py": 466,

@@ -276,6 +276,7 @@ class ReferenceConfig:
                 self._environ,
                 insecure_dev=self.insecure_dev,
                 reload_interval_seconds=self.allowlist_reload_interval_seconds,
+                forbid_unsigned=not self.insecure_dev,
             ),
         )
 

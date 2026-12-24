@@ -832,5 +832,89 @@ class TestFinding5WatermarksAndRestore(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(res_empty.ok)
 
 
+class TestFinding6ForbidUnsignedAndUnusedReceiverUrl(unittest.TestCase):
+    def test_allowlist_policy_rejects_allow_unsigned_on_load_and_hot_reload(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "allowlist.json"
+            signed_cfg = {"apps": {"app1": {"ledgers": ["orders"], "key_ids": ["k1"]}}}
+            unsigned_cfg = {
+                "apps": {
+                    "app1": {
+                        "ledgers": ["orders"],
+                        "key_ids": ["k1"],
+                        "allow_unsigned": True,
+                    }
+                }
+            }
+            path.write_text(json.dumps(unsigned_cfg), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                AllowlistPolicy.from_env({"ALLOWLIST_PATH": str(path)}, forbid_unsigned=True)
+
+            # Start valid, then flip allow_unsigned=true on disk -> reload fails closed
+            path.write_text(json.dumps(signed_cfg), encoding="utf-8")
+            pol = AllowlistPolicy.from_env(
+                {"ALLOWLIST_PATH": str(path)},
+                forbid_unsigned=True,
+                reload_interval_seconds=0.0,
+            )
+            path.write_text(json.dumps(unsigned_cfg), encoding="utf-8")
+            self.assertFalse(pol.reload(force=True))
+            self.assertFalse(pol.config.apps["app1"].allow_unsigned)
+
+    def test_reference_config_sets_forbid_unsigned_outside_insecure_dev(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "allowlist.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "apps": {
+                            "app1": {
+                                "ledgers": ["orders"],
+                                "key_ids": ["k1"],
+                                "allow_unsigned": True,
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cfg = ReferenceConfig.from_env({"ALLOWLIST_PATH": str(path)})
+            with self.assertRaises(ValueError):
+                cfg.build_policy()
+
+    def test_reconcile_io_skips_unused_receiver_url_validation(self) -> None:
+        from dapr_ledger.reconcile_io import ReconcileGateConfig
+
+        with tempfile.TemporaryDirectory() as tmp:
+            worm = Path(tmp) / "checkpoints.jsonl"
+            worm.write_text("", encoding="utf-8")
+            key = Path(tmp) / "k.pem"
+            LocalSigner(key)
+            cfg = ReconcileGateConfig.from_env_and_args(
+                [
+                    "--app-id",
+                    "app1",
+                    "--ledger-id",
+                    "orders",
+                    "--worm-source",
+                    "jsonl",
+                    "--worm-jsonl",
+                    str(worm),
+                ],
+                environ={
+                    "LEDGER_STORAGE_BACKEND": "dapr",
+                    "DAPR_HTTP_URL": "http://127.0.0.1:3500",
+                    "CHECKPOINT_WORM_FILE": str(worm),
+                    "LOCAL_PUBLIC_KEY_PATH": str(key),
+                    "RECEIVER_URL": "ftp://invalid-unused-scheme.example",
+                },
+            )
+            self.assertIsNone(cfg.receiver_url)
+
+
 if __name__ == "__main__":
     unittest.main()
