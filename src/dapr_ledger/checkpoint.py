@@ -65,7 +65,7 @@ def _clean_id(value: Any) -> str | None:
     if isinstance(value, str):
         cleaned = value.strip()
         if cleaned:
-            return cleaned
+            return _cap_str(cleaned, 128)
     return None
 
 

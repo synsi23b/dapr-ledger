@@ -243,9 +243,9 @@ class SecurityIncident(BaseModel):
     incident_id: str
     detected_at: str
     reason: str = Field(..., max_length=512)
-    app_id: str | None = None
-    ledger_id: str | None = None
-    stream_key: str | None = None
+    app_id: str | None = Field(default=None, max_length=256)
+    ledger_id: str | None = Field(default=None, max_length=256)
+    stream_key: str | None = Field(default=None, max_length=256)
     version: int | None = Field(default=None, strict=True, ge=0, le=MAX_SAFE_INT)
     halted: bool = False
     key_id: str | None = Field(default=None, max_length=512)
