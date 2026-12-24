@@ -10,12 +10,15 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import httpx2
+
 from dapr_ledger import (
     AllowlistPolicy,
     CheckpointReceiver,
     Ledger,
     LocalPemKeyResolver,
     LocalSigner,
+    Reconciler,
 )
 from dapr_ledger.errors import PreconditionFailedError
 from dapr_ledger.models import (
@@ -23,6 +26,7 @@ from dapr_ledger.models import (
     AppAllowlistEntry,
     StreamCursor,
 )
+from dapr_ledger.receiver_client import CheckpointReceiverClient
 from dapr_ledger.testing import (
     InMemoryCheckpointStorage,
     InMemoryEventPublisher,
@@ -364,6 +368,103 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
             res_fork2 = await rx_alt.handle_event(fork_v2)
             self.assertEqual(res_fork2.action, "DROP")
             self.assertEqual(res_fork2.detail, "fork_detected:v2")
+
+    async def test_f4_receiver_client_recovers_migrated_stream_with_tampered_cursor(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            signer = LocalSigner(Path(td) / "k.pem")
+            resolver = LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
+            policy = AllowlistPolicy(
+                AllowlistConfig(
+                    apps={APP: AppAllowlistEntry(ledgers=[LEDGER], key_ids=[signer.key_id])},
+                    expected_start_versions={"*/*/*": "any"},
+                )
+            )
+            prod = InMemoryLedgerStorage()
+            pub = InMemoryEventPublisher()
+            cp = InMemoryCheckpointStorage()
+            ledger = Ledger(
+                app_id=APP,
+                ledger_id=LEDGER,
+                stream_key="stream_key",
+                storage=prod,
+                signer=signer,
+                publisher=pub,
+            )
+            for i in range(1, 7):
+                await ledger.append({"seq": i}, actor="alice", notes=f"v{i}", stream_key="s-mig")
+            await ledger.flush()
+
+            rx = CheckpointReceiver(storage=cp, key_resolver=resolver, policy=policy)
+            # Ingest only v5 and v6 as a migrated stream (start_version=5)
+            for ev in pub.events[4:]:
+                self.assertEqual(
+                    (await rx.handle_event(ev.model_dump(mode="json"))).action, "SUCCESS"
+                )
+
+            # Tamper mutable cursor metadata to bogus start_version/last_version and wipe producer
+            cur_orig, etag = await cp.get_cursor(APP, LEDGER, "s-mig")
+            assert cur_orig is not None
+            await cp.put_cursor(
+                cur_orig.model_copy(update={"start_version": 999, "last_version": 999}),
+                etag,
+            )
+            # Also add a phantom cursor and a halted cursor via server fallback
+            await cp.put_cursor(
+                StreamCursor(
+                    app_id=APP,
+                    ledger_id=LEDGER,
+                    stream_key="s-phantom",
+                    start_version=50,
+                    last_version=50,
+                    last_entry_hash="a" * 64,
+                    last_checkpoint_hash="b" * 64,
+                    status="active",
+                    updated_at=cur_orig.updated_at,
+                ),
+                None,
+            )
+            wiped_prod = InMemoryLedgerStorage()
+
+            async def handler(request: httpx2.Request) -> httpx2.Response:
+                path = request.url.path
+                if path == "/checkpoints":
+                    page = await rx.list_cursors(app_id=APP, ledger_id=LEDGER, limit=1000, offset=0)
+                    return httpx2.Response(200, json=page.model_dump(mode="json"))
+                parts = path.strip("/").split("/")
+                if len(parts) == 4 and parts[0] == "checkpoints":
+                    c = await rx.get_cursor(parts[1], parts[2], parts[3])
+                    if c is None:
+                        return httpx2.Response(404)
+                    return httpx2.Response(200, json=c.model_dump(mode="json"))
+                if len(parts) == 5 and parts[0] == "checkpoints":
+                    rec = await rx.get_checkpoint(parts[1], parts[2], parts[3], int(parts[4]))
+                    if rec is None:
+                        return httpx2.Response(404)
+                    return httpx2.Response(200, json=rec.model_dump(mode="json"))
+                if path == "/incidents":
+                    return httpx2.Response(200, json=[])
+                return httpx2.Response(404)
+
+            async with CheckpointReceiverClient(
+                "http://127.0.0.1:8080",
+                transport=httpx2.MockTransport(handler),
+            ) as client:
+                cursors = await client.list_stream_cursors(APP, LEDGER)
+                by_sk = {c.stream_key: c for c in cursors}
+                self.assertIn("s-mig", by_sk)
+                self.assertNotIn("s-phantom", by_sk)
+                self.assertEqual(by_sk["s-mig"].start_version, 5)
+                self.assertEqual(by_sk["s-mig"].last_version, 6)
+
+                report = await Reconciler(
+                    app_id=APP,
+                    producer_storage=wiped_prod,
+                    worm_reader=client,
+                    key_resolver=resolver,
+                    policy=policy,
+                ).run_gate([LEDGER], mode="verify", replay_ahead=False)
+                self.assertFalse(report.ok)
+                self.assertEqual(report.ledgers[0].streams[0].status, "rollback_detected")
 
 
 if __name__ == "__main__":
