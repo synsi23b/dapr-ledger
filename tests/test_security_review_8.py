@@ -551,7 +551,7 @@ class TestSecurityReview8(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([_sv(d) for d in got_skip], [("b", 2)])
 
     async def test_f4_receiver_seal_ignores_phantom_cursor_and_seals_real_worm(self) -> None:
-        from dapr_ledger.policy import ReceiverChainResetSeal
+        from dapr_ledger.receiver_policy import ReceiverChainResetSeal
 
         opt_policy = AllowlistPolicy(
             AllowlistConfig(
@@ -641,6 +641,48 @@ class TestSecurityReview8(unittest.IsolatedAsyncioTestCase):
             await seal2.allows_entry_chain_reset(pub2.events[-1].entry, is_empty_stream=True)
         )
         self.assertIn("sealed", await cp_store2.get_ledger_policy("app1", "orders"))
+
+        # 3. Corroborated Halt Marker on the target ledger seals it (short-circuit path),
+        #    while a Halt Marker on a different ledger does NOT affect an empty opted-in ledger.
+        cp_store3 = InMemoryCheckpointStorage()
+        await cp_store3.put_incident(
+            SecurityIncident(
+                incident_id="inc-other",
+                detected_at="2026-01-01T00:00:00Z",
+                reason="fork_detected:v1",
+                app_id="app1",
+                ledger_id="other",
+                stream_key="s-other",
+                version=1,
+                halted=True,
+                raw_event={},
+            )
+        )
+        seal3 = ReceiverChainResetSeal(cp_store3, opt_policy)
+        self.assertTrue(
+            await seal3.allows_entry_chain_reset(pub.events[-1].entry, is_empty_stream=True)
+        )
+        self.assertIn("opt_in", await cp_store3.get_ledger_policy("app1", "orders"))
+
+        cp_store3.policies.clear()
+        await cp_store3.put_incident(
+            SecurityIncident(
+                incident_id="inc-orders",
+                detected_at="2026-01-01T00:00:00Z",
+                reason="fork_detected:v1",
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="s-halted",
+                version=1,
+                halted=True,
+                raw_event={},
+            )
+        )
+        seal4 = ReceiverChainResetSeal(cp_store3, opt_policy)
+        self.assertFalse(
+            await seal4.allows_entry_chain_reset(pub.events[-1].entry, is_empty_stream=True)
+        )
+        self.assertIn("sealed", await cp_store3.get_ledger_policy("app1", "orders"))
 
     async def test_f4_reconciler_uncorroborated_halt_and_pinned_start_probe(self) -> None:
         # 1. Uncorroborated mutable cursor.status=="halted" (halt is None) must NOT block restore

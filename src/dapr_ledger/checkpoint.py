@@ -5,11 +5,10 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Literal, cast
 
-from dapr_ledger._internal import KeyedAsyncLock, _cap_str, parse_utc_timestamp, utc_now_iso
+from dapr_ledger._internal import KeyedAsyncLock, _cap_str, utc_now_iso
 from dapr_ledger.allowlist import AllowlistPolicy
 from dapr_ledger.attestation import AttestationEvaluator
 from dapr_ledger.errors import (
-    BlobAlreadyExistsError,
     KeyResolutionTransientError,
     PreconditionFailedError,
     StorageUnavailableError,
@@ -24,7 +23,7 @@ from dapr_ledger.models import (
     StreamCursorPage,
     validate_identifier,
 )
-from dapr_ledger.policy import ReceiverChainResetSeal
+from dapr_ledger.receiver_policy import ReceiverChainResetSeal
 from dapr_ledger.signing import KeyResolver
 from dapr_ledger.storage import CheckpointStorage, validate_incident_limit
 from dapr_ledger.verification import (
@@ -39,9 +38,8 @@ from dapr_ledger.verification import (
     verify_incoming_entry,
 )
 from dapr_ledger.worm_state import (
-    active_cursor,
-    checked_tip,
-    heal_worm_stream,
+    commit_checkpoint,
+    recover_existing_checkpoint,
     resolve_authoritative_cursors,
     resolve_worm_stream,
 )
@@ -57,20 +55,6 @@ class ProcessResult:
 
 
 _TRANSIENT_ERRORS = (StorageUnavailableError, PreconditionFailedError, KeyResolutionTransientError)
-_BASELINE_RESERVATION_TTL_SECONDS = 30.0
-_BASELINE_RESERVATION_SKEW_SECONDS = 5.0
-
-
-def _reservation_active(current: StreamCursor, *, pinned: int | None, now_iso: str) -> bool:
-    if pinned is not None and current.start_version != pinned:
-        return False
-    try:
-        _, now_dt = parse_utc_timestamp(now_iso)
-        _, res_dt = parse_utc_timestamp(current.updated_at)
-    except (TypeError, ValueError):
-        return False
-    age = (now_dt - res_dt).total_seconds()
-    return -_BASELINE_RESERVATION_SKEW_SECONDS <= age <= _BASELINE_RESERVATION_TTL_SECONDS
 
 
 class CheckpointReceiver:
@@ -208,14 +192,12 @@ class CheckpointReceiver:
         entry = event.entry
         stream_id = (entry.app_id, entry.ledger_id, entry.stream_key)
         pinned = self._policy.expected_start_version(*stream_id)
-        probes = (1, entry.version - 1, entry.version, pinned or 1)
-        state = await heal_worm_stream(
-            self._storage,
-            *stream_id,
-            probe_versions=probes,
+        state = await self._incidents.heal_stream(
+            stream_id,
+            probe_versions=(1, entry.version - 1, entry.version),
+            pinned=pinned,
             fast_forward_if_above=entry.version,
         )
-        self._incidents.observe_worm_state(stream_id, state)
         if state.status == "halted":
             healed_inc = state.halt_incident if state.healed_halt else None
             if healed_inc is not None and healed_inc.event_id == _cap_str(event.event_id):
@@ -268,21 +250,17 @@ class CheckpointReceiver:
 
         is_chain_reset = False
         if entry.prev_hash != prev_cp.entry_hash:
-            existing = await self._storage.get_checkpoint(*stream_id, entry.version)
-            if existing is not None:
-                if (
-                    existing.start_version == prev_cp.start_version
-                    and existing.prev_checkpoint_hash == prev_cp.checkpoint_hash
-                    and checkpoint_matches_event(existing, event)
-                ):
-                    tip = await checked_tip(self._storage, existing)
-                    await self._storage.put_cursor(
-                        active_cursor(tip, updated_at=utc_now_iso()), etag
-                    )
-                    self._incidents.record_checkpoint_recovered(stream_id)
-                    return ProcessResult(action="SUCCESS", detail="recovered_existing_checkpoint")
-                if existing.prev_checkpoint_hash == prev_cp.checkpoint_hash:
-                    await heal_worm_stream(self._storage, *stream_id, fast_forward=True)
+            recovery = await recover_existing_checkpoint(
+                self._storage,
+                event,
+                start_version=prev_cp.start_version,
+                prev_checkpoint_hash=prev_cp.checkpoint_hash,
+                etag=etag,
+            )
+            if recovery == "recovered":
+                self._incidents.record_checkpoint_recovered(stream_id)
+                return ProcessResult(action="SUCCESS", detail="recovered_existing_checkpoint")
+            if recovery == "fork":
                 return await self._drop_with_incident(
                     reason=f"fork_detected:v{entry.version}",
                     raw_event=raw_event,
@@ -396,66 +374,28 @@ class CheckpointReceiver:
             accepted_at=now,
         )
 
-        if prev_checkpoint_hash is None:
-            # Reserve the baseline with cursor CAS before writing any version-specific blob.
-            # A retry may finish a crashed initializer, but only at its reserved version.
-            pending = active_cursor(record).model_copy(
-                update={"last_version": 0, "last_entry_hash": "", "last_checkpoint_hash": ""}
-            )
-            current, seen = await self._storage.get_cursor(*stream_id)
-            if seen != etag:
-                raise PreconditionFailedError("Concurrent stream initialization")
-            if (
-                current
-                and current.status == "active"
-                and current.last_version == 0
-                and _reservation_active(
-                    current,
-                    pinned=self._policy.expected_start_version(*stream_id),
-                    now_iso=now,
-                )
-            ):
-                if current.start_version != start_version:
-                    raise PreconditionFailedError("Waiting for reserved stream baseline")
-            else:
-                await self._storage.put_cursor(pending, etag)
-                current, etag = await self._storage.get_cursor(*stream_id)
-                if current != pending or etag is None:
-                    raise PreconditionFailedError("Concurrent stream initialization")
-
-        created_blob = False
-        try:
-            await self._storage.put_checkpoint_if_absent(record)
-            created_blob = True
-        except BlobAlreadyExistsError:
-            existing = await self._storage.get_checkpoint(*stream_id, entry.version)
-            if existing is None:
-                return await self._drop_with_incident(
-                    reason=f"checkpoint_missing_for_known_version:v{entry.version}",
-                    raw_event=raw_event,
-                    event=event,
-                )
-            if (
-                existing.start_version != start_version
-                or existing.prev_checkpoint_hash != prev_checkpoint_hash
-                or existing.chain_reset != chain_reset
-                or not checkpoint_matches_event(existing, event)
-            ):
-                if existing.prev_checkpoint_hash == prev_checkpoint_hash:
-                    await heal_worm_stream(self._storage, *stream_id, fast_forward=True)
-                return await self._drop_with_incident(
-                    reason=f"fork_detected:v{entry.version}", raw_event=raw_event, event=event
-                )
-            record = await checked_tip(self._storage, existing)
-
-        await self._storage.put_cursor(active_cursor(record, updated_at=now), etag)
-
-        if created_blob:
+        outcome = await commit_checkpoint(
+            self._storage,
+            record,
+            event,
+            etag=etag,
+            pinned=self._policy.expected_start_version(*stream_id),
+        )
+        if outcome == "created":
             self._incidents.record_checkpoint_written(stream_id, accepted_at=now)
             return ProcessResult(action="SUCCESS", detail="checkpoint_created")
-
-        self._incidents.record_checkpoint_recovered(stream_id)
-        return ProcessResult(action="SUCCESS", detail="recovered_existing_checkpoint")
+        if outcome == "recovered":
+            self._incidents.record_checkpoint_recovered(stream_id)
+            return ProcessResult(action="SUCCESS", detail="recovered_existing_checkpoint")
+        if outcome == "missing":
+            return await self._drop_with_incident(
+                reason=f"checkpoint_missing_for_known_version:v{entry.version}",
+                raw_event=raw_event,
+                event=event,
+            )
+        return await self._drop_with_incident(
+            reason=f"fork_detected:v{entry.version}", raw_event=raw_event, event=event
+        )
 
     async def process_head_attestation(self, raw_event: dict[str, Any]) -> ProcessResult:
         """Compare a producer's signed Head Attestation with the checkpointed stream state.
@@ -499,15 +439,10 @@ class CheckpointReceiver:
             raise ValueError("offset must be >= 0")
 
         await self._policy_seal.sync_seals()
-        cursors = await resolve_authoritative_cursors(self._storage)
-        filtered = [
-            c
-            for c in cursors
-            if (app_id is None or c.app_id == app_id)
-            and (ledger_id is None or c.ledger_id == ledger_id)
-            and (status is None or c.status == status)
-        ]
-        filtered.sort(key=lambda c: (c.app_id, c.ledger_id, c.stream_key))
+        cursors = await resolve_authoritative_cursors(
+            self._storage, app_id=app_id, ledger_id=ledger_id
+        )
+        filtered = cursors if status is None else [c for c in cursors if c.status == status]
         page = filtered[offset : offset + limit]
         return StreamCursorPage(
             items=page,

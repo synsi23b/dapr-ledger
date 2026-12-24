@@ -584,6 +584,27 @@ class TestPackageImports(unittest.TestCase):
                 + "\n".join(f"  {v}" for v in violations)
             )
 
+    def test_producer_policy_is_isolated_from_receiver_modules(self) -> None:
+        policy_mod = f"{PACKAGE_NAME}.policy"
+        forbidden = {
+            f"{PACKAGE_NAME}.worm_state",
+            f"{PACKAGE_NAME}.receiver_policy",
+        }
+        violations = [
+            e
+            for e in self.edges
+            if e.source == policy_mod
+            and (
+                e.target in forbidden
+                or (e.target == f"{PACKAGE_NAME}.allowlist" and e.kind != "type_checking")
+            )
+        ]
+        if violations:
+            details = "\n".join(
+                f"  {e.source}:L{e.lineno} ({e.kind}) -> {e.target}" for e in violations
+            )
+            self.fail(f"policy.py must remain isolated from receiver modules:\n{details}")
+
 
 if __name__ == "__main__":
     unittest.main()

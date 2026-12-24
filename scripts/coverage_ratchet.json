@@ -29,6 +29,7 @@
         "src/dapr_ledger/postgres.py": 100.0,
         "src/dapr_ledger/publisher.py": 100.0,
         "src/dapr_ledger/receiver_client.py": 98.2,
+        "src/dapr_ledger/receiver_policy.py": 100.0,
         "src/dapr_ledger/reconcile.py": 100.0,
         "src/dapr_ledger/reconcile_io.py": 99.5,
         "src/dapr_ledger/reference/__init__.py": 100.0,

@@ -6,7 +6,7 @@ import logging
 import sys
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -21,7 +21,7 @@ from dapr_ledger.models import (
 )
 from dapr_ledger.storage import CheckpointStorage
 from dapr_ledger.version import __version__
-from dapr_ledger.worm_state import WormStreamState, persist_halted_cursor
+from dapr_ledger.worm_state import WormStreamState, heal_worm_stream, persist_halted_cursor
 
 StreamId = tuple[str, str, str]
 MAX_UNTRUSTED_RAW_BYTES = 4096
@@ -273,9 +273,27 @@ class IncidentTracker:
             event_id=event.event_id,
         )
 
-    def observe_worm_state(self, stream_id: StreamId, state: WormStreamState) -> None:
+    async def heal_stream(
+        self,
+        stream_id: StreamId,
+        *,
+        probe_versions: Iterable[int] = (),
+        pinned: int | None = None,
+        fast_forward: bool = False,
+        fast_forward_if_above: int | None = None,
+    ) -> WormStreamState:
+        """Heal a WORM Stream and clear any tracked version gap when it advances or halts."""
+        probes = (*probe_versions, pinned) if pinned is not None and pinned > 1 else probe_versions
+        state = await heal_worm_stream(
+            self._storage,
+            *stream_id,
+            probe_versions=probes,
+            fast_forward=fast_forward,
+            fast_forward_if_above=fast_forward_if_above,
+        )
         if state.cursor_advanced or state.status == "halted":
             self._gap_states.pop(stream_id, None)
+        return state
 
     def clear_gap(self, stream_id: StreamId) -> None:
         self._gap_states.pop(stream_id, None)

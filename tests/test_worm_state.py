@@ -38,12 +38,12 @@ from dapr_ledger.testing import (  # noqa: E402
 )
 from dapr_ledger.verification import compute_checkpoint_hash  # noqa: E402
 from dapr_ledger.worm_state import (  # noqa: E402
-    advance_cursor_to_checkpoint,
+    _advance_cursor_to_checkpoint,
+    _scan_worm_tip,
     heal_worm_stream,
     persist_halted_cursor,
     resolve_authoritative_cursors,
     resolve_worm_stream,
-    scan_worm_tip,
     synthesize_cursor,
 )
 
@@ -237,7 +237,7 @@ class TestWormState(unittest.IsolatedAsyncioTestCase):
         # Single-checkpoint tip scan
         storage = _CountingCpStorage()
         await storage.put_checkpoint_if_absent(cp1)
-        self.assertEqual((await scan_worm_tip(storage, cp1)).entry.version, 1)
+        self.assertEqual((await _scan_worm_tip(storage, cp1)).entry.version, 1)
 
         # O(log N) scan across 10,000 checkpoints
         max_ver = 10_000
@@ -252,7 +252,7 @@ class TestWormState(unittest.IsolatedAsyncioTestCase):
             )
 
         storage.on_get_checkpoint = _serve
-        tip = await scan_worm_tip(storage, cp1)
+        tip = await _scan_worm_tip(storage, cp1)
         self.assertEqual(tip.entry.version, max_ver)
         self.assertLess(storage.get_cp_calls, 40)
 
@@ -348,9 +348,9 @@ class TestWormState(unittest.IsolatedAsyncioTestCase):
         assert recovered.cursor is not None
         self.assertEqual(recovered.cursor.last_version, 1)
 
-        # advance_cursor_to_checkpoint swallows PreconditionFailedError
+        # _advance_cursor_to_checkpoint swallows PreconditionFailedError
         spoof_storage.put_cursor_errors = [PreconditionFailedError("race")]
-        _, _, adv = await advance_cursor_to_checkpoint(spoof_storage, cp1, None)
+        _, _, adv = await _advance_cursor_to_checkpoint(spoof_storage, cp1, None)
         self.assertFalse(adv)
 
         # Vanished checkpoint during healing fast-forward raises StorageUnavailableError
@@ -422,6 +422,63 @@ class TestWormState(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(by_sk["halt-only"].status, "halted")
         # Only spoof1 was probed; active1 had zero checkpoint probes
         self.assertLessEqual(storage.get_cp_calls, 2)
+
+    async def test_resolve_authoritative_cursors_filters_before_probing(self) -> None:
+        storage = _CountingCpStorage()
+        cp_a = _make_cp(1, app_id="app1", ledger_id="orders", stream_key="s-orders")
+        cp_b = _make_cp(1, app_id="app1", ledger_id="billing", stream_key="s-billing")
+        cp_c = _make_cp(1, app_id="app2", ledger_id="orders", stream_key="s-other-app")
+        for cp in (cp_a, cp_b, cp_c):
+            await storage.put_checkpoint_if_absent(cp)
+            cur = synthesize_cursor(
+                app_id=cp.entry.app_id,
+                ledger_id=cp.entry.ledger_id,
+                stream_key=cp.entry.stream_key,
+                tip=cp,
+            )
+            assert cur is not None
+            await storage.put_cursor(
+                cur.model_copy(
+                    update={
+                        "status": "halted",
+                        "halted_reason": "uncorroborated",
+                        "halted_at": "2026-12-21T00:00:00Z",
+                    }
+                ),
+                None,
+            )
+        await storage.put_incident(
+            _make_halt(app_id="app1", ledger_id="orders", stream_key="h-orders")
+        )
+        await storage.put_incident(
+            _make_halt(app_id="app1", ledger_id="billing", stream_key="h-billing")
+        )
+        await storage.put_incident(
+            _make_halt(app_id="app2", ledger_id="orders", stream_key="h-other-app")
+        )
+
+        # Filtering by app_id + ledger_id only returns and probes that slice
+        storage.get_cp_calls = 0
+        scoped = await resolve_authoritative_cursors(storage, app_id="app1", ledger_id="orders")
+        self.assertEqual([c.stream_key for c in scoped], ["h-orders", "s-orders"])
+        self.assertEqual(storage.get_cp_calls, 2)
+
+        # Filtering by app_id alone excludes app2 completely
+        storage.get_cp_calls = 0
+        by_app = await resolve_authoritative_cursors(storage, app_id="app1")
+        self.assertEqual(
+            [c.stream_key for c in by_app], ["h-billing", "s-billing", "h-orders", "s-orders"]
+        )
+        self.assertEqual(storage.get_cp_calls, 4)
+
+        # Filtering by ledger_id alone excludes billing completely
+        storage.get_cp_calls = 0
+        by_ledger = await resolve_authoritative_cursors(storage, ledger_id="orders")
+        self.assertEqual(
+            [c.stream_key for c in by_ledger],
+            ["h-orders", "s-orders", "h-other-app", "s-other-app"],
+        )
+        self.assertEqual(storage.get_cp_calls, 4)
 
     async def test_receiver_get_cursor_fast_forwards_stale_cursor_readonly(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -523,7 +580,7 @@ class TestWormState(unittest.IsolatedAsyncioTestCase):
         st2.put_cursor_errors = [PreconditionFailedError("race")]
         with (
             patch(
-                "dapr_ledger.worm_state.advance_cursor_to_checkpoint",
+                "dapr_ledger.worm_state._advance_cursor_to_checkpoint",
                 return_value=(None, None, False),
             ),
             self.assertRaises(PreconditionFailedError),
@@ -603,7 +660,7 @@ class TestWormState(unittest.IsolatedAsyncioTestCase):
                 cursor=cur_v2.model_copy(update={"start_version": 2}),
                 tip=saved_cp2,
             )
-            with patch("dapr_ledger.attestation.heal_worm_stream", return_value=st_sv2):
+            with patch("dapr_ledger.incidents.heal_worm_stream", return_value=st_sv2):
                 self.assertEqual(
                     await rx._attestations.check_head(
                         {},
@@ -616,7 +673,7 @@ class TestWormState(unittest.IsolatedAsyncioTestCase):
 
             # head.version == cursor.last_version with vanished cp -> skipped
             st_v2 = WormStreamState("active", cursor=cur_v2, tip=saved_cp2)
-            with patch("dapr_ledger.attestation.heal_worm_stream", return_value=st_v2):
+            with patch("dapr_ledger.incidents.heal_worm_stream", return_value=st_v2):
                 self.assertEqual(
                     await rx._attestations.check_head(
                         {},
@@ -634,7 +691,7 @@ class TestWormState(unittest.IsolatedAsyncioTestCase):
                 return await orig_get_rx(cp_s, app, lid, sk, v) if v == 1 else None
 
             cp_s.on_get_checkpoint = _only_v1
-            with patch("dapr_ledger.attestation.heal_worm_stream", return_value=st_v2):
+            with patch("dapr_ledger.incidents.heal_worm_stream", return_value=st_v2):
                 self.assertEqual(
                     await rx._attestations.check_head(
                         {},
@@ -656,7 +713,7 @@ class TestWormState(unittest.IsolatedAsyncioTestCase):
 
             # check_missing_stream halted / missing first_cp -> skipped
             with patch(
-                "dapr_ledger.attestation.heal_worm_stream",
+                "dapr_ledger.incidents.heal_worm_stream",
                 return_value=WormStreamState("halted"),
             ):
                 self.assertEqual(
@@ -666,7 +723,7 @@ class TestWormState(unittest.IsolatedAsyncioTestCase):
                     "skipped",
                 )
             cp_s.on_get_checkpoint = _none_cp
-            with patch("dapr_ledger.attestation.heal_worm_stream", return_value=st_v2):
+            with patch("dapr_ledger.incidents.heal_worm_stream", return_value=st_v2):
                 self.assertEqual(
                     await rx._attestations.check_missing_stream(
                         {}, _att([]), "s1", attested_at=att_dt

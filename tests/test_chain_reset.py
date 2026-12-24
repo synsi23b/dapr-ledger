@@ -1213,7 +1213,7 @@ class TestLedgerScopedOneWayChainReset(unittest.IsolatedAsyncioTestCase):
             algorithm="ES256",
             signature=e1_s,
         )
-        with self.assertLogs("dapr_ledger.policy", level="ERROR"):
+        with self.assertLogs("dapr_ledger.receiver_policy", level="ERROR"):
             await rx2.handle_event(ev_opt.model_dump(mode="json"))
         e1_w2_data = e1_data.model_copy(update={"stream_key": "w2"})
         e1_w2_d = canonical_entry_digest(e1_w2_data)
@@ -1285,7 +1285,7 @@ class TestLedgerScopedOneWayChainReset(unittest.IsolatedAsyncioTestCase):
             algorithm="ES256",
             signature=eb_s,
         )
-        with self.assertLogs("dapr_ledger.policy", level="ERROR"):
+        with self.assertLogs("dapr_ledger.receiver_policy", level="ERROR"):
             await rx2.handle_event(ev_bill.model_dump(mode="json"))
 
         # 6. Reconcile ahead reset + tampered policy snapshot in reconcile
@@ -1440,17 +1440,18 @@ class TestLedgerScopedOneWayChainReset(unittest.IsolatedAsyncioTestCase):
 
     async def test_policy_module_multi_replica_receiver_opt_in_race(self) -> None:
         from dapr_ledger.models import LedgerEntryData, LedgerPolicyRecord
-        from dapr_ledger.policy import ReceiverChainResetSeal, _step_policy
+        from dapr_ledger.policy import step_chain_reset_policy
+        from dapr_ledger.receiver_policy import ReceiverChainResetSeal
 
         # Pure monotonic transition helper edges
-        self.assertEqual(_step_policy("opt_in", want_reset=True), (True, None, None))
-        self.assertEqual(_step_policy("sealed", want_reset=False), (False, None, None))
+        self.assertEqual(step_chain_reset_policy("opt_in", want_reset=True), (True, None, None))
+        self.assertEqual(step_chain_reset_policy("sealed", want_reset=False), (False, None, None))
         self.assertEqual(
-            _step_policy("unset", want_reset=True, eligible=False, seal_on_strict=False),
+            step_chain_reset_policy("unset", want_reset=True, eligible=False, seal_on_strict=False),
             (False, None, "ineligible"),
         )
         self.assertEqual(
-            _step_policy("unset", want_reset=False, seal_on_strict=True),
+            step_chain_reset_policy("unset", want_reset=False, seal_on_strict=True),
             (False, "sealed", None),
         )
 

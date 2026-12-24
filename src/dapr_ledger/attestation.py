@@ -16,10 +16,10 @@ from dapr_ledger.models import (
     StreamCursor,
     StreamHead,
 )
-from dapr_ledger.policy import ReceiverChainResetSeal
+from dapr_ledger.receiver_policy import ReceiverChainResetSeal
 from dapr_ledger.storage import CheckpointStorage
 from dapr_ledger.verification import VerifiedHeadAttestation
-from dapr_ledger.worm_state import heal_worm_stream, resolve_authoritative_cursors
+from dapr_ledger.worm_state import resolve_authoritative_cursors
 
 MAX_INFLIGHT_ATTESTATION_CHUNKS = 64
 AttestationBatchKey = tuple[str, str, str, str, int]
@@ -133,14 +133,11 @@ class AttestationEvaluator:
             stream_keys={h.stream_key for h in data.heads},
         )
         if complete_keys is not None:
-            cursors = await resolve_authoritative_cursors(self._storage)
+            cursors = await resolve_authoritative_cursors(
+                self._storage, app_id=data.app_id, ledger_id=data.ledger_id
+            )
             for cur in cursors:
-                if (
-                    cur.app_id == data.app_id
-                    and cur.ledger_id == data.ledger_id
-                    and cur.status == "active"
-                    and cur.stream_key not in complete_keys
-                ):
+                if cur.status == "active" and cur.stream_key not in complete_keys:
                     async with self._stream_locks.acquire(
                         (data.app_id, data.ledger_id, cur.stream_key)
                     ):
@@ -169,19 +166,12 @@ class AttestationEvaluator:
         data = event.attestation
         stream_id = (data.app_id, data.ledger_id, head.stream_key)
         pinned = self._policy.expected_start_version(data.app_id, data.ledger_id, head.stream_key)
-        probes = [1, head.version]
-        if pinned is not None and pinned > 1:
-            probes.append(pinned)
-
-        state = await heal_worm_stream(
-            self._storage,
-            data.app_id,
-            data.ledger_id,
-            head.stream_key,
-            probe_versions=probes,
+        state = await self._incidents.heal_stream(
+            stream_id,
+            probe_versions=(1, head.version),
+            pinned=pinned,
             fast_forward=True,
         )
-        self._incidents.observe_worm_state(stream_id, state)
         if state.status == "halted":
             return "skipped"
         if state.status == "empty" or state.cursor is None:
@@ -312,18 +302,12 @@ class AttestationEvaluator:
         data = event.attestation
         stream_id = (data.app_id, data.ledger_id, stream_key)
         pinned = self._policy.expected_start_version(data.app_id, data.ledger_id, stream_key)
-        probes = [1, *probe_versions]
-        if pinned is not None and pinned > 1:
-            probes.append(pinned)
-        state = await heal_worm_stream(
-            self._storage,
-            data.app_id,
-            data.ledger_id,
-            stream_key,
-            probe_versions=probes,
+        state = await self._incidents.heal_stream(
+            stream_id,
+            probe_versions=(1, *probe_versions),
+            pinned=pinned,
             fast_forward=True,
         )
-        self._incidents.observe_worm_state(stream_id, state)
         if state.status != "active" or state.cursor is None:
             return "skipped"
         cursor = state.cursor

@@ -56,7 +56,7 @@ from dapr_ledger.worm_publisher import (
     AzureBlobWormPublisher,
     InMemoryWormPublisher,
 )
-from dapr_ledger.worm_state import active_cursor, heal_worm_stream
+from dapr_ledger.worm_state import _active_cursor, heal_worm_stream
 
 APP = "app1"
 LEDGER = "orders"
@@ -123,10 +123,10 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
             cp.cursors.clear()
 
             # 1) Downgraded cursor (v1 < found v3) on CAS conflict must raise
-            cur1 = active_cursor(cp1)
+            cur1 = _active_cursor(cp1)
             with (
                 patch(
-                    "dapr_ledger.worm_state.advance_cursor_to_checkpoint",
+                    "dapr_ledger.worm_state._advance_cursor_to_checkpoint",
                     return_value=(cur1, "e-stale", False),
                 ),
                 self.assertRaises(PreconditionFailedError),
@@ -134,12 +134,12 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
                 await heal_worm_stream(cp, APP, LEDGER, STREAM, probe_versions=(1,))
 
             # 2) Tampered metadata at matching version (v3 with bogus start_version/hashes)
-            tampered_cur3 = active_cursor(cp3).model_copy(
+            tampered_cur3 = _active_cursor(cp3).model_copy(
                 update={"start_version": 999, "last_entry_hash": "bogus"}
             )
             with (
                 patch(
-                    "dapr_ledger.worm_state.advance_cursor_to_checkpoint",
+                    "dapr_ledger.worm_state._advance_cursor_to_checkpoint",
                     return_value=(tampered_cur3, "e-tamper", False),
                 ),
                 self.assertRaises(PreconditionFailedError),
@@ -149,7 +149,7 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
             # 3) Missing cursor on CAS conflict during recovery must raise PreconditionFailedError
             with (
                 patch(
-                    "dapr_ledger.worm_state.advance_cursor_to_checkpoint",
+                    "dapr_ledger.worm_state._advance_cursor_to_checkpoint",
                     return_value=(None, None, False),
                 ),
                 self.assertRaises(PreconditionFailedError),
@@ -170,7 +170,7 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
             )
             with (
                 patch(
-                    "dapr_ledger.worm_state.advance_cursor_to_checkpoint",
+                    "dapr_ledger.worm_state._advance_cursor_to_checkpoint",
                     return_value=(unbacked, "e-99", False),
                 ),
                 self.assertRaises(PreconditionFailedError),
@@ -178,14 +178,14 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
                 await heal_worm_stream(cp, APP, LEDGER, STREAM, probe_versions=(1,))
 
             # 5) Legitimate concurrent advance from v2 -> v3 matching WORM cp3 succeeds
-            cur2 = active_cursor(cp2)
-            cur3 = active_cursor(cp3)
-            # Rewind cursor to v1 and cap scan_worm_tip to v2 while concurrent writer wrote cur3
+            cur2 = _active_cursor(cp2)
+            cur3 = _active_cursor(cp3)
+            # Rewind cursor to v1 and cap _scan_worm_tip to v2 while concurrent writer wrote cur3
             await cp.put_cursor(cur1, None)
             with (
-                patch("dapr_ledger.worm_state.checked_tip", return_value=cp2),
+                patch("dapr_ledger.worm_state._checked_tip", return_value=cp2),
                 patch(
-                    "dapr_ledger.worm_state.advance_cursor_to_checkpoint",
+                    "dapr_ledger.worm_state._advance_cursor_to_checkpoint",
                     return_value=(cur3, "e-3", False),
                 ),
             ):
@@ -335,7 +335,7 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
             # 1) While still opted-in, rewind mutable cursor to v1 -> redelivering v2 recovers
             #    without emitting a duplicate chain_reset_detected incident.
             _, cur_etag = await cp.get_cursor(APP, LEDGER, STREAM)
-            await cp.put_cursor(active_cursor(cp1), cur_etag)
+            await cp.put_cursor(_active_cursor(cp1), cur_etag)
             res_opt = await rx.handle_event(ev2_raw)
             self.assertEqual(res_opt.action, "SUCCESS")
             self.assertEqual(res_opt.detail, "recovered_existing_checkpoint")
@@ -350,7 +350,7 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
                 apps={APP: AppAllowlistEntry(ledgers=[LEDGER], key_ids=[signer.key_id])}
             )
             _, cur_etag = await cp.get_cursor(APP, LEDGER, STREAM)
-            await cp.put_cursor(active_cursor(cp1), cur_etag)
+            await cp.put_cursor(_active_cursor(cp1), cur_etag)
             res_sealed = await rx.handle_event(ev2_raw)
             self.assertEqual(res_sealed.action, "SUCCESS")
             self.assertEqual(res_sealed.detail, "recovered_existing_checkpoint")
@@ -374,7 +374,7 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
             fork_v2 = fork_pub.events[1].model_dump(mode="json")
 
             _, cur_etag = await cp.get_cursor(APP, LEDGER, STREAM)
-            await cp.put_cursor(active_cursor(cp1), cur_etag)
+            await cp.put_cursor(_active_cursor(cp1), cur_etag)
             res_fork = await rx.handle_event(fork_v2)
             self.assertEqual(res_fork.action, "DROP")
             self.assertEqual(res_fork.detail, "fork_detected:v2")
@@ -388,7 +388,7 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
             await cp_alt.put_checkpoint_if_absent(
                 cp2_existing.model_copy(update={"prev_checkpoint_hash": "0" * 64})
             )
-            await cp_alt.put_cursor(active_cursor(cp1), None)
+            await cp_alt.put_cursor(_active_cursor(cp1), None)
             res_fork2 = await rx_alt.handle_event(fork_v2)
             self.assertEqual(res_fork2.action, "DROP")
             self.assertEqual(res_fork2.detail, "fork_detected:v2")
