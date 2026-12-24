@@ -696,13 +696,14 @@ class Coordinator:
                 (d.get("background_worker") or {}).get("outbox_ticks", 0) for d in drains
             )
             bg_errors = sum((d.get("background_worker") or {}).get("errors", 0) for d in drains)
-            drained = sum(d.get("published_by_drain", 0) for d in drains)
+            drained_workers = sum(1 for d in drains if d.get("drained"))
             remaining = max((d.get("remaining_unpublished", 0) for d in drains), default=0)
             logger.info(
-                "Outbox Stats: bg_ticks=%d bg_errors=%d published_by_drain=%d max_remaining=%d",
+                "Outbox Stats: bg_ticks=%d bg_errors=%d drained_workers=%d/%d max_remaining=%d",
                 bg_ticks,
                 bg_errors,
-                drained,
+                drained_workers,
+                len(drains),
                 remaining,
             )
         logger.info("Run the gap check: docker compose run --rm check")
@@ -713,27 +714,33 @@ class Coordinator:
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
         try:
-            status, body = await asyncio.wait_for(self._serve_request(reader), timeout=15.0)
-        except (
-            TimeoutError,
-            ValueError,
-            asyncio.IncompleteReadError,
-            asyncio.LimitOverrunError,
-            OSError,
-        ) as exc:
-            status, body = 400, {"error": str(exc) or type(exc).__name__}
-        raw = (json.dumps(body, indent=2) + "\n").encode()
-        reason = {200: "OK", 400: "Bad Request", 404: "Not Found", 405: "Method Not Allowed"}
-        head = (
-            f"HTTP/1.1 {status} {reason.get(status, 'Error')}\r\n"
-            "Content-Type: application/json\r\n"
-            f"Content-Length: {len(raw)}\r\n"
-            "Connection: close\r\n\r\n"
-        ).encode()
-        with contextlib.suppress(OSError):
-            writer.write(head + raw)
-            await writer.drain()
-            writer.close()
+            try:
+                status, body = await asyncio.wait_for(self._serve_request(reader), timeout=15.0)
+            except (
+                TimeoutError,
+                ValueError,
+                KeyError,
+                TypeError,
+                AttributeError,
+                asyncio.IncompleteReadError,
+                asyncio.LimitOverrunError,
+                OSError,
+            ) as exc:
+                status, body = 400, {"error": str(exc) or type(exc).__name__}
+            raw = (json.dumps(body, indent=2) + "\n").encode()
+            reason = {200: "OK", 400: "Bad Request", 404: "Not Found", 405: "Method Not Allowed"}
+            head = (
+                f"HTTP/1.1 {status} {reason.get(status, 'Error')}\r\n"
+                "Content-Type: application/json\r\n"
+                f"Content-Length: {len(raw)}\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode()
+            with contextlib.suppress(OSError):
+                writer.write(head + raw)
+                await writer.drain()
+        finally:
+            with contextlib.suppress(OSError):
+                writer.close()
 
     async def _serve_request(self, reader: asyncio.StreamReader) -> tuple[int, dict[str, Any]]:
         head = await reader.readuntil(b"\r\n\r\n")

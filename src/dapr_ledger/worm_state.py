@@ -313,20 +313,29 @@ async def _resolve_stream_impl(
     if heal_storage is None:
         return WormStreamState("active", active_cursor(found), etag, found)
 
+    conflict = "Concurrent cursor conflict during WORM heal"
     updated, new_etag, adv = await advance_cursor_to_checkpoint(heal_storage, found, etag)
     if updated is None:
-        return WormStreamState("active", cursor, etag, tip)
+        raise PreconditionFailedError(conflict)
     if updated.status == "halted":
         halt = await reader.get_halt(*sid)
         if halt is not None and halt.halted:
             return WormStreamState("halted", updated, new_etag, halt_incident=halt)
-        raise PreconditionFailedError("Concurrent cursor conflict during WORM heal")
-    if not recovering or updated.last_version != found.entry.version:
+        raise PreconditionFailedError(conflict)
+    if updated.last_version < found.entry.version:
+        raise PreconditionFailedError(conflict)
+    if not recovering or updated.last_version > found.entry.version:
         found = await reader.get_checkpoint(*sid, updated.last_version)
         if found is None:
             if recovering:
-                return WormStreamState("empty", etag=new_etag)
+                raise PreconditionFailedError(conflict)
             raise StorageUnavailableError("WORM checkpoint vanished during fast-forward")
+    if (updated.start_version, updated.last_entry_hash, updated.last_checkpoint_hash) != (
+        found.start_version,
+        found.entry_hash,
+        found.checkpoint_hash,
+    ):
+        raise PreconditionFailedError(conflict)
     return WormStreamState("active", updated, new_etag, found, cursor_advanced=adv)
 
 

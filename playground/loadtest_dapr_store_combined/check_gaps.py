@@ -286,6 +286,9 @@ class GapChecker:
         incident_counts = dict(Counter(i.reason.split(":", 1)[0] for i in all_incidents))
         if halted:
             global_problems.append(f"halted stream(s): {', '.join(halted)}")
+        if incident_counts:
+            summary_inc = ", ".join(f"{k}={v}" for k, v in sorted(incident_counts.items()))
+            global_problems.append(f"security incident(s) recorded: {summary_inc}")
 
         reader = OfflineWormReader.from_azure_blob(
             connection_string=self.args.azure_connection_string,

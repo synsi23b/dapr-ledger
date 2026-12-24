@@ -243,6 +243,8 @@ async def verify_stream_checkpoints(
             else:
                 if idx == 0:
                     stream_start_version = 1
+                    if anchor is not None and anchor[2] is not None:
+                        reasons.append("mixed_worm_record_formats")
                 expected_ver = (prev_version + 1) if prev_version is not None else ver
                 if ver != expected_ver:
                     reasons.append(f"version_gap:expected_{expected_ver}_got_{ver}")

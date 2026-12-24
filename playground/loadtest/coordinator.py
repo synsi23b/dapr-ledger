@@ -672,27 +672,33 @@ class Coordinator:
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
         try:
-            status, body = await asyncio.wait_for(self._serve_request(reader), timeout=15.0)
-        except (
-            TimeoutError,
-            ValueError,
-            asyncio.IncompleteReadError,
-            asyncio.LimitOverrunError,
-            OSError,
-        ) as exc:
-            status, body = 400, {"error": str(exc) or type(exc).__name__}
-        raw = (json.dumps(body, indent=2) + "\n").encode()
-        reason = {200: "OK", 400: "Bad Request", 404: "Not Found", 405: "Method Not Allowed"}
-        head = (
-            f"HTTP/1.1 {status} {reason.get(status, 'Error')}\r\n"
-            "Content-Type: application/json\r\n"
-            f"Content-Length: {len(raw)}\r\n"
-            "Connection: close\r\n\r\n"
-        ).encode()
-        with contextlib.suppress(OSError):
-            writer.write(head + raw)
-            await writer.drain()
-            writer.close()
+            try:
+                status, body = await asyncio.wait_for(self._serve_request(reader), timeout=15.0)
+            except (
+                TimeoutError,
+                ValueError,
+                KeyError,
+                TypeError,
+                AttributeError,
+                asyncio.IncompleteReadError,
+                asyncio.LimitOverrunError,
+                OSError,
+            ) as exc:
+                status, body = 400, {"error": str(exc) or type(exc).__name__}
+            raw = (json.dumps(body, indent=2) + "\n").encode()
+            reason = {200: "OK", 400: "Bad Request", 404: "Not Found", 405: "Method Not Allowed"}
+            head = (
+                f"HTTP/1.1 {status} {reason.get(status, 'Error')}\r\n"
+                "Content-Type: application/json\r\n"
+                f"Content-Length: {len(raw)}\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode()
+            with contextlib.suppress(OSError):
+                writer.write(head + raw)
+                await writer.drain()
+        finally:
+            with contextlib.suppress(OSError):
+                writer.close()
 
     async def _serve_request(self, reader: asyncio.StreamReader) -> tuple[int, dict[str, Any]]:
         head = await reader.readuntil(b"\r\n\r\n")

@@ -341,7 +341,24 @@ class CheckpointReceiverClient:
                     known_cursor=cursor,
                     known_halt=None,
                 )
-            return state.cursor
+                if state.cursor is not None:
+                    return state.cursor
+                server_cur, _ = await self.get_cursor(
+                    cursor.app_id, cursor.ledger_id, cursor.stream_key
+                )
+                if server_cur is None or server_cur.status == "halted":
+                    return server_cur
+                verified = await resolve_worm_stream(
+                    self,
+                    cursor.app_id,
+                    cursor.ledger_id,
+                    cursor.stream_key,
+                    probe_versions=(1, server_cur.start_version, server_cur.last_version),
+                    fast_forward=True,
+                    known_cursor=server_cur,
+                    known_halt=None,
+                )
+            return verified.cursor
 
         gathered = await asyncio.gather(*(_refresh(c) for c in cursors))
         return [c for c in gathered if c is not None]

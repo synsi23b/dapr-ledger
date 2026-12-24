@@ -31,6 +31,7 @@ from dapr_ledger.errors import (
     StorageUnavailableError,
 )
 from dapr_ledger.file_storage import _flock_ex, _funlock
+from dapr_ledger.jcs import MAX_SAFE_INT
 from dapr_ledger.models import validate_identifier
 from dapr_ledger.storage import encode_storage_segment, stream_blob_prefix
 
@@ -48,7 +49,7 @@ class VerificationWatermark(BaseModel):
     app_id: str = Field(min_length=1)
     ledger_id: str = Field(min_length=1)
     stream_key: str = Field(min_length=1)
-    verified_version: int = Field(ge=1)
+    verified_version: int = Field(strict=True, ge=1, le=MAX_SAFE_INT)
     verified_entry_hash: str = Field(min_length=1)
     verified_at: str = Field(min_length=1)
     verified_checkpoint_hash: str | None = None
@@ -208,7 +209,8 @@ class FileWatermarkStore:
             data = json.loads(self.path.read_text(encoding="utf-8"))
         except (ValueError, UnicodeDecodeError) as exc:
             raise LedgerTamperedError(label_stream, ["corrupted_watermark"]) from exc
-        if not isinstance(data, dict) or data.get("format_version") != 1:
+        fv = data.get("format_version") if isinstance(data, dict) else None
+        if type(fv) is not int or fv != 1:
             raise LedgerTamperedError(label_stream, ["corrupted_watermark"])
         wms = data.get("watermarks")
         if not isinstance(wms, dict):
@@ -292,7 +294,11 @@ class FileWatermarkStore:
                 raw_sk = raw.get("stream_key")
                 if not isinstance(raw_sk, str) or not raw_sk:
                     raise LedgerTamperedError("_watermark", ["corrupted_watermark"])
-                wm = _parse_watermark_strict(raw, app_clean, ledger_clean, raw_sk)
+                try:
+                    sk_clean = validate_identifier(raw_sk, field_name="stream_key")
+                except ValueError as exc:
+                    raise LedgerTamperedError("_watermark", ["corrupted_watermark"]) from exc
+                wm = _parse_watermark_strict(raw, app_clean, ledger_clean, sk_clean)
                 if _watermark_map_key(app_clean, ledger_clean, wm.stream_key) != key:
                     raise LedgerTamperedError(wm.stream_key, ["corrupted_watermark"])
                 out[wm.stream_key] = wm
@@ -456,7 +462,10 @@ class AzureBlobWatermarkStore:
                 wm = VerificationWatermark.model_validate_json(raw)
             except (ValidationError, ValueError, TypeError) as exc:
                 raise LedgerTamperedError("_watermark", ["corrupted_watermark"]) from exc
-            validate_watermark_identity(wm, app_clean, ledger_clean, wm.stream_key)
+            try:
+                validate_watermark_identity(wm, app_clean, ledger_clean, wm.stream_key)
+            except ValueError as exc:
+                raise LedgerTamperedError("_watermark", ["corrupted_watermark"]) from exc
             expected = stream_blob_prefix(
                 app_clean, ledger_clean, wm.stream_key, namespace="watermarks", leaf=True
             )
@@ -528,7 +537,7 @@ class DaprStateWatermarkStore(_DaprClientMixin):
         idx_key = self._streams_key(app_id, ledger_id)
         for attempt in range(_MAX_CAS_RETRIES):
             raw, etag = await self._http.state_get(self.store_name, idx_key)
-            current = list(raw) if isinstance(raw, list) else []
+            current = [x for x in raw if isinstance(x, str)] if isinstance(raw, list) else []
             if stream_key in current:
                 return
             updated = sorted({*current, stream_key})
@@ -592,9 +601,21 @@ class DaprStateWatermarkStore(_DaprClientMixin):
         raw_streams, _ = await self._http.state_get(
             self.store_name, self._streams_key(app_clean, ledger_clean)
         )
-        if not isinstance(raw_streams, list) or not raw_streams:
+        if raw_streams is None:
             return {}
-        stream_keys = sorted({s for s in raw_streams if isinstance(s, str) and s})
+        if not isinstance(raw_streams, list):
+            raise LedgerTamperedError("_watermark", ["corrupted_watermark"])
+        if not raw_streams:
+            return {}
+        valid_keys: set[str] = set()
+        for raw_sk in raw_streams:
+            if not isinstance(raw_sk, str):
+                raise LedgerTamperedError("_watermark", ["corrupted_watermark"])
+            try:
+                valid_keys.add(validate_identifier(raw_sk, field_name="stream_key"))
+            except ValueError as exc:
+                raise LedgerTamperedError("_watermark", ["corrupted_watermark"]) from exc
+        stream_keys = sorted(valid_keys)
         out: dict[str, VerificationWatermark] = {}
         for start in range(0, len(stream_keys), _BULK_GET_CHUNK):
             chunk = stream_keys[start : start + _BULK_GET_CHUNK]

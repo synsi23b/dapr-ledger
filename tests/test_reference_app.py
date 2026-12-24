@@ -2237,6 +2237,45 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 # Core receiver stays unwrapped on app.state
                 self.assertIsInstance(app.state.receiver, CheckpointReceiver)
 
+    def test_f6_env_loaded_allow_unsigned_blocked_in_production_and_warned_in_dev(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pub_path = Path(td) / "k.pub.pem"
+            LocalSigner(Path(td) / "k.pem", public_key_export_path=pub_path)
+            allowlist_json = json.dumps(
+                {"apps": {"app1": {"ledgers": ["orders"], "allow_unsigned": True}}}
+            )
+            prod_cfg = ReferenceConfig.from_env(
+                {
+                    "CHECKPOINT_STORAGE_BACKEND": "file",
+                    "CHECKPOINT_DIR": str(Path(td) / "cp"),
+                    "AUTH_MODE": "easyauth",
+                    "APP_API_TOKEN": "prod-tok",
+                    "LOCAL_PUBLIC_KEY_PATH": str(pub_path),
+                    "ALLOWLIST_JSON": allowlist_json,
+                }
+            )
+            prod_app = create_app(config=prod_cfg)
+            with self.assertRaisesRegex(ValueError, "allow_unsigned=true"):
+                with TestClient(prod_app):
+                    pass
+
+            dev_cfg = ReferenceConfig.from_env(
+                {
+                    "DAPR_LEDGER_INSECURE_DEV": "1",
+                    "CHECKPOINT_STORAGE_BACKEND": "memory",
+                    "AUTH_MODE": "local",
+                    "DEV_JWT_SECRET": "x" * 32,
+                    "APP_API_TOKEN": "dev-tok",
+                    "LOCAL_PUBLIC_KEY_PATH": str(pub_path),
+                    "ALLOWLIST_JSON": allowlist_json,
+                }
+            )
+            dev_app = create_app(config=dev_cfg)
+            with self.assertLogs("dapr_ledger.reference.app", level="WARNING") as logs:
+                with TestClient(dev_app) as client:
+                    self.assertEqual(client.get("/health").status_code, 200)
+            self.assertTrue(any("allow_unsigned=true" in m for m in logs.output))
+
 
 if __name__ == "__main__":
     unittest.main()

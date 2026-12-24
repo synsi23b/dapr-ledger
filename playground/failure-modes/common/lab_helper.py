@@ -72,11 +72,7 @@ def add_key_to_allowlist(
         key_ids = list(entry.key_ids)
         if signer.key_id not in key_ids:
             key_ids.append(signer.key_id)
-        entry = AppAllowlistEntry(
-            ledgers=ledgers,
-            chain_reset_ledgers=list(entry.chain_reset_ledgers),
-            key_ids=key_ids,
-        )
+        entry = entry.model_copy(update={"ledgers": ledgers, "key_ids": key_ids})
 
     cfg.apps[app_id] = entry
     cfg.allow_all_local = False
