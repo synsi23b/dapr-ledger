@@ -509,25 +509,26 @@ class TestWormState(unittest.IsolatedAsyncioTestCase):
 
         st.put_cursor_errors = [PreconditionFailedError("race")]
         st.on_get_checkpoint = _vanish_after_recover
-        with patch.object(st, "get_cursor", _conflict_get_cursor):
-            res_empty = await heal_worm_stream(st, "app1", "orders", "s1")
-        self.assertEqual(res_empty.status, "empty")
+        with (
+            patch.object(st, "get_cursor", _conflict_get_cursor),
+            self.assertRaises(PreconditionFailedError),
+        ):
+            await heal_worm_stream(st, "app1", "orders", "s1")
 
-        # 2. worm_state 309->311 and 311->323: healing fast-forward conflict where cursor is None
-        #    or remains at tip.entry.version
+        # 2. Healing fast-forward conflict where cursor disappears must retry via CAS error
         st2 = _CountingCpStorage()
         await st2.put_checkpoint_if_absent(cp1)
         await st2.put_checkpoint_if_absent(cp2)
         await st2.put_cursor(cur1, None)
         st2.put_cursor_errors = [PreconditionFailedError("race")]
-        with patch(
-            "dapr_ledger.worm_state.advance_cursor_to_checkpoint",
-            return_value=(None, None, False),
+        with (
+            patch(
+                "dapr_ledger.worm_state.advance_cursor_to_checkpoint",
+                return_value=(None, None, False),
+            ),
+            self.assertRaises(PreconditionFailedError),
         ):
-            res_none = await heal_worm_stream(st2, "app1", "orders", "s1", fast_forward=True)
-        self.assertEqual(res_none.status, "active")
-        assert res_none.cursor is not None
-        self.assertEqual(res_none.cursor.last_version, 1)
+            await heal_worm_stream(st2, "app1", "orders", "s1", fast_forward=True)
 
         # 3. CheckpointReceiver attestation defensive skips (vanished checkpoints / bad timestamp)
         with tempfile.TemporaryDirectory() as tmp:

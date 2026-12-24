@@ -32,9 +32,9 @@ CORE_SLOC_BUDGET: dict[str, int] = {
     "stream_verifier.py": 764,
     "verification.py": 705,
     "version.py": 2,
-    "worm_state.py": 362,
+    "worm_state.py": 370,
 }
-MAX_CORE_SLOC = 7053
+MAX_CORE_SLOC = 7061
 
 # Backend/storage adapters, consumer/framework adapters, tools, and test doubles.
 # Capped per-file so existing adapters do not bloat; adding a new backend only
