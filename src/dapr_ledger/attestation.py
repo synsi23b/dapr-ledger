@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Literal
@@ -145,7 +146,11 @@ class AttestationEvaluator:
                     ):
                         _tally(
                             await self.check_missing_stream(
-                                raw_event, event, cur.stream_key, attested_at=attested_at_dt
+                                raw_event,
+                                event,
+                                cur.stream_key,
+                                attested_at=attested_at_dt,
+                                probe_versions=(1, cur.start_version, cur.last_version),
                             )
                         )
             if batch_key is not None:
@@ -302,11 +307,21 @@ class AttestationEvaluator:
         stream_key: str,
         *,
         attested_at: datetime,
+        probe_versions: Iterable[int] = (),
     ) -> str | SecurityIncident:
         data = event.attestation
         stream_id = (data.app_id, data.ledger_id, stream_key)
+        pinned = self._policy.expected_start_version(data.app_id, data.ledger_id, stream_key)
+        probes = [1, *probe_versions]
+        if pinned is not None and pinned > 1:
+            probes.append(pinned)
         state = await heal_worm_stream(
-            self._storage, data.app_id, data.ledger_id, stream_key, fast_forward=True
+            self._storage,
+            data.app_id,
+            data.ledger_id,
+            stream_key,
+            probe_versions=probes,
+            fast_forward=True,
         )
         self._incidents.observe_worm_state(stream_id, state)
         if state.status != "active" or state.cursor is None:

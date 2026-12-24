@@ -812,6 +812,63 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(LedgerTamperedError):
                 await dstore.list_watermarks(APP, LEDGER)
 
+    async def test_f9_attestation_check_missing_stream_recovers_after_concurrent_cursor_wipe(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            signer = LocalSigner(Path(td) / "k.pem")
+            resolver = LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
+            policy = AllowlistPolicy(
+                AllowlistConfig(
+                    apps={APP: AppAllowlistEntry(ledgers=[LEDGER], key_ids=[signer.key_id])},
+                    expected_start_versions={f"{APP}/{LEDGER}/s-pin": 2},
+                )
+            )
+            prod = InMemoryLedgerStorage()
+            pub = InMemoryEventPublisher()
+            cp = InMemoryCheckpointStorage()
+            ledger = Ledger(
+                app_id=APP,
+                ledger_id=LEDGER,
+                stream_key="stream_key",
+                storage=prod,
+                signer=signer,
+                publisher=pub,
+            )
+            rx = CheckpointReceiver(
+                storage=cp,
+                key_resolver=resolver,
+                policy=policy,
+                attestation_clock_skew_seconds=0.0,
+            )
+            await ledger.append({"seq": 1}, actor="alice", notes="v1", stream_key="s-default")
+            await ledger.append({"seq": 1}, actor="alice", notes="v1", stream_key="s-pin")
+            await ledger.append({"seq": 2}, actor="alice", notes="v2", stream_key="s-pin")
+            await ledger.flush()
+            # Ingest s-default v1 and s-pin v2 (pinned start=2)
+            for ev in pub.events:
+                if (ev.entry.stream_key, ev.entry.version) in (("s-default", 1), ("s-pin", 2)):
+                    res = await rx.handle_event(ev.model_dump(mode="json"))
+                    self.assertEqual(res.action, "SUCCESS")
+
+            # Producer wipes both streams and publishes empty head attestation in the future
+            prod.docs[LEDGER].clear()
+            att_ev = await ledger._build_attestation("2099-01-01T00:00:00Z", [])
+
+            # Simulate mutable cursor wipe right after list_cursors() returns
+            orig_list_cursors = cp.list_cursors
+
+            async def _list_then_wipe() -> list[StreamCursor]:
+                res = await orig_list_cursors()
+                cp.cursors.clear()
+                return res
+
+            with patch.object(cp, "list_cursors", _list_then_wipe):
+                out = await rx.handle_event(att_ev.model_dump(mode="json"))
+            self.assertEqual(out.action, "DROP")
+            self.assertIsNotNone(await cp.get_halt(APP, LEDGER, "s-default"))
+            self.assertIsNotNone(await cp.get_halt(APP, LEDGER, "s-pin"))
+
 
 if __name__ == "__main__":
     unittest.main()
