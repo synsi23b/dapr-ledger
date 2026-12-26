@@ -1,5 +1,4 @@
-prefix          = "dldw"
-location        = "westeurope"
+# By default this stack reads outputs from ../worm/terraform.tfstate automatically.
 container_image = "ghcr.io/<your-org>/dapr-ledger-loadtest-direct-worm:latest"
 
 # MongoDB Atlas M0 free tier connection string
@@ -7,7 +6,7 @@ mongo_uri           = "mongodb+srv://<user>:<password>@<cluster>.mongodb.net/?re
 mongo_db            = "dapr_ledger_direct_worm"
 mongo_max_pool_size = 5
 
-# Scale writers independently (single read-only dashboard reads from MongoDB)
+# Scale writers independently (single read-only dashboard reads from MongoDB + WORM)
 replica_count    = 5
 duration_seconds = 600
 
@@ -27,9 +26,3 @@ ledger_ids         = ["ledger_alpha", "ledger_beta"]
 streams_per_ledger = 20
 replica_rps        = 5.0
 writer_concurrency = 4
-
-# Optional: set > 0 for an unlocked retention policy (keep 0 for instant terraform destroy)
-worm_immutability_days = 0
-
-# Optional: allow your workstation IP to inspect blobs directly in Azure Portal / CLI
-allowed_client_ips = []

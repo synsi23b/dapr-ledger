@@ -62,25 +62,27 @@ docker build -f playground/loadtest_direct_worm/Dockerfile -t ghcr.io/<your-org>
 docker push ghcr.io/<your-org>/dapr-ledger-loadtest-direct-worm:latest
 ```
 
-### Bring up with Terraform
+### Bring up with Terraform (Two Separate Stacks)
+
+Terraform is split into two independent stacks so you can destroy the Container Apps Environment and compute immediately after a test run without touching the retention-protected WORM storage account:
+
+1. **`terraform/worm/`** — long-lived Resource Group (`rg-<prefix>-<suffix>-worm`) with the hardened Storage Account (default **`worm_immutability_days = 1`**, `worm_immutability_state = "Unlocked"`), private `checkpoints` container, free VNet/subnet, and `default_action = "Deny"` network rules.
+2. **`terraform/compute/`** — ephemeral Resource Group (`rg-<prefix>-<suffix>-compute`) with Log Analytics, Container Apps Environment, writer/dashboard Container Apps, verify job, managed identities, and RBAC. Reads `../worm/terraform.tfstate` automatically.
 
 ```bash
-cd playground/loadtest_direct_worm/terraform
+# 1. Provision WORM storage + free VNet
+cd playground/loadtest_direct_worm/terraform/worm
+cp terraform.tfvars.example terraform.tfvars
+terraform init
+terraform apply
+
+# 2. Provision CAE, writers, dashboard, and verify job
+cd ../compute
 cp terraform.tfvars.example terraform.tfvars
 # Edit terraform.tfvars with your container_image and MongoDB Atlas mongo_uri
-
 terraform init
 terraform apply
 ```
-
-What Terraform provisions:
-
-- VNet (`10.42.0.0/16`) + delegated `/23` subnet (`Microsoft.App/environments`, `Microsoft.Storage` service endpoint)
-- Azure Container Apps Environment (Consumption workload profile)
-- Hardened Storage Account (`StorageV2`, TLS 1.2, HTTPS-only, `shared_access_key_enabled = false`, private `checkpoints` container, `default_action = "Deny"` network rules allowing the ACA subnet)
-- `azurerm_container_app.writer` (`replica_count` replicas, no ingress, `Storage Blob Data Contributor` scoped to `checkpoints`, `AZURE_ENSURE_CONTAINER=false`)
-- `azurerm_container_app.dashboard` (`1` replica, HTTPS-only external ingress, dedicated user-assigned identity with `Storage Blob Data Reader` scoped to `checkpoints` for the read-only WORM browser)
-- Manual-trigger `azurerm_container_app_job.verify` (`Storage Blob Data Reader` scoped to the storage account so probing absent `incidents` returns `404`, not `403`)
 
 Run the verification job in Azure:
 
@@ -88,11 +90,17 @@ Run the verification job in Azure:
 terraform output -raw verify_job_start_command
 ```
 
-### Tear down
-
-By default, `worm_immutability_days = 0` so teardown is immediate:
+### Tear down (Independently)
 
 ```bash
+# Destroy CAE, Container Apps, Verify Job, and Log Analytics immediately
+# (leaves the WORM storage account and its blobs completely intact):
+cd playground/loadtest_direct_worm/terraform/compute
+terraform destroy
+
+# Later, destroy the WORM storage account once the 1-day retention expires
+# (or after setting worm_immutability_days = 0 while state is "Unlocked"):
+cd ../worm
 terraform destroy
 ```
 

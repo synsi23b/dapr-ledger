@@ -1,51 +1,36 @@
-resource "random_string" "suffix" {
-  length  = 6
-  special = false
-  upper   = false
+data "terraform_remote_state" "worm" {
+  count   = var.use_worm_remote_state ? 1 : 0
+  backend = "local"
+
+  config = {
+    path = var.worm_state_path
+  }
 }
 
 locals {
-  name_prefix          = "${var.prefix}-${random_string.suffix.result}"
-  storage_account_name = "${var.prefix}worm${random_string.suffix.result}"
-  ledger_ids_csv       = join(",", var.ledger_ids)
-  use_acr_identity     = var.registry_server != null && var.acr_resource_id != null
-  use_registry_secret  = var.registry_server != null && var.acr_resource_id == null && var.registry_username != null && var.registry_password != null
+  name_prefix                = coalesce(var.name_prefix, try(data.terraform_remote_state.worm[0].outputs.name_prefix, null))
+  location                   = coalesce(var.location, try(data.terraform_remote_state.worm[0].outputs.location, null))
+  aca_subnet_id              = coalesce(var.aca_subnet_id, try(data.terraform_remote_state.worm[0].outputs.aca_subnet_id, null))
+  storage_account_id         = coalesce(var.storage_account_id, try(data.terraform_remote_state.worm[0].outputs.storage_account_id, null))
+  storage_account_name       = coalesce(var.storage_account_name, try(data.terraform_remote_state.worm[0].outputs.storage_account_name, null))
+  storage_blob_endpoint      = coalesce(var.storage_blob_endpoint, try(data.terraform_remote_state.worm[0].outputs.storage_blob_endpoint, null))
+  checkpoints_container_id   = coalesce(var.checkpoints_container_id, try(data.terraform_remote_state.worm[0].outputs.checkpoints_container_id, null))
+  checkpoints_container_name = coalesce(var.checkpoints_container_name, try(data.terraform_remote_state.worm[0].outputs.checkpoints_container_name, null))
+  ledger_ids_csv             = join(",", var.ledger_ids)
+  use_acr_identity           = var.registry_server != null && var.acr_resource_id != null
+  use_registry_secret        = var.registry_server != null && var.acr_resource_id == null && var.registry_username != null && var.registry_password != null
 }
 
-resource "azurerm_resource_group" "this" {
-  name     = "rg-${local.name_prefix}"
-  location = var.location
+resource "azurerm_resource_group" "compute" {
+  name     = "rg-${local.name_prefix}-compute"
+  location = local.location
   tags     = var.tags
-}
-
-resource "azurerm_virtual_network" "this" {
-  name                = "vnet-${local.name_prefix}"
-  location            = azurerm_resource_group.this.location
-  resource_group_name = azurerm_resource_group.this.name
-  address_space       = ["10.42.0.0/16"]
-  tags                = var.tags
-}
-
-resource "azurerm_subnet" "aca" {
-  name                 = "snet-aca"
-  resource_group_name  = azurerm_resource_group.this.name
-  virtual_network_name = azurerm_virtual_network.this.name
-  address_prefixes     = ["10.42.0.0/23"]
-  service_endpoints    = ["Microsoft.Storage"]
-
-  delegation {
-    name = "Microsoft.App.environments"
-    service_delegation {
-      name    = "Microsoft.App/environments"
-      actions = ["Microsoft.Network/virtualNetworks/subnets/join/action"]
-    }
-  }
 }
 
 resource "azurerm_log_analytics_workspace" "this" {
   name                = "law-${local.name_prefix}"
-  location            = azurerm_resource_group.this.location
-  resource_group_name = azurerm_resource_group.this.name
+  location            = azurerm_resource_group.compute.location
+  resource_group_name = azurerm_resource_group.compute.name
   sku                 = "PerGB2018"
   retention_in_days   = 30
   tags                = var.tags
@@ -53,10 +38,10 @@ resource "azurerm_log_analytics_workspace" "this" {
 
 resource "azurerm_container_app_environment" "this" {
   name                           = "cae-${local.name_prefix}"
-  location                       = azurerm_resource_group.this.location
-  resource_group_name            = azurerm_resource_group.this.name
+  location                       = azurerm_resource_group.compute.location
+  resource_group_name            = azurerm_resource_group.compute.name
   log_analytics_workspace_id     = azurerm_log_analytics_workspace.this.id
-  infrastructure_subnet_id       = azurerm_subnet.aca.id
+  infrastructure_subnet_id       = local.aca_subnet_id
   internal_load_balancer_enabled = false
   tags                           = var.tags
 
@@ -66,88 +51,44 @@ resource "azurerm_container_app_environment" "this" {
   }
 }
 
-resource "azurerm_storage_account" "worm" {
-  name                              = local.storage_account_name
-  resource_group_name               = azurerm_resource_group.this.name
-  location                          = azurerm_resource_group.this.location
-  account_tier                      = "Standard"
-  account_replication_type          = "LRS"
-  account_kind                      = "StorageV2"
-  min_tls_version                   = "TLS1_2"
-  https_traffic_only_enabled        = true
-  allow_nested_items_to_be_public   = false
-  shared_access_key_enabled         = false
-  infrastructure_encryption_enabled = true
-  tags                              = var.tags
-
-  blob_properties {
-    versioning_enabled = true
-  }
-
-  dynamic "immutability_policy" {
-    for_each = var.worm_immutability_days > 0 ? [1] : []
-    content {
-      allow_protected_append_writes = false
-      state                         = "Unlocked"
-      period_since_creation_in_days = var.worm_immutability_days
-    }
-  }
-}
-
-resource "azurerm_storage_container" "checkpoints" {
-  name                  = var.checkpoints_container
-  storage_account_id    = azurerm_storage_account.worm.id
-  container_access_type = "private"
-}
-
-resource "azurerm_storage_account_network_rules" "worm" {
-  storage_account_id         = azurerm_storage_account.worm.id
-  default_action             = "Deny"
-  bypass                     = ["AzureServices"]
-  virtual_network_subnet_ids = [azurerm_subnet.aca.id]
-  ip_rules                   = var.allowed_client_ips
-
-  depends_on = [azurerm_storage_container.checkpoints]
-}
-
 resource "azurerm_user_assigned_identity" "writer" {
   name                = "id-${local.name_prefix}-writer"
-  location            = azurerm_resource_group.this.location
-  resource_group_name = azurerm_resource_group.this.name
+  location            = azurerm_resource_group.compute.location
+  resource_group_name = azurerm_resource_group.compute.name
   tags                = var.tags
 }
 
 resource "azurerm_user_assigned_identity" "verifier" {
   name                = "id-${local.name_prefix}-verifier"
-  location            = azurerm_resource_group.this.location
-  resource_group_name = azurerm_resource_group.this.name
+  location            = azurerm_resource_group.compute.location
+  resource_group_name = azurerm_resource_group.compute.name
   tags                = var.tags
 }
 
 resource "azurerm_user_assigned_identity" "dashboard" {
   name                = "id-${local.name_prefix}-dashboard"
-  location            = azurerm_resource_group.this.location
-  resource_group_name = azurerm_resource_group.this.name
+  location            = azurerm_resource_group.compute.location
+  resource_group_name = azurerm_resource_group.compute.name
   tags                = var.tags
-}
-
-# Dashboard only needs read-only access to the checkpoints container for the WORM browser.
-resource "azurerm_role_assignment" "dashboard_blob_reader" {
-  scope                = azurerm_storage_container.checkpoints.id
-  role_definition_name = "Storage Blob Data Reader"
-  principal_id         = azurerm_user_assigned_identity.dashboard.principal_id
 }
 
 # Writer replicas only need write/read access to the checkpoints container.
 resource "azurerm_role_assignment" "writer_blob_contributor" {
-  scope                = azurerm_storage_container.checkpoints.id
+  scope                = local.checkpoints_container_id
   role_definition_name = "Storage Blob Data Contributor"
   principal_id         = azurerm_user_assigned_identity.writer.principal_id
 }
 
+# Dashboard only needs read-only access to the checkpoints container for the WORM browser.
+resource "azurerm_role_assignment" "dashboard_blob_reader" {
+  scope                = local.checkpoints_container_id
+  role_definition_name = "Storage Blob Data Reader"
+  principal_id         = azurerm_user_assigned_identity.dashboard.principal_id
+}
+
 # Verifier job gets account-level read-only access so absent `incidents` probes return 404, not 403.
 resource "azurerm_role_assignment" "verifier_blob_reader" {
-  scope                = azurerm_storage_account.worm.id
+  scope                = local.storage_account_id
   role_definition_name = "Storage Blob Data Reader"
   principal_id         = azurerm_user_assigned_identity.verifier.principal_id
 }
@@ -176,7 +117,7 @@ resource "azurerm_role_assignment" "dashboard_acr_pull" {
 resource "azurerm_container_app" "writer" {
   name                         = "ca-${local.name_prefix}-writers"
   container_app_environment_id = azurerm_container_app_environment.this.id
-  resource_group_name          = azurerm_resource_group.this.name
+  resource_group_name          = azurerm_resource_group.compute.name
   revision_mode                = "Single"
   tags                         = var.tags
 
@@ -285,7 +226,7 @@ resource "azurerm_container_app" "writer" {
       }
       env {
         name  = "AZURE_STORAGE_ACCOUNT_URL"
-        value = azurerm_storage_account.worm.primary_blob_endpoint
+        value = local.storage_blob_endpoint
       }
       env {
         name  = "AZURE_CLIENT_ID"
@@ -293,7 +234,7 @@ resource "azurerm_container_app" "writer" {
       }
       env {
         name  = "CHECKPOINTS_CONTAINER"
-        value = azurerm_storage_container.checkpoints.name
+        value = local.checkpoints_container_name
       }
       env {
         name  = "AZURE_ENSURE_CONTAINER"
@@ -322,16 +263,13 @@ resource "azurerm_container_app" "writer" {
     }
   }
 
-  depends_on = [
-    azurerm_role_assignment.writer_blob_contributor,
-    azurerm_storage_account_network_rules.worm,
-  ]
+  depends_on = [azurerm_role_assignment.writer_blob_contributor]
 }
 
 resource "azurerm_container_app" "dashboard" {
   name                         = "ca-${local.name_prefix}-dashboard"
   container_app_environment_id = azurerm_container_app_environment.this.id
-  resource_group_name          = azurerm_resource_group.this.name
+  resource_group_name          = azurerm_resource_group.compute.name
   revision_mode                = "Single"
   tags                         = var.tags
 
@@ -436,7 +374,7 @@ resource "azurerm_container_app" "dashboard" {
       }
       env {
         name  = "AZURE_STORAGE_ACCOUNT_URL"
-        value = azurerm_storage_account.worm.primary_blob_endpoint
+        value = local.storage_blob_endpoint
       }
       env {
         name  = "AZURE_CLIENT_ID"
@@ -444,7 +382,7 @@ resource "azurerm_container_app" "dashboard" {
       }
       env {
         name  = "CHECKPOINTS_CONTAINER"
-        value = azurerm_storage_container.checkpoints.name
+        value = local.checkpoints_container_name
       }
       env {
         name  = "PORT"
@@ -470,16 +408,13 @@ resource "azurerm_container_app" "dashboard" {
     }
   }
 
-  depends_on = [
-    azurerm_role_assignment.dashboard_blob_reader,
-    azurerm_storage_account_network_rules.worm,
-  ]
+  depends_on = [azurerm_role_assignment.dashboard_blob_reader]
 }
 
 resource "azurerm_container_app_job" "verify" {
   name                         = "caj-${local.name_prefix}-verify"
-  location                     = azurerm_resource_group.this.location
-  resource_group_name          = azurerm_resource_group.this.name
+  location                     = azurerm_resource_group.compute.location
+  resource_group_name          = azurerm_resource_group.compute.name
   container_app_environment_id = azurerm_container_app_environment.this.id
   replica_timeout_in_seconds   = 300
   replica_retry_limit          = 0
@@ -552,7 +487,7 @@ resource "azurerm_container_app_job" "verify" {
       }
       env {
         name  = "AZURE_STORAGE_ACCOUNT_URL"
-        value = azurerm_storage_account.worm.primary_blob_endpoint
+        value = local.storage_blob_endpoint
       }
       env {
         name  = "AZURE_CLIENT_ID"
@@ -560,13 +495,10 @@ resource "azurerm_container_app_job" "verify" {
       }
       env {
         name  = "CHECKPOINTS_CONTAINER"
-        value = azurerm_storage_container.checkpoints.name
+        value = local.checkpoints_container_name
       }
     }
   }
 
-  depends_on = [
-    azurerm_role_assignment.verifier_blob_reader,
-    azurerm_storage_account_network_rules.worm,
-  ]
+  depends_on = [azurerm_role_assignment.verifier_blob_reader]
 }

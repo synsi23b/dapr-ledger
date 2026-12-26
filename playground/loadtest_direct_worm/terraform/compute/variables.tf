@@ -1,18 +1,61 @@
-variable "prefix" {
-  description = "Short lowercase alphanumeric prefix for Azure resource names."
-  type        = string
-  default     = "dldw"
+variable "use_worm_remote_state" {
+  description = "Read WORM storage and VNet outputs from ../worm/terraform.tfstate automatically."
+  type        = bool
+  default     = true
+}
 
-  validation {
-    condition     = can(regex("^[a-z0-9]{2,12}$", var.prefix))
-    error_message = "prefix must be 2-12 lowercase alphanumeric characters."
-  }
+variable "worm_state_path" {
+  description = "Local state path for the WORM Terraform stack when use_worm_remote_state is true."
+  type        = string
+  default     = "../worm/terraform.tfstate"
+}
+
+variable "name_prefix" {
+  description = "Optional override for the WORM stack name_prefix output."
+  type        = string
+  default     = null
 }
 
 variable "location" {
-  description = "Azure region for all resources."
+  description = "Optional override for the WORM stack location output."
   type        = string
-  default     = "westeurope"
+  default     = null
+}
+
+variable "aca_subnet_id" {
+  description = "Optional override for the WORM stack aca_subnet_id output."
+  type        = string
+  default     = null
+}
+
+variable "storage_account_id" {
+  description = "Optional override for the WORM stack storage_account_id output."
+  type        = string
+  default     = null
+}
+
+variable "storage_account_name" {
+  description = "Optional override for the WORM stack storage_account_name output."
+  type        = string
+  default     = null
+}
+
+variable "storage_blob_endpoint" {
+  description = "Optional override for the WORM stack storage_blob_endpoint output."
+  type        = string
+  default     = null
+}
+
+variable "checkpoints_container_id" {
+  description = "Optional override for the WORM stack checkpoints_container_id output."
+  type        = string
+  default     = null
+}
+
+variable "checkpoints_container_name" {
+  description = "Optional override for the WORM stack checkpoints_container_name output."
+  type        = string
+  default     = null
 }
 
 variable "mongo_uri" {
@@ -195,29 +238,12 @@ variable "container_memory" {
   default     = "1Gi"
 }
 
-variable "checkpoints_container" {
-  description = "Blob container name for Direct-to-WORM events."
-  type        = string
-  default     = "checkpoints"
-}
-
-variable "worm_immutability_days" {
-  description = "Optional unlocked time-based retention policy in days (0 disables so terraform destroy is immediate)."
-  type        = number
-  default     = 0
-}
-
-variable "allowed_client_ips" {
-  description = "Optional public IPv4 addresses/CIDRs allowed to access the Storage Account directly."
-  type        = list(string)
-  default     = []
-}
-
 variable "tags" {
-  description = "Optional tags applied to all Azure resources."
+  description = "Optional tags applied to all compute layer Azure resources."
   type        = map(string)
   default = {
     project = "dapr-ledger"
     purpose = "loadtest-direct-worm"
+    layer   = "compute"
   }
 }
