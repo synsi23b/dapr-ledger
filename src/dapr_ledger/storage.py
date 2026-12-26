@@ -680,6 +680,8 @@ def interleave_round_robin(
     """Flatten groups stream-by-stream when limit is None, or round-robin up to limit."""
     if limit is None:
         return [item for group in groups for item in group]
+    if limit < 1:
+        return []
     out: list[_TItem] = []
     for wave in zip_longest(*groups, fillvalue=_ROUND_ROBIN_SENTINEL):
         for item in wave:

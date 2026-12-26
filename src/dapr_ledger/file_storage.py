@@ -154,12 +154,14 @@ class IndexedJsonlLog(Generic[_TRecord]):
         parse: Callable[[bytes], _TRecord],
         on_record: Callable[[_TRecord, int, int], None],
         on_reset: Callable[[], None],
+        strict: bool = False,
     ) -> None:
         self.path = path
         self._label = label
         self._parse = parse
         self._on_record = on_record
         self._on_reset = on_reset
+        self._strict = strict
         self._indexed_size = 0
         self._inode: int | None = None
 
@@ -201,7 +203,11 @@ class IndexedJsonlLog(Generic[_TRecord]):
                     lead = len(line) - len(line.lstrip())
                     try:
                         rec = self._parse(stripped)
-                    except (ValidationError, ValueError):
+                    except (ValidationError, ValueError) as exc:
+                        if self._strict:
+                            raise StorageUnavailableError(
+                                f"Corrupted line at offset {pos} in {self.path}: {exc}"
+                            ) from exc
                         logger.warning(
                             "Skipping corrupted/torn line at offset %d in %s", pos, self.path
                         )
@@ -291,6 +297,7 @@ class FileCheckpointStorage:
             parse=LedgerPolicyRecord.model_validate_json,
             on_record=self._on_policy_record,
             on_reset=self._policy_markers.clear,
+            strict=True,
         )
 
     def _on_cp_record(self, rec: CheckpointRecord, pos: int, length: int) -> None:
@@ -560,11 +567,18 @@ class FileCheckpointStorage:
 
     def _put_ledger_policy_sync(self, record: LedgerPolicyRecord) -> None:
         key = (record.app_id, record.ledger_id)
-        with self._lock:
-            self._policy_log.sync()
+
+        def _precheck() -> None:
             if record.marker in self._policy_markers.get(key, ()):
+                raise BlobAlreadyExistsError("Policy marker already present")
+
+        with self._lock:
+            try:
+                self._policy_log.append(
+                    record.model_dump_json().encode("utf-8"), precheck=_precheck
+                )
+            except BlobAlreadyExistsError:
                 return
-            self._policy_log.append(record.model_dump_json().encode("utf-8"))
             self._policy_markers.setdefault(key, set()).add(record.marker)
 
     async def put_ledger_policy_if_absent(self, record: LedgerPolicyRecord) -> None:

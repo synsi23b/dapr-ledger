@@ -28,7 +28,7 @@ case "$1" in
 esac
 
 NEW_VERSION="$1"
-if ! [[ "${NEW_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ ]]; then
+if ! [[ "${NEW_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+((a|b|rc)[0-9]+)?(\.post[0-9]+)?(\.dev[0-9]+)?$ ]]; then
   echo "ERROR: invalid version format: ${NEW_VERSION} (expected e.g. 0.4.0)" >&2
   exit 2
 fi
@@ -82,7 +82,7 @@ OLD_REGEX="${OLD_VERSION//./\\.}"
 
 missing_match=0
 for f in "${FILES[@]}"; do
-  if ! grep -qE -- "(^|[^0-9.])${OLD_REGEX}([^0-9.]|$)" "${f}"; then
+  if ! grep -qE -- "(^|[^0-9.])${OLD_REGEX}([^0-9A-Za-z.-]|$)" "${f}"; then
     echo "ERROR: expected previous version ${OLD_VERSION} not found in ${f}" >&2
     missing_match=1
   fi
@@ -120,7 +120,7 @@ while IFS= read -r matched; do
   if ! is_known_file "${matched}"; then
     extra_files+=("${matched}")
   fi
-done < <(git grep -lE -- "(^|[^0-9.])${OLD_REGEX}([^0-9.]|$)" -- . "${exclude_args[@]+"${exclude_args[@]}"}" || true)
+done < <(git grep -lE -- "(^|[^0-9.])${OLD_REGEX}([^0-9A-Za-z.-]|$)" -- . "${exclude_args[@]+"${exclude_args[@]}"}" || true)
 
 if [ "${#extra_files[@]}" -gt 0 ]; then
   echo "ERROR: extra file(s) match previous version ${OLD_VERSION}:" >&2
@@ -141,8 +141,8 @@ trap cleanup EXIT
 
 TMP_FILE="$(mktemp)"
 for f in "${FILES[@]}"; do
-  sed -E "s/(^|[^0-9.])${OLD_REGEX}([^0-9.]|$)/\\1${NEW_VERSION}\\2/g" "${f}" \
-    | sed -E "s/(^|[^0-9.])${OLD_REGEX}([^0-9.]|$)/\\1${NEW_VERSION}\\2/g" > "${TMP_FILE}"
+  sed -E "s/(^|[^0-9.])${OLD_REGEX}([^0-9A-Za-z.-]|$)/\\1${NEW_VERSION}\\2/g" "${f}" \
+    | sed -E "s/(^|[^0-9.])${OLD_REGEX}([^0-9A-Za-z.-]|$)/\\1${NEW_VERSION}\\2/g" > "${TMP_FILE}"
   cat "${TMP_FILE}" > "${f}"
 done
 

@@ -925,6 +925,15 @@ class Reconciler:
                 worm=worm_ver,
                 reasons=[f"missing_worm_checkpoint:v{wm_ver}"],
             )
+        if not check_checkpoint_hash and watermark.verified_checkpoint_hash is not None:
+            return _outcome(
+                stream_key,
+                "tampered",
+                False,
+                prod=prod_ver,
+                worm=worm_ver,
+                reasons=["mixed_worm_record_formats"],
+            )
         if entry_hash != watermark.verified_entry_hash or (
             check_checkpoint_hash
             and watermark.verified_checkpoint_hash is not None
@@ -1118,29 +1127,60 @@ class Reconciler:
                 )
             return _outcome(stream_key, "in_sync", True, prod=wm_ver, worm=wm_ver)
 
-        docs = await self._producer_storage.get_history(ledger_id, stream_key, min_version=wm_ver)
-        allow_reset = (
-            {v for d in docs if (v := inspect_stored_entry(d).version) is not None and v > wm_ver}
-            if pol.allows_chain_reset
-            else set()
+        tail_records, missing_worm = await worm_reader.load_stream_tail(
+            *sid, after_version=wm_ver, through_version=prod_ver
         )
+        worm_resets = {
+            r.entry.version
+            for r in tail_records
+            if isinstance(r, CheckpointRecord) and r.chain_reset
+        }
+        docs = await self._producer_storage.get_history(ledger_id, stream_key, min_version=wm_ver)
+        w_tip = max((r.entry.version for r in tail_records), default=wm_ver)
+        reset_at_next = pol.allows_chain_reset and any(
+            (m := inspect_stored_entry(d)).version == w_tip + 1 and m.is_chain_reset() for d in docs
+        )
+        if reset_at_next:
+            verify_start = w_tip + 1
+        elif worm_resets:
+            verify_start = max(worm_resets)
+        else:
+            verify_start = wm_ver
+        verify_docs = (
+            [
+                d
+                for d in docs
+                if (v := inspect_stored_entry(d).version) is not None and v >= verify_start
+            ]
+            if verify_start > wm_ver
+            else docs
+        )
+        allow_reset = set(worm_resets)
+        if pol.allows_chain_reset:
+            allow_reset.update(
+                v
+                for d in verify_docs
+                if (v := inspect_stored_entry(d).version) is not None and v > wm_ver
+            )
         prod_by_ver, _, reasons, _ = await self._verify_producer_entries(
             ledger_id,
             stream_key,
-            docs,
+            verify_docs,
             allow_chain_reset=allow_reset,
-            start_version=wm_ver,
+            start_version=verify_start,
         )
-        if reasons or wm_ver not in prod_by_ver or prod_ver not in prod_by_ver:
+        if reasons or verify_start not in prod_by_ver or prod_ver not in prod_by_ver:
             return _outcome(
                 stream_key,
                 "tampered",
                 False,
                 prod=prod_ver,
                 worm=wm_ver,
-                reasons=reasons or [f"missing_version:v{wm_ver}"],
+                reasons=reasons or [f"missing_version:v{verify_start}"],
             )
-        if prod_by_ver[wm_ver].get("entry_hash") != watermark.verified_entry_hash:
+        if verify_start == wm_ver and prod_by_ver[wm_ver].get("entry_hash") != (
+            watermark.verified_entry_hash
+        ):
             return _outcome(
                 stream_key,
                 "fork_detected",
@@ -1149,9 +1189,6 @@ class Reconciler:
                 worm=wm_ver,
                 reasons=[f"fork_detected:v{wm_ver}"],
             )
-        tail_records, missing_worm = await worm_reader.load_stream_tail(
-            *sid, after_version=wm_ver, through_version=prod_ver
-        )
         worm_check = await verify_stream_checkpoints(
             tail_records,
             app_id=self._app_id,
@@ -1177,6 +1214,8 @@ class Reconciler:
             )
         worm_by_ver = worm_check.records_by_version
         for ver in sorted(worm_by_ver):
+            if ver < verify_start:
+                continue
             if ver > prod_ver or ver not in prod_by_ver:
                 return _outcome(
                     stream_key,
@@ -1282,7 +1321,41 @@ class Reconciler:
                     worm=rep.worm_head_version,
                     reasons=[rep.halted_reason or "stream_halted"],
                 )
-            if rep.classification in ("tampered", "fork_detected"):
+            reset_superseded = False
+            if (
+                rep.classification in ("tampered", "fork_detected")
+                and not rep.worm_tamper_reasons
+                and rep.worm_head_version
+                and prod_ver is not None
+                and prod_ver >= rep.worm_head_version
+            ):
+                worm_ver = rep.worm_head_version
+                pol = await policy_inspector.inspect(ledger_id)
+                worm_resets = [v for v, r in rec._worm_by_ver.items() if r.chain_reset]
+                next_doc = rec.producer_docs.get(worm_ver + 1)
+                reset_at_next = (
+                    not pol.tamper_reasons
+                    and pol.allows_chain_reset
+                    and next_doc is not None
+                    and inspect_stored_entry(next_doc).is_chain_reset()
+                )
+                reset_start = (
+                    (worm_ver + 1)
+                    if reset_at_next
+                    else (max(worm_resets) if (not pol.tamper_reasons and worm_resets) else None)
+                )
+                if reset_start is not None:
+                    reset_superseded = all(
+                        v in rec.producer_docs
+                        and not rec._prod_reasons_by_ver.get(v)
+                        and (
+                            v > worm_ver
+                            or rec.producer_docs[v].get("entry_hash")
+                            == rec._worm_by_ver[v].entry_hash
+                        )
+                        for v in range(reset_start, prod_ver + 1)
+                    )
+            if rep.classification in ("tampered", "fork_detected") and not reset_superseded:
                 reasons = [*rep.worm_tamper_reasons, *rep.producer_tamper_reasons]
                 if not reasons and rep.forked_versions:
                     reasons = [f"fork_detected:v{v}" for v in rep.forked_versions]
@@ -1305,6 +1378,17 @@ class Reconciler:
                         f"rollback_detected:producer_v{rep.producer_head_version or 0}"
                         f"_worm_v{rep.worm_head_version or 0}"
                     ],
+                )
+            if prod_ver is not None and (
+                rep.producer_head_version is None or prod_ver not in rec.producer_docs
+            ):
+                return _outcome(
+                    stream_key,
+                    "tampered",
+                    False,
+                    prod=prod_ver,
+                    worm=rep.worm_head_version,
+                    reasons=[f"missing_version:v{prod_ver}"],
                 )
             if watermark is not None:
                 wm_ver = watermark.verified_version
@@ -1331,6 +1415,35 @@ class Reconciler:
                 )
                 if wm_fail is not None:
                     return wm_fail
+            if reset_superseded and rep.worm_head_version is not None:
+                w_tip_ver = rep.worm_head_version
+                tip_rec = rec._worm_by_ver[w_tip_ver]
+                await self._persist_watermark(
+                    ledger_id,
+                    stream_key,
+                    verified_version=w_tip_ver,
+                    verified_entry_hash=tip_rec.entry_hash,
+                    verified_checkpoint_hash=(
+                        None if rec.is_direct_records else tip_rec.checkpoint_hash
+                    ),
+                    dry_run=dry_run,
+                )
+                if prod_ver is not None and prod_ver > w_tip_ver:
+                    return await self._finish_ahead_or_sync(
+                        ledger_id,
+                        stream_key,
+                        ahead=list(range(w_tip_ver + 1, prod_ver + 1)),
+                        prod_by_ver=rec.producer_docs,
+                        prod_ver=prod_ver,
+                        worm_ver=w_tip_ver,
+                        replay_ahead=replay_ahead,
+                        dry_run=dry_run,
+                        fail_on_ahead=fail_on_ahead,
+                        max_ahead_age_seconds=max_ahead_age_seconds,
+                        clock=clock,
+                        replay_fn=lambda: rec.replay_ahead(dry_run=dry_run),
+                    )
+                return _outcome(stream_key, "in_sync", True, prod=prod_ver, worm=w_tip_ver)
             common_rec = (
                 rec.worm_record(rep.common_prefix_version)
                 if rep.common_prefix_version >= 1
@@ -1561,6 +1674,7 @@ class Reconciler:
         policy_inspector: ProducerChainResetInspector,
         replay_ahead: bool,
         dry_run: bool,
+        watermark: VerificationWatermark | None = None,
     ) -> StreamGateOutcome:
         loaded = await self._load_worm(worm_reader, ledger_id, stream_key)
         records, cursor, halt, missing_worm = (
@@ -1608,6 +1722,29 @@ class Reconciler:
                 worm=rep.worm_head_version,
                 reasons=reasons,
             )
+        if watermark is not None:
+            wm_ver = watermark.verified_version
+            if (rep.worm_head_version or 0) < wm_ver:
+                return _outcome(
+                    stream_key,
+                    "rollback_detected",
+                    False,
+                    prod=rep.producer_head_version,
+                    worm=rep.worm_head_version,
+                    reasons=[f"rollback_detected:watermark_v{wm_ver}"],
+                )
+            wm_rec = rec.worm_record(wm_ver)
+            wm_fail = self._check_watermark_match(
+                stream_key,
+                watermark=watermark,
+                prod_ver=rep.producer_head_version,
+                worm_ver=rep.worm_head_version or 0,
+                entry_hash=wm_rec.entry_hash if wm_rec is not None else None,
+                checkpoint_hash=wm_rec.checkpoint_hash if wm_rec is not None else None,
+                check_checkpoint_hash=not rec.is_direct_records,
+            )
+            if wm_fail is not None:
+                return wm_fail
         if rep.recommended_action == "cutover_new_epoch":
             return _outcome(
                 stream_key,
@@ -1619,7 +1756,7 @@ class Reconciler:
             )
         if rep.recommended_action == "restore_from_worm":
             res = await rec.restore(dry_run=dry_run)
-            return _outcome(
+            outcome = _outcome(
                 stream_key,
                 "restored",
                 True,
@@ -1627,13 +1764,13 @@ class Reconciler:
                 worm=rep.worm_head_version,
                 restored=res.restored_versions,
             )
-        if rep.recommended_action == "retry_unpublished":
+        elif rep.recommended_action == "retry_unpublished":
             replayed = (
                 await rec.replay_ahead(dry_run=dry_run)
                 if (replay_ahead and self._publisher is not None)
                 else []
             )
-            return _outcome(
+            outcome = _outcome(
                 stream_key,
                 "producer_ahead",
                 True,
@@ -1641,15 +1778,27 @@ class Reconciler:
                 worm=rep.worm_head_version,
                 replayed=replayed,
             )
-        if rep.classification == "in_sync" and not dry_run:
-            await rec.restore(dry_run=False)
-        return _outcome(
-            stream_key,
-            rep.classification,
-            True,
-            prod=rep.producer_head_version,
-            worm=rep.worm_head_version,
-        )
+        else:
+            if rep.classification == "in_sync" and not dry_run:
+                await rec.restore(dry_run=False)
+            outcome = _outcome(
+                stream_key,
+                rep.classification,
+                True,
+                prod=rep.producer_head_version,
+                worm=rep.worm_head_version,
+            )
+        if rep.worm_head_version is not None:
+            w_tip = rec._worm_by_ver[rep.worm_head_version]
+            await self._persist_watermark(
+                ledger_id,
+                stream_key,
+                verified_version=rep.worm_head_version,
+                verified_entry_hash=w_tip.entry_hash,
+                verified_checkpoint_hash=(None if rec.is_direct_records else w_tip.checkpoint_hash),
+                dry_run=dry_run,
+            )
+        return outcome
 
     async def run_gate(
         self,
@@ -1727,6 +1876,7 @@ class Reconciler:
                         policy_inspector=gate_inspector,
                         replay_ahead=replay_ahead,
                         dry_run=dry_run,
+                        watermark=wm_by_stream.get(sk),
                     )
                 outcomes.append(out)
             ledger_reports.append(

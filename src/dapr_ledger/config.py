@@ -127,12 +127,14 @@ def build_allowlist_policy(
     insecure_dev: bool = False,
     optional: bool = False,
     reload_interval_seconds: float | None = None,
+    forbid_unsigned: bool = False,
 ) -> AllowlistPolicy | None:
     """Construct an AllowlistPolicy from an explicit path or environment mapping."""
     if allowlist_path is not None:
         return AllowlistPolicy.from_env(
             {"ALLOWLIST_PATH": str(allowlist_path)},
             reload_interval_seconds=reload_interval_seconds,
+            forbid_unsigned=forbid_unsigned,
         )
     env = os.environ if environ is None else environ
     if optional and not (
@@ -147,4 +149,5 @@ def build_allowlist_policy(
     return AllowlistPolicy.from_env(
         env,
         reload_interval_seconds=reload_interval_seconds,
+        forbid_unsigned=forbid_unsigned,
     )

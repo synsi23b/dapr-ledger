@@ -843,7 +843,9 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
         # 1. Deleted cursor (404) still recovers v1..v2, halt incident, and queries limit=1000
         w404, c404, h404, calls404 = await _run_case(None, cur_status=404)
         self.assertEqual([r.entry.version for r in w404], [1, 2])
-        self.assertIsNone(c404)
+        assert c404 is not None
+        self.assertEqual(c404.status, "halted")
+        self.assertEqual(c404.last_version, 2)
         self.assertIsNotNone(h404)
         self.assertTrue(any(p == "/incidents" and "limit=1000" in q for p, q in calls404))
 
@@ -1523,6 +1525,16 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
                 ]
             )
         self.assertEqual(rc_nc, 0)
+
+    async def test_verify_worm_rejects_blank_key_vault_hosts(self) -> None:
+        from ledger_cli.client import op_verify_worm
+
+        with self.assertRaisesRegex(ValueError, "must not be blank"):
+            await op_verify_worm(
+                jsonl=Path("unused.jsonl"),
+                key_vault_allowed_hosts="   ,  ",
+                unsigned=True,
+            )
 
 
 if __name__ == "__main__":

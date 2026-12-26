@@ -300,9 +300,9 @@ async def attack_spoof_app(
     transport: httpx2.AsyncBaseTransport | None = None,
 ) -> AttackResult:
     """Sign an entry with the local key while claiming a different app_id or ledger_id."""
-    signer = LocalSigner(cfg.key_path)
-    target_ver = version or 1
-    claimed_ledger = target_ledger or cfg.ledger_id
+    signer = LocalSigner(cfg.key_path, public_key_export_path=cfg.public_key_export_path)
+    target_ver = 1 if version is None else version
+    claimed_ledger = cfg.ledger_id if target_ledger is None else target_ledger
     event = await _build_signed_event(
         cfg,
         stream=stream,

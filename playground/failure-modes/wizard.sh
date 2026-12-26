@@ -172,7 +172,7 @@ show_inspect_hints() {
     1)
       echo "  ${FM_RUNTIME} compose run --rm cli receiver incidents --limit 10"
       echo "  ${FM_RUNTIME} compose run --rm cli receiver cursor --stream orders-fm1"
-      echo "  ${FM_RUNTIME} compose run --rm cli read --stream orders-fm1 --history"
+      echo "  ${FM_RUNTIME} compose run --rm cli read --stream orders-fm1 --history --unverified"
       ;;
     2)
       echo "  ${FM_RUNTIME} compose run --rm cli receiver metrics"

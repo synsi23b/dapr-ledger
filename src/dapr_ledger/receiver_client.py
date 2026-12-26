@@ -8,6 +8,7 @@ from typing import Any, Literal
 from urllib.parse import quote
 
 import httpx2
+from pydantic import ValidationError
 
 from dapr_ledger._internal import close_resources
 from dapr_ledger.dapr_http import validate_dapr_url
@@ -253,7 +254,13 @@ class CheckpointReceiverClient(WormReader):
         data = await self._get_json(_stream_path(app_id, ledger_id, stream_key), allow_404=True)
         if data is None:
             return None, None
-        return StreamCursor.model_validate(data), None
+        try:
+            cursor = StreamCursor.model_validate(data)
+        except ValidationError as exc:
+            raise StorageUnavailableError(f"Malformed receiver cursor response: {exc}") from exc
+        if (cursor.app_id, cursor.ledger_id, cursor.stream_key) != (app_id, ledger_id, stream_key):
+            raise StorageUnavailableError("Receiver cursor identity does not match request")
+        return cursor, None
 
     async def get_checkpoint(
         self, app_id: str, ledger_id: str, stream_key: str, version: int

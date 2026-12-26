@@ -513,17 +513,19 @@ class ReconcileGateConfig:
             resolve_dapr_http_url(args.dapr_url, environ=env) if has_dapr_sidecar else None
         )
 
-        rx_cfg = resolve_receiver_client_config(
-            env,
-            receiver_url=args.receiver_url,
-            bearer_token=args.receiver_bearer_token,
-            entra_scope=args.receiver_entra_scope,
-            actor=args.receiver_actor,
-            roles=args.receiver_roles,
+        rx_cfg = (
+            resolve_receiver_client_config(
+                env,
+                receiver_url=args.receiver_url,
+                bearer_token=args.receiver_bearer_token,
+                entra_scope=args.receiver_entra_scope,
+                actor=args.receiver_actor,
+                roles=args.receiver_roles,
+            )
+            if (args.receiver_url or worm_source == "receiver")
+            else None
         )
-        receiver_url = (
-            rx_cfg.receiver_url if (args.receiver_url or worm_source == "receiver") else None
-        )
+        receiver_url = rx_cfg.receiver_url if rx_cfg is not None else None
         http_timeout = (
             args.http_timeout
             if args.http_timeout is not None
@@ -656,10 +658,10 @@ class ReconcileGateConfig:
             watermark_statestore=watermark_statestore,
             watermark_key_prefix=watermark_key_prefix,
             receiver_url=receiver_url,
-            receiver_bearer_token=rx_cfg.bearer_token,
-            receiver_entra_scope=rx_cfg.entra_scope,
-            receiver_actor=rx_cfg.actor,
-            receiver_roles=rx_cfg.roles,
+            receiver_bearer_token=rx_cfg.bearer_token if rx_cfg is not None else None,
+            receiver_entra_scope=rx_cfg.entra_scope if rx_cfg is not None else None,
+            receiver_actor=rx_cfg.actor if rx_cfg is not None else None,
+            receiver_roles=rx_cfg.roles if rx_cfg is not None else (),
             http_timeout=http_timeout,
             http_retries=http_retries,
             worm_jsonl=worm_jsonl,

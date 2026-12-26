@@ -65,7 +65,7 @@ def _clean_id(value: Any) -> str | None:
     if isinstance(value, str):
         cleaned = value.strip()
         if cleaned:
-            return cleaned
+            return _cap_str(cleaned, 128)
     return None
 
 
@@ -525,8 +525,15 @@ class CheckpointReceiver:
         )
 
     async def get_cursor(self, app_id: str, ledger_id: str, stream_key: str) -> StreamCursor | None:
+        pinned = self._policy.expected_start_version(app_id, ledger_id, stream_key)
+        probes = (1, pinned) if pinned is not None and pinned > 1 else (1,)
         state = await resolve_worm_stream(
-            self._storage, app_id, ledger_id, stream_key, fast_forward=True
+            self._storage,
+            app_id,
+            ledger_id,
+            stream_key,
+            probe_versions=probes,
+            fast_forward=True,
         )
         return state.cursor
 

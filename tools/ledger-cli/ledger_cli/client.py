@@ -658,6 +658,8 @@ async def op_verify_worm(
 ) -> tuple[int, dict[str, Any]]:
     """Verify stored WORM checkpoints offline (JSONL or Azure Blob) using public keys."""
     policy = build_allowlist_policy({}, allowlist_path=allowlist_path, optional=True)
+    if key_vault_allowed_hosts is not None and not split_env_csv(key_vault_allowed_hosts):
+        raise ValueError("--key-vault-allowed-hosts must not be blank")
     hosts = split_env_csv(key_vault_allowed_hosts)
     if unsigned:
         if hosts or public_key is not None:

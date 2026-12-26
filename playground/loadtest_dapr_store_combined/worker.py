@@ -177,10 +177,14 @@ class Worker:
                         asyncio.create_task(self._producer_loop(storage, ledger, p), name=p.stream)
                         for p in self.harness.producers
                     ]
-                    await asyncio.gather(*prod_tasks, return_exceptions=True)
-                    poller.cancel()
-                    reporter.cancel()
-                    await asyncio.gather(poller, reporter, return_exceptions=True)
+                    try:
+                        await asyncio.gather(*prod_tasks, return_exceptions=True)
+                    finally:
+                        for task in prod_tasks:
+                            task.cancel()
+                        poller.cancel()
+                        reporter.cancel()
+                        await asyncio.gather(*prod_tasks, poller, reporter, return_exceptions=True)
 
                     drain = await drain_outbox_before_exit(
                         storage, ledger, runtime, self.ledger_id, owned_streams, self.drain_cfg

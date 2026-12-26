@@ -77,7 +77,10 @@ def parse_worm_record(
 ) -> CheckpointRecord | LedgerEntryAppendedEvent:
     """Parse a stored WORM JSON object as a direct LedgerEntryAppendedEvent or CheckpointRecord."""
     if isinstance(raw, (bytes, bytearray, str)):
-        data = json.loads(raw)
+        try:
+            data = json.loads(raw)
+        except RecursionError as exc:
+            raise ValueError("WORM record JSON exceeds maximum nesting depth") from exc
     elif isinstance(raw, Mapping):
         data = raw
     else:
@@ -142,6 +145,10 @@ async def probe_stream_tail(
         raise ValueError("max_probes must be >= 1")
     fetched: dict[int, CheckpointRecord | LedgerEntryAppendedEvent] = {}
     target_vers = range(after_version + 1, through_version + 1)
+    if len(target_vers) > max_probes:
+        raise StorageUnavailableError(
+            f"WORM tail probe limit exceeded ({len(target_vers)} > {max_probes})"
+        )
     if target_vers:
         if concurrency > 1:
             sem = asyncio.Semaphore(concurrency)
@@ -337,17 +344,13 @@ class WormReader:
                             missing.add(ver)
                 else:
                     missing.add(min_rec_start)
-        if halt is None and cursor is not None and cursor.status == "halted":
-            cursor = (
-                synthesize_cursor(
-                    app_id=app_id,
-                    ledger_id=ledger_id,
-                    stream_key=stream_key,
-                    tip=fetched[max(fetched)],
-                )
-                if fetched
-                else None
-            )
+        cursor = synthesize_cursor(
+            app_id=app_id,
+            ledger_id=ledger_id,
+            stream_key=stream_key,
+            tip=fetched[max(fetched)] if fetched else None,
+            halt=halt,
+        )
         return LoadedWormStream(
             records=list(sorted(fetched.values(), key=lambda r: r.entry.version)),
             cursor=cursor,
@@ -1659,8 +1662,22 @@ class AzureBlobWormReader(WormReader):
     async def get_halt(
         self, app_id: str, ledger_id: str, stream_key: str
     ) -> SecurityIncident | None:
-        halts = await self._load_halts(app_id, ledger_id)
-        return halts.get(stream_key)
+        app_clean = validate_identifier(app_id, field_name="app_id")
+        ledger_clean = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
+        stream_clean = validate_identifier(stream_key, field_name="stream_key")
+        name = halt_blob_name(app_clean, ledger_clean, stream_clean)
+        raw = await self._blobs.download_blob(
+            self._incidents_container, name, label="Azure WORM halt"
+        )
+        if raw is None:
+            return None
+        try:
+            inc = SecurityIncident.model_validate_json(raw)
+        except (ValidationError, ValueError) as exc:
+            raise LedgerTamperedError(stream_clean, [f"corrupted_halt_blob:{name}"]) from exc
+        if halt_stream_id(inc) != (app_clean, ledger_clean, stream_clean):
+            raise LedgerTamperedError(stream_clean, [f"invalid_halt_blob:{name}"])
+        return inc
 
     async def get_cursor(
         self, app_id: str, ledger_id: str, stream_key: str
@@ -1692,7 +1709,7 @@ class OfflineWormReader(WormReader):
     """Fail-closed WormReader over offline JSONL WORM storage."""
 
     capabilities: ClassVar[WormReaderCapabilities] = WormReaderCapabilities(
-        supports_tail=False, prefers_full_load=False, can_run_gate=True
+        supports_tail=False, prefers_full_load=True, can_run_gate=True
     )
 
     def __init__(self, loader: Callable[[str, str], Awaitable[None]]) -> None:
@@ -1751,9 +1768,6 @@ class OfflineWormReader(WormReader):
         """Return True iff loaded records for this stream are direct LedgerEntryAppendedEvents."""
         by_ver = self._records.get((app_id, ledger_id, stream_key))
         return bool(by_ver) and isinstance(next(iter(by_ver.values())), LedgerEntryAppendedEvent)
-
-    def prefers_full_load_for(self, app_id: str, ledger_id: str, stream_key: str) -> bool:
-        return self.is_direct_stream(app_id, ledger_id, stream_key)
 
     async def get_stream_records(
         self, app_id: str, ledger_id: str, stream_key: str

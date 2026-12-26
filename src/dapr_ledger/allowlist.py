@@ -67,9 +67,12 @@ class AllowlistPolicy:
         source_path: Path | str | None = None,
         reload_interval_seconds: float | None = None,
         strict: bool = True,
+        forbid_unsigned: bool = False,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._strict = strict
+        self._forbid_unsigned = forbid_unsigned
+        self._validate_config(config)
         path = Path(source_path) if source_path is not None else None
         self._reloader: FailClosedReloader[AllowlistConfig] = FailClosedReloader(
             initial=config,
@@ -85,11 +88,16 @@ class AllowlistPolicy:
             ),
         )
 
+    def _validate_config(self, cfg: AllowlistConfig) -> None:
+        if self._forbid_unsigned and any(e.allow_unsigned for e in cfg.apps.values()):
+            raise ValueError("allowlist sets allow_unsigned=true (rejected when forbid_unsigned)")
+
     def _load_from_disk(self, path: Path) -> AllowlistConfig:
         data = json.loads(path.read_text(encoding="utf-8"))
         cfg = AllowlistConfig.model_validate(data)
         if self._strict and cfg.allow_all_local and not cfg.apps:
             raise ValueError("allow_all_local without apps rejected in strict mode")
+        self._validate_config(cfg)
         return cfg
 
     @property
@@ -170,6 +178,7 @@ class AllowlistPolicy:
         environ: Mapping[str, str] | None,
         *,
         strict: bool,
+        forbid_unsigned: bool = False,
         reload_interval_seconds: float | None,
         clock: Callable[[], float],
     ) -> AllowlistPolicy:
@@ -188,7 +197,7 @@ class AllowlistPolicy:
                 "use AllowlistPolicy.from_env_insecure_dev() for local development"
             )
         if source_path is None:
-            return cls(cfg, strict=strict)
+            return cls(cfg, strict=strict, forbid_unsigned=forbid_unsigned)
         env = os.environ if environ is None else environ
         raw_interval = env.get("ALLOWLIST_RELOAD_INTERVAL_SECONDS")
         interval = (
@@ -201,6 +210,7 @@ class AllowlistPolicy:
             source_path=source_path,
             reload_interval_seconds=interval,
             strict=strict,
+            forbid_unsigned=forbid_unsigned,
             clock=clock,
         )
 
@@ -210,11 +220,16 @@ class AllowlistPolicy:
         environ: Mapping[str, str] | None = None,
         *,
         reload_interval_seconds: float | None = None,
+        forbid_unsigned: bool = False,
         clock: Callable[[], float] = time.monotonic,
     ) -> AllowlistPolicy:
         """Build AllowlistPolicy from env, requiring ALLOWLIST_JSON or ALLOWLIST_PATH."""
         return cls._from_env_common(
-            environ, strict=True, reload_interval_seconds=reload_interval_seconds, clock=clock
+            environ,
+            strict=True,
+            forbid_unsigned=forbid_unsigned,
+            reload_interval_seconds=reload_interval_seconds,
+            clock=clock,
         )
 
     @classmethod
