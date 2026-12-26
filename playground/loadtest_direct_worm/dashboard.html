@@ -1,0 +1,1112 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Direct-to-WORM Loadtest Dashboard</title>
+  <style>
+    :root {
+      --bg: #0b1220;
+      --elev: #111b2e;
+      --elev-2: #16233b;
+      --border: #233554;
+      --text: #e6edf7;
+      --muted: #93a4bd;
+      --accent: #22d3ee;
+      --accent-soft: rgba(34, 211, 238, 0.14);
+      --ok: #10b981;
+      --ok-soft: rgba(16, 185, 129, 0.15);
+      --warn: #f59e0b;
+      --warn-soft: rgba(245, 158, 11, 0.16);
+      --bad: #ef4444;
+      --bad-soft: rgba(239, 68, 68, 0.16);
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 13px;
+      line-height: 1.45;
+    }
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 10;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 18px;
+      background: var(--elev);
+      border-bottom: 1px solid var(--border);
+    }
+    .title-group { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .title { font-weight: 700; font-size: 15px; margin-right: 4px; }
+    .badge {
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-family: var(--mono);
+      background: var(--elev-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .badge.accent { color: var(--accent); background: var(--accent-soft); border-color: var(--accent); }
+    .badge.ok { color: var(--ok); background: var(--ok-soft); border-color: var(--ok); }
+    .badge.warn { color: var(--warn); background: var(--warn-soft); border-color: var(--warn); }
+    .badge.bad { color: var(--bad); background: var(--bad-soft); border-color: var(--bad); }
+    .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    button {
+      background: var(--elev-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:hover { border-color: var(--accent); }
+    label.check { display: flex; align-items: center; gap: 4px; color: var(--muted); font-size: 12px; }
+    main { max-width: 1440px; margin: 0 auto; padding: 16px 18px 36px; display: grid; gap: 16px; }
+    .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; }
+    .card {
+      background: var(--elev);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 14px;
+    }
+    .kpi-label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; }
+    .kpi-value { font-size: 22px; font-weight: 700; font-family: var(--mono); margin: 4px 0 2px; }
+    .kpi-sub { color: var(--muted); font-size: 12px; font-family: var(--mono); }
+    .tier-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 12px; margin-top: 6px; font-family: var(--mono); font-size: 12px; }
+    .tier-item span { color: var(--muted); font-size: 11px; display: block; }
+    .section-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .section-title { font-weight: 700; font-size: 14px; }
+    .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td {
+      padding: 6px 8px;
+      border-bottom: 1px solid var(--border);
+      text-align: left;
+      white-space: nowrap;
+    }
+    th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; }
+    td.num, th.num { text-align: right; font-family: var(--mono); }
+    td.mono { font-family: var(--mono); }
+    td.notes { white-space: normal; word-break: break-word; font-family: var(--mono); color: var(--muted); }
+    .table-wrap { overflow-x: auto; }
+    .ledgers-grid { display: grid; grid-template-columns: 1fr; gap: 16px; }
+    .note-banner { color: var(--muted); font-size: 11px; }
+    .error-banner {
+      background: var(--bad-soft);
+      border: 1px solid var(--bad);
+      color: var(--text);
+      padding: 8px 12px;
+      border-radius: 6px;
+      font-size: 12px;
+    }
+    .info-banner {
+      background: var(--accent-soft);
+      border: 1px solid var(--accent);
+      color: var(--text);
+      padding: 8px 12px;
+      border-radius: 6px;
+      font-size: 12px;
+    }
+    .tabs {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 3px;
+    }
+    .tab-btn {
+      background: transparent;
+      border: 1px solid transparent;
+      color: var(--muted);
+      padding: 5px 12px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .tab-btn:hover { color: var(--text); border-color: transparent; }
+    .tab-btn.active {
+      background: var(--elev-2);
+      color: var(--accent);
+      border-color: var(--accent);
+    }
+    .link-btn {
+      background: transparent;
+      border: none;
+      color: var(--accent);
+      font-family: var(--mono);
+      font-size: 12px;
+      padding: 0;
+      cursor: pointer;
+      text-decoration: underline;
+      text-decoration-color: rgba(34, 211, 238, 0.35);
+      text-underline-offset: 2px;
+    }
+    .link-btn:hover { color: var(--text); text-decoration-color: var(--accent); }
+    .btn-sm { padding: 3px 8px; font-size: 11px; }
+    .worm-layout {
+      display: grid;
+      grid-template-columns: minmax(320px, 420px) 1fr;
+      gap: 16px;
+      align-items: start;
+    }
+    @media (max-width: 960px) {
+      .worm-layout { grid-template-columns: 1fr; }
+    }
+    .breadcrumbs {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 4px;
+      margin-top: 10px;
+      font-family: var(--mono);
+      font-size: 12px;
+    }
+    .crumb-sep { color: var(--muted); padding: 0 2px; }
+    .quick-jumps { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+    .worm-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 10px;
+    }
+    .worm-toolbar input[type="text"],
+    .worm-toolbar select {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 8px;
+      font-size: 12px;
+      font-family: var(--mono);
+    }
+    .worm-toolbar input[type="text"] { flex: 1; min-width: 140px; }
+    .worm-list {
+      max-height: 620px;
+      overflow-y: auto;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--bg);
+    }
+    .worm-row {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 7px 10px;
+      border: none;
+      border-bottom: 1px solid var(--border);
+      border-radius: 0;
+      background: transparent;
+      color: var(--text);
+      text-align: left;
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 400;
+      cursor: pointer;
+    }
+    .worm-row:last-child { border-bottom: none; }
+    .worm-row:hover { background: var(--elev-2); border-color: var(--border); }
+    .worm-row.selected {
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+    .worm-row-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .worm-row-meta { color: var(--muted); font-size: 11px; flex-shrink: 0; }
+    .worm-pager {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-top: 10px;
+      color: var(--muted);
+      font-size: 11px;
+      font-family: var(--mono);
+    }
+    .inspector-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 10px;
+    }
+    .summary-strip {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 8px;
+      margin-bottom: 12px;
+      padding: 10px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--bg);
+    }
+    .summary-item span {
+      display: block;
+      color: var(--muted);
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .summary-item strong {
+      display: block;
+      font-family: var(--mono);
+      font-size: 11px;
+      word-break: break-all;
+      margin-top: 2px;
+    }
+    .inspector-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .code-view {
+      margin: 0;
+      padding: 12px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-family: var(--mono);
+      font-size: 12px;
+      line-height: 1.5;
+      color: var(--text);
+      overflow: auto;
+      max-height: 540px;
+      white-space: pre;
+    }
+    .code-view.wrap {
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+    .compare-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+    }
+    @media (max-width: 960px) {
+      .compare-grid { grid-template-columns: 1fr; }
+    }
+    .pane-label {
+      color: var(--muted);
+      font-size: 11px;
+      font-family: var(--mono);
+      margin-bottom: 4px;
+    }
+    .empty-state {
+      padding: 18px;
+      color: var(--muted);
+      font-size: 12px;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="title-group">
+      <span class="title">Direct-to-WORM Loadtest</span>
+      <span class="badge accent">Mode B · Read-Only Dashboard</span>
+      <span class="badge">No Key Vault · No Pub/Sub</span>
+      <span class="badge" id="durationBadge">duration: 10m</span>
+      <span class="badge" id="replicaCountBadge">replicas: 0/0 active</span>
+      <span class="badge" id="updatedBadge">updated: -</span>
+    </div>
+    <div class="controls">
+      <div class="tabs" role="tablist" aria-label="Dashboard sections">
+        <button class="tab-btn active" id="tabOverviewBtn" role="tab" aria-selected="true">Overview</button>
+        <button class="tab-btn" id="tabWormBtn" role="tab" aria-selected="false">WORM Browser</button>
+      </div>
+      <button id="refreshBtn">Refresh</button>
+      <label class="check"><input type="checkbox" id="autoRefresh" checked> Auto 2s</label>
+    </div>
+  </header>
+
+  <main>
+    <div id="errorBox" class="error-banner" hidden></div>
+    <div id="runBanner" class="info-banner" hidden></div>
+
+    <div id="overviewTab" style="display: grid; gap: 16px;">
+      <section class="kpis">
+        <div class="card">
+          <div class="kpi-label">Total DB Index</div>
+          <div class="kpi-value" id="kpiTotalIndex">0</div>
+          <div class="kpi-sub" id="kpiIndexBreakdown">multi: 0 · stress: 0 · stats: 0</div>
+        </div>
+        <div class="card">
+          <div class="kpi-label">WORM Published</div>
+          <div class="kpi-value" id="kpiPublished">0</div>
+          <div class="kpi-sub" id="kpiLag">outbox lag: 0</div>
+        </div>
+        <div class="card">
+          <div class="kpi-label">Latency Tiers (Avg ms)</div>
+          <div class="tier-grid">
+            <div class="tier-item"><span>Startup Baseline</span><strong id="tierBaseline">-</strong></div>
+            <div class="tier-item"><span>Ongoing Uncontended</span><strong id="tierUncontended">-</strong></div>
+            <div class="tier-item"><span>Multi-Stream</span><strong id="tierMulti">-</strong></div>
+            <div class="tier-item"><span>Hot-Stream Stress</span><strong id="tierStress">-</strong></div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="kpi-label">Hot-Stream Contention</div>
+          <div class="kpi-value" id="kpiStressIndex">0</div>
+          <div class="kpi-sub" id="kpiContentionMeta">conflicts: 0 · avg/max attempts: - / -</div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="section-head">
+          <span class="section-title" id="replicasTitle">Writing Replicas (latencystats Ledger)</span>
+          <span class="note-banner">One uncontended stream per replica. Click any replica to inspect its raw WORM blobs.</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Replica</th>
+                <th>Status</th>
+                <th class="num">Stats vN (Lag)</th>
+                <th class="num">Startup Base (ms)</th>
+                <th class="num">Uncontended (ms)</th>
+                <th class="num">Multi-Stream (ms)</th>
+                <th class="num">Stress (ms)</th>
+                <th class="num">p95 (ms)</th>
+                <th class="num">Wins</th>
+                <th class="num">Conflicts</th>
+                <th class="num">Avg/Max Att.</th>
+                <th class="num">Writes/s</th>
+                <th class="num">Outbox</th>
+                <th class="num">Age (s)</th>
+              </tr>
+            </thead>
+            <tbody id="replicasBody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="card" id="stressCard">
+        <div class="section-head">
+          <span class="section-title mono" id="stressTitle">stress_ledger / hot-stream</span>
+          <div class="chips" id="stressChips"></div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th class="num">Version</th>
+                <th>Winner</th>
+                <th class="num">Attempts to Win</th>
+                <th>Timestamp</th>
+                <th>Notes</th>
+              </tr>
+            </thead>
+            <tbody id="stressBody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="ledgers-grid" id="ledgersContainer"></section>
+    </div>
+
+    <div id="wormTab" hidden style="display: grid; gap: 16px;">
+      <section class="card">
+        <div class="section-head" style="margin-bottom: 4px;">
+          <div class="title-group">
+            <span class="section-title">WORM Blob Browser</span>
+            <span class="badge accent" id="wormTargetBadge">target: -</span>
+          </div>
+          <span class="note-banner mono">&lt;container&gt;/&lt;app_id&gt;/&lt;ledger_id&gt;/&lt;stream_key&gt;/&lt;0000000001&gt;.json · write-once (If-None-Match: *)</span>
+        </div>
+        <div class="quick-jumps" id="wormQuickJumps"></div>
+        <div class="breadcrumbs" id="wormBreadcrumbs"></div>
+      </section>
+
+      <div class="worm-layout">
+        <section class="card">
+          <div class="worm-toolbar">
+            <input type="text" id="wormSearch" placeholder="Filter in current folder...">
+            <select id="wormOrder" aria-label="Sort order">
+              <option value="desc">Newest first</option>
+              <option value="asc">Oldest first</option>
+            </select>
+            <button id="wormRefreshBtn">Refresh</button>
+          </div>
+          <div id="wormStatusBanner" class="note-banner" style="margin-bottom: 8px;" hidden></div>
+          <div class="worm-list" id="wormList">
+            <div class="empty-state">Open a folder to browse WORM blobs.</div>
+          </div>
+          <div class="worm-pager">
+            <span id="wormPageInfo">0 items</span>
+            <div style="display: flex; gap: 6px;">
+              <button class="btn-sm" id="wormPrevBtn" disabled>Prev</button>
+              <button class="btn-sm" id="wormNextBtn" disabled>Next</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="card">
+          <div id="wormInspectorEmpty" class="empty-state">
+            Select a WORM blob on the left (or click any stream/replica link in Overview) to inspect its raw wire bytes, parsed JSON, and compact MongoDB document.
+          </div>
+          <div id="wormInspectorBody" hidden>
+            <div class="section-head">
+              <span class="section-title mono" id="inspPath" style="word-break: break-all;">-</span>
+              <button class="btn-sm" id="copyRawBtn">Copy Raw</button>
+            </div>
+            <div class="inspector-meta" id="inspMetaBadges"></div>
+            <div class="summary-strip" id="inspSummary"></div>
+            <div class="inspector-controls">
+              <div class="tabs" role="tablist" aria-label="Inspector view modes">
+                <button class="tab-btn active" id="modePrettyBtn" role="tab">Pretty JSON</button>
+                <button class="tab-btn" id="modeRawBtn" role="tab">Raw Bytes (Wire)</button>
+                <button class="tab-btn" id="modeCompareBtn" role="tab">WORM vs MongoDB</button>
+              </div>
+              <span class="note-banner mono" id="inspModeNote"></span>
+            </div>
+            <pre class="code-view" id="inspPrettyPre"></pre>
+            <pre class="code-view wrap" id="inspRawPre" hidden></pre>
+            <div class="compare-grid" id="inspCompare" hidden>
+              <div>
+                <div class="pane-label">WORM Blob (LedgerEntryAppendedEvent · Full Keys)</div>
+                <pre class="code-view" id="inspCompareWorm"></pre>
+              </div>
+              <div>
+                <div class="pane-label">MongoDB Document (Compact Keys: sk, v, n, p, eh, ph, ts, act)</div>
+                <pre class="code-view" id="inspCompareMongo"></pre>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+  </main>
+
+  <script>
+    let timerId = null;
+    let lastSnapshot = null;
+    const wormState = {
+      activeTab: "overview",
+      prefix: "",
+      offset: 0,
+      limit: 200,
+      order: "desc",
+      search: "",
+      selectedName: "",
+      currentBlob: null,
+      viewMode: "pretty",
+    };
+
+    function fmtNum(val, digits = 2) {
+      if (val === null || val === undefined || Number.isNaN(val)) return "-";
+      return Number(val).toFixed(digits);
+    }
+
+    function fmtMs(val) {
+      if (val === null || val === undefined || Number.isNaN(val)) return "-";
+      return `${Number(val).toFixed(2)} ms`;
+    }
+
+    function fmtBytes(val) {
+      if (val === null || val === undefined || Number.isNaN(val)) return "-";
+      if (val < 1024) return `${val} B`;
+      return `${(val / 1024).toFixed(1)} KB`;
+    }
+
+    function fmtDuration(seconds) {
+      if (seconds === null || seconds === undefined || Number.isNaN(seconds)) return "-";
+      const n = Number(seconds);
+      if (n <= 0) return "unlimited";
+      if (n % 60 === 0) return `${n / 60}m`;
+      return `${Math.round(n)}s`;
+    }
+
+    function el(tag, attrs = {}, children = []) {
+      const node = document.createElement(tag);
+      for (const [k, v] of Object.entries(attrs)) {
+        if (k === "className") node.className = v;
+        else if (k === "textContent") node.textContent = v;
+        else node.setAttribute(k, String(v));
+      }
+      for (const child of children) {
+        if (typeof child === "string") node.appendChild(document.createTextNode(child));
+        else if (child) node.appendChild(child);
+      }
+      return node;
+    }
+
+    function setError(msg) {
+      const box = document.getElementById("errorBox");
+      if (!msg) {
+        box.hidden = true;
+        box.textContent = "";
+      } else {
+        box.hidden = false;
+        box.textContent = msg;
+      }
+    }
+
+    function setActiveTab(tab) {
+      wormState.activeTab = tab;
+      const isOverview = tab === "overview";
+      document.getElementById("overviewTab").hidden = !isOverview;
+      document.getElementById("overviewTab").style.display = isOverview ? "grid" : "none";
+      document.getElementById("wormTab").hidden = isOverview;
+      document.getElementById("wormTab").style.display = isOverview ? "none" : "grid";
+      document.getElementById("tabOverviewBtn").classList.toggle("active", isOverview);
+      document.getElementById("tabOverviewBtn").setAttribute("aria-selected", String(isOverview));
+      document.getElementById("tabWormBtn").classList.toggle("active", !isOverview);
+      document.getElementById("tabWormBtn").setAttribute("aria-selected", String(!isOverview));
+      if (!isOverview) {
+        renderQuickJumps(lastSnapshot);
+        loadWormPrefix(wormState.prefix, { resetOffset: false });
+      }
+    }
+
+    function jumpToWorm(prefix) {
+      wormState.prefix = prefix;
+      wormState.offset = 0;
+      wormState.search = "";
+      document.getElementById("wormSearch").value = "";
+      setActiveTab("worm");
+    }
+
+    function renderQuickJumps(data) {
+      const box = document.getElementById("wormQuickJumps");
+      box.textContent = "";
+      const appId = data && data.app_id ? data.app_id : "";
+      const buttons = [{ label: "Root /", prefix: "" }];
+      if (appId) {
+        buttons.push({ label: `${appId}/`, prefix: `${appId}/` });
+        if (data.stress_ledger_id && data.stress_stream_key) {
+          buttons.push({
+            label: `${data.stress_ledger_id}/${data.stress_stream_key}`,
+            prefix: `${appId}/${data.stress_ledger_id}/${data.stress_stream_key}/`,
+          });
+        }
+        if (data.stats_ledger_id) {
+          buttons.push({
+            label: `${data.stats_ledger_id}/`,
+            prefix: `${appId}/${data.stats_ledger_id}/`,
+          });
+        }
+        for (const lid of data.ledger_ids || []) {
+          buttons.push({ label: `${lid}/`, prefix: `${appId}/${lid}/` });
+        }
+      }
+      for (const b of buttons) {
+        const btn = el("button", { className: "btn-sm", textContent: b.label });
+        btn.addEventListener("click", () => {
+          wormState.offset = 0;
+          loadWormPrefix(b.prefix, { resetOffset: true });
+        });
+        box.appendChild(btn);
+      }
+      const targetBadge = document.getElementById("wormTargetBadge");
+      if (data) {
+        targetBadge.textContent = data.worm_configured
+          ? `target: ${data.worm_target || data.checkpoints_container}`
+          : "target: not configured";
+        targetBadge.className = data.worm_configured ? "badge accent" : "badge warn";
+      }
+    }
+
+    function renderKpis(data) {
+      const t = data.totals || {};
+      const multi = data.multi_ledgers || {};
+      const stress = data.stress || {};
+      const stats = data.stats_ledger || {};
+
+      document.getElementById("durationBadge").textContent =
+        `duration: ${fmtDuration(data.duration_seconds)}`;
+      const repBadge = document.getElementById("replicaCountBadge");
+      const runBanner = document.getElementById("runBanner");
+      const totalRep = t.total_replicas ?? 0;
+      const activeRep = t.active_replicas ?? 0;
+      const completedRep = t.completed_replicas ?? 0;
+      if (t.run_state === "completed") {
+        repBadge.textContent = `replicas: ${completedRep}/${totalRep} completed`;
+        repBadge.className = "badge ok";
+        runBanner.hidden = false;
+        runBanner.textContent =
+          `Load test completed (${fmtDuration(data.duration_seconds)}) and drained to WORM. All final stats and the WORM Browser remain readable.`;
+      } else if (completedRep > 0) {
+        repBadge.textContent = `replicas: ${activeRep}/${totalRep} active · ${completedRep} completed`;
+        repBadge.className = "badge accent";
+        runBanner.hidden = true;
+      } else {
+        repBadge.textContent = `replicas: ${activeRep}/${totalRep} active`;
+        repBadge.className = "badge";
+        runBanner.hidden = true;
+      }
+      document.getElementById("updatedBadge").textContent =
+        `updated: ${data.updated_at ? data.updated_at.slice(11, 19) + "Z" : "-"}`;
+
+      document.getElementById("kpiTotalIndex").textContent = String(t.total_index ?? 0);
+      document.getElementById("kpiIndexBreakdown").textContent =
+        `multi: ${multi.total_index ?? 0} · stress: ${stress.current_index ?? 0} · stats: ${stats.total_index ?? 0}`;
+      document.getElementById("kpiPublished").textContent = String(t.total_published ?? 0);
+      document.getElementById("kpiLag").textContent = `outbox lag: ${t.total_lag ?? 0}`;
+
+      document.getElementById("tierBaseline").textContent = fmtMs(t.startup_baseline_avg_ms);
+      document.getElementById("tierUncontended").textContent = fmtMs(t.uncontended_avg_ms);
+      document.getElementById("tierMulti").textContent = fmtMs(t.multi_stream_avg_ms);
+      document.getElementById("tierStress").textContent = fmtMs(t.stress_avg_ms);
+
+      document.getElementById("kpiStressIndex").textContent = String(stress.current_index ?? 0);
+      document.getElementById("kpiContentionMeta").textContent =
+        `conflicts: ${t.total_conflicts ?? 0} · avg/max att: ${fmtNum(stress.recent_avg_attempts)} / ${stress.recent_max_attempts ?? "-"}`;
+    }
+
+    function renderReplicas(replicas, statsLedgerId, appId) {
+      document.getElementById("replicasTitle").textContent =
+        `Writing Replicas (${statsLedgerId} Ledger)`;
+      const tbody = document.getElementById("replicasBody");
+      tbody.textContent = "";
+      if (!replicas.length) {
+        tbody.appendChild(el("tr", {}, [
+          el("td", { colspan: "14", className: "notes", textContent: "No replicas have written to latencystats yet." }),
+        ]));
+        return;
+      }
+      for (const r of replicas) {
+        const badge = r.status === "completed"
+          ? el("span", { className: "badge accent", textContent: "completed" })
+          : r.status === "active"
+            ? el("span", { className: "badge ok", textContent: "active" })
+            : el("span", { className: "badge warn", textContent: "stale" });
+        const repBtn = el("button", { className: "link-btn", textContent: String(r.replica) });
+        repBtn.addEventListener("click", () => {
+          jumpToWorm(`${appId}/${statsLedgerId}/${encodeURIComponent(String(r.replica))}/`);
+        });
+        const baseAvg = r.startup_baseline ? r.startup_baseline.avg_ms : null;
+        const uncAvg = r.uncontended_stats_writes ? r.uncontended_stats_writes.avg_latency_ms : null;
+        const multiAvg = r.multi_stream ? r.multi_stream.avg_latency_ms : null;
+        const stressAvg = r.stress ? r.stress.avg_latency_ms : null;
+        tbody.appendChild(el("tr", {}, [
+          el("td", {}, [repBtn]),
+          el("td", {}, [badge]),
+          el("td", { className: "num", textContent: `v${r.stats_version} (${r.lag})` }),
+          el("td", { className: "num", textContent: fmtNum(baseAvg) }),
+          el("td", { className: "num", textContent: fmtNum(uncAvg) }),
+          el("td", { className: "num", textContent: fmtNum(multiAvg) }),
+          el("td", { className: "num", textContent: fmtNum(stressAvg) }),
+          el("td", { className: "num", textContent: fmtNum(r.p95_ms) }),
+          el("td", { className: "num", textContent: String(r.wins ?? 0) }),
+          el("td", { className: "num", textContent: String(r.conflicts ?? 0) }),
+          el("td", { className: "num", textContent: `${fmtNum(r.avg_attempts_to_win)} / ${r.max_attempts_to_win ?? 0}` }),
+          el("td", { className: "num", textContent: fmtNum(r.writes_per_second) }),
+          el("td", { className: "num", textContent: String(r.outbox_ticks ?? 0) }),
+          el("td", { className: "num", textContent: fmtNum(r.age_seconds, 1) }),
+        ]));
+      }
+    }
+
+    function renderStress(stress, appId) {
+      document.getElementById("stressTitle").textContent =
+        `${stress.ledger_id} / ${stress.stream_key} (Max-Contention Single Stream)`;
+      const chips = document.getElementById("stressChips");
+      chips.textContent = "";
+      chips.appendChild(el("span", { className: "badge", textContent: `index: ${stress.current_index ?? 0}` }));
+      chips.appendChild(el("span", { className: "badge", textContent: `worm: ${stress.published_through ?? 0}` }));
+      chips.appendChild(el("span", {
+        className: (stress.lag || 0) > 0 ? "badge warn" : "badge ok",
+        textContent: `lag: ${stress.lag ?? 0}`,
+      }));
+      if (stress.lease_owner) {
+        chips.appendChild(el("span", { className: "badge", textContent: `lease: ${stress.lease_owner}` }));
+      }
+      chips.appendChild(el("span", {
+        className: "badge accent",
+        textContent: `avg attempts: ${fmtNum(stress.recent_avg_attempts)}`,
+      }));
+      for (const [winner, count] of Object.entries(stress.recent_winner_counts || {})) {
+        chips.appendChild(el("span", { className: "badge", textContent: `${winner}: ${count}` }));
+      }
+      if (appId && stress.ledger_id && stress.stream_key) {
+        const browseBtn = el("button", { className: "btn-sm", textContent: "Browse WORM" });
+        browseBtn.addEventListener("click", () => {
+          jumpToWorm(`${appId}/${stress.ledger_id}/${encodeURIComponent(stress.stream_key)}/`);
+        });
+        chips.appendChild(browseBtn);
+      }
+
+      const tbody = document.getElementById("stressBody");
+      tbody.textContent = "";
+      const wins = stress.recent_wins || [];
+      if (!wins.length) {
+        tbody.appendChild(el("tr", {}, [
+          el("td", { colspan: "5", className: "notes", textContent: "No winning writes recorded yet." }),
+        ]));
+        return;
+      }
+      for (const w of wins) {
+        tbody.appendChild(el("tr", {}, [
+          el("td", { className: "num", textContent: `v${w.version}` }),
+          el("td", { className: "mono", textContent: w.winner }),
+          el("td", { className: "num", textContent: w.attempts_to_win !== null && w.attempts_to_win !== undefined ? String(w.attempts_to_win) : "-" }),
+          el("td", { className: "mono", textContent: w.timestamp || "-" }),
+          el("td", { className: "notes", textContent: w.notes || "-" }),
+        ]));
+      }
+    }
+
+    function renderMultiLedgers(multiData, appId) {
+      const container = document.getElementById("ledgersContainer");
+      container.textContent = "";
+      for (const ledger of multiData.ledgers || []) {
+        const chips = el("div", { className: "chips" });
+        chips.appendChild(el("span", { className: "badge", textContent: `index: ${ledger.total_index}` }));
+        chips.appendChild(el("span", { className: "badge", textContent: `worm: ${ledger.total_published}` }));
+        chips.appendChild(el("span", {
+          className: ledger.total_lag > 0 ? "badge warn" : "badge ok",
+          textContent: `lag: ${ledger.total_lag}`,
+        }));
+        for (const [winner, count] of Object.entries(ledger.winner_counts || {})) {
+          chips.appendChild(el("span", { className: "badge accent", textContent: `${winner}: ${count}` }));
+        }
+
+        const tbody = el("tbody");
+        for (const s of ledger.streams || []) {
+          const streamBtn = el("button", { className: "link-btn", textContent: s.stream_key });
+          streamBtn.addEventListener("click", () => {
+            jumpToWorm(`${appId}/${ledger.ledger_id}/${encodeURIComponent(s.stream_key)}/`);
+          });
+          tbody.appendChild(el("tr", {}, [
+            el("td", {}, [streamBtn]),
+            el("td", { className: "num", textContent: String(s.current_index) }),
+            el("td", { className: "num", textContent: String(s.published_through) }),
+            el("td", { className: "num", textContent: String(s.lag) }),
+            el("td", { className: "mono", textContent: s.last_winner || "-" }),
+            el("td", { className: "num", textContent: s.last_attempts !== null && s.last_attempts !== undefined ? String(s.last_attempts) : "-" }),
+            el("td", { className: "mono", textContent: s.lease_owner || "-" }),
+            el("td", { className: "notes", textContent: s.last_notes || "-" }),
+          ]));
+        }
+
+        container.appendChild(el("div", { className: "card" }, [
+          el("div", { className: "section-head" }, [
+            el("span", { className: "section-title mono", textContent: ledger.ledger_id }),
+            chips,
+          ]),
+          el("div", { className: "table-wrap" }, [
+            el("table", {}, [
+              el("thead", {}, [
+                el("tr", {}, [
+                  el("th", { textContent: "Stream" }),
+                  el("th", { className: "num", textContent: "Current Index" }),
+                  el("th", { className: "num", textContent: "WORM Published" }),
+                  el("th", { className: "num", textContent: "Lag" }),
+                  el("th", { textContent: "Last Winner" }),
+                  el("th", { className: "num", textContent: "Attempts" }),
+                  el("th", { textContent: "Lease Owner" }),
+                  el("th", { textContent: "Last Notes" }),
+                ]),
+              ]),
+              tbody,
+            ]),
+          ]),
+        ]));
+      }
+    }
+
+    function renderBreadcrumbs(crumbs) {
+      const box = document.getElementById("wormBreadcrumbs");
+      box.textContent = "";
+      (crumbs || []).forEach((crumb, idx) => {
+        if (idx > 0) box.appendChild(el("span", { className: "crumb-sep", textContent: "/" }));
+        const btn = el("button", { className: "link-btn", textContent: crumb.label });
+        btn.addEventListener("click", () => {
+          loadWormPrefix(crumb.prefix, { resetOffset: true });
+        });
+        box.appendChild(btn);
+      });
+    }
+
+    async function loadWormPrefix(prefix, { resetOffset = false } = {}) {
+      wormState.prefix = prefix;
+      if (resetOffset) wormState.offset = 0;
+      const params = new URLSearchParams({
+        prefix: wormState.prefix,
+        limit: String(wormState.limit),
+        offset: String(wormState.offset),
+        order: wormState.order,
+        search: wormState.search,
+      });
+      const statusBanner = document.getElementById("wormStatusBanner");
+      const listEl = document.getElementById("wormList");
+      try {
+        const resp = await fetch(`/api/worm/list?${params.toString()}`, { cache: "no-store" });
+        if (!resp.ok) {
+          const detail = await resp.text();
+          throw new Error(`HTTP ${resp.status}: ${detail}`);
+        }
+        const data = await resp.json();
+        setError("");
+        renderBreadcrumbs(data.breadcrumbs);
+        listEl.textContent = "";
+
+        if (!data.configured) {
+          statusBanner.hidden = false;
+          statusBanner.textContent = "WORM Blob Storage is not configured on this dashboard instance.";
+          listEl.appendChild(el("div", { className: "empty-state", textContent: "Configure AZURE_STORAGE_CONNECTION_STRING or AZURE_STORAGE_ACCOUNT_URL to browse WORM blobs." }));
+          document.getElementById("wormPageInfo").textContent = "disabled";
+          document.getElementById("wormPrevBtn").disabled = true;
+          document.getElementById("wormNextBtn").disabled = true;
+          return;
+        }
+        if (data.container_missing) {
+          statusBanner.hidden = false;
+          statusBanner.textContent = `Container '${data.container}' has not been created yet. Waiting for writer replicas.`;
+          listEl.appendChild(el("div", { className: "empty-state", textContent: "No blobs found yet." }));
+          document.getElementById("wormPageInfo").textContent = "0 items";
+          document.getElementById("wormPrevBtn").disabled = true;
+          document.getElementById("wormNextBtn").disabled = true;
+          return;
+        }
+
+        if (data.truncated) {
+          statusBanner.hidden = false;
+          statusBanner.textContent = "Scan truncated at 10,000 items; narrow the prefix or filter.";
+        } else {
+          statusBanner.hidden = true;
+          statusBanner.textContent = "";
+        }
+
+        const prefixes = data.prefixes || [];
+        const blobs = data.blobs || [];
+        if (!prefixes.length && !blobs.length) {
+          listEl.appendChild(el("div", { className: "empty-state", textContent: "Empty prefix (no folders or blobs match)." }));
+        }
+
+        for (const p of prefixes) {
+          const row = el("button", { className: "worm-row" }, [
+            el("span", { className: "worm-row-name", textContent: `[DIR] ${p.display_name}` }),
+            el("span", { className: "worm-row-meta", textContent: "open" }),
+          ]);
+          row.addEventListener("click", () => {
+            loadWormPrefix(p.prefix, { resetOffset: true });
+          });
+          listEl.appendChild(row);
+        }
+
+        for (const b of blobs) {
+          const row = el("button", {
+            className: b.name === wormState.selectedName ? "worm-row selected" : "worm-row",
+          }, [
+            el("span", { className: "worm-row-name", textContent: b.display_name }),
+            el("span", { className: "worm-row-meta", textContent: fmtBytes(b.size) }),
+          ]);
+          row.addEventListener("click", () => {
+            loadWormBlob(b.name);
+            for (const node of listEl.querySelectorAll(".worm-row")) {
+              node.classList.remove("selected");
+            }
+            row.classList.add("selected");
+          });
+          listEl.appendChild(row);
+        }
+
+        const startIdx = data.total_blobs ? data.offset + 1 : 0;
+        const endIdx = Math.min(data.total_blobs, data.offset + blobs.length);
+        document.getElementById("wormPageInfo").textContent =
+          `${data.total_prefixes} folders · ${startIdx}-${endIdx} of ${data.total_blobs} blobs`;
+        document.getElementById("wormPrevBtn").disabled = data.offset <= 0;
+        document.getElementById("wormNextBtn").disabled = data.offset + data.limit >= data.total_blobs;
+      } catch (err) {
+        setError(`Failed to list WORM blobs: ${err.message || err}`);
+      }
+    }
+
+    function applyInspectorMode() {
+      const mode = wormState.viewMode;
+      document.getElementById("modePrettyBtn").classList.toggle("active", mode === "pretty");
+      document.getElementById("modeRawBtn").classList.toggle("active", mode === "raw");
+      document.getElementById("modeCompareBtn").classList.toggle("active", mode === "compare");
+      document.getElementById("inspPrettyPre").hidden = mode !== "pretty";
+      document.getElementById("inspRawPre").hidden = mode !== "raw";
+      document.getElementById("inspCompare").hidden = mode !== "compare";
+
+      const blob = wormState.currentBlob;
+      const noteEl = document.getElementById("inspModeNote");
+      if (!blob) {
+        noteEl.textContent = "";
+        return;
+      }
+      if (mode === "pretty") {
+        noteEl.textContent = "Formatted JSON view of the stored WORM event";
+      } else if (mode === "raw") {
+        noteEl.textContent = `Exact wire payload (${blob.size_bytes} bytes · sha256:${blob.sha256.slice(0, 12)}...)`;
+      } else {
+        noteEl.textContent = blob.mongo_doc
+          ? "Side-by-side: full-key WORM blob vs compact-key MongoDB doc"
+          : "No matching MongoDB document found for this blob";
+      }
+    }
+
+    function renderBlobInspector(blob) {
+      wormState.currentBlob = blob;
+      document.getElementById("wormInspectorEmpty").hidden = true;
+      document.getElementById("wormInspectorBody").hidden = false;
+      document.getElementById("inspPath").textContent = blob.storage_path || blob.name;
+
+      const meta = document.getElementById("inspMetaBadges");
+      meta.textContent = "";
+      meta.appendChild(el("span", { className: "badge accent", textContent: `size: ${fmtBytes(blob.size_bytes)}` }));
+      meta.appendChild(el("span", { className: "badge", textContent: `sha256: ${blob.sha256.slice(0, 16)}...` }));
+      if (blob.etag) meta.appendChild(el("span", { className: "badge", textContent: `etag: ${blob.etag}` }));
+      if (blob.last_modified) meta.appendChild(el("span", { className: "badge", textContent: `modified: ${blob.last_modified}` }));
+      if (blob.version_id) meta.appendChild(el("span", { className: "badge", textContent: `blob_ver: ${blob.version_id}` }));
+      if (blob.path_info && blob.path_info.write_condition) {
+        meta.appendChild(el("span", { className: "badge ok", textContent: blob.path_info.write_condition }));
+      }
+
+      const parsed = blob.parsed && typeof blob.parsed === "object" ? blob.parsed : null;
+      const entry = parsed && parsed.entry && typeof parsed.entry === "object" ? parsed.entry : {};
+      const pi = blob.path_info || {};
+      const summaryItems = [
+        ["event_type", parsed ? (parsed.event_type || "CheckpointRecord") : "non-json"],
+        ["version", entry.version ?? pi.version ?? "-"],
+        ["entry_hash", parsed ? (parsed.entry_hash || "-") : "-"],
+        ["prev_hash", entry.prev_hash ?? "(genesis / null)"],
+        ["algorithm / key_id", parsed ? `${parsed.algorithm || "-"} / ${parsed.key_id || "-"}` : "-"],
+        ["notes", entry.notes || "-"],
+      ];
+      const summary = document.getElementById("inspSummary");
+      summary.textContent = "";
+      for (const [k, v] of summaryItems) {
+        summary.appendChild(el("div", { className: "summary-item" }, [
+          el("span", { textContent: k }),
+          el("strong", { textContent: String(v) }),
+        ]));
+      }
+
+      const prettyText = parsed !== null ? JSON.stringify(parsed, null, 2) : blob.raw_text;
+      document.getElementById("inspPrettyPre").textContent = prettyText;
+      document.getElementById("inspRawPre").textContent = blob.raw_text;
+      document.getElementById("inspCompareWorm").textContent = prettyText;
+      document.getElementById("inspCompareMongo").textContent = blob.mongo_doc
+        ? JSON.stringify(blob.mongo_doc, null, 2)
+        : "No matching document found in MongoDB for this WORM blob.";
+      applyInspectorMode();
+    }
+
+    async function loadWormBlob(name) {
+      wormState.selectedName = name;
+      try {
+        const resp = await fetch(`/api/worm/blob?name=${encodeURIComponent(name)}`, { cache: "no-store" });
+        if (!resp.ok) {
+          const detail = await resp.text();
+          throw new Error(`HTTP ${resp.status}: ${detail}`);
+        }
+        const blob = await resp.json();
+        setError("");
+        renderBlobInspector(blob);
+      } catch (err) {
+        setError(`Failed to read WORM blob: ${err.message || err}`);
+      }
+    }
+
+    async function refresh() {
+      try {
+        const resp = await fetch("/api/dashboard", { cache: "no-store" });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const data = await resp.json();
+        lastSnapshot = data;
+        setError("");
+        renderKpis(data);
+        renderReplicas(data.replicas || [], data.stats_ledger_id || "latencystats", data.app_id || "");
+        renderStress(data.stress || {}, data.app_id || "");
+        renderMultiLedgers(data.multi_ledgers || {}, data.app_id || "");
+        renderQuickJumps(data);
+      } catch (err) {
+        setError(`Failed to load dashboard: ${err.message || err}`);
+      }
+    }
+
+    document.getElementById("tabOverviewBtn").addEventListener("click", () => setActiveTab("overview"));
+    document.getElementById("tabWormBtn").addEventListener("click", () => setActiveTab("worm"));
+    document.getElementById("refreshBtn").addEventListener("click", () => {
+      if (wormState.activeTab === "worm") loadWormPrefix(wormState.prefix);
+      else refresh();
+    });
+    document.getElementById("wormRefreshBtn").addEventListener("click", () => loadWormPrefix(wormState.prefix));
+    document.getElementById("wormOrder").addEventListener("change", (ev) => {
+      wormState.order = ev.target.value;
+      loadWormPrefix(wormState.prefix, { resetOffset: true });
+    });
+    document.getElementById("wormSearch").addEventListener("input", (ev) => {
+      wormState.search = ev.target.value;
+      loadWormPrefix(wormState.prefix, { resetOffset: true });
+    });
+    document.getElementById("wormPrevBtn").addEventListener("click", () => {
+      wormState.offset = Math.max(0, wormState.offset - wormState.limit);
+      loadWormPrefix(wormState.prefix);
+    });
+    document.getElementById("wormNextBtn").addEventListener("click", () => {
+      wormState.offset += wormState.limit;
+      loadWormPrefix(wormState.prefix);
+    });
+    document.getElementById("modePrettyBtn").addEventListener("click", () => {
+      wormState.viewMode = "pretty";
+      applyInspectorMode();
+    });
+    document.getElementById("modeRawBtn").addEventListener("click", () => {
+      wormState.viewMode = "raw";
+      applyInspectorMode();
+    });
+    document.getElementById("modeCompareBtn").addEventListener("click", () => {
+      wormState.viewMode = "compare";
+      applyInspectorMode();
+    });
+    document.getElementById("copyRawBtn").addEventListener("click", async () => {
+      if (!wormState.currentBlob) return;
+      const btn = document.getElementById("copyRawBtn");
+      try {
+        await navigator.clipboard.writeText(wormState.currentBlob.raw_text);
+        btn.textContent = "Copied";
+        setTimeout(() => { btn.textContent = "Copy Raw"; }, 1200);
+      } catch (_err) {
+        btn.textContent = "Copy failed";
+        setTimeout(() => { btn.textContent = "Copy Raw"; }, 1200);
+      }
+    });
+
+    function syncTimer() {
+      if (timerId) {
+        clearInterval(timerId);
+        timerId = null;
+      }
+      if (document.getElementById("autoRefresh").checked) {
+        timerId = setInterval(() => {
+          if (wormState.activeTab === "overview") refresh();
+        }, 2000);
+      }
+    }
+    document.getElementById("autoRefresh").addEventListener("change", syncTimer);
+
+    refresh();
+    syncTimer();
+  </script>
+</body>
+</html>

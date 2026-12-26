@@ -1,0 +1,161 @@
+name: dapr-ledger-loadtest-direct-worm
+
+# Mode B Direct-to-WORM load test (scalable N writers + 1 DB-backed dashboard reader):
+#   - No Key Vault (unsigned NoopSigner)
+#   - No Pub/Sub broker and no daprd sidecar
+#   - 3 contention tiers across 4 ledgers:
+#       1. latencystats/<replica>     -> uncontended startup baseline + periodic telemetry
+#       2. stress_ledger/hot-stream   -> single-stream max contention across all N replicas
+#       3. ledger_alpha, ledger_beta  -> 20 stream keys each (40 streams total)
+#   - Single read-only dashboard at http://127.0.0.1:8140 (MongoDB metrics + read-only Azurite WORM browser)
+
+x-app-image: &app-image
+  image: ${LOADTEST_DIRECT_WORM_IMAGE:-dapr-ledger-loadtest-direct-worm:local}
+  build:
+    context: ../..
+    dockerfile: playground/loadtest_direct_worm/Dockerfile
+    args:
+      DAPR_LEDGER_SPEC: ${DAPR_LEDGER_SPEC:-/tmp/dapr-ledger-src[mongo,azure,fastapi]}
+
+x-hardening: &hardening
+  read_only: true
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  tmpfs:
+    - /tmp
+
+x-ledger-config: &ledger-config
+  APP_ID: ${LOADTEST_APP_ID:-direct-worm-loadtest}
+  LOADTEST_LEDGER_IDS: ${LOADTEST_LEDGER_IDS:-ledger_alpha,ledger_beta}
+  LOADTEST_STREAMS_PER_LEDGER: ${LOADTEST_STREAMS_PER_LEDGER:-20}
+  LOADTEST_STREAM_PREFIX: ${LOADTEST_STREAM_PREFIX:-stream-}
+  LOADTEST_STRESS_LEDGER_ID: ${LOADTEST_STRESS_LEDGER_ID:-stress_ledger}
+  LOADTEST_STRESS_STREAM_KEY: ${LOADTEST_STRESS_STREAM_KEY:-hot-stream}
+  LOADTEST_STATS_LEDGER_ID: ${LOADTEST_STATS_LEDGER_ID:-latencystats}
+  LOADTEST_STATS_INTERVAL_SECONDS: ${LOADTEST_STATS_INTERVAL_SECONDS:-10}
+  LOADTEST_DURATION_SECONDS: ${LOADTEST_DURATION_SECONDS:-600}
+  MONGO_URI: ${MONGO_URI:-mongodb://mongo:27017}
+  MONGO_DB: ${LOADTEST_MONGO_DB:-dapr_ledger_direct_worm}
+  MONGO_MAX_POOL_SIZE: ${MONGO_MAX_POOL_SIZE:-5}
+
+x-writer-env: &writer-env
+  <<: *ledger-config
+  MONGO_AUTO_CREATE_INDEXES: "true"
+  AZURE_STORAGE_CONNECTION_STRING: "DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://azurite:10000/devstoreaccount1;"
+  CHECKPOINTS_CONTAINER: ${CHECKPOINTS_CONTAINER:-checkpoints}
+  AZURE_ENSURE_CONTAINER: "true"
+  LOADTEST_REPLICA_RPS: ${LOADTEST_REPLICA_RPS:-5}
+  LOADTEST_CONCURRENCY: ${LOADTEST_CONCURRENCY:-4}
+  LOADTEST_MAX_CONFLICT_RETRIES: ${LOADTEST_MAX_CONFLICT_RETRIES:-0}
+  LOADTEST_STRESS_RPS: ${LOADTEST_STRESS_RPS:-2}
+  LOADTEST_STRESS_MAX_RETRIES: ${LOADTEST_STRESS_MAX_RETRIES:-8}
+  LOADTEST_BASELINE_WRITES: ${LOADTEST_BASELINE_WRITES:-5}
+  LOADTEST_OUTBOX_INTERVAL_SECONDS: ${LOADTEST_OUTBOX_INTERVAL_SECONDS:-1}
+  LOADTEST_OUTBOX_LEASE_TTL_SECONDS: ${LOADTEST_OUTBOX_LEASE_TTL_SECONDS:-15}
+  LOADTEST_AUTO_START: ${LOADTEST_AUTO_START:-true}
+
+services:
+  mongo:
+    image: mongo:8.0
+    restart: unless-stopped
+    volumes:
+      - direct-worm-mongo:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.runCommand({ ping: 1 }).ok"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  azurite:
+    image: mcr.microsoft.com/azure-storage/azurite:latest
+    restart: unless-stopped
+    command:
+      [
+        "azurite-blob",
+        "--blobHost",
+        "0.0.0.0",
+        "--blobPort",
+        "10000",
+        "--location",
+        "/data",
+        "--skipApiVersionCheck",
+        "--silent",
+      ]
+    volumes:
+      - direct-worm-azurite:/data
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "require('net').connect(10000,'127.0.0.1').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))",
+        ]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  writer:
+    <<: [*app-image, *hardening]
+    command: ["python", "/app/loadtest/writer.py"]
+    deploy:
+      replicas: ${LOADTEST_REPLICAS:-5}
+    restart: unless-stopped
+    stop_grace_period: 30s
+    environment:
+      <<: *writer-env
+    depends_on:
+      mongo:
+        condition: service_healthy
+      azurite:
+        condition: service_healthy
+
+  dashboard:
+    <<: [*app-image, *hardening]
+    command: ["python", "/app/loadtest/dashboard_app.py"]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${LOADTEST_DASHBOARD_PORT:-8140}:8000"
+    environment:
+      <<: *ledger-config
+      AZURE_STORAGE_CONNECTION_STRING: "DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://azurite:10000/devstoreaccount1;"
+      CHECKPOINTS_CONTAINER: ${CHECKPOINTS_CONTAINER:-checkpoints}
+      HOST: "0.0.0.0"
+      PORT: "8000"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    depends_on:
+      mongo:
+        condition: service_healthy
+      azurite:
+        condition: service_healthy
+
+  check:
+    <<: [*app-image, *hardening]
+    profiles:
+      - tools
+    entrypoint: ["python", "/app/loadtest/check_gaps.py"]
+    environment:
+      <<: *writer-env
+      CHECK_WAIT_SECONDS: ${CHECK_WAIT_SECONDS:-60}
+    depends_on:
+      mongo:
+        condition: service_healthy
+      azurite:
+        condition: service_healthy
+
+volumes:
+  direct-worm-mongo:
+  direct-worm-azurite:

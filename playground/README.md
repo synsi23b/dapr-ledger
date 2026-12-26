@@ -6,6 +6,7 @@ The playground holds local Compose projects for Docker or Podman. Each project i
 | --- | --- | --- | --- |
 | Basic | [`basic`](basic/README.md) | One producer appends a heartbeat entry every 5 seconds using Redis. Includes the CLI and bad-actor scenarios. | receiver `8000`, Dapr `3500` |
 | Load test | [`loadtest`](loadtest/README.md) | Redis-free ramped scale-out: MongoDB + RabbitMQ + Azurite + Lowkey Vault with `N` worker replicas, p95 ramp reporting, optional chaos script, and a DB/WORM gap checker. | receiver `8100`, control `8090` |
+| Direct-to-WORM load test | [`loadtest_direct_worm`](loadtest_direct_worm/README.md) | Mode B competing-replica test with no Key Vault, no Pub/Sub, and no Dapr sidecar: scalable `N` writers across `latencystats`, `stress_ledger/hot-stream`, and 2×20 multi-stream ledgers + 1 DB-backed dashboard reader. | dashboard `8140` |
 | Benchmark | [`benchmark`](benchmark/README.md) | `timeit` micro-benchmark comparing `dapr-ledger` vs a bare ~50-SLOC MongoDB + Dapr Pub/Sub + local ES256 baseline. | MongoDB `27018`, Dapr `3502` |
 | Failure modes | [`failure-modes`](failure-modes/README.md) | Interactive wizard and per-fault Compose stacks (`fm1`–`fm9`) reproducing and fixing every failure mode from the operations manual. | receiver `8201`–`8209`, Dapr `3601`–`3609` |
 
@@ -22,6 +23,11 @@ docker compose up --build -d          # or: podman compose up --build -d
 
 # Load test (ramped scale-out, then gap check)
 cd playground/loadtest
+docker compose up --build -d
+docker compose run --rm check
+
+# Direct-to-WORM load test (5 competing replicas, 2 ledgers x 20 streams)
+cd playground/loadtest_direct_worm
 docker compose up --build -d
 docker compose run --rm check
 

@@ -1,0 +1,35 @@
+prefix          = "dldw"
+location        = "westeurope"
+container_image = "ghcr.io/<your-org>/dapr-ledger-loadtest-direct-worm:latest"
+
+# MongoDB Atlas M0 free tier connection string
+mongo_uri           = "mongodb+srv://<user>:<password>@<cluster>.mongodb.net/?retryWrites=true&w=majority"
+mongo_db            = "dapr_ledger_direct_worm"
+mongo_max_pool_size = 5
+
+# Scale writers independently (single read-only dashboard reads from MongoDB)
+replica_count    = 5
+duration_seconds = 600
+
+# Tier 1: Uncontended per-replica stats ledger (startup baseline + periodic snapshots)
+stats_ledger_id        = "latencystats"
+stats_interval_seconds = 10
+baseline_writes        = 5
+
+# Tier 2: Single-stream max-contention stress ledger
+stress_ledger_id   = "stress_ledger"
+stress_stream_key  = "hot-stream"
+stress_rps         = 2.0
+stress_max_retries = 8
+
+# Tier 3: Multi-stream contended ledgers (2 ledgers x 20 streams = 40 streams)
+ledger_ids         = ["ledger_alpha", "ledger_beta"]
+streams_per_ledger = 20
+replica_rps        = 5.0
+writer_concurrency = 4
+
+# Optional: set > 0 for an unlocked retention policy (keep 0 for instant terraform destroy)
+worm_immutability_days = 0
+
+# Optional: allow your workstation IP to inspect blobs directly in Azure Portal / CLI
+allowed_client_ips = []
