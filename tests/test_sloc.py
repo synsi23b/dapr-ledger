@@ -13,7 +13,7 @@ SRC_DIR = Path(__file__).resolve().parents[1] / "src" / "dapr_ledger"
 CORE_SLOC_BUDGET: dict[str, int] = {
     "__init__.py": 139,
     "_internal.py": 237,
-    "allowlist.py": 206,
+    "allowlist.py": 229,
     "attestation.py": 315,
     "dapr_http.py": 454,
     "checkpoint.py": 476,
@@ -35,7 +35,7 @@ CORE_SLOC_BUDGET: dict[str, int] = {
     "version.py": 2,
     "worm_state.py": 715,
 }
-MAX_CORE_SLOC = 7766
+MAX_CORE_SLOC = 7789
 
 # Backend/storage adapters, consumer/framework adapters, tools, and test doubles.
 # Capped per-file so existing adapters do not bloat; adding a new backend only

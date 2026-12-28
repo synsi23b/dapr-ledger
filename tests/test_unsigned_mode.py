@@ -37,6 +37,7 @@ from dapr_ledger.models import (
     StreamSnapshotData,
 )
 from dapr_ledger.reconcile_io import ReconcileGateConfig, open_gate_resources
+from dapr_ledger.reference.auth import AuthConfig
 from dapr_ledger.reference.config import ReferenceConfig, insecure_settings
 from dapr_ledger.signing import SignerKeyResolver, is_authorized_signer, is_supported_algorithm
 from dapr_ledger.testing import InMemoryCheckpointStorage, InMemoryLedgerStorage
@@ -367,7 +368,7 @@ class TestUnsignedPrimitives(unittest.IsolatedAsyncioTestCase):
 
         cfg_prod = ReferenceConfig(
             storage_backend="file",
-            auth_mode="entra",
+            auth=AuthConfig(mode="entra"),
             key_resolver_backend="none",
             app_api_token="test-token",
             insecure_dev=False,
@@ -377,7 +378,7 @@ class TestUnsignedPrimitives(unittest.IsolatedAsyncioTestCase):
 
         cfg_dev = ReferenceConfig(
             storage_backend="memory",
-            auth_mode="local",
+            auth=AuthConfig(mode="local"),
             key_resolver_backend="none",
             app_api_token="test-token",
             insecure_dev=True,

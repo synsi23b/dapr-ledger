@@ -5,11 +5,9 @@ import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import cast
 
 from dapr_ledger.allowlist import AllowlistPolicy
 from dapr_ledger.config import (
-    build_allowlist_policy,
     build_key_resolver,
     parse_env_bool,
     parse_reload_interval,
@@ -21,7 +19,7 @@ from dapr_ledger.config import (
 from dapr_ledger.dapr_http import validate_path_segment
 from dapr_ledger.dapr_state import DaprStateCheckpointStorage
 from dapr_ledger.file_storage import FileCheckpointStorage
-from dapr_ledger.reference.auth import Authenticator
+from dapr_ledger.reference.auth import AuthConfig, Authenticator
 from dapr_ledger.signing import KeyResolver, NoopKeyResolver
 from dapr_ledger.storage import CheckpointStorage
 from dapr_ledger.testing import InMemoryCheckpointStorage
@@ -96,7 +94,9 @@ class ReferenceConfig:
     startup_retry_delay_seconds: float = 1.0
     host: str = _DEFAULT_HOST
     port: int = 8000
-    auth_mode: str = "local"
+    auth: AuthConfig = field(default_factory=AuthConfig)
+    allowlist_json: str | None = None
+    allowlist_path: Path | None = None
     read_role: str | None = None
     allowed_vault_hosts: tuple[str, ...] = ()
     allowed_key_names: tuple[str, ...] = ()
@@ -108,11 +108,10 @@ class ReferenceConfig:
     dashboard_enabled: bool = False
     log_format: str = "text"
     insecure_dev: bool = False
-    _environ: dict[str, str] = field(default_factory=dict, repr=False)
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> ReferenceConfig:
-        env = dict(os.environ if environ is None else environ)
+        env = os.environ if environ is None else environ
 
         conn_str = env.get("AZURE_STORAGE_CONNECTION_STRING", "").strip() or None
         account_url = env.get("AZURE_STORAGE_ACCOUNT_URL", "").strip() or None
@@ -184,6 +183,10 @@ class ReferenceConfig:
         if log_format not in ("text", "json"):
             raise ValueError(f"Unsupported LOG_FORMAT: {log_format!r} (expected 'text' or 'json')")
 
+        allowlist_json = env.get("ALLOWLIST_JSON", "").strip() or None
+        allowlist_path_raw = env.get("ALLOWLIST_PATH", "").strip()
+        auth = AuthConfig.from_env(env)
+
         return cls(
             storage_backend=storage_backend,
             azure_connection_string=conn_str,
@@ -218,7 +221,9 @@ class ReferenceConfig:
             startup_retry_delay_seconds=retry_delay,
             host=env.get("HOST", _DEFAULT_HOST).strip() or _DEFAULT_HOST,
             port=port,
-            auth_mode=env.get("AUTH_MODE", "local").strip().lower() or "local",
+            auth=auth,
+            allowlist_json=allowlist_json,
+            allowlist_path=Path(allowlist_path_raw) if allowlist_path_raw else None,
             read_role=env.get("READ_ROLE", "").strip() or None,
             allowed_vault_hosts=split_env_csv(env.get("KEY_VAULT_ALLOWED_HOSTS")),
             allowed_key_names=split_env_csv(env.get("KEY_VAULT_ALLOWED_KEY_NAMES")),
@@ -230,7 +235,6 @@ class ReferenceConfig:
             dashboard_enabled=parse_env_bool(env.get("DASHBOARD_ENABLED"), default=False),
             log_format=log_format,
             insecure_dev=parse_env_bool(env.get(INSECURE_DEV_ENV), default=False),
-            _environ=env,
         )
 
     def build_storage(self) -> CheckpointStorage:
@@ -270,15 +274,13 @@ class ReferenceConfig:
         )
 
     def build_policy(self) -> AllowlistPolicy:
-        return cast(
-            AllowlistPolicy,
-            build_allowlist_policy(
-                self._environ,
-                insecure_dev=self.insecure_dev,
-                reload_interval_seconds=self.allowlist_reload_interval_seconds,
-                forbid_unsigned=not self.insecure_dev,
-            ),
+        return AllowlistPolicy.from_source(
+            allowlist_json=self.allowlist_json,
+            allowlist_path=self.allowlist_path,
+            strict=not self.insecure_dev,
+            forbid_unsigned=not self.insecure_dev,
+            reload_interval_seconds=self.allowlist_reload_interval_seconds,
         )
 
     def build_authenticator(self) -> Authenticator:
-        return Authenticator.from_env(self._environ)
+        return self.auth.build()

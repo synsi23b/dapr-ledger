@@ -860,7 +860,7 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
             from fastapi.testclient import TestClient
 
             from dapr_ledger.reference.app import create_app
-            from dapr_ledger.reference.auth import Authenticator
+            from dapr_ledger.reference.auth import AuthConfig, Authenticator
             from dapr_ledger.reference.config import ReferenceConfig
 
             with tempfile.TemporaryDirectory() as td:
@@ -868,7 +868,7 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
                 resolver = SignerKeyResolver(signer)
                 cfg = ReferenceConfig(
                     insecure_dev=True,
-                    auth_mode="insecure-headers",
+                    auth=AuthConfig(mode="insecure-headers"),
                     app_api_token="dev-tok",
                 )
                 app = create_app(

@@ -66,7 +66,7 @@ class AllowlistPolicy:
         *,
         source_path: Path | str | None = None,
         reload_interval_seconds: float | None = None,
-        strict: bool = True,
+        strict: bool = False,
         forbid_unsigned: bool = False,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -89,14 +89,17 @@ class AllowlistPolicy:
         )
 
     def _validate_config(self, cfg: AllowlistConfig) -> None:
+        if self._strict and cfg.allow_all_local and not cfg.apps:
+            raise ValueError(
+                "allow_all_local without apps accepts any producer; "
+                "use AllowlistPolicy.from_env_insecure_dev() for local development"
+            )
         if self._forbid_unsigned and any(e.allow_unsigned for e in cfg.apps.values()):
             raise ValueError("allowlist sets allow_unsigned=true (rejected when forbid_unsigned)")
 
     def _load_from_disk(self, path: Path) -> AllowlistConfig:
         data = json.loads(path.read_text(encoding="utf-8"))
         cfg = AllowlistConfig.model_validate(data)
-        if self._strict and cfg.allow_all_local and not cfg.apps:
-            raise ValueError("allow_all_local without apps rejected in strict mode")
         self._validate_config(cfg)
         return cfg
 
@@ -158,19 +161,51 @@ class AllowlistPolicy:
 
     @staticmethod
     def _load_allowlist_source(
-        environ: Mapping[str, str] | None = None,
+        *,
+        allowlist_json: str | None = None,
+        allowlist_path: Path | str | None = None,
     ) -> tuple[AllowlistConfig | None, Path | None]:
-        env = os.environ if environ is None else environ
-        raw_json = env.get("ALLOWLIST_JSON", "").strip()
-        raw_path = env.get("ALLOWLIST_PATH", "").strip()
-
+        raw_json = (allowlist_json or "").strip()
         if raw_json:
             return AllowlistConfig.model_validate_json(raw_json), None
+        raw_path = str(allowlist_path).strip() if allowlist_path is not None else ""
         if raw_path:
             path = Path(raw_path)
             data = json.loads(path.read_text(encoding="utf-8"))
             return AllowlistConfig.model_validate(data), path
         return None, None
+
+    @classmethod
+    def from_source(
+        cls,
+        *,
+        allowlist_json: str | None = None,
+        allowlist_path: Path | str | None = None,
+        strict: bool = True,
+        forbid_unsigned: bool = False,
+        reload_interval_seconds: float | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> AllowlistPolicy:
+        """Build AllowlistPolicy from explicit JSON or file path with unified guards."""
+        cfg, source_path = cls._load_allowlist_source(
+            allowlist_json=allowlist_json, allowlist_path=allowlist_path
+        )
+        if cfg is None:
+            if strict:
+                raise ValueError(
+                    "ALLOWLIST_JSON or ALLOWLIST_PATH is required "
+                    "(use AllowlistPolicy.from_env_insecure_dev() for local development)"
+                )
+            logger.warning("No allowlist configured: accepting any producer (insecure dev mode)")
+            cfg = AllowlistConfig(allow_all_local=True)
+        return cls(
+            cfg,
+            source_path=source_path,
+            reload_interval_seconds=reload_interval_seconds if source_path is not None else None,
+            strict=strict,
+            forbid_unsigned=forbid_unsigned,
+            clock=clock,
+        )
 
     @classmethod
     def _from_env_common(
@@ -182,35 +217,24 @@ class AllowlistPolicy:
         reload_interval_seconds: float | None,
         clock: Callable[[], float],
     ) -> AllowlistPolicy:
-        cfg, source_path = cls._load_allowlist_source(environ)
-        if cfg is None:
-            if strict:
-                raise ValueError(
-                    "ALLOWLIST_JSON or ALLOWLIST_PATH is required "
-                    "(use AllowlistPolicy.from_env_insecure_dev() for local development)"
-                )
-            logger.warning("No allowlist configured: accepting any producer (insecure dev mode)")
-            cfg = AllowlistConfig(allow_all_local=True)
-        elif strict and cfg.allow_all_local and not cfg.apps:
-            raise ValueError(
-                "allow_all_local without apps accepts any producer; "
-                "use AllowlistPolicy.from_env_insecure_dev() for local development"
-            )
-        if source_path is None:
-            return cls(cfg, strict=strict, forbid_unsigned=forbid_unsigned)
         env = os.environ if environ is None else environ
+        raw_json = env.get("ALLOWLIST_JSON", "").strip() or None
+        raw_path = env.get("ALLOWLIST_PATH", "").strip() or None
         raw_interval = env.get("ALLOWLIST_RELOAD_INTERVAL_SECONDS")
         interval = (
             parse_reload_interval(raw_interval)
-            if raw_interval is not None and raw_interval.strip()
+            if raw_json is None
+            and raw_path is not None
+            and raw_interval is not None
+            and raw_interval.strip()
             else reload_interval_seconds
         )
-        return cls(
-            cfg,
-            source_path=source_path,
-            reload_interval_seconds=interval,
+        return cls.from_source(
+            allowlist_json=raw_json,
+            allowlist_path=raw_path,
             strict=strict,
             forbid_unsigned=forbid_unsigned,
+            reload_interval_seconds=interval,
             clock=clock,
         )
 

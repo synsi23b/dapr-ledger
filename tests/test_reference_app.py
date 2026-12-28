@@ -2285,6 +2285,8 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 self.assertIsInstance(app.state.observed_handler, ObservedBytesHandler)
 
     def test_f6_env_loaded_allow_unsigned_blocked_in_production_and_warned_in_dev(self) -> None:
+        from dapr_ledger.reference.auth import AuthConfig
+
         with tempfile.TemporaryDirectory() as td:
             pub_path = Path(td) / "k.pub.pem"
             LocalSigner(Path(td) / "k.pem", public_key_export_path=pub_path)
@@ -2301,10 +2303,9 @@ class TestReferenceFastApiApp(unittest.TestCase):
                     "ALLOWLIST_JSON": allowlist_json,
                 }
             )
-            prod_app = create_app(config=prod_cfg)
+            self.assertFalse(hasattr(prod_cfg, "_environ"))
             with self.assertRaisesRegex(ValueError, "allow_unsigned=true"):
-                with TestClient(prod_app):
-                    pass
+                create_app(config=prod_cfg)
 
             dev_cfg = ReferenceConfig.from_env(
                 {
@@ -2317,11 +2318,58 @@ class TestReferenceFastApiApp(unittest.TestCase):
                     "ALLOWLIST_JSON": allowlist_json,
                 }
             )
-            dev_app = create_app(config=dev_cfg)
             with self.assertLogs("dapr_ledger.reference.app", level="WARNING") as logs:
+                dev_app = create_app(config=dev_cfg)
+            self.assertTrue(any("allow_unsigned=true" in m for m in logs.output))
+            with self.assertNoLogs("dapr_ledger.reference.app", level="WARNING"):
                 with TestClient(dev_app) as client:
                     self.assertEqual(client.get("/health").status_code, 200)
-            self.assertTrue(any("allow_unsigned=true" in m for m in logs.output))
+
+            # Direct construction without from_env() builds both Authenticator and AllowlistPolicy
+            direct_cfg = ReferenceConfig(
+                storage_backend="file",
+                checkpoint_dir=Path(td) / "cp",
+                auth=AuthConfig(mode="easyauth"),
+                app_api_token="prod-tok",
+                allowlist_json=json.dumps(
+                    {"apps": {"app1": {"ledgers": ["orders"], "key_ids": ["k1"]}}}
+                ),
+            )
+            self.assertEqual(direct_cfg.build_authenticator().mode, "easyauth")
+            self.assertTrue(direct_cfg.build_policy().is_authorized("app1", "orders", "k1"))
+
+            # Valid prod storage/auth/resolver with missing allowlist fails eagerly in create_app()
+            missing_allow_cfg = ReferenceConfig(
+                storage_backend="file",
+                checkpoint_dir=Path(td) / "cp",
+                auth=AuthConfig(mode="easyauth"),
+                app_api_token="prod-tok",
+                local_public_key_path=pub_path,
+            )
+            with self.assertRaisesRegex(ValueError, "ALLOWLIST_JSON or ALLOWLIST_PATH"):
+                create_app(config=missing_allow_cfg)
+
+            # Production ReferenceConfig.build_policy() rejects hot-reload to unsafe allowlists
+            allow_path = Path(td) / "allow.json"
+            valid_json = json.dumps({"apps": {"app1": {"ledgers": ["orders"], "key_ids": ["k1"]}}})
+            allow_path.write_text(valid_json, encoding="utf-8")
+            hot_prod_cfg = ReferenceConfig(
+                storage_backend="file",
+                checkpoint_dir=Path(td) / "cp",
+                auth=AuthConfig(mode="easyauth"),
+                app_api_token="prod-tok",
+                allowlist_path=allow_path,
+                allowlist_reload_interval_seconds=0.0,
+            )
+            hot_pol = hot_prod_cfg.build_policy()
+            allow_path.write_text(allowlist_json, encoding="utf-8")
+            self.assertFalse(hot_pol.reload(force=True))
+            allow_path.write_text(json.dumps({"allow_all_local": True}), encoding="utf-8")
+            self.assertFalse(hot_pol.reload(force=True))
+
+            # AllowlistPolicy.from_source() works directly without touching os.environ
+            src_pol = AllowlistPolicy.from_source(allowlist_json=valid_json)
+            self.assertTrue(src_pol.is_authorized("app1", "orders", "k1"))
 
 
 if __name__ == "__main__":

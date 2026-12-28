@@ -449,7 +449,7 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
             ),
         )
         env_json, _ = AllowlistPolicy._load_allowlist_source(
-            {"ALLOWLIST_JSON": AllowlistConfig(allow_all_local=True).model_dump_json()}
+            allowlist_json=AllowlistConfig(allow_all_local=True).model_dump_json()
         )
         assert env_json is not None and env_json.allow_all_local
 
