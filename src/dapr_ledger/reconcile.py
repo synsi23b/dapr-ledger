@@ -946,14 +946,34 @@ class Reconciler:
             probes = [
                 v for v in ((prod_ver or 0) + 1, prod_ver, pinned, 1) if v is not None and v >= 1
             ]
-            cursor = (
-                await worm_reader.resolve_tip(
-                    self._app_id,
-                    ledger_id,
-                    stream_key,
-                    probe_versions=probes,
+            tip = await worm_reader.resolve_tip(
+                self._app_id,
+                ledger_id,
+                stream_key,
+                probe_versions=probes,
+            )
+            cursor = tip.cursor
+            if tip.halt is not None or (cursor is not None and cursor.status == "halted"):
+                return StreamEvidence(
+                    app_id=self._app_id,
+                    ledger_id=ledger_id,
+                    stream_key=stream_key,
+                    policy_status=_CLEAN_POLICY,
+                    cursor=cursor,
+                    halt_incident=tip.halt,
+                    is_halted=True,
+                    halted_reason=(
+                        tip.halt.reason
+                        if tip.halt is not None
+                        else (cursor.halted_reason if cursor is not None else None)
+                        or "stream_halted"
+                    ),
+                    worm_head_version=(
+                        tip.halt.version
+                        if tip.halt is not None
+                        else (cursor.last_version or None if cursor is not None else None)
+                    ),
                 )
-            ).cursor
 
         worm_ver = cursor.last_version if cursor is not None else 0
         worm_head_ver = worm_ver if worm_ver > 0 else None
