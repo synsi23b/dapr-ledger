@@ -50,14 +50,11 @@ flowchart TD
     end
 
     subgraph worm_state["worm_state.py (Authoritative WORM Stream State)"]
-        ws_res["resolve_worm_stream (read-only)"]
-        ws_heal["heal_worm_stream (write-back)"]
-        ws_commit["commit_checkpoint / recover_existing_checkpoint"]
-        ws_halt["persist_halted_cursor"]
+        ws_view["WormStreamView (inspect, refresh_cursors, from_records)"]
+        ws_coord["WormStreamCoordinator (heal, recover_checkpoint, commit_checkpoint, halt_stream, list_cursors, is_ledger_empty)"]
         ws_tip["_scan_worm_tip O(log N)"]
-        ws_list["resolve_authoritative_cursors"]
-        ws_res --> ws_tip
-        ws_heal --> ws_tip
+        ws_view --> ws_tip
+        ws_coord --> ws_view
     end
 
     subgraph checkpoint["checkpoint.py (WORM Checkpoint Receiver)"]
@@ -65,7 +62,7 @@ flowchart TD
         cp_run["CheckpointReceiver._run_incoming"]
         cp_sm["CheckpointReceiver._apply_state_machine"]
         cp_empty["CheckpointReceiver._handle_empty_stream"]
-        cp_pers["CheckpointReceiver._persist_checkpoint_and_cursor"]
+        cp_pers["CheckpointReceiver._persist_checkpoint"]
         cp_gap["CheckpointReceiver._defer_version_gap"]
         cp_inc["CheckpointReceiver._drop_with_incident"]
 
@@ -82,9 +79,9 @@ flowchart TD
     end
 
     subgraph incidents["incidents.py (Incidents, Gap Timeouts & Metrics)"]
-        inc_rec["IncidentTracker.record_incident"]
+        inc_rec["IncidentTracker.record_incident (non-halting)"]
+        inc_halt["IncidentTracker.record_halt_incident (required on_halted hook)"]
         inc_gap["IncidentTracker.defer_entry_gap / check_gap_timeout"]
-        inc_heal["IncidentTracker.heal_stream"]
         inc_met["IncidentTracker.build_metrics_summary"]
         inc_gap --> inc_rec
     end

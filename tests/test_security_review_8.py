@@ -30,7 +30,7 @@ from dapr_ledger.testing import (  # noqa: E402
     InMemoryLedgerStorage,
 )
 from dapr_ledger.worm_readers import FileWormReader  # noqa: E402
-from dapr_ledger.worm_state import heal_worm_stream  # noqa: E402
+from dapr_ledger.worm_state import WormStreamCoordinator  # noqa: E402
 
 
 class _ConcurrentHaltCpStorage(InMemoryCheckpointStorage):
@@ -181,10 +181,10 @@ class TestSecurityReview8(unittest.IsolatedAsyncioTestCase):
         # Delete mutable cursor so _recover runs via probe_versions
         cp_store.cursors.clear()
         cp_store.inject_halt_on_next_put_cursor = True
-        st = await heal_worm_stream(cp_store, "app1", "orders", "s1", probe_versions=(1,))
+        st = await WormStreamCoordinator(cp_store).heal("app1", "orders", "s1", hint=1)
         self.assertEqual(st.status, "halted")
+        assert st.status == "halted"
         self.assertIsNotNone(st.halt_incident)
-        assert st.cursor is not None
         self.assertEqual(st.cursor.status, "halted")
 
         # Uncorroborated halted cursor recovery hitting concurrent halt CAS
@@ -195,8 +195,9 @@ class TestSecurityReview8(unittest.IsolatedAsyncioTestCase):
         assert cur is not None
         await cp_store2.put_cursor(cur.model_copy(update={"status": "halted"}), etag)
         cp_store2.inject_halt_on_next_put_cursor = True
-        st2 = await heal_worm_stream(cp_store2, "app1", "orders", "s1", probe_versions=(1,))
+        st2 = await WormStreamCoordinator(cp_store2).heal("app1", "orders", "s1", hint=1)
         self.assertEqual(st2.status, "halted")
+        assert st2.status == "halted"
         self.assertIsNotNone(st2.halt_incident)
 
         # Mismatched active cursor recovery hitting concurrent halt CAS
@@ -207,8 +208,9 @@ class TestSecurityReview8(unittest.IsolatedAsyncioTestCase):
         assert cur3 is not None
         await cp_store3.put_cursor(cur3.model_copy(update={"last_entry_hash": "bad"}), etag3)
         cp_store3.inject_halt_on_next_put_cursor = True
-        st3 = await heal_worm_stream(cp_store3, "app1", "orders", "s1", probe_versions=(1,))
+        st3 = await WormStreamCoordinator(cp_store3).heal("app1", "orders", "s1", hint=1)
         self.assertEqual(st3.status, "halted")
+        assert st3.status == "halted"
         self.assertIsNotNone(st3.halt_incident)
 
     async def test_f2_reconcile_gate_producer_ahead_prefix_and_missing_head(self) -> None:

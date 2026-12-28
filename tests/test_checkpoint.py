@@ -639,32 +639,36 @@ class TestCheckpointReceiver(unittest.IsolatedAsyncioTestCase):
                 updated_at="2026-12-12T12:00:00Z",
             )
             await cp_storage.put_cursor(halted_cur, None)
-            from dapr_ledger.worm_state import heal_worm_stream, persist_halted_cursor
+            from dapr_ledger.worm_state import EmptyStream
 
-            got_h, _ = await persist_halted_cursor(
-                receiver._storage,
-                "app1",
-                "orders",
-                "s-halted",
-                start_version=1,
-                reason="r",
-                halted_at="2026-12-12T12:00:00Z",
-                cursor=halted_cur,
-                etag=None,
-                fetch_first=False,
+            halted_entry = LedgerEntryData(
+                app_id="app1",
+                ledger_id="orders",
+                ledger_module_version="0.1.0",
+                stream_key="s-halted",
+                version=1,
+                schema_version=0,
+                allow_chain_reset=False,
+                actor="svc",
+                notes="n1",
+                timestamp="2026-12-12T12:00:00Z",
+                prev_hash=None,
+                payload={"v": 1},
             )
-            self.assertEqual(got_h.status, "halted")
+            inc = await receiver._worm.halt_stream(reason="r", raw_event={}, entry=halted_entry)
+            self.assertTrue(inc.halted)
+            after_h, _ = await cp_storage.get_cursor("app1", "orders", "s-halted")
+            assert after_h is not None
+            self.assertEqual((after_h.status, after_h.halted_reason), ("halted", "manual_halt"))
 
             # Orphan active cursor with no WORM checkpoints resolves as empty
             orphan_cur = halted_cur.model_copy(
                 update={"stream_key": "s-orphan", "status": "active", "halted_reason": None}
             )
             await cp_storage.put_cursor(orphan_cur, None)
-            orphan_state = await heal_worm_stream(receiver._storage, "app1", "orders", "s-orphan")
-            self.assertEqual(
-                (orphan_state.status, orphan_state.cursor, orphan_state.tip),
-                ("empty", None, None),
-            )
+            orphan_state = await receiver._worm.heal("app1", "orders", "s-orphan")
+            self.assertIsInstance(orphan_state, EmptyStream)
+            self.assertIsNone(orphan_state.cursor)
 
             # prev_hash_mismatch on v4 when v1..v3 exist: sign valid v4 with wrong prev_hash
             bad_v4_ed = LedgerEntryData(

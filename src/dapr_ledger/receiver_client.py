@@ -23,7 +23,7 @@ from dapr_ledger.models import (
 )
 from dapr_ledger.storage import halt_stream_id, validate_incident_limit
 from dapr_ledger.worm import CursorTipWormReader, DiscoveredStreams
-from dapr_ledger.worm_state import resolve_worm_stream
+from dapr_ledger.worm_state import WormStreamView
 
 _TRANSIENT_HTTP_STATUSES = frozenset({429, 502, 503, 504})
 _CURSOR_PROBE_CONCURRENCY = 16
@@ -332,40 +332,6 @@ class CheckpointReceiverClient(CursorTipWormReader):
             if not page.has_more or not page.items:
                 break
             offset += len(page.items)
-        sem = asyncio.Semaphore(_CURSOR_PROBE_CONCURRENCY)
-
-        async def _refresh(cursor: StreamCursor) -> StreamCursor | None:
-            if cursor.status == "halted":
-                return cursor
-            async with sem:
-                state = await resolve_worm_stream(
-                    self,
-                    cursor.app_id,
-                    cursor.ledger_id,
-                    cursor.stream_key,
-                    probe_versions=(1, cursor.start_version, cursor.last_version),
-                    fast_forward=True,
-                    known_cursor=cursor,
-                    known_halt=None,
-                )
-                if state.cursor is not None:
-                    return state.cursor
-                server_cur, _ = await self.get_cursor(
-                    cursor.app_id, cursor.ledger_id, cursor.stream_key
-                )
-                if server_cur is None or server_cur.status == "halted":
-                    return server_cur
-                verified = await resolve_worm_stream(
-                    self,
-                    cursor.app_id,
-                    cursor.ledger_id,
-                    cursor.stream_key,
-                    probe_versions=(1, server_cur.start_version, server_cur.last_version),
-                    fast_forward=True,
-                    known_cursor=server_cur,
-                    known_halt=None,
-                )
-            return verified.cursor
-
-        gathered = await asyncio.gather(*(_refresh(c) for c in cursors))
-        return [c for c in gathered if c is not None]
+        return await WormStreamView(self).refresh_cursors(
+            cursors, concurrency=_CURSOR_PROBE_CONCURRENCY
+        )

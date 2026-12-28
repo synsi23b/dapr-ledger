@@ -56,7 +56,7 @@ from dapr_ledger.worm_publisher import (
     InMemoryWormPublisher,
 )
 from dapr_ledger.worm_readers import AzureBlobWormReader
-from dapr_ledger.worm_state import _active_cursor, heal_worm_stream
+from dapr_ledger.worm_state import WormStreamCoordinator, _active_cursor
 
 APP = "app1"
 LEDGER = "orders"
@@ -122,6 +122,8 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
             # Delete mutable cursor so heal_worm_stream recovers found = cp3
             cp.cursors.clear()
 
+            coord = WormStreamCoordinator(cp)
+
             # 1) Downgraded cursor (v1 < found v3) on CAS conflict must raise
             cur1 = _active_cursor(cp1)
             with (
@@ -131,7 +133,7 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
                 ),
                 self.assertRaises(PreconditionFailedError),
             ):
-                await heal_worm_stream(cp, APP, LEDGER, STREAM, probe_versions=(1,))
+                await coord.heal(APP, LEDGER, STREAM, hint=1)
 
             # 2) Tampered metadata at matching version (v3 with bogus start_version/hashes)
             tampered_cur3 = _active_cursor(cp3).model_copy(
@@ -144,7 +146,7 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
                 ),
                 self.assertRaises(PreconditionFailedError),
             ):
-                await heal_worm_stream(cp, APP, LEDGER, STREAM, probe_versions=(1,))
+                await coord.heal(APP, LEDGER, STREAM, hint=1)
 
             # 3) Missing cursor on CAS conflict during recovery must raise PreconditionFailedError
             with (
@@ -154,7 +156,7 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
                 ),
                 self.assertRaises(PreconditionFailedError),
             ):
-                await heal_worm_stream(cp, APP, LEDGER, STREAM, probe_versions=(1,))
+                await coord.heal(APP, LEDGER, STREAM, hint=1)
 
             # 4) Concurrent advance to an unbacked version (v99) must raise PreconditionFailedError
             unbacked = StreamCursor(
@@ -175,7 +177,7 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
                 ),
                 self.assertRaises(PreconditionFailedError),
             ):
-                await heal_worm_stream(cp, APP, LEDGER, STREAM, probe_versions=(1,))
+                await coord.heal(APP, LEDGER, STREAM, hint=1)
 
             # 5) Legitimate concurrent advance from v2 -> v3 matching WORM cp3 succeeds
             cur2 = _active_cursor(cp2)
@@ -189,9 +191,9 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
                     return_value=(cur3, "e-3", False),
                 ),
             ):
-                st = await heal_worm_stream(cp, APP, LEDGER, STREAM, fast_forward=True)
+                st = await coord.heal(APP, LEDGER, STREAM)
             self.assertEqual(st.status, "active")
-            assert st.cursor is not None and st.tip is not None
+            assert st.status == "active"
             self.assertEqual(st.cursor.last_version, 3)
             self.assertEqual(st.tip.entry.version, 3)
             self.assertEqual(cur2.last_version, 2)

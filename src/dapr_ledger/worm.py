@@ -33,9 +33,9 @@ from dapr_ledger.verification import (
     verify_entry,
 )
 from dapr_ledger.worm_state import (
-    resolve_authoritative_cursors,
-    resolve_worm_stream,
-    synthesize_cursor,
+    HaltedStream,
+    WormStreamCoordinator,
+    WormStreamView,
 )
 
 WormRecord = CheckpointRecord | LedgerEntryAppendedEvent
@@ -488,20 +488,14 @@ class CursorTipWormReader(WormReader):
         ledger_id: str,
         stream_key: str,
         *,
-        known_cursor: StreamCursor | None = None,
         probe_versions: Sequence[int] = (),
     ) -> WormStreamTip:
         """Resolve authoritative Stream Cursor and Halt Marker read-only."""
-        state = await resolve_worm_stream(
-            self,
-            app_id,
-            ledger_id,
-            stream_key,
-            probe_versions=probe_versions,
-            known_cursor=known_cursor,
-            known_halt=None,
+        state = await WormStreamView(self).inspect(
+            app_id, ledger_id, stream_key, probe_versions=probe_versions
         )
-        return WormStreamTip(cursor=state.cursor, halt=state.halt_incident)
+        halt = state.halt_incident if isinstance(state, HaltedStream) else None
+        return WormStreamTip(cursor=state.cursor, halt=halt)
 
     async def load_stream(
         self,
@@ -535,13 +529,13 @@ class CursorTipWormReader(WormReader):
             check_checkpoint_bounds=True,
         )
         tip = cast(CheckpointRecord, records[-1]) if records else None
-        synth = synthesize_cursor(
-            app_id=app_id,
-            ledger_id=ledger_id,
-            stream_key=stream_key,
+        synth = WormStreamView.from_records(
+            app_id,
+            ledger_id,
+            stream_key,
             tip=tip,
             halt=halt,
-        )
+        ).cursor
         return LoadedWormStream(
             records=records,
             cursor=synth,
@@ -587,10 +581,8 @@ class CheckpointStorageWormReader(CheckpointStreamWormReader):
         list_fn = getattr(self._storage, "list_stream_cursors", None)
         if callable(list_fn):
             return DiscoveredStreams.from_cursors(await list_fn(app_id, ledger_id))
-        cursors = await resolve_authoritative_cursors(
-            cast(CheckpointStorage, self._storage),
-            app_id=app_id,
-            ledger_id=ledger_id,
+        cursors = await WormStreamCoordinator(cast(CheckpointStorage, self._storage)).list_cursors(
+            app_id=app_id, ledger_id=ledger_id
         )
         return DiscoveredStreams.from_cursors(cursors)
 

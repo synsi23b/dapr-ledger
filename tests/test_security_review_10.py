@@ -94,7 +94,6 @@ class TestFinding1UntrustedIncidentIds(unittest.IsolatedAsyncioTestCase):
             app_id="a" * 500,
             ledger_id="l" * 500,
             stream_key="s" * 500,
-            halt_stream=False,
         )
         self.assertLessEqual(len(incident.app_id or ""), 256)
         self.assertLessEqual(len(incident.ledger_id or ""), 256)

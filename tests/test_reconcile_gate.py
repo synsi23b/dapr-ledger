@@ -1256,9 +1256,9 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
 
     async def test_reconcile_gate_final_coverage_edges(self) -> None:
         from dapr_ledger.models import SecurityIncident
-        from dapr_ledger.worm_state import synthesize_cursor
+        from dapr_ledger.worm_state import EmptyStream, HaltedStream, WormStreamView
 
-        # 1. synthesize_cursor with empty records + halt incident & empty records + None
+        # 1. WormStreamView.from_records with empty records + halt incident & empty records + None
         halt_only = SecurityIncident(
             incident_id="h-only",
             detected_at="2026-12-17T00:00:00Z",
@@ -1270,12 +1270,14 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             halted=True,
             raw_event={},
         )
-        self.assertIsNone(synthesize_cursor(app_id="app1", ledger_id="orders", stream_key="hs"))
-        cur_halt = synthesize_cursor(
-            app_id="app1", ledger_id="orders", stream_key="hs", halt=halt_only
+        self.assertIsInstance(
+            WormStreamView.from_records("app1", "orders", "hs"),
+            EmptyStream,
         )
-        self.assertIsNotNone(cur_halt)
-        self.assertEqual(cur_halt.status, "halted")  # type: ignore[union-attr]
+        halted_state = WormStreamView.from_records("app1", "orders", "hs", halt=halt_only)
+        self.assertIsInstance(halted_state, HaltedStream)
+        assert isinstance(halted_state, HaltedStream)
+        self.assertEqual(halted_state.cursor.status, "halted")
 
         # 2. JsonlWormReader blank lines, get_checkpoint, and _ensure_loaded cache hit
         await self.orders.append({"v": 1}, actor="a", notes="v1", stream_key="jl")

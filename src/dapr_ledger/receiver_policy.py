@@ -12,7 +12,7 @@ from dapr_ledger.models import (
 )
 from dapr_ledger.policy import PersistedPolicyState, step_chain_reset_policy
 from dapr_ledger.storage import CheckpointStorage
-from dapr_ledger.worm_state import resolve_authoritative_cursors, resolve_worm_stream
+from dapr_ledger.worm_state import WormStreamCoordinator
 
 logger = logging.getLogger(__name__)
 
@@ -20,9 +20,16 @@ logger = logging.getLogger(__name__)
 class ReceiverChainResetSeal:
     """Enforces the monotonic receiver-side WORM Chain Reset Seal ratchet across Ledgers."""
 
-    def __init__(self, storage: CheckpointStorage, allowlist: AllowlistPolicy) -> None:
+    def __init__(
+        self,
+        storage: CheckpointStorage,
+        allowlist: AllowlistPolicy,
+        *,
+        worm: WormStreamCoordinator | None = None,
+    ) -> None:
         self._storage = storage
         self._allowlist = allowlist
+        self._worm = worm if worm is not None else WormStreamCoordinator(storage, policy=allowlist)
         self._locks: KeyedAsyncLock[tuple[str, str]] = KeyedAsyncLock()
         self._sealed: set[tuple[str, str]] = set()
         self._warned: set[tuple[str, str]] = set()
@@ -100,26 +107,11 @@ class ReceiverChainResetSeal:
                 )
                 if current == "sealed":
                     self._sealed.add(pair)
-            eligible = current == "unset" and is_empty_stream_v1
-            if eligible:
-                for c in await resolve_authoritative_cursors(
-                    self._storage, app_id=app_id, ledger_id=ledger_id
-                ):
-                    if c.status == "halted":
-                        eligible = False
-                        break
-                    st = await resolve_worm_stream(
-                        self._storage,
-                        app_id,
-                        ledger_id,
-                        c.stream_key,
-                        probe_versions=(1, c.start_version, c.last_version),
-                        known_cursor=c,
-                        known_halt=None,
-                    )
-                    if st.status != "empty":
-                        eligible = False
-                        break
+            eligible = (
+                current == "unset"
+                and is_empty_stream_v1
+                and await self._worm.is_ledger_empty(app_id, ledger_id)
+            )
             allow, marker, rejection = step_chain_reset_policy(
                 current, want_reset=True, eligible=eligible, seal_on_strict=True
             )
