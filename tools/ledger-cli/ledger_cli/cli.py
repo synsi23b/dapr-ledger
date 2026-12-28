@@ -11,7 +11,7 @@ from typing import Any
 
 import httpx2
 from dapr_ledger import LedgerRollbackError, LedgerTamperedError
-from dapr_ledger.config import build_allowlist_policy
+from dapr_ledger.allowlist import AllowlistPolicy
 
 from ledger_cli import __version__
 from ledger_cli.attacks import (
@@ -481,7 +481,11 @@ async def _dispatch(args: argparse.Namespace, cfg: CliConfig) -> tuple[int, Any]
     if cmd == "key-info":
         return 0, op_key_info(cfg)
     if cmd == "reconcile":
-        rec_policy = build_allowlist_policy({}, allowlist_path=args.allowlist_path, optional=True)
+        rec_policy = (
+            AllowlistPolicy.from_source(allowlist_path=args.allowlist_path)
+            if args.allowlist_path is not None
+            else None
+        )
         res = await op_reconcile(
             cfg,
             stream=args.stream,

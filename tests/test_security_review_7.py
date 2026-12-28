@@ -40,6 +40,7 @@ from dapr_ledger.models import (
 from dapr_ledger.receiver_client import CheckpointReceiverClient
 from dapr_ledger.reconcile import Reconciler
 from dapr_ledger.reconcile_io import (
+    GateTransports,
     ReconcileGateConfig,
     open_gate_resources,
 )
@@ -918,23 +919,26 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
                         "ALLOW_ALL_LOCAL": "1",
                     },
                 )
-                self.assertIsNone(cfg_cleared.dapr_api_token)
-                self.assertIsNone(cfg_omitted.dapr_api_token)
+                assert cfg_cleared.dapr is not None
+                assert cfg_omitted.dapr is not None
+                self.assertIsNone(cfg_cleared.dapr.api_token)
+                self.assertIsNone(cfg_omitted.dapr.api_token)
 
-                with (
-                    patch("dapr_ledger.dapr_http.DaprHttpClient.wait_for_healthz", new=AsyncMock()),
-                    patch("dapr_ledger.dapr_http.DaprHttpClient.shutdown", new=AsyncMock()),
-                ):
-                    async with open_gate_resources(cfg_cleared) as res:
-                        self.assertIsNone(res.storage._http.api_token)
-                        assert res.publisher is not None
-                        self.assertIsNone(res.publisher.api_token)
+                async with open_gate_resources(
+                    cfg_cleared,
+                    transports=GateTransports(
+                        dapr=httpx2.MockTransport(lambda _req: httpx2.Response(204))
+                    ),
+                ) as res:
+                    self.assertIsNone(res.storage._http.api_token)
+                    assert res.publisher is not None
+                    self.assertIsNone(res.publisher.api_token)
 
             base_env = {
                 "APP_ID": "app1",
                 "LEDGER_IDS": "orders",
-                "WORM_SOURCE": "jsonl",
-                "CHECKPOINT_WORM_FILE": str(jsonl),
+                "WORM_SOURCE": "receiver",
+                "RECEIVER_URL": "http://127.0.0.1:8080",
                 "KEY_RESOLVER_BACKEND": "local",
                 "LOCAL_PUBLIC_KEY_PATH": str(pub_path),
                 "ALLOW_ALL_LOCAL": "1",

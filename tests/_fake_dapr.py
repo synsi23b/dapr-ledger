@@ -38,6 +38,8 @@ class FakeDaprSidecar:
         self.on_before_save: Callable[[list[dict[str, Any]]], None] | None = None
         self.on_publish: Callable[[str, str, dict[str, Any]], Awaitable[None]] | None = None
         self.aclose_count: int = 0
+        self.shutdown_count: int = 0
+        self.healthz_status: int = 204
 
     def transport(self) -> httpx2.AsyncBaseTransport:
         return _RecordingTransport(self)
@@ -82,6 +84,11 @@ class FakeDaprSidecar:
             return httpx2.Response(code, json={"error": "injected"})
 
         path = request.url.path
+        if request.method == "GET" and path == "/v1.0/healthz/outbound":
+            return httpx2.Response(self.healthz_status)
+        if request.method == "POST" and path == "/v1.0/shutdown":
+            self.shutdown_count += 1
+            return httpx2.Response(204)
         if request.method == "POST" and path.startswith("/v1.0/publish/"):
             if self.drop_next_publish:
                 self.drop_next_publish = False

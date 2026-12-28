@@ -5,7 +5,6 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 from dapr_ledger import (
     AllowlistDenialReason,
@@ -21,7 +20,11 @@ from dapr_ledger import (
     Reconciler,
     verify_checkpoint_chain,
 )
-from dapr_ledger.config import build_key_resolver, resolve_key_resolver_backend
+from dapr_ledger.config import (
+    NoopKeyResolverSpec,
+    resolve_key_resolver_backend,
+    resolve_key_resolver_spec,
+)
 from dapr_ledger.errors import KeyNotFoundError
 from dapr_ledger.models import (
     UNSIGNED_ALGORITHM,
@@ -36,7 +39,7 @@ from dapr_ledger.models import (
     StreamSnapshot,
     StreamSnapshotData,
 )
-from dapr_ledger.reconcile_io import ReconcileGateConfig, open_gate_resources
+from dapr_ledger.reconcile_io import GateTransports, ReconcileGateConfig, open_gate_resources
 from dapr_ledger.reference.auth import AuthConfig
 from dapr_ledger.reference.config import ReferenceConfig, insecure_settings
 from dapr_ledger.signing import SignerKeyResolver, is_authorized_signer, is_supported_algorithm
@@ -507,7 +510,8 @@ class TestUnsignedEndToEnd(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             resolve_key_resolver_backend(environ={"KEY_RESOLVER_BACKEND": "none"}), "none"
         )
-        self.assertIsInstance(build_key_resolver(backend="none"), NoopKeyResolver)
+        self.assertIsInstance(resolve_key_resolver_spec(backend="none"), NoopKeyResolverSpec)
+        self.assertIsInstance(resolve_key_resolver_spec(backend="none").build(), NoopKeyResolver)
 
         with tempfile.TemporaryDirectory() as tmp:
             worm_file = Path(tmp) / "worm.jsonl"
@@ -527,7 +531,7 @@ class TestUnsignedEndToEnd(unittest.IsolatedAsyncioTestCase):
                 ],
                 environ={"POSTGRES_DSN": "postgresql://localhost/test"},
             )
-            self.assertEqual(cfg.key_resolver_backend, "none")
+            self.assertIsInstance(cfg.key_resolver, NoopKeyResolverSpec)
 
             cfg_rx = ReconcileGateConfig.from_env_and_args(
                 argv=[
@@ -544,12 +548,10 @@ class TestUnsignedEndToEnd(unittest.IsolatedAsyncioTestCase):
                 ],
                 environ={"POSTGRES_DSN": "postgresql://localhost/test"},
             )
-            fake_pg = InMemoryLedgerStorage()
-            with (
-                patch("dapr_ledger.reconcile_io.PostgresLedgerStorage", return_value=fake_pg),
-                self.assertLogs("dapr_ledger.reconcile_io", level="WARNING") as cm,
-            ):
-                async with open_gate_resources(cfg_rx) as res:
+            with self.assertLogs("dapr_ledger.reconcile_io", level="WARNING") as cm:
+                async with open_gate_resources(
+                    cfg_rx, transports=GateTransports(postgres_pool=object())
+                ) as res:
                     self.assertIsInstance(res.key_resolver, NoopKeyResolver)
             self.assertTrue(any("disables signature verification" in m for m in cm.output))
 

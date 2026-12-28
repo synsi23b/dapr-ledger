@@ -13,8 +13,6 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-import httpx2
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -53,7 +51,12 @@ from dapr_ledger.models import (  # noqa: E402
     StreamCursor,
 )
 from dapr_ledger.reconcile import async_main  # noqa: E402
-from dapr_ledger.reconcile_io import ReconcileGateConfig, open_gate_resources  # noqa: E402
+from dapr_ledger.reconcile_io import (  # noqa: E402
+    DaprStateWormSpec,
+    GateTransports,
+    ReconcileGateConfig,
+    open_gate_resources,
+)
 from dapr_ledger.storage import checkpoint_blob_name  # noqa: E402
 from dapr_ledger.testing import (  # noqa: E402
     InMemoryCheckpointStorage,
@@ -1069,15 +1072,17 @@ class TestCronVerifierAndReconcileGate(unittest.IsolatedAsyncioTestCase):
             ["--worm-source", "dapr", "--worm-statestore", "ws", "--publisher-backend", "none"],
             environ={**base_env, "WORM_KEY_PREFIX": ""},
         )
-        self.assertEqual(cfg_empty.worm_key_prefix, "")
-        self.assertTrue(cfg_empty.has_dapr_sidecar)
+        self.assertIsInstance(cfg_empty.worm, DaprStateWormSpec)
+        self.assertEqual(cfg_empty.worm.worm_key_prefix, "")
+        self.assertIsNotNone(cfg_empty.dapr)
 
         # --worm-key-prefix CLI flag
         cfg_flag = ReconcileGateConfig.from_env_and_args(
             ["--worm-source", "dapr", "--worm-key-prefix", "custom", "--full-verify"],
             environ=base_env,
         )
-        self.assertEqual(cfg_flag.worm_key_prefix, "custom")
+        self.assertIsInstance(cfg_flag.worm, DaprStateWormSpec)
+        self.assertEqual(cfg_flag.worm.worm_key_prefix, "custom")
         self.assertTrue(cfg_flag.full_verify)
 
         # open_gate_resources with WORM_SOURCE=dapr + auto publisher -> DaprStateWormPublisher
@@ -1092,16 +1097,11 @@ class TestCronVerifierAndReconcileGate(unittest.IsolatedAsyncioTestCase):
             environ=base_env,
         )
         sidecar = FakeDaprSidecar("worm-statestore")
-        with (
-            patch.object(DaprHttpClient, "wait_for_healthz", return_value=None),
-            patch(
-                "dapr_ledger.dapr_http.httpx2.AsyncClient",
-                return_value=httpx2.AsyncClient(transport=sidecar.transport()),
-            ),
-        ):
-            async with open_gate_resources(cfg_dapr) as res:
-                self.assertIsInstance(res.publisher, DaprStateWormPublisher)
-                self.assertIsInstance(res.worm_reader, DaprStateWormReader)
+        async with open_gate_resources(
+            cfg_dapr, transports=GateTransports(dapr=sidecar.transport())
+        ) as res:
+            self.assertIsInstance(res.publisher, DaprStateWormPublisher)
+            self.assertIsInstance(res.worm_reader, DaprStateWormReader)
 
         # open_gate_resources publisher_backend=file
         worm_file = self.root / "w.jsonl"
@@ -1121,10 +1121,11 @@ class TestCronVerifierAndReconcileGate(unittest.IsolatedAsyncioTestCase):
             ],
             environ=base_env,
         )
-        with patch("dapr_ledger.reconcile_io.PostgresLedgerStorage"):
-            async with open_gate_resources(cfg_file) as res:
-                self.assertIsInstance(res.publisher, FileWormPublisher)
-                self.assertIsInstance(res.worm_reader, FileWormReader)
+        async with open_gate_resources(
+            cfg_file, transports=GateTransports(postgres_pool=object())
+        ) as res:
+            self.assertIsInstance(res.publisher, FileWormPublisher)
+            self.assertIsInstance(res.worm_reader, FileWormReader)
 
         # open_gate_resources publisher_backend=azure-blob
         cfg_az = ReconcileGateConfig.from_env_and_args(
@@ -1142,19 +1143,48 @@ class TestCronVerifierAndReconcileGate(unittest.IsolatedAsyncioTestCase):
             ],
             environ=base_env,
         )
-        with (
-            patch("dapr_ledger.reconcile_io.PostgresLedgerStorage"),
-            patch(
-                "dapr_ledger.azure._open_blob_service_client",
-                return_value=(FakeBlobServiceClient(), None, False),
+        async with open_gate_resources(
+            cfg_az,
+            transports=GateTransports(
+                postgres_pool=object(),
+                blob_service_client=FakeBlobServiceClient(),
             ),
-        ):
-            async with open_gate_resources(cfg_az) as res:
-                self.assertIsInstance(res.publisher, AzureBlobWormPublisher)
-                self.assertIs(res.publisher._blobs, res.worm_reader._blobs)
+        ) as res:
+            self.assertIsInstance(res.publisher, AzureBlobWormPublisher)
+            self.assertIs(res.publisher._blobs, res.worm_reader._blobs)
 
-        # Missing required args for explicit publisher backends
+        # Missing required args for explicit publisher backends fail eagerly
         for bad_cfg_args in (
+            [
+                "--storage-backend",
+                "postgres",
+                "--postgres-dsn",
+                "postgresql://u:p@localhost/db",
+                "--worm-source",
+                "jsonl",
+                "--worm-jsonl",
+                str(worm_file),
+                "--publisher-backend",
+                "azure-blob",
+            ],
+            [
+                "--storage-backend",
+                "postgres",
+                "--postgres-dsn",
+                "postgresql://u:p@localhost/db",
+                "--worm-source",
+                "azure",
+                "--azure-account-url",
+                "https://acct.blob.core.windows.net",
+                "--publisher-backend",
+                "file",
+            ],
+        ):
+            with self.assertRaises(ValueError):
+                ReconcileGateConfig.from_env_and_args(bad_cfg_args, environ=base_env)
+
+        # Cross-spec __post_init__ rejects Dapr publishers without dapr sidecar spec
+        for dapr_pub_args in (
             [
                 "--storage-backend",
                 "postgres",
@@ -1177,40 +1207,12 @@ class TestCronVerifierAndReconcileGate(unittest.IsolatedAsyncioTestCase):
                 "--worm-jsonl",
                 str(worm_file),
                 "--publisher-backend",
-                "azure-blob",
-            ],
-            [
-                "--storage-backend",
-                "postgres",
-                "--postgres-dsn",
-                "postgresql://u:p@localhost/db",
-                "--worm-source",
-                "jsonl",
-                "--worm-jsonl",
-                str(worm_file),
-                "--publisher-backend",
                 "dapr-state",
             ],
-            [
-                "--storage-backend",
-                "postgres",
-                "--postgres-dsn",
-                "postgresql://u:p@localhost/db",
-                "--worm-source",
-                "azure",
-                "--azure-account-url",
-                "https://acct.blob.core.windows.net",
-                "--publisher-backend",
-                "file",
-            ],
         ):
-            bad_cfg = ReconcileGateConfig.from_env_and_args(bad_cfg_args, environ=base_env)
-            if bad_cfg.publisher_backend in ("pubsub", "dapr-state"):
-                bad_cfg = dataclasses.replace(bad_cfg, has_dapr_sidecar=False)
-            with patch("dapr_ledger.reconcile_io.PostgresLedgerStorage"):
-                with self.assertRaises(ValueError):
-                    async with open_gate_resources(bad_cfg):
-                        pass
+            dapr_pub_cfg = ReconcileGateConfig.from_env_and_args(dapr_pub_args, environ=base_env)
+            with self.assertRaisesRegex(ValueError, "requires ReconcileGateConfig.dapr"):
+                dataclasses.replace(dapr_pub_cfg, dapr=None)
 
         # async_main smoke check with empty JSONL and mocked producer storage
         with patch(

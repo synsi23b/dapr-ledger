@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from _fake_azure import FakeBlobServiceClient as _FakeBlobServiceClient  # noqa: E402
+from _fake_dapr import FakeDaprSidecar as _FakeDaprSidecar  # noqa: E402
 
 from dapr_ledger import (  # noqa: E402
     AllowlistPolicy,
@@ -36,7 +37,11 @@ from dapr_ledger.models import AllowlistConfig, AppAllowlistEntry  # noqa: E402
 from dapr_ledger.receiver_client import CheckpointReceiverClient  # noqa: E402
 from dapr_ledger.reconcile import async_main, main  # noqa: E402
 from dapr_ledger.reconcile_io import (  # noqa: E402
+    DaprSidecarSpec,
     GateResources,
+    GateTransports,
+    MongoStorageSpec,
+    PostgresStorageSpec,
     ReconcileGateConfig,
     open_gate_resources,
 )
@@ -678,17 +683,15 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 "LOCAL_PUBLIC_KEY_PATH": str(self.pub_dir),
             },
         )
-        self.assertEqual(pg_cfg.storage_backend, "postgres")
-        self.assertFalse(pg_cfg.has_dapr_sidecar)
-        self.assertFalse(pg_cfg.postgres_auto_create_tables)
+        self.assertIsInstance(pg_cfg.storage, PostgresStorageSpec)
+        self.assertIsNone(pg_cfg.dapr)
+        self.assertFalse(pg_cfg.storage.auto_create_tables)
         async with open_gate_resources(pg_cfg) as res:
             self.assertEqual(type(res.storage).__name__, "PostgresLedgerStorage")
             self.assertIsNone(res.publisher)
             self.assertIsInstance(res.worm_reader, CheckpointReceiverClient)
 
-        # Fake pymongo for mongo config test without requiring pymongo wheel
-        fake_pymongo = types.ModuleType("pymongo")
-
+        # Fake mongo client factory for mongo config test without requiring pymongo wheel
         class _FakeClient:
             def __init__(self, uri: str) -> None:
                 self.uri = uri
@@ -699,7 +702,6 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             async def close(self) -> None:
                 return None
 
-        fake_pymongo.AsyncMongoClient = _FakeClient  # type: ignore[attr-defined]
         mongo_cfg = ReconcileGateConfig.from_env_and_args(
             [],
             environ={
@@ -710,12 +712,13 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 "SIGNING_KEY_PATH": str(self.root / "key.pem"),
             },
         )
-        self.assertEqual(mongo_cfg.storage_backend, "mongo")
-        self.assertFalse(mongo_cfg.mongo_auto_create_indexes)
-        with patch.dict(sys.modules, {"pymongo": fake_pymongo}):
-            async with open_gate_resources(mongo_cfg) as res:
-                self.assertEqual(type(res.storage).__name__, "MongoLedgerStorage")
-                self.assertIsNone(res.publisher)
+        self.assertIsInstance(mongo_cfg.storage, MongoStorageSpec)
+        self.assertFalse(mongo_cfg.storage.auto_create_indexes)
+        async with open_gate_resources(
+            mongo_cfg, transports=GateTransports(mongo_client_factory=_FakeClient)
+        ) as res:
+            self.assertEqual(type(res.storage).__name__, "MongoLedgerStorage")
+            self.assertIsNone(res.publisher)
 
         # 2. End-to-end async_main & main() exit codes (0, 2, 1) with JSONL WORM + InMemory storage
         await self.orders.append({"v": 1}, actor="a", notes="v1", stream_key="cli1")
@@ -737,60 +740,62 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 watermark_store=None,
             )
 
-        with patch("dapr_ledger.reconcile.open_gate_resources", _fake_open):
-            code_ok, payload_ok = await async_main(
-                [
-                    "--app-id",
-                    "app1",
-                    "--ledger-id",
-                    "orders",
-                    "--worm-source",
-                    "jsonl",
-                    "--worm-jsonl",
-                    str(cp_file),
-                    "--public-key-path",
-                    str(self.pub_dir),
-                    "--json",
-                ]
-            )
-            self.assertEqual(code_ok, 0)
-            self.assertTrue(payload_ok["ok"])
+        code_ok, payload_ok = await async_main(
+            [
+                "--app-id",
+                "app1",
+                "--ledger-id",
+                "orders",
+                "--worm-source",
+                "jsonl",
+                "--worm-jsonl",
+                str(cp_file),
+                "--public-key-path",
+                str(self.pub_dir),
+                "--json",
+            ],
+            open_resources=_fake_open,
+        )
+        self.assertEqual(code_ok, 0)
+        self.assertTrue(payload_ok["ok"])
 
-            # Wipe DB -> verify exits 2, restore exits 0
-            self.prod_storage.docs["orders"] = []
-            code_fail, _ = await async_main(
-                [
-                    "--app-id",
-                    "app1",
-                    "--ledger-id",
-                    "orders",
-                    "--worm-source",
-                    "jsonl",
-                    "--worm-jsonl",
-                    str(cp_file),
-                    "--public-key-path",
-                    str(self.pub_dir),
-                ]
-            )
-            self.assertEqual(code_fail, 2)
+        # Wipe DB -> verify exits 2, restore exits 0
+        self.prod_storage.docs["orders"] = []
+        code_fail, _ = await async_main(
+            [
+                "--app-id",
+                "app1",
+                "--ledger-id",
+                "orders",
+                "--worm-source",
+                "jsonl",
+                "--worm-jsonl",
+                str(cp_file),
+                "--public-key-path",
+                str(self.pub_dir),
+            ],
+            open_resources=_fake_open,
+        )
+        self.assertEqual(code_fail, 2)
 
-            code_res, res_payload = await async_main(
-                [
-                    "--app-id",
-                    "app1",
-                    "--ledger-id",
-                    "orders",
-                    "--restore",
-                    "--worm-source",
-                    "jsonl",
-                    "--worm-jsonl",
-                    str(cp_file),
-                    "--public-key-path",
-                    str(self.pub_dir),
-                ]
-            )
-            self.assertEqual(code_res, 0)
-            self.assertEqual(res_payload["ledgers"][0]["streams"][0]["restored_versions"], [1])
+        code_res, res_payload = await async_main(
+            [
+                "--app-id",
+                "app1",
+                "--ledger-id",
+                "orders",
+                "--restore",
+                "--worm-source",
+                "jsonl",
+                "--worm-jsonl",
+                str(cp_file),
+                "--public-key-path",
+                str(self.pub_dir),
+            ],
+            open_resources=_fake_open,
+        )
+        self.assertEqual(code_res, 0)
+        self.assertEqual(res_payload["ledgers"][0]["streams"][0]["restored_versions"], [1])
 
         # Config error -> main() returns 1
         stderr_buf = io.StringIO()
@@ -801,25 +806,24 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             rc = await asyncio.to_thread(main, ["--json"])
         self.assertEqual(rc, 1)
         out_buf = io.StringIO()
-        with (
-            patch("dapr_ledger.reconcile.open_gate_resources", _fake_open),
-            contextlib.redirect_stdout(out_buf),
-        ):
+        with contextlib.redirect_stdout(out_buf):
             rc_ok = await asyncio.to_thread(
-                main,
-                [
-                    "--app-id",
-                    "app1",
-                    "--ledger-id",
-                    "orders",
-                    "--worm-source",
-                    "jsonl",
-                    "--worm-jsonl",
-                    str(cp_file),
-                    "--public-key-path",
-                    str(self.pub_dir),
-                    "--json",
-                ],
+                lambda: main(
+                    [
+                        "--app-id",
+                        "app1",
+                        "--ledger-id",
+                        "orders",
+                        "--worm-source",
+                        "jsonl",
+                        "--worm-jsonl",
+                        str(cp_file),
+                        "--public-key-path",
+                        str(self.pub_dir),
+                        "--json",
+                    ],
+                    open_resources=_fake_open,
+                )
             )
         self.assertEqual(rc_ok, 0)
         self.assertTrue(json.loads(out_buf.getvalue())["ok"])
@@ -1031,20 +1035,24 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 ),
             },
         )
-        with (
-            patch("dapr_ledger.dapr_http.DaprHttpClient.wait_for_healthz", return_value=None),
-            patch("dapr_ledger.dapr_http.DaprHttpClient.shutdown", return_value=True) as mock_sd,
-            patch("dapr_ledger.azure.AzureKeyVaultKeyResolver", return_value=self.resolver),
-        ):
-            async with open_gate_resources(dapr_cfg) as res:
-                self.assertEqual(type(res.storage).__name__, "DaprStateLedgerStorage")
-                self.assertIsNotNone(res.publisher)
-                assert res.publisher is not None
-                self.assertIs(res.storage._http, res.publisher._http)
-                self.assertIsNone(res.publisher.close_nowait())
-                self.assertIsInstance(res.worm_reader, AzureBlobWormReader)
-                self.assertIsNotNone(res.policy)
-            mock_sd.assert_awaited_once()
+        self.assertIsInstance(dapr_cfg.dapr, DaprSidecarSpec)
+        sidecar = _FakeDaprSidecar("statestore")
+        async with open_gate_resources(
+            dapr_cfg,
+            transports=GateTransports(
+                dapr=sidecar.transport(),
+                blob_service_client=_FakeBlobServiceClient(),
+                key_vault_client_factory=lambda _url: types.SimpleNamespace(),
+            ),
+        ) as res:
+            self.assertEqual(type(res.storage).__name__, "DaprStateLedgerStorage")
+            self.assertIsNotNone(res.publisher)
+            assert res.publisher is not None
+            self.assertIs(res.storage._http, res.publisher._http)
+            self.assertIsNone(res.publisher.close_nowait())
+            self.assertIsInstance(res.worm_reader, AzureBlobWormReader)
+            self.assertIsNotNone(res.policy)
+        self.assertEqual(sidecar.shutdown_count, 1)
 
         # Text output main() on success, exit 2 (tampered), exit 1 (error), and --help (SystemExit)
         ok_dir = self.root / "ok_worm"
@@ -1067,24 +1075,25 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         out_txt = io.StringIO()
         err_txt = io.StringIO()
         with (
-            patch("dapr_ledger.reconcile.open_gate_resources", _fake_open_text),
             contextlib.redirect_stdout(out_txt),
             contextlib.redirect_stderr(err_txt),
         ):
             rc_txt = await asyncio.to_thread(
-                main,
-                [
-                    "--app-id",
-                    "app1",
-                    "--ledger-id",
-                    "orders",
-                    "--worm-source",
-                    "jsonl",
-                    "--worm-jsonl",
-                    str(cp_clean_file),
-                    "--public-key-path",
-                    str(self.pub_dir),
-                ],
+                lambda: main(
+                    [
+                        "--app-id",
+                        "app1",
+                        "--ledger-id",
+                        "orders",
+                        "--worm-source",
+                        "jsonl",
+                        "--worm-jsonl",
+                        str(cp_clean_file),
+                        "--public-key-path",
+                        str(self.pub_dir),
+                    ],
+                    open_resources=_fake_open_text,
+                )
             )
             self.assertEqual(rc_txt, 0)
             self.assertIn("status=in_sync", out_txt.getvalue())
@@ -1166,14 +1175,12 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             "--public-key-path",
             str(self.pub_dir),
         ]
-        with patch("dapr_ledger.reconcile.open_gate_resources", _raise_tamper):
-            c2, p2 = await async_main(base_args)
-            self.assertEqual(c2, 2)
-            self.assertEqual(p2["error"], "LedgerTamperedError")
-        with patch("dapr_ledger.reconcile.open_gate_resources", _raise_unavail):
-            c1, p1 = await async_main(base_args)
-            self.assertEqual(c1, 1)
-            self.assertEqual(p1["error"], "StorageUnavailableError")
+        c2, p2 = await async_main(base_args, open_resources=_raise_tamper)
+        self.assertEqual(c2, 2)
+        self.assertEqual(p2["error"], "LedgerTamperedError")
+        c1, p1 = await async_main(base_args, open_resources=_raise_unavail)
+        self.assertEqual(c1, 1)
+        self.assertEqual(p1["error"], "StorageUnavailableError")
 
         # 4. ReceiverHttpWormReader lazy DefaultAzureCredential instantiation
         fake_az_id = types.ModuleType("azure.identity.aio")
@@ -1212,7 +1219,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(LedgerTamperedError):
             await bad_halt_blobs.discover_streams("app1", "orders")
 
-        # 6. open_gate_resources missing config errors
+        # 6. Eager missing-config validation in ReconcileGateConfig.from_env_and_args
         for env_case in (
             {
                 "DAPR_APP_ID": "app1",
@@ -1249,10 +1256,8 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 "POSTGRES_DSN": "postgresql://u@h/d",
             },
         ):
-            cfg_bad = ReconcileGateConfig.from_env_and_args([], environ=env_case)
             with self.assertRaises(ValueError):
-                async with open_gate_resources(cfg_bad):
-                    pass
+                ReconcileGateConfig.from_env_and_args([], environ=env_case)
 
     async def test_reconcile_gate_final_coverage_edges(self) -> None:
         from dapr_ledger.models import SecurityIncident
@@ -1531,10 +1536,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         await rx503.close()
         await c503.aclose()
 
-        # 10. open_gate_resources: worm_source=jsonl and worm_source=receiver missing URL
-        async def _noop_wait(*_args: Any, **_kwargs: Any) -> None:
-            return None
-
+        # 10. open_gate_resources: worm_source=jsonl and cross-spec __post_init__ invariants
         cfg_jsonl = ReconcileGateConfig.from_env_and_args(
             [],
             environ={
@@ -1546,18 +1548,14 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 "LOCAL_PUBLIC_KEY_PATH": str(self.pub_dir),
             },
         )
-        with patch("dapr_ledger.dapr_http.DaprHttpClient.wait_for_healthz", _noop_wait):
-            async with open_gate_resources(cfg_jsonl) as res:
-                self.assertIsInstance(res.worm_reader, FileWormReader)
+        sidecar_jsonl = _FakeDaprSidecar("statestore")
+        async with open_gate_resources(
+            cfg_jsonl, transports=GateTransports(dapr=sidecar_jsonl.transport())
+        ) as res:
+            self.assertIsInstance(res.worm_reader, FileWormReader)
 
-            cfg_no_url = dataclasses.replace(
-                cfg_jsonl,
-                worm_source="receiver",
-                receiver_url=None,
-            )
-            with self.assertRaises(ValueError):
-                async with open_gate_resources(cfg_no_url):
-                    pass
+        with self.assertRaisesRegex(ValueError, "requires ReconcileGateConfig.dapr"):
+            dataclasses.replace(cfg_jsonl, dapr=None)
 
         # 11. CheckpointReceiverClient operator methods, validations, and O(log N) fast-forward
         with self.assertRaises(ValueError):

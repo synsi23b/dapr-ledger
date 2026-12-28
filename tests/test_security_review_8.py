@@ -1111,28 +1111,50 @@ class TestSecurityReview8(unittest.IsolatedAsyncioTestCase):
     async def test_f8_open_gate_resources_shuts_down_on_healthz_failure_and_json_log(self) -> None:
         import io
         from contextlib import redirect_stdout
-        from unittest.mock import AsyncMock, MagicMock, patch
+        from unittest.mock import MagicMock, patch
 
+        import httpx2
+
+        from dapr_ledger.errors import StorageUnavailableError
         from dapr_ledger.reconcile import main as reconcile_main
-        from dapr_ledger.reconcile_io import ReconcileGateConfig, open_gate_resources
+        from dapr_ledger.reconcile_io import (
+            GateTransports,
+            ReconcileGateConfig,
+            open_gate_resources,
+        )
+
+        shutdown_paths: list[str] = []
+
+        async def _handler(req: httpx2.Request) -> httpx2.Response:
+            if req.url.path == "/v1.0/healthz/outbound":
+                return httpx2.Response(503)
+            if req.url.path == "/v1.0/shutdown":
+                shutdown_paths.append(req.url.path)
+                return httpx2.Response(204)
+            return httpx2.Response(404)
 
         cfg = ReconcileGateConfig.from_env_and_args(
-            ["--ledger", "orders", "--shutdown-dapr-sidecar"],
+            [
+                "--ledger",
+                "orders",
+                "--shutdown-dapr-sidecar",
+                "--dapr-wait-timeout",
+                "0.01",
+                "--key-resolver-backend",
+                "none",
+            ],
             environ={
                 "APP_ID": "app1",
                 "STORAGE_BACKEND": "dapr",
                 "DAPR_HTTP_URL": "http://localhost:3500",
             },
         )
-        fake_http = AsyncMock()
-        fake_http.wait_for_healthz.side_effect = RuntimeError("healthz down")
-        with (
-            patch("dapr_ledger.reconcile_io.DaprHttpClient", return_value=fake_http),
-            self.assertRaisesRegex(RuntimeError, "healthz down"),
-        ):
-            async with open_gate_resources(cfg):
+        with self.assertRaises(StorageUnavailableError):
+            async with open_gate_resources(
+                cfg, transports=GateTransports(dapr=httpx2.MockTransport(_handler))
+            ):
                 pass
-        fake_http.shutdown.assert_awaited_once()
+        self.assertEqual(shutdown_paths, ["/v1.0/shutdown"])
 
         buf = io.StringIO()
         with (

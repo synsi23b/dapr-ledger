@@ -887,7 +887,7 @@ class TestFinding6ForbidUnsignedAndUnusedReceiverUrl(unittest.TestCase):
                 cfg.build_policy()
 
     def test_reconcile_io_skips_unused_receiver_url_validation(self) -> None:
-        from dapr_ledger.reconcile_io import ReconcileGateConfig
+        from dapr_ledger.reconcile_io import JsonlWormSpec, ReconcileGateConfig
 
         with tempfile.TemporaryDirectory() as tmp:
             worm = Path(tmp) / "checkpoints.jsonl"
@@ -913,7 +913,7 @@ class TestFinding6ForbidUnsignedAndUnusedReceiverUrl(unittest.TestCase):
                     "RECEIVER_URL": "ftp://invalid-unused-scheme.example",
                 },
             )
-            self.assertIsNone(cfg.receiver_url)
+            self.assertIsInstance(cfg.worm, JsonlWormSpec)
 
 
 class TestFinding7WormParsingProbeBudgetAndAzureHalt(unittest.IsolatedAsyncioTestCase):

@@ -1489,7 +1489,10 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
         fake_report = MagicMock(valid=True)
         fake_report.model_dump.return_value = {"valid": True}
         with (
-            patch("ledger_cli.client.build_key_resolver", return_value=fake_resolver),
+            patch(
+                "dapr_ledger.config.AzureKeyVaultResolverSpec.build",
+                return_value=fake_resolver,
+            ),
             patch(
                 "ledger_cli.client.verify_worm_azure_blob",
                 new=AsyncMock(return_value=fake_report),
@@ -1510,7 +1513,10 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
 
         # Also cover resolver without close() in finally block
         with (
-            patch("ledger_cli.client.build_key_resolver", return_value=object()),
+            patch(
+                "dapr_ledger.config.AzureKeyVaultResolverSpec.build",
+                return_value=object(),
+            ),
             patch(
                 "ledger_cli.client.verify_worm_azure_blob",
                 new=AsyncMock(return_value=fake_report),
@@ -1528,6 +1534,8 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rc_nc, 0)
 
     async def test_verify_worm_rejects_blank_key_vault_hosts(self) -> None:
+        from unittest.mock import AsyncMock, MagicMock, patch
+
         from ledger_cli.client import op_verify_worm
 
         with self.assertRaisesRegex(ValueError, "must not be blank"):
@@ -1536,6 +1544,26 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
                 key_vault_allowed_hosts="   ,  ",
                 unsigned=True,
             )
+
+        # Injected key_vault_client_factory seam bypasses monkeypatching AzureKeyVaultResolverSpec
+        seen_urls: list[str] = []
+        fake_report = MagicMock(valid=True)
+        fake_report.model_dump.return_value = {"valid": True}
+        with patch(
+            "ledger_cli.client.verify_worm_azure_blob",
+            new=AsyncMock(return_value=fake_report),
+        ):
+            rc, res = await op_verify_worm(
+                azure_account_url="https://acct.blob.core.windows.net",
+                key_vault_allowed_hosts="vault.vault.azure.net",
+                key_vault_client_factory=lambda url: seen_urls.append(url) or object(),
+            )
+        self.assertEqual(rc, 0)
+        self.assertTrue(res["valid"])
+
+        rc_ki, ki = await cli.run_cli(["key-info"], config=self.cfg)
+        self.assertEqual(rc_ki, 0)
+        self.assertIn("key_id", ki)
 
 
 if __name__ == "__main__":

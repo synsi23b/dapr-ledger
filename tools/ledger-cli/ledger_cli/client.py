@@ -28,12 +28,15 @@ from dapr_ledger import (
 )
 from dapr_ledger.config import (
     ENV_API_TOKEN,
-    build_allowlist_policy,
-    build_key_resolver,
+    AllowlistSource,
+    AzureKeyVaultResolverSpec,
+    KeyResolverSpec,
+    LocalKeyResolverSpec,
+    NoopKeyResolverSpec,
+    ReceiverClientConfig,
     resolve_app_id,
     resolve_dapr_api_token,
     resolve_dapr_http_url,
-    resolve_receiver_client_config,
     split_env_csv,
 )
 from dapr_ledger.dapr_http import validate_dapr_url, validate_path_segment
@@ -50,15 +53,7 @@ def _utc_now_iso() -> str:
 def _open_receiver(
     cfg: CliConfig, *, transport: httpx2.AsyncBaseTransport | None = None
 ) -> CheckpointReceiverClient:
-    return CheckpointReceiverClient(
-        cfg.receiver_url,
-        bearer_token=cfg.receiver_bearer_token,
-        entra_scope=cfg.receiver_entra_scope,
-        actor=cfg.receiver_actor,
-        roles=cfg.receiver_roles,
-        timeout_seconds=cfg.timeout_seconds,
-        transport=transport,
-    )
+    return cfg.receiver_config().build(transport=transport)
 
 
 @dataclass(frozen=True)
@@ -103,6 +98,16 @@ class CliConfig:
                 f"timeout_seconds must be finite and > 0, got {self.timeout_seconds!r}"
             )
 
+    def receiver_config(self) -> ReceiverClientConfig:
+        return ReceiverClientConfig(
+            receiver_url=self.receiver_url,
+            bearer_token=self.receiver_bearer_token,
+            entra_scope=self.receiver_entra_scope,
+            actor=self.receiver_actor,
+            roles=self.receiver_roles,
+            timeout_seconds=self.timeout_seconds,
+        )
+
     @classmethod
     def from_env(
         cls,
@@ -113,7 +118,7 @@ class CliConfig:
         env = os.environ if environ is None else environ
         ov = dict(overrides) if overrides else {}
         pub_export_raw = env.get("PUBLIC_KEY_EXPORT_PATH", "").strip()
-        rx_cfg = resolve_receiver_client_config(
+        rx_cfg = ReceiverClientConfig.from_env(
             env,
             receiver_url=ov.get("receiver_url"),
             bearer_token=ov.get("receiver_bearer_token"),
@@ -622,12 +627,10 @@ async def op_reconcile(
         finally:
             await storage.close()
 
-    signer_probe = LocalSigner(cfg.key_path, public_key_export_path=cfg.public_key_export_path)
-    resolver = (
-        LocalPemKeyResolver(key_path=public_key)
-        if public_key is not None
-        else LocalPemKeyResolver(inline_pems={signer_probe.key_id: signer_probe.public_pem})
-    )
+    resolver = LocalKeyResolverSpec(
+        public_key_path=public_key,
+        signing_key_path=None if public_key is not None else cfg.key_path,
+    ).build()
     async with open_ledger_context(
         cfg,
         key_resolver=resolver,
@@ -651,34 +654,36 @@ async def op_verify_worm(
     app_id: str | None = None,
     ledger_id: str | None = None,
     stream_key: str | None = None,
+    key_vault_client_factory: Callable[[str], Any] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Verify stored WORM checkpoints offline (JSONL or Azure Blob) using public keys."""
-    policy = build_allowlist_policy({}, allowlist_path=allowlist_path, optional=True)
+    policy = (
+        AllowlistSource(allowlist_path=allowlist_path).load()
+        if allowlist_path is not None
+        else None
+    )
     if key_vault_allowed_hosts is not None and not split_env_csv(key_vault_allowed_hosts):
         raise ValueError("--key-vault-allowed-hosts must not be blank")
     hosts = split_env_csv(key_vault_allowed_hosts)
+    resolver_spec: KeyResolverSpec
     if unsigned:
         if hosts or public_key is not None:
             raise ValueError(
                 "--unsigned cannot be combined with --public-key or --key-vault-allowed-hosts"
             )
-        backend = "none"
+        resolver_spec = NoopKeyResolverSpec()
     elif hosts and public_key is not None:
         raise ValueError("--public-key cannot be combined with --key-vault-allowed-hosts")
     elif not hosts and public_key is None:
         raise ValueError(
             "--public-key, --key-vault-allowed-hosts, or --unsigned is required for verify-worm"
         )
+    elif hosts:
+        resolver_spec = AzureKeyVaultResolverSpec(allowed_vault_hosts=hosts)
     else:
-        backend = "azure" if hosts else "local"
-    owns_close = bool(hosts)
-    resolver: KeyResolver = build_key_resolver(
-        backend=backend,
-        public_key_path=public_key,
-        allowed_vault_hosts=hosts,
-    )
+        resolver_spec = LocalKeyResolverSpec(public_key_path=public_key)
 
-    try:
+    async with resolver_spec.open(key_client_factory=key_vault_client_factory) as resolver:
         if jsonl is not None:
             report = await verify_worm_jsonl(
                 jsonl,
@@ -701,9 +706,4 @@ async def op_verify_worm(
                 stream_key=stream_key,
                 allowed_key_ids=allowed_key_ids,
             )
-    finally:
-        if owns_close:
-            close_fn = getattr(resolver, "close", None)
-            if callable(close_fn):
-                await close_fn()
     return (0 if report.valid else 2), report.model_dump(mode="json")

@@ -519,17 +519,17 @@ class TestReferenceFastApiApp(unittest.TestCase):
             self.assertIsInstance(st_no_token, DaprStateCheckpointStorage)
             self.assertIsNone(st_no_token._http.api_token)
 
-        # Shared resolve_receiver_client_config covers defaults, env, and overrides
-        from dapr_ledger.config import resolve_receiver_client_config
+        # Shared ReceiverClientConfig covers defaults, env, and overrides
+        from dapr_ledger.config import ReceiverClientConfig
 
-        rx_default = resolve_receiver_client_config({}, default_actor="ledger-cli")
+        rx_default = ReceiverClientConfig.from_env({}, default_actor="ledger-cli")
         self.assertEqual(rx_default.receiver_url, "http://localhost:8000")
         self.assertEqual(rx_default.actor, "ledger-cli")
         self.assertIsNone(rx_default.bearer_token)
         self.assertIsNone(rx_default.entra_scope)
         self.assertIsNone(rx_default.roles)
 
-        rx_env = resolve_receiver_client_config(
+        rx_env = ReceiverClientConfig.from_env(
             {
                 "RECEIVER_URL": "https://rx.example.com/",
                 "RECEIVER_BEARER_TOKEN": " tok ",
@@ -544,7 +544,7 @@ class TestReferenceFastApiApp(unittest.TestCase):
         self.assertEqual(rx_env.actor, "svc-actor")
         self.assertEqual(rx_env.roles, "Reader")
 
-        rx_ov = resolve_receiver_client_config(
+        rx_ov = ReceiverClientConfig.from_env(
             {"RECEIVER_BEARER_TOKEN": "env-tok", "RECEIVER_ACTOR": "env-actor"},
             receiver_url="http://127.0.0.1:9000/",
             bearer_token="  ",

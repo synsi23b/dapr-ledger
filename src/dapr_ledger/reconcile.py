@@ -57,12 +57,11 @@ from dapr_ledger.outbox import stored_entry_to_event
 from dapr_ledger.policy import ProducerChainResetInspector, ProducerPolicyStatus
 from dapr_ledger.publisher import EventPublisher
 from dapr_ledger.reconcile_io import (
-    GateResources as GateResources,
-)
-from dapr_ledger.reconcile_io import (
+    GateResourceOpener,
     ReconcileGateConfig,
     open_gate_resources,
 )
+from dapr_ledger.reconcile_io import GateResources as GateResources
 from dapr_ledger.signing import KeyResolver
 from dapr_ledger.storage import (
     LedgerStorage,
@@ -1428,6 +1427,7 @@ async def async_main(
     argv: Sequence[str] | None = None,
     *,
     environ: Mapping[str, str] | None = None,
+    open_resources: GateResourceOpener = open_gate_resources,
 ) -> tuple[int, dict[str, Any]]:
     """Run the pre-start reconciliation gate and return (exit_code, report_dict)."""
     try:
@@ -1435,14 +1435,14 @@ async def async_main(
     except (ValueError, OSError) as exc:
         return 1, {"ok": False, "error": type(exc).__name__, "detail": str(exc)}
     try:
-        async with open_gate_resources(cfg) as res:
+        async with open_resources(cfg) as res:
             reconciler = Reconciler(
                 app_id=cfg.app_id,
                 producer_storage=res.storage,
                 worm_reader=res.worm_reader,
                 key_resolver=res.key_resolver,
                 publisher=res.publisher,
-                topic_name=cfg.topic,
+                topic_name=cfg.topic_name,
                 allowed_key_ids=cfg.allowed_key_ids,
                 policy=res.policy,
                 watermark_store=res.watermark_store,
@@ -1476,14 +1476,18 @@ async def async_main(
         return 1, {"ok": False, "error": type(exc).__name__, "detail": str(exc)}
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    open_resources: GateResourceOpener = open_gate_resources,
+) -> int:
     """Console entrypoint for `dapr-ledger-reconcile` and `python -m dapr_ledger.reconcile`."""
     json_mode = (
         "--json" in (argv if argv is not None else sys.argv[1:])
         or os.environ.get("LOG_FORMAT", "").strip().lower() == "json"
     )
     try:
-        code, payload = asyncio.run(async_main(argv))
+        code, payload = asyncio.run(async_main(argv, open_resources=open_resources))
     except SystemExit as exc:
         return int(exc.code) if isinstance(exc.code, int) else 1
     if json_mode:

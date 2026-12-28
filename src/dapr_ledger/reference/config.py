@@ -8,12 +8,12 @@ from pathlib import Path
 
 from dapr_ledger.allowlist import AllowlistPolicy
 from dapr_ledger.config import (
-    build_key_resolver,
     parse_env_bool,
     parse_reload_interval,
     resolve_dapr_api_token,
     resolve_dapr_http_url,
     resolve_key_resolver_backend,
+    resolve_key_resolver_spec,
     split_env_csv,
 )
 from dapr_ledger.dapr_http import validate_path_segment
@@ -264,14 +264,14 @@ class ReferenceConfig:
         return InMemoryCheckpointStorage()
 
     def build_key_resolver(self) -> KeyResolver:
-        return build_key_resolver(
+        return resolve_key_resolver_spec(
             backend=self.key_resolver_backend,
             public_key_path=self.local_public_key_path,
             allowed_vault_hosts=self.allowed_vault_hosts,
             allowed_key_names=self.allowed_key_names,
             reload_interval_seconds=self.local_public_key_reload_interval_seconds,
             allow_unsafe_azure=self.insecure_dev,
-        )
+        ).build()
 
     def build_policy(self) -> AllowlistPolicy:
         return AllowlistPolicy.from_source(

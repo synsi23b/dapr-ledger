@@ -10,17 +10,21 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from dapr_ledger.config import (  # noqa: E402
-    build_allowlist_policy,
-    build_key_resolver,
+    AllowlistSource,
+    AzureKeyVaultResolverSpec,
+    LocalKeyResolverSpec,
+    NoopKeyResolverSpec,
+    ReceiverClientConfig,
     parse_env_bool,
     resolve_app_id,
     resolve_key_resolver_backend,
+    resolve_key_resolver_spec,
     split_env_csv,
 )
 from dapr_ledger.signing import LocalPemKeyResolver, LocalSigner  # noqa: E402
 
 
-class TestConfigHelpers(unittest.TestCase):
+class TestConfigHelpers(unittest.IsolatedAsyncioTestCase):
     def test_parse_env_bool(self) -> None:
         self.assertFalse(parse_env_bool(None))
         self.assertTrue(parse_env_bool(None, default=True))
@@ -45,6 +49,29 @@ class TestConfigHelpers(unittest.TestCase):
         with self.assertRaises(ValueError):
             resolve_app_id("bad/app", environ={})
 
+    def test_receiver_client_config(self) -> None:
+        default = ReceiverClientConfig.from_env({}, default_actor="ledger-cli")
+        self.assertEqual(default.receiver_url, "http://localhost:8000")
+        self.assertEqual(default.actor, "ledger-cli")
+        self.assertIsNone(default.bearer_token)
+        self.assertIsNone(default.entra_scope)
+        self.assertIsNone(default.roles)
+        self.assertEqual(default.timeout_seconds, 10.0)
+        self.assertEqual(default.max_retries, 4)
+
+        client = default.build()
+        self.assertEqual(client.receiver_url, "http://localhost:8000")
+
+        for bad_kwargs in (
+            {"timeout_seconds": float("nan")},
+            {"timeout_seconds": 0},
+            {"timeout_seconds": True},
+            {"max_retries": 0},
+            {"max_retries": True},
+        ):
+            with self.assertRaises(ValueError):
+                ReceiverClientConfig(receiver_url="http://localhost:8000", **bad_kwargs)
+
     def test_resolve_key_resolver_backend(self) -> None:
         self.assertEqual(resolve_key_resolver_backend(environ={}), "local")
         self.assertEqual(
@@ -66,50 +93,74 @@ class TestConfigHelpers(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unsupported KEY_RESOLVER_BACKEND"):
             resolve_key_resolver_backend("kms", environ={})
 
-    def test_build_key_resolver(self) -> None:
+    async def test_key_resolver_specs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             priv = Path(tmp) / "k.pem"
             pub = Path(tmp) / "k.pub.pem"
             LocalSigner(priv, public_key_export_path=pub)
-            res_pub = build_key_resolver(backend="local", public_key_path=pub)
-            self.assertIsInstance(res_pub, LocalPemKeyResolver)
-            res_sig = build_key_resolver(backend="local", signing_key_path=priv)
-            self.assertIsInstance(res_sig, LocalPemKeyResolver)
+            spec_pub = resolve_key_resolver_spec(backend="local", public_key_path=pub)
+            self.assertIsInstance(spec_pub, LocalKeyResolverSpec)
+            async with spec_pub.open() as res_pub:
+                self.assertIsInstance(res_pub, LocalPemKeyResolver)
+
+            spec_sig = resolve_key_resolver_spec(backend="local", signing_key_path=priv)
+            self.assertIsInstance(spec_sig.build(), LocalPemKeyResolver)
 
         with self.assertRaisesRegex(ValueError, "KeyResolver requires"):
-            build_key_resolver(backend="local")
+            resolve_key_resolver_spec(backend="local")
 
-        with (
-            patch("dapr_ledger.azure.AzureKeyVaultKeyResolver") as mock_kv,
-        ):
-            build_key_resolver(
+        with self.assertRaisesRegex(ValueError, "KEY_VAULT_ALLOWED_HOSTS"):
+            resolve_key_resolver_spec(backend="azure")
+
+        self.assertIsInstance(resolve_key_resolver_spec(backend="none"), NoopKeyResolverSpec)
+        async with NoopKeyResolverSpec().open() as noop_res:
+            self.assertEqual(type(noop_res).__name__, "NoopKeyResolver")
+
+        with patch("dapr_ledger.azure.AzureKeyVaultKeyResolver") as mock_kv:
+            az_spec = resolve_key_resolver_spec(
                 backend="azure",
                 allowed_vault_hosts=("v.vault.azure.net",),
                 allowed_key_names=("k1",),
             )
+            self.assertIsInstance(az_spec, AzureKeyVaultResolverSpec)
+            az_spec.build()
             mock_kv.assert_called_once_with(
-                allowed_vault_hosts=("v.vault.azure.net",), allowed_key_names=("k1",)
+                allowed_vault_hosts=("v.vault.azure.net",),
+                allowed_key_names=("k1",),
+                key_client_factory=None,
             )
-            build_key_resolver(backend="azure", allow_unsafe_azure=True)
-            mock_kv.create_unsafe.assert_called_once_with(allowed_key_names=None)
+            unsafe_spec = resolve_key_resolver_spec(backend="azure", allow_unsafe_azure=True)
+            unsafe_spec.build()
+            mock_kv.create_unsafe.assert_called_once_with(
+                key_client_factory=None,
+                allowed_key_names=None,
+            )
 
-    def test_build_allowlist_policy(self) -> None:
-        self.assertIsNone(build_allowlist_policy({}, optional=True))
+    def test_allowlist_source(self) -> None:
+        self.assertIsNone(AllowlistSource.from_env({}))
+        with self.assertRaisesRegex(ValueError, "AllowlistSource requires"):
+            AllowlistSource(allowlist_json="   ")
+
+        inline = json.dumps({"apps": {"orders": {"ledgers": ["l1"], "key_ids": ["k1"]}}})
+        src_json = AllowlistSource.from_env({"ALLOWLIST_JSON": inline})
+        self.assertIsNotNone(src_json)
+        assert src_json is not None
+        self.assertIn("orders", src_json.load().config.apps)
+
         with tempfile.TemporaryDirectory() as tmp:
             allow_path = Path(tmp) / "allow.json"
-            allow_path.write_text(
-                json.dumps({"apps": {"orders": {"ledgers": ["l1"], "key_ids": ["k1"]}}}),
-                encoding="utf-8",
+            allow_path.write_text(inline, encoding="utf-8")
+            src_explicit = AllowlistSource.from_env({}, allowlist_path=allow_path)
+            assert src_explicit is not None
+            self.assertIn("orders", src_explicit.load().config.apps)
+
+            src_env = AllowlistSource.from_env(
+                {"ALLOWLIST_PATH": str(allow_path), "ALLOWLIST_RELOAD_INTERVAL_SECONDS": "2.5"}
             )
-            pol = build_allowlist_policy({}, allowlist_path=allow_path)
-            self.assertIsNotNone(pol)
-            assert pol is not None
-            self.assertIn("orders", pol.config.apps)
+            assert src_env is not None
+            self.assertEqual(src_env.reload_interval_seconds, 2.5)
+            self.assertIn("orders", src_env.load().config.apps)
 
-        dev_pol = build_allowlist_policy({}, insecure_dev=True)
-        self.assertIsNotNone(dev_pol)
-        assert dev_pol is not None
-        self.assertTrue(dev_pol.config.allow_all_local)
-
-        with self.assertRaises(ValueError):
-            build_allowlist_policy({})
+            src_env_default = AllowlistSource.from_env({"ALLOWLIST_PATH": str(allow_path)})
+            assert src_env_default is not None
+            self.assertIsNone(src_env_default.reload_interval_seconds)

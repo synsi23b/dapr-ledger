@@ -40,6 +40,10 @@ from dapr_ledger.models import (  # noqa: E402
 )
 from dapr_ledger.reconcile import async_main  # noqa: E402
 from dapr_ledger.reconcile_io import (  # noqa: E402
+    AzureBlobWatermarkSpec,
+    DaprWatermarkSpec,
+    FileWatermarkSpec,
+    GateTransports,
     ReconcileGateConfig,
     open_gate_resources,
 )
@@ -1006,15 +1010,12 @@ class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
                 ["--app-id", "app1", "--ledger-id", "orders", "--public-key-path", str(pub_path)],
                 environ={},
             )
-            self.assertEqual(cfg_none.watermark_backend, "none")
-            with (
-                patch("dapr_ledger.reconcile_io.DaprStateLedgerStorage"),
-                patch("dapr_ledger.reconcile_io.DaprHttpClient") as mock_http,
-            ):
-                mock_http.return_value.wait_for_healthz = _noop_async
-                mock_http.return_value.close = _noop_async
-                async with open_gate_resources(cfg_none) as res:
-                    self.assertIsNone(res.watermark_store)
+            self.assertIsNone(cfg_none.watermark)
+            sidecar_none = FakeDaprSidecar("statestore")
+            async with open_gate_resources(
+                cfg_none, transports=GateTransports(dapr=sidecar_none.transport())
+            ) as res:
+                self.assertIsNone(res.watermark_store)
 
             # Auto-detect file
             cfg_file = ReconcileGateConfig.from_env_and_args(
@@ -1030,15 +1031,12 @@ class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
                 ],
                 environ={},
             )
-            self.assertEqual(cfg_file.watermark_backend, "file")
-            with (
-                patch("dapr_ledger.reconcile_io.DaprStateLedgerStorage"),
-                patch("dapr_ledger.reconcile_io.DaprHttpClient") as mock_http,
-            ):
-                mock_http.return_value.wait_for_healthz = _noop_async
-                mock_http.return_value.close = _noop_async
-                async with open_gate_resources(cfg_file) as res:
-                    self.assertIsInstance(res.watermark_store, FileWatermarkStore)
+            self.assertIsInstance(cfg_file.watermark, FileWatermarkSpec)
+            sidecar_file = FakeDaprSidecar("statestore")
+            async with open_gate_resources(
+                cfg_file, transports=GateTransports(dapr=sidecar_file.transport())
+            ) as res:
+                self.assertIsInstance(res.watermark_store, FileWatermarkStore)
 
             # Auto-detect azure + open_gate_resources shares one AzureBlobClient across reader + wm
             cfg_az = ReconcileGateConfig.from_env_and_args(
@@ -1058,21 +1056,18 @@ class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
                 ],
                 environ={},
             )
-            self.assertEqual(cfg_az.watermark_backend, "azure")
-            with (
-                patch("dapr_ledger.reconcile_io.DaprStateLedgerStorage"),
-                patch("dapr_ledger.reconcile_io.DaprHttpClient") as mock_http,
-                patch(
-                    "dapr_ledger.azure._open_blob_service_client",
-                    return_value=(FakeBlobServiceClient(), None, False),
+            self.assertIsInstance(cfg_az.watermark, AzureBlobWatermarkSpec)
+            sidecar_az = FakeDaprSidecar("statestore")
+            async with open_gate_resources(
+                cfg_az,
+                transports=GateTransports(
+                    dapr=sidecar_az.transport(),
+                    blob_service_client=FakeBlobServiceClient(),
                 ),
-            ):
-                mock_http.return_value.wait_for_healthz = _noop_async
-                mock_http.return_value.close = _noop_async
-                async with open_gate_resources(cfg_az) as res:
-                    self.assertIsInstance(res.worm_reader, AzureBlobWormReader)
-                    self.assertIsInstance(res.watermark_store, AzureBlobWatermarkStore)
-                    self.assertIs(res.worm_reader._blobs, res.watermark_store._blobs)
+            ) as res:
+                self.assertIsInstance(res.worm_reader, AzureBlobWormReader)
+                self.assertIsInstance(res.watermark_store, AzureBlobWatermarkStore)
+                self.assertIs(res.worm_reader._blobs, res.watermark_store._blobs)
 
             # --full-verify with azure watermark still uses unified AzureBlobWormReader
             cfg_az_full = ReconcileGateConfig.from_env_and_args(
@@ -1093,18 +1088,15 @@ class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
                 ],
                 environ={},
             )
-            with (
-                patch("dapr_ledger.reconcile_io.DaprStateLedgerStorage"),
-                patch("dapr_ledger.reconcile_io.DaprHttpClient") as mock_http,
-                patch(
-                    "dapr_ledger.azure._open_blob_service_client",
-                    return_value=(FakeBlobServiceClient(), None, False),
+            sidecar_az_full = FakeDaprSidecar("statestore")
+            async with open_gate_resources(
+                cfg_az_full,
+                transports=GateTransports(
+                    dapr=sidecar_az_full.transport(),
+                    blob_service_client=FakeBlobServiceClient(),
                 ),
-            ):
-                mock_http.return_value.wait_for_healthz = _noop_async
-                mock_http.return_value.close = _noop_async
-                async with open_gate_resources(cfg_az_full) as res:
-                    self.assertIsInstance(res.worm_reader, AzureBlobWormReader)
+            ) as res:
+                self.assertIsInstance(res.worm_reader, AzureBlobWormReader)
 
             # Auto-detect dapr watermark store shares DaprHttpClient
             cfg_dapr = ReconcileGateConfig.from_env_and_args(
@@ -1120,19 +1112,16 @@ class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
                 ],
                 environ={},
             )
-            self.assertEqual(cfg_dapr.watermark_backend, "dapr")
-            self.assertTrue(cfg_dapr.has_dapr_sidecar)
-            with (
-                patch("dapr_ledger.reconcile_io.DaprStateLedgerStorage"),
-                patch("dapr_ledger.reconcile_io.DaprHttpClient") as mock_http,
-            ):
-                mock_http.return_value.wait_for_healthz = _noop_async
-                mock_http.return_value.close = _noop_async
-                async with open_gate_resources(cfg_dapr) as res:
-                    self.assertIsInstance(res.watermark_store, DaprStateWatermarkStore)
-                    self.assertIs(res.watermark_store._http, mock_http.return_value)
+            self.assertIsInstance(cfg_dapr.watermark, DaprWatermarkSpec)
+            self.assertTrue(cfg_dapr.requires_dapr)
+            sidecar_dapr = FakeDaprSidecar("wm-store")
+            async with open_gate_resources(
+                cfg_dapr, transports=GateTransports(dapr=sidecar_dapr.transport())
+            ) as res:
+                self.assertIsInstance(res.watermark_store, DaprStateWatermarkStore)
+                self.assertIs(res.watermark_store._http, res.storage._http)
 
-            # Validation errors
+            # Eager validation errors
             with self.assertRaises(ValueError):
                 ReconcileGateConfig.from_env_and_args(
                     ["--app-id", "app1", "--ledger-id", "orders", "--watermark-container", "   "],
@@ -1143,31 +1132,22 @@ class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
                     ["--app-id", "app1", "--ledger-id", "orders"],
                     environ={"RECONCILE_WATERMARK_BACKEND": "bogus"},
                 )
-            cfg_az_missing = ReconcileGateConfig.from_env_and_args(
-                ["--app-id", "app1", "--ledger-id", "orders", "--watermark-backend", "azure"],
-                environ={},
-            )
-            with (
-                patch("dapr_ledger.reconcile_io.DaprHttpClient") as mock_http,
-                self.assertRaises(ValueError),
-            ):
-                mock_http.return_value.wait_for_healthz = _noop_async
-                mock_http.return_value.close = _noop_async
-                async with open_gate_resources(cfg_az_missing):
-                    pass
-            cfg_file_missing = ReconcileGateConfig.from_env_and_args(
-                ["--app-id", "app1", "--ledger-id", "orders", "--watermark-backend", "file"],
-                environ={},
-            )
-            with (
-                patch("dapr_ledger.reconcile_io.DaprStateLedgerStorage"),
-                patch("dapr_ledger.reconcile_io.DaprHttpClient") as mock_http,
-                self.assertRaises(ValueError),
-            ):
-                mock_http.return_value.wait_for_healthz = _noop_async
-                mock_http.return_value.close = _noop_async
-                async with open_gate_resources(cfg_file_missing):
-                    pass
+            with self.assertRaises(ValueError):
+                ReconcileGateConfig.from_env_and_args(
+                    ["--app-id", "app1", "--ledger-id", "orders", "--watermark-backend", "azure"],
+                    environ={},
+                )
+            with self.assertRaises(ValueError):
+                ReconcileGateConfig.from_env_and_args(
+                    ["--app-id", "app1", "--ledger-id", "orders", "--watermark-backend", "file"],
+                    environ={},
+                )
+
+            # Cross-spec __post_init__ invariant for missing azure connection spec
+            import dataclasses
+
+            with self.assertRaisesRegex(ValueError, "requires ReconcileGateConfig.azure"):
+                dataclasses.replace(cfg_az, azure=None)
 
             # async_main smoke test with file watermark store
             store = InMemoryLedgerStorage()
@@ -1200,20 +1180,20 @@ class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
                     watermark_store=FileWatermarkStore(wm_file),
                 )
 
-            with patch("dapr_ledger.reconcile.open_gate_resources", _fake_open):
-                code, report = await async_main(
-                    [
-                        "--app-id",
-                        "app1",
-                        "--ledger-id",
-                        "orders",
-                        "--watermark-file",
-                        str(wm_file),
-                        "--public-key-path",
-                        str(pub_path),
-                    ],
-                    environ={},
-                )
+            code, report = await async_main(
+                [
+                    "--app-id",
+                    "app1",
+                    "--ledger-id",
+                    "orders",
+                    "--watermark-file",
+                    str(wm_file),
+                    "--public-key-path",
+                    str(pub_path),
+                ],
+                environ={},
+                open_resources=_fake_open,
+            )
             self.assertEqual(code, 0)
             self.assertTrue(report["ok"])
             self.assertTrue(wm_file.exists())
@@ -1532,15 +1512,37 @@ class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
 
             # 4) ReconcileGateConfig watermark_key_prefix flag and env var
             cfg_kp = ReconcileGateConfig.from_env_and_args(
-                ["--app-id", "app1", "--ledger-id", "orders", "--watermark-key-prefix", "custom"],
+                [
+                    "--app-id",
+                    "app1",
+                    "--ledger-id",
+                    "orders",
+                    "--watermark-backend",
+                    "dapr",
+                    "--watermark-key-prefix",
+                    "custom",
+                    "--key-resolver-backend",
+                    "none",
+                ],
                 environ={},
             )
-            self.assertEqual(cfg_kp.watermark_key_prefix, "custom")
+            self.assertIsInstance(cfg_kp.watermark, DaprWatermarkSpec)
+            self.assertEqual(cfg_kp.watermark.key_prefix, "custom")
             cfg_kp_env = ReconcileGateConfig.from_env_and_args(
-                ["--app-id", "app1", "--ledger-id", "orders"],
+                [
+                    "--app-id",
+                    "app1",
+                    "--ledger-id",
+                    "orders",
+                    "--watermark-backend",
+                    "dapr",
+                    "--key-resolver-backend",
+                    "none",
+                ],
                 environ={"WATERMARK_KEY_PREFIX": "env-wm"},
             )
-            self.assertEqual(cfg_kp_env.watermark_key_prefix, "env-wm")
+            self.assertIsInstance(cfg_kp_env.watermark, DaprWatermarkSpec)
+            self.assertEqual(cfg_kp_env.watermark.key_prefix, "env-wm")
 
             # 5) DaprStateWormReader.load_stream_tail and InMemoryWormPublisher.load_stream_tail
             #    edge cases: empty tail, upward rollback probe, and max_probes cap
