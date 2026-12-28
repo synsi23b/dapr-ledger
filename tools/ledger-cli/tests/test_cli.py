@@ -635,7 +635,7 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
                 public_key=self.pub_path,
                 transport=tr,
             )
-            self.assertEqual(diff_res["report"]["classification"], "rollback_detected")
+            self.assertEqual(diff_res["report"]["status"], "rollback_detected")
             self.assertEqual(diff_res["report"]["missing_in_producer_versions"], [2])
 
             # Restore via receiver HTTP mock transport
@@ -834,9 +834,10 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
                     worm_reader=reader,
                     key_resolver=LocalPemKeyResolver(key_path=self.pub_path),
                 ).inspect(self.cfg.ledger_id, "f5-s1")
-            if loaded.missing_worm_versions:
+            if loaded.report.missing_worm_versions:
                 raise LedgerTamperedError(
-                    "f5-s1", [f"missing_worm_checkpoint:v{v}" for v in loaded.missing_worm_versions]
+                    "f5-s1",
+                    [f"missing_worm_checkpoint:v{v}" for v in loaded.report.missing_worm_versions],
                 )
             return loaded.worm_records, loaded.cursor, loaded.halt_incident, calls
 
@@ -939,7 +940,7 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
                 public_key=self.pub_path,
                 transport=httpx2.MockTransport(lambda _r: httpx2.Response(204)),
             )
-            self.assertEqual(ro_res["report"]["classification"], "empty")
+            self.assertEqual(ro_res["report"]["status"], "empty")
             self.assertFalse(missing_dir_key.exists())
             self.assertFalse(missing_export.exists())
 

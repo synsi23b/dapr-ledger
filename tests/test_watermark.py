@@ -648,13 +648,13 @@ class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
             )
 
             # 1) Dry run does not persist watermark
-            r_dry = await reconciler.run_gate(["orders"], dry_run=True)
+            r_dry = await reconciler.verify(["orders"], dry_run=True)
             self.assertTrue(r_dry.ok)
             self.assertIsNone(await wm_store.get_watermark("app1", "orders", "s1"))
 
             # 2) First real run verifies v1..v3 and persists watermark at v3
             downloads.clear()
-            r1 = await reconciler.run_gate(["orders"])
+            r1 = await reconciler.verify(["orders"])
             self.assertTrue(r1.ok)
             wm = await wm_store.get_watermark("app1", "orders", "s1")
             assert wm is not None
@@ -664,7 +664,7 @@ class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
 
             # 3) Second run (idle): zero historical downloads, only probes v4 (404)
             downloads.clear()
-            r2 = await reconciler.run_gate(["orders"])
+            r2 = await reconciler.verify(["orders"])
             self.assertTrue(r2.ok)
             self.assertEqual(downloads, [checkpoint_blob_name("app1", "orders", "s1", 4)])
 
@@ -672,7 +672,7 @@ class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
             await _append_n(ledger, "s1", 4, 3)
             await ledger.flush()
             downloads.clear()
-            r3 = await reconciler.run_gate(["orders"])
+            r3 = await reconciler.verify(["orders"])
             self.assertTrue(r3.ok)
             self.assertEqual(
                 downloads,
@@ -691,7 +691,7 @@ class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
             await _append_n(ledger, "s1", 7, 1)
             await ledger.flush()
             await _append_n(ledger, "s1", 8, 1)
-            r4 = await reconciler.run_gate(["orders"], fail_on_ahead=True)
+            r4 = await reconciler.verify(["orders"], fail_on_ahead=True)
             self.assertFalse(r4.ok)
             self.assertEqual(r4.ledgers[0].streams[0].status, "producer_ahead")
             wm3 = await wm_store.get_watermark("app1", "orders", "s1")
@@ -707,13 +707,13 @@ class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
                 publisher=pub,
                 watermark_store=wm_store,
             )
-            r5 = await reconciler_rep.run_gate(["orders"], replay_ahead=True)
+            r5 = await reconciler_rep.verify(["orders"], replay_ahead=True)
             self.assertTrue(r5.ok)
             self.assertEqual(r5.ledgers[0].streams[0].replayed_versions, [8])
 
             # 6) Check max_ahead_age_seconds path on incremental
             await _append_n(ledger, "s1", 9, 1)
-            r6 = await reconciler.run_gate(
+            r6 = await reconciler.verify(
                 ["orders"],
                 max_ahead_age_seconds=60.0,
                 now=lambda: datetime.now().astimezone() + timedelta(hours=1),
@@ -746,7 +746,7 @@ class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
                 watermark_store=wm_store,
             )
-            self.assertTrue((await reconciler.run_gate(["orders"])).ok)
+            self.assertTrue((await reconciler.verify(["orders"])).ok)
 
             # A) DB rollback below watermark
             store_rb = InMemoryLedgerStorage()
@@ -758,14 +758,14 @@ class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
                 watermark_store=wm_store,
             )
-            out_rb = await rec_rb.run_gate(["orders"])
+            out_rb = await rec_rb.verify(["orders"])
             self.assertFalse(out_rb.ok)
             self.assertEqual(out_rb.ledgers[0].streams[0].status, "rollback_detected")
 
             # B) DB rollback between ticks caught by prod_ver+1 probe
             await _append_n(ledger, "s1", 4, 1)
             await ledger.flush()
-            out_rb2 = await reconciler.run_gate(["orders"])
+            out_rb2 = await reconciler.verify(["orders"])
             self.assertTrue(out_rb2.ok)  # advances wm to 4
             # Simulate rolling DB back to v3 and wm at v3
             wm_store_3 = InMemoryWatermarkStore()
@@ -779,7 +779,7 @@ class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
                 watermark_store=wm_store_3,
             )
-            res_rb2 = await rec_rb2.run_gate(["orders"])
+            res_rb2 = await rec_rb2.verify(["orders"])
             self.assertFalse(res_rb2.ok)
             self.assertEqual(res_rb2.ledgers[0].streams[0].status, "rollback_detected")
 
@@ -793,7 +793,7 @@ class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
                 watermark_store=wm_fork,
             )
-            res_fork = await rec_fork.run_gate(["orders"])
+            res_fork = await rec_fork.verify(["orders"])
             self.assertFalse(res_fork.ok)
             self.assertEqual(res_fork.ledgers[0].streams[0].status, "fork_detected")
 
@@ -809,16 +809,16 @@ class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
                 watermark_store=wm_store,
             )
-            res_bad = await rec_bad.run_gate(["orders"])
+            res_bad = await rec_bad.verify(["orders"])
             self.assertFalse(res_bad.ok)
             self.assertEqual(res_bad.ledgers[0].streams[0].status, "tampered")
 
             # E) Full-verify cross-checks rollback & fork against watermark
-            res_full_rb = await rec_rb.run_gate(["orders"], full_verify=True)
+            res_full_rb = await rec_rb.verify(["orders"], full_verify=True)
             self.assertFalse(res_full_rb.ok)
             self.assertEqual(res_full_rb.ledgers[0].streams[0].status, "rollback_detected")
 
-            res_full_fork = await rec_fork.run_gate(["orders"], full_verify=True)
+            res_full_fork = await rec_fork.verify(["orders"], full_verify=True)
             self.assertFalse(res_full_fork.ok)
             self.assertEqual(res_full_fork.ledgers[0].streams[0].status, "fork_detected")
 
@@ -833,7 +833,7 @@ class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
                 watermark_store=wm_store,
             )
-            res_tamper = await rec_tamper.run_gate(["orders"])
+            res_tamper = await rec_tamper.verify(["orders"])
             self.assertFalse(res_tamper.ok)
             self.assertEqual(res_tamper.ledgers[0].streams[0].status, "tampered")
 
@@ -842,14 +842,14 @@ class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
             # Publish only v6 (missing v5)
             ev6 = pub.events.get(("app1", "orders", "s1", 6)) or None
             self.assertIsNone(ev6)
-            res_gap = await reconciler.run_gate(["orders"], fail_on_ahead=True)
+            res_gap = await reconciler.verify(["orders"], fail_on_ahead=True)
             self.assertFalse(res_gap.ok)
             self.assertEqual(res_gap.ledgers[0].streams[0].status, "producer_ahead")
 
             # Flush both v5 and v6, then delete v5 in WORM -> tampered
             await ledger.flush()
             del pub.events[("app1", "orders", "s1", 5)]
-            res_wgap = await reconciler.run_gate(["orders"])
+            res_wgap = await reconciler.verify(["orders"])
             self.assertFalse(res_wgap.ok)
             self.assertEqual(res_wgap.ledgers[0].streams[0].status, "tampered")
 
@@ -875,7 +875,7 @@ class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
                 watermark_store=wm_h,
             )
-            self.assertTrue((await rec_h.run_gate(["orders"])).ok)
+            self.assertTrue((await rec_h.verify(["orders"])).ok)
             svc_h.containers.setdefault("incidents", {})[halt_blob_name("app1", "orders", "s1")] = (
                 _make_halt().model_dump_json().encode()
             )
@@ -886,7 +886,7 @@ class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
                 watermark_store=wm_h,
             )
-            res_halt = await rec_h2.run_gate(["orders"])
+            res_halt = await rec_h2.verify(["orders"])
             self.assertFalse(res_halt.ok)
             self.assertEqual(res_halt.ledgers[0].streams[0].status, "halted")
 
@@ -981,10 +981,10 @@ class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
                     key_resolver=resolver,
                     watermark_store=d_wm,
                 )
-                self.assertTrue((await d_rec.run_gate(["orders"])).ok)
+                self.assertTrue((await d_rec.verify(["orders"])).ok)
                 await _append_n(d_ledger, "s1", 3, 2)
                 await d_ledger.flush()
-                res_d = await d_rec.run_gate(["orders"])
+                res_d = await d_rec.verify(["orders"])
                 self.assertTrue(res_d.ok)
                 wm_d = await d_wm.get_watermark("app1", "orders", "s1")
                 assert wm_d is not None
@@ -1242,7 +1242,7 @@ class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
                 watermark_store=wm_store,
                 publisher=pub,
             )
-            self.assertTrue((await rec.run_gate(["orders"])).ok)
+            self.assertTrue((await rec.verify(["orders"])).ok)
             await _append_n(ledger, "s1", 3, 2)
             await ledger.flush()
 
@@ -1261,7 +1261,7 @@ class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
                     worm_reader=pub,
                     key_resolver=resolver,
                     watermark_store=wm_store,
-                ).run_gate(["orders"])
+                ).verify(["orders"])
             self.assertFalse(res_pol.ok)
             self.assertEqual(res_pol.ledgers[0].streams[0].status, "tampered")
 
@@ -1275,7 +1275,7 @@ class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
                 worm_reader=pub,
                 key_resolver=resolver,
                 watermark_store=wm_store,
-            ).run_gate(["orders"])
+            ).verify(["orders"])
             self.assertFalse(res_t.ok)
             self.assertEqual(res_t.ledgers[0].streams[0].status, "tampered")
 
@@ -1288,7 +1288,7 @@ class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
                 worm_reader=pub,
                 key_resolver=resolver,
                 watermark_store=wm_bad_anchor,
-            ).run_gate(["orders"])
+            ).verify(["orders"])
             self.assertFalse(res_af.ok)
             self.assertEqual(res_af.ledgers[0].streams[0].status, "fork_detected")
 
@@ -1301,13 +1301,13 @@ class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
                 worm_reader=pub,
                 key_resolver=resolver,
                 watermark_store=wm_store,
-            ).run_gate(["orders"])
+            ).verify(["orders"])
             self.assertFalse(res_rba.ok)
             self.assertEqual(res_rba.ledgers[0].streams[0].status, "rollback_detected")
 
             # Active incremental dry_run replay_ahead (does not publish v5)
             await _append_n(ledger, "s1", 5, 1)
-            res_dry_ah = await rec.run_gate(["orders"], replay_ahead=True, dry_run=True)
+            res_dry_ah = await rec.verify(["orders"], replay_ahead=True, dry_run=True)
             self.assertTrue(res_dry_ah.ok)
             self.assertEqual(res_dry_ah.ledgers[0].streams[0].replayed_versions, [5])
             self.assertIsNone(pub.events.get(("app1", "orders", "s1", 5)))
@@ -1340,7 +1340,7 @@ class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
                 worm_reader=fork_pub,
                 key_resolver=resolver,
                 watermark_store=fork_wm,
-            ).run_gate(["orders"])
+            ).verify(["orders"])
             self.assertFalse(res_dw_fork.ok)
             self.assertEqual(res_dw_fork.ledgers[0].streams[0].status, "fork_detected")
 
@@ -1365,7 +1365,7 @@ class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
                 worm_reader=both_v2_pub,
                 key_resolver=resolver,
                 watermark_store=wm_high,
-            ).run_gate(["orders"], full_verify=True)
+            ).verify(["orders"], full_verify=True)
             self.assertFalse(res_full_high.ok)
             self.assertEqual(res_full_high.ledgers[0].streams[0].status, "rollback_detected")
 
@@ -1378,7 +1378,7 @@ class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
                 worm_reader=both_v2_pub,
                 key_resolver=resolver,
                 watermark_store=wm_ok_v2,
-            ).run_gate(["orders"], full_verify=True)
+            ).verify(["orders"], full_verify=True)
             self.assertTrue(res_full_ok.ok)
 
             # Full-verify empty stream (common_prefix_version == 0)
@@ -1390,7 +1390,7 @@ class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
                 worm_reader=empty_pub,
                 key_resolver=resolver,
                 watermark_store=InMemoryWatermarkStore(),
-            ).run_gate(["orders"], stream_keys=["empty"], full_verify=True)
+            ).verify(["orders"], stream_keys=["empty"], full_verify=True)
             self.assertTrue(res_empty.ok)
 
             # 2) CheckpointRecord start_version_changed when anchor.version < rec.start_version
@@ -1649,6 +1649,62 @@ class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
                 ),
                 ["beta"],
             )
+
+    async def test_direct_worm_incremental_chain_reset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            signer = LocalSigner(Path(tmp) / "k1.pem")
+            resolver = LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
+            policy = AllowlistPolicy(
+                AllowlistConfig(
+                    apps={
+                        "app1": AppAllowlistEntry(
+                            ledgers=["orders"],
+                            key_ids=[signer.key_id],
+                            allow_chain_reset_ledgers=["orders"],
+                        )
+                    }
+                )
+            )
+            store = InMemoryLedgerStorage()
+            pub = InMemoryWormPublisher()
+            ledger = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="stream_key",
+                storage=store,
+                signer=signer,
+                publisher=pub,
+                key_resolver=resolver,
+                on_tamper="continue",
+            )
+            await _append_n(ledger, "s1", 1, 2)
+            await ledger.flush()
+            wm_store = InMemoryWatermarkStore()
+            rec = Reconciler(
+                app_id="app1",
+                producer_storage=store,
+                worm_reader=pub,
+                key_resolver=resolver,
+                policy=policy,
+                watermark_store=wm_store,
+            )
+            first = await rec.verify(["orders"])
+            self.assertTrue(first.ok)
+            wm2 = await wm_store.get_watermark("app1", "orders", "s1")
+            assert wm2 is not None
+            self.assertEqual(wm2.verified_version, 2)
+
+            # Tamper v1 in producer DB, append opted-in Chain Reset at v3, flush to Direct-to-WORM.
+            store.docs["orders"][0]["payload"] = {"stream_key": "s1", "seq": 999}
+            await ledger.append({"stream_key": "s1", "seq": 3}, actor="alice", notes="reset")
+            await ledger.flush()
+
+            after = await rec.verify(["orders"])
+            self.assertTrue(after.ok)
+            self.assertEqual(after.ledgers[0].streams[0].status, "in_sync")
+            wm3 = await wm_store.get_watermark("app1", "orders", "s1")
+            assert wm3 is not None
+            self.assertEqual(wm3.verified_version, 3)
 
 
 async def _noop_async(*_args: Any, **_kwargs: Any) -> None:

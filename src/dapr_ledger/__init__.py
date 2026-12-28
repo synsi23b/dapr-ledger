@@ -30,7 +30,7 @@ from dapr_ledger.reconcile import (
     Reconciler,
     ReconcileReport,
     RestoreResult,
-    StreamReconciliation,
+    StreamInspection,
     VersionDiff,
 )
 from dapr_ledger.registry import (
@@ -106,7 +106,7 @@ __all__ = [
     "Reconciler",
     "RestoreResult",
     "SchemaSpec",
-    "StreamReconciliation",
+    "StreamInspection",
     "StreamSnapshot",
     "StreamSnapshotData",
     "StreamVerificationResult",

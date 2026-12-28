@@ -496,8 +496,8 @@ async def _dispatch(args: argparse.Namespace, cfg: CliConfig) -> tuple[int, Any]
             policy=rec_policy,
         )
         rep = res["report"]
-        cls = rep["classification"]
-        is_halted = rep.get("cursor_status") == "halted"
+        cls = rep["status"]
+        is_halted = cls == "halted"
         remediated = (
             args.cutover_to is not None
             if is_halted

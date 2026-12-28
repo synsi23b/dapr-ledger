@@ -258,7 +258,7 @@ class TestSecurityReview8(unittest.IsolatedAsyncioTestCase):
             key_resolver=self.resolver,
             publisher=replay_pub,
             policy=opt_policy,
-        ).run_gate(["orders"], mode="verify")
+        ).verify(["orders"])
         self.assertFalse(rep_tamper.ok)
         self.assertEqual(rep_tamper.ledgers[0].streams[0].status, "tampered")
         self.assertEqual(replay_pub.events, [])
@@ -272,7 +272,7 @@ class TestSecurityReview8(unittest.IsolatedAsyncioTestCase):
             key_resolver=self.resolver,
             publisher=replay_pub,
             policy=opt_policy,
-        ).run_gate(["orders"], mode="verify")
+        ).verify(["orders"])
         self.assertFalse(rep_del.ok)
         self.assertEqual(rep_del.ledgers[0].streams[0].status, "tampered")
         self.assertEqual(replay_pub.events, [])
@@ -299,7 +299,7 @@ class TestSecurityReview8(unittest.IsolatedAsyncioTestCase):
             key_resolver=self.resolver,
             publisher=replay_pub,
             policy=opt_policy,
-        ).run_gate(["orders"], mode="verify")
+        ).verify(["orders"])
         self.assertTrue(rep_reset.ok)
         self.assertEqual(rep_reset.ledgers[0].streams[0].status, "producer_ahead")
         self.assertEqual(rep_reset.ledgers[0].streams[0].replayed_versions, [4])
@@ -327,7 +327,7 @@ class TestSecurityReview8(unittest.IsolatedAsyncioTestCase):
             producer_storage=vanishing,
             worm_reader=OfflineWormReader.from_jsonl(empty_file),
             key_resolver=self.resolver,
-        ).run_gate(["orders"], mode="verify")
+        ).verify(["orders"])
         self.assertFalse(rep_missing.ok)
         self.assertEqual(rep_missing.ledgers[0].streams[0].status, "tampered")
         self.assertEqual(rep_missing.ledgers[0].streams[0].reasons, ["missing_version:v1"])
@@ -778,7 +778,7 @@ class TestSecurityReview8(unittest.IsolatedAsyncioTestCase):
         )
         rep2 = await rec2.inspect("orders", "s_pin")
         self.assertEqual(rep2.report.worm_head_version, 5)
-        gate2 = await rec2.run_gate(["orders"], mode="verify", stream_keys=["s_pin"])
+        gate2 = await rec2.verify(["orders"], stream_keys=["s_pin"])
         self.assertFalse(gate2.ok)
         self.assertEqual(gate2.ledgers[0].streams[0].status, "rollback_detected")
         cp_store2.get_latest_checkpoint = orig_latest  # type: ignore[method-assign]

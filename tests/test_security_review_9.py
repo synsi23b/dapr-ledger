@@ -486,7 +486,7 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
                     worm_reader=client,
                     key_resolver=resolver,
                     policy=policy,
-                ).run_gate([LEDGER], mode="verify", replay_ahead=False)
+                ).verify([LEDGER], replay_ahead=False)
                 self.assertFalse(report.ok)
                 self.assertEqual(report.ledgers[0].streams[0].status, "rollback_detected")
 
@@ -530,7 +530,7 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
                 worm_reader=worm_pub,
                 key_resolver=resolver,
                 watermark_store=wm_store,
-            ).run_gate([LEDGER], mode="verify", full_verify=True)
+            ).verify([LEDGER], full_verify=True)
             self.assertFalse(rep_miss.ok)
             self.assertEqual(rep_miss.ledgers[0].streams[0].status, "tampered")
             self.assertIn("missing_worm_checkpoint:v3", rep_miss.ledgers[0].streams[0].reasons)
@@ -583,7 +583,7 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
                 watermark_store=wm2,
             )
             # Producer ahead (v3 vs WORM v2): persists watermark at v2
-            r_ahead = await rec2.run_gate([LEDGER], mode="verify", replay_ahead=False)
+            r_ahead = await rec2.verify([LEDGER], replay_ahead=False)
             self.assertTrue(r_ahead.ok)
             w_v2 = await wm2.get_watermark(APP, LEDGER, STREAM)
             assert w_v2 is not None
@@ -594,14 +594,14 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 (await rx2.handle_event(pub2.events[2].model_dump(mode="json"))).action, "SUCCESS"
             )
-            r_sync = await rec2.run_gate([LEDGER], mode="verify", replay_ahead=False)
+            r_sync = await rec2.verify([LEDGER], replay_ahead=False)
             self.assertTrue(r_sync.ok)
             w_v3 = await wm2.get_watermark(APP, LEDGER, STREAM)
             assert w_v3 is not None
             self.assertEqual(w_v3.verified_version, 3)
 
             # Fast-path idle in_sync with matching watermark at v3
-            r_sync2 = await rec2.run_gate([LEDGER], mode="verify", replay_ahead=False)
+            r_sync2 = await rec2.verify([LEDGER], replay_ahead=False)
             self.assertTrue(r_sync2.ok)
 
             # Fast-path fork at worm_ver == wm_ver
@@ -616,7 +616,7 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
                 policy=policy2,
                 watermark_store=wm_fork_eq,
-            ).run_gate([LEDGER], mode="verify", replay_ahead=False)
+            ).verify([LEDGER], replay_ahead=False)
             self.assertFalse(r_feq.ok)
             self.assertEqual(r_feq.ledgers[0].streams[0].status, "fork_detected")
 
@@ -632,7 +632,7 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
                 policy=policy2,
                 watermark_store=wm_fork_gt,
-            ).run_gate([LEDGER], mode="verify", replay_ahead=False)
+            ).verify([LEDGER], replay_ahead=False)
             self.assertFalse(r_fgt.ok)
             self.assertEqual(r_fgt.ledgers[0].streams[0].status, "fork_detected")
 
@@ -648,7 +648,7 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
                 policy=policy2,
                 watermark_store=wm_at_v2,
-            ).run_gate([LEDGER], mode="verify", replay_ahead=False)
+            ).verify([LEDGER], replay_ahead=False)
             self.assertFalse(r_mgt.ok)
             self.assertEqual(r_mgt.ledgers[0].streams[0].status, "tampered")
             self.assertIn("missing_worm_checkpoint:v2", r_mgt.ledgers[0].streams[0].reasons)
@@ -662,7 +662,7 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
                 policy=policy2,
                 watermark_store=wm2,
-            ).run_gate([LEDGER], mode="verify", replay_ahead=False)
+            ).verify([LEDGER], replay_ahead=False)
             self.assertFalse(r_wipe.ok)
             self.assertEqual(r_wipe.ledgers[0].streams[0].status, "rollback_detected")
 
@@ -703,7 +703,7 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
                 watermark_store=az_wm,
             )
-            self.assertTrue((await az_rec.run_gate([LEDGER])).ok)
+            self.assertTrue((await az_rec.verify([LEDGER])).ok)
             halt = SecurityIncident(
                 incident_id="inc-halt-1",
                 detected_at="2026-12-24T00:00:00Z",
@@ -718,7 +718,7 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
             svc.containers.setdefault("incidents", {})[halt_blob_name(APP, LEDGER, STREAM)] = (
                 halt.model_dump_json().encode("utf-8")
             )
-            res_halted = await az_rec.run_gate([LEDGER])
+            res_halted = await az_rec.verify([LEDGER])
             self.assertFalse(res_halted.ok)
             self.assertEqual(res_halted.ledgers[0].streams[0].status, "halted")
 

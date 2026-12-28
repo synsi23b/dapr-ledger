@@ -552,7 +552,7 @@ class TestSecurityReview5ReconcileAndWorm(unittest.IsolatedAsyncioTestCase):
             loaded_inf = await reconciler.inspect(LEDGER, STREAM)
             worm = loaded_inf.worm_records
             self.assertEqual([r.entry.version for r in worm], [1])
-            self.assertEqual(loaded_inf.missing_worm_versions, (1_000_000_000,))
+            self.assertEqual(loaded_inf.report.missing_worm_versions, [1_000_000_000])
             self.assertLess(get_calls, 10)
 
             # Trigger fork halt at v1 via legitimately signed conflicting v1
@@ -596,7 +596,7 @@ class TestSecurityReview5ReconcileAndWorm(unittest.IsolatedAsyncioTestCase):
                     key_resolver=resolver,
                 ).inspect(LEDGER, STREAM, worm_checkpoints=[worm[0], non_jcs_rec])
             ).report
-            self.assertEqual(rec_rep.classification, "tampered")
+            self.assertEqual(rec_rep.status, "tampered")
 
             # Mid-history WORM rollback missing prefix recommends cutover_new_epoch
             mid_policy = AllowlistPolicy(
@@ -633,7 +633,7 @@ class TestSecurityReview5ReconcileAndWorm(unittest.IsolatedAsyncioTestCase):
                     policy=mid_policy,
                 ).inspect(LEDGER, "mid")
             ).report
-            self.assertEqual(mid_rep.classification, "rollback_detected")
+            self.assertEqual(mid_rep.status, "rollback_detected")
             self.assertEqual(mid_rep.recommended_action, "cutover_new_epoch")
 
     async def test_f5_dapr_state_checkpoint_anchor_advances_monotonically(self) -> None:

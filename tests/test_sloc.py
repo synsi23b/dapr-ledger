@@ -41,6 +41,7 @@ MAX_CORE_SLOC = 7477
 # Capped per-file so existing adapters do not bloat; adding a new backend only
 # requires registering its own per-file entry here without raising MAX_CORE_SLOC.
 ADAPTER_SLOC_BUDGET: dict[str, int] = {
+    "_reconcile_eval.py": 695,
     "azure.py": 692,
     "config.py": 134,
     "dapr_state.py": 680,
@@ -49,11 +50,11 @@ ADAPTER_SLOC_BUDGET: dict[str, int] = {
     "mongo.py": 484,
     "postgres.py": 550,
     "receiver_client.py": 334,
-    "reconcile.py": 1880,
+    "reconcile.py": 1427,
     "reconcile_io.py": 858,
     "subscriber.py": 179,
     "testing.py": 293,
-    "watermark.py": 466,
+    "watermark.py": 546,
     "worm.py": 1637,
     "worm_publisher.py": 330,
 }

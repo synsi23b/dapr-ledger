@@ -424,21 +424,18 @@ class DirectWormGapChecker:
             res.problems.append(f"WORM unreadable: {exc}")
             return res
 
-        res.worm_missing = list(rec_res.missing_worm_versions)
+        rep = rec_res.report
+        res.worm_missing = list(rep.missing_worm_versions)
         if res.worm_missing:
             res.problems.append(f"WORM gap: missing v{short(res.worm_missing)}")
-        rep = rec_res.report
-        res.classification = rep.classification
+        res.classification = rep.status
         res.missing_in_worm = list(rep.missing_in_worm_versions)
         res.missing_in_db = list(rep.missing_in_producer_versions)
         res.forked = list(rep.forked_versions)
-        worm_head = rep.worm_head_version or 0
-        if rep.classification == "producer_ahead" and all(
-            v > worm_head for v in res.missing_in_worm
-        ):
+        if rep.is_lagging:
             res.lagging = True
-        elif rep.classification not in ("in_sync", "empty"):
-            res.problems.append(f"DB vs WORM: {rep.classification}")
+        elif not rep.ok:
+            res.problems.append(f"DB vs WORM: {rep.status}")
         if res.missing_in_db:
             res.problems.append(f"in WORM but missing in DB: v{short(res.missing_in_db)}")
         if res.forked:

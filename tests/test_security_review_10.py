@@ -34,7 +34,9 @@ from dapr_ledger.watermark import (
     DaprStateWatermarkStore,
     FileWatermarkStore,
     VerificationWatermark,
+    WatermarkAnchor,
     validate_watermark_advance,
+    verify_against_watermark,
 )
 from dapr_ledger.worm import (
     OfflineWormReader,
@@ -454,7 +456,7 @@ class TestFinding4OfflineAndChainReset(unittest.IsolatedAsyncioTestCase):
                 policy=policy,
                 watermark_store=wm_store,
             )
-            res_gate = await reconciler.run_gate(["orders"], mode="verify")
+            res_gate = await reconciler.verify(["orders"])
             self.assertTrue(res_gate.ok, res_gate.ledgers[0].streams)
             updated_wm = await wm_store.get_watermark("app1", "orders", "s1")
             assert updated_wm is not None
@@ -473,7 +475,7 @@ class TestFinding4OfflineAndChainReset(unittest.IsolatedAsyncioTestCase):
                 policy=policy,
                 publisher=replay_pub,
                 watermark_store=wm_store,
-            ).run_gate(["orders"], mode="verify")
+            ).verify(["orders"])
             self.assertTrue(res_next.ok, res_next.ledgers[0].streams)
             self.assertEqual(res_next.ledgers[0].streams[0].replayed_versions, [3])
 
@@ -484,7 +486,7 @@ class TestFinding4OfflineAndChainReset(unittest.IsolatedAsyncioTestCase):
                 worm_reader=tail_reader,
                 key_resolver=resolver,
                 policy=policy,
-            ).run_gate(["orders"], mode="verify", full_verify=True)
+            ).verify(["orders"], full_verify=True)
             self.assertTrue(res_full.ok, res_full.ledgers[0].streams)
 
             # Ingest v3 so prod_ver == worm_ver with reset_superseded -> in_sync
@@ -496,7 +498,7 @@ class TestFinding4OfflineAndChainReset(unittest.IsolatedAsyncioTestCase):
                 worm_reader=tail_reader,
                 key_resolver=resolver,
                 policy=policy,
-            ).run_gate(["orders"], mode="verify", full_verify=True)
+            ).verify(["orders"], full_verify=True)
             self.assertTrue(res_full_sync.ok, res_full_sync.ledgers[0].streams)
             self.assertEqual(res_full_sync.ledgers[0].streams[0].status, "in_sync")
 
@@ -508,7 +510,7 @@ class TestFinding4OfflineAndChainReset(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
                 policy=policy,
                 watermark_store=wm_store,
-            ).run_gate(["orders"], mode="verify")
+            ).verify(["orders"])
             self.assertTrue(res_inc_reset.ok, res_inc_reset.ledgers[0].streams)
 
             # Full-load gate catches vanishing producer head (empty WORM -> missing_version)
@@ -525,7 +527,7 @@ class TestFinding4OfflineAndChainReset(unittest.IsolatedAsyncioTestCase):
                 worm_reader=_TailWormReader(empty_cp),
                 key_resolver=resolver,
                 policy=policy,
-            ).run_gate(["orders"], mode="verify", full_verify=True)
+            ).verify(["orders"], full_verify=True)
             self.assertFalse(res_van.ok)
             self.assertEqual(res_van.ledgers[0].streams[0].status, "tampered")
 
@@ -552,7 +554,7 @@ class TestFinding4OfflineAndChainReset(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
                 policy=policy,
                 watermark_store=del_v2_wm,
-            ).run_gate(["orders"], mode="verify")
+            ).verify(["orders"])
             self.assertTrue(res_del_v2.ok, res_del_v2.ledgers[0].streams)
 
             # Exercise `ver < verify_start` directly with wm at v1 and WORM containing v2 + reset v3
@@ -575,7 +577,7 @@ class TestFinding4OfflineAndChainReset(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
                 policy=policy,
                 watermark_store=wm_v1_again,
-            ).run_gate(["orders"], mode="verify")
+            ).verify(["orders"])
             self.assertTrue(res_skip.ok, res_skip.ledgers[0].streams)
 
             # Exercise fast-path (prefers_full_load=False, supports_tail=False) branches
@@ -603,7 +605,7 @@ class TestFinding4OfflineAndChainReset(unittest.IsolatedAsyncioTestCase):
                 worm_reader=fast_reader,
                 key_resolver=resolver,
                 policy=policy,
-            ).run_gate(["orders"], mode="verify")
+            ).verify(["orders"])
             self.assertFalse(res_fast_pol.ok)
 
             # 2) Fast path with prod_ver == worm_ver and tampered producer entry -> tampered
@@ -616,7 +618,7 @@ class TestFinding4OfflineAndChainReset(unittest.IsolatedAsyncioTestCase):
                 worm_reader=fast_reader,
                 key_resolver=resolver,
                 policy=policy,
-            ).run_gate(["orders"], mode="verify")
+            ).verify(["orders"])
             self.assertFalse(res_fast_tamp.ok)
 
             # 3) Fast path _verify_producer_slice with mismatched reset candidate v3
@@ -628,7 +630,7 @@ class TestFinding4OfflineAndChainReset(unittest.IsolatedAsyncioTestCase):
                 "allow_chain_reset": True,
                 "entry_hash": "f" * 64,
             }
-            _, slice_reasons, _ = await Reconciler(
+            _, _, slice_reasons, _, _, _ = await Reconciler(
                 app_id="app1",
                 producer_storage=fake_reset_prod,
                 worm_reader=fast_reader,
@@ -720,17 +722,15 @@ class TestFinding5WatermarksAndRestore(unittest.IsolatedAsyncioTestCase):
             verified_checkpoint_hash="c" * 64,
             verified_at="2026-01-01T00:00:00Z",
         )
-        fail = Reconciler._check_watermark_match(
-            "s1",
-            watermark=wm,
-            prod_ver=2,
-            worm_ver=2,
-            entry_hash="a" * 64,
-            checkpoint_hash=None,
-            check_checkpoint_hash=False,
+        fail = verify_against_watermark(
+            wm,
+            worm_head_version=2,
+            producer_head_version=2,
+            anchor=WatermarkAnchor(version=2, entry_hash="a" * 64, checkpoint_hash=None),
+            is_direct_records=True,
         )
-        assert fail is not None
-        self.assertEqual(fail.status, "tampered")
+        self.assertFalse(fail.ok)
+        self.assertEqual(fail.issue_kind, "tampered")
         self.assertIn("mixed_worm_record_formats", fail.reasons)
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -767,7 +767,7 @@ class TestFinding5WatermarksAndRestore(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
                 policy=policy,
                 watermark_store=wm_store,
-            ).run_gate(["orders"], mode="restore")
+            ).restore(["orders"])
             self.assertFalse(res_rb.ok)
             self.assertEqual(res_rb.ledgers[0].streams[0].status, "rollback_detected")
 
@@ -785,7 +785,7 @@ class TestFinding5WatermarksAndRestore(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
                 policy=policy,
                 watermark_store=wm_fork,
-            ).run_gate(["orders"], mode="restore")
+            ).restore(["orders"])
             self.assertFalse(res_fk.ok)
 
             # Clean restore persists watermark on restore_from_worm, retry_unpublished, and in_sync
@@ -798,7 +798,7 @@ class TestFinding5WatermarksAndRestore(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
                 policy=policy,
                 watermark_store=wm_ok,
-            ).run_gate(["orders"], mode="restore", stream_keys=["s1"])
+            ).restore(["orders"], stream_keys=["s1"])
             self.assertTrue(res_restored.ok)
             persisted = await wm_ok.get_watermark("app1", "orders", "s1")
             assert persisted is not None
@@ -811,7 +811,7 @@ class TestFinding5WatermarksAndRestore(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
                 policy=policy,
                 watermark_store=wm_ok,
-            ).run_gate(["orders"], mode="restore", stream_keys=["s1"])
+            ).restore(["orders"], stream_keys=["s1"])
             self.assertTrue(res_sync.ok)
 
             await ledger.append({"n": 2}, actor="u", notes="v2", stream_key="s1")
@@ -823,7 +823,7 @@ class TestFinding5WatermarksAndRestore(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
                 policy=policy,
                 watermark_store=wm_ok,
-            ).run_gate(["orders"], mode="restore", stream_keys=["s1"], replay_ahead=False)
+            ).restore(["orders"], stream_keys=["s1"], replay_ahead=False)
             self.assertTrue(res_ahead.ok)
 
             # Empty stream restore skips watermark persistence cleanly
@@ -834,7 +834,7 @@ class TestFinding5WatermarksAndRestore(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
                 policy=policy,
                 watermark_store=wm_ok,
-            ).run_gate(["orders"], mode="restore", stream_keys=["empty-stream"])
+            ).restore(["orders"], stream_keys=["empty-stream"])
             self.assertTrue(res_empty.ok)
 
 

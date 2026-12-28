@@ -40,6 +40,7 @@ from dapr_ledger import (  # noqa: E402
     verify_worm_azure_blob,
     verify_worm_jsonl,
 )
+from dapr_ledger._reconcile_eval import check_ahead_policy  # noqa: E402
 from dapr_ledger.dapr_http import DaprHttpClient  # noqa: E402
 from dapr_ledger.errors import PreconditionFailedError, StorageUnavailableError  # noqa: E402
 from dapr_ledger.models import (  # noqa: E402
@@ -51,7 +52,7 @@ from dapr_ledger.models import (  # noqa: E402
     LedgerEntryAppendedEvent,
     StreamCursor,
 )
-from dapr_ledger.reconcile import _check_ahead_policy, async_main  # noqa: E402
+from dapr_ledger.reconcile import async_main  # noqa: E402
 from dapr_ledger.reconcile_io import ReconcileGateConfig, open_gate_resources  # noqa: E402
 from dapr_ledger.storage import checkpoint_blob_name  # noqa: E402
 from dapr_ledger.testing import (  # noqa: E402
@@ -800,7 +801,7 @@ class TestCronVerifierAndReconcileGate(unittest.IsolatedAsyncioTestCase):
                 )
             ),
         )
-        r_ok = await pinned_rec.run_gate(["orders"], mode="verify")
+        r_ok = await pinned_rec.verify(["orders"])
         self.assertTrue(r_ok.ok)
         self.assertEqual(r_ok.ledgers[0].streams[0].status, "in_sync")
 
@@ -814,33 +815,29 @@ class TestCronVerifierAndReconcileGate(unittest.IsolatedAsyncioTestCase):
             key_resolver=self.resolver,
             policy=None,
         )
-        r_empty = await empty_rec.run_gate(["orders"], mode="verify", stream_keys=["empty"])
+        r_empty = await empty_rec.verify(["orders"], stream_keys=["empty"])
         self.assertTrue(r_empty.ok)
         self.assertEqual(r_empty.ledgers[0].streams[0].status, "empty")
 
         # Producer ahead: fail_on_ahead, max_ahead_age (fresh/stale/invalid), and replay
         await ledger.append({"seq": 3}, actor="a", notes="v3", stream_key="s1")
-        r_fail = await rec.run_gate(
-            ["orders"], mode="verify", replay_ahead=False, fail_on_ahead=True
-        )
+        r_fail = await rec.verify(["orders"], replay_ahead=False, fail_on_ahead=True)
         self.assertFalse(r_fail.ok)
         self.assertEqual(r_fail.ledgers[0].streams[0].status, "producer_ahead")
 
         entry3_ts = datetime.fromisoformat(
             prod_store.docs["orders"][2]["timestamp"].replace("Z", "+00:00")
         )
-        r_fresh = await rec.run_gate(
+        r_fresh = await rec.verify(
             ["orders"],
-            mode="verify",
             replay_ahead=False,
             max_ahead_age_seconds=60.0,
             now=lambda: entry3_ts + timedelta(seconds=10),
         )
         self.assertTrue(r_fresh.ok)
 
-        r_stale = await rec.run_gate(
+        r_stale = await rec.verify(
             ["orders"],
-            mode="verify",
             replay_ahead=False,
             max_ahead_age_seconds=60.0,
             now=lambda: entry3_ts + timedelta(seconds=120),
@@ -849,22 +846,22 @@ class TestCronVerifierAndReconcileGate(unittest.IsolatedAsyncioTestCase):
         self.assertIn("producer_ahead_stale", r_stale.ledgers[0].streams[0].reasons[0])
 
         # Replay ahead publishes v3 to direct-WORM
-        r_replay = await rec.run_gate(["orders"], mode="verify", replay_ahead=True)
+        r_replay = await rec.verify(["orders"], replay_ahead=True)
         self.assertTrue(r_replay.ok)
         self.assertEqual(r_replay.ledgers[0].streams[0].replayed_versions, [3])
 
         # Invalid max_ahead_age_seconds
         with self.assertRaises(ValueError):
-            await rec.run_gate(["orders"], max_ahead_age_seconds=-1)
+            await rec.verify(["orders"], max_ahead_age_seconds=-1)
 
         # Rollback detected
         prod_store.docs["orders"].pop()
-        r_rb = await rec.run_gate(["orders"], mode="verify")
+        r_rb = await rec.verify(["orders"])
         self.assertFalse(r_rb.ok)
         self.assertEqual(r_rb.ledgers[0].streams[0].status, "rollback_detected")
 
         # Restore hydrates v3 back from direct-WORM
-        r_rest = await rec.run_gate(["orders"], mode="restore")
+        r_rest = await rec.restore(["orders"])
         self.assertTrue(r_rest.ok)
         self.assertEqual(r_rest.ledgers[0].streams[0].restored_versions, [3])
 
@@ -873,13 +870,13 @@ class TestCronVerifierAndReconcileGate(unittest.IsolatedAsyncioTestCase):
         worm_pub.events[("app1", "orders", "s1", 2)] = bad_ev.model_copy(
             update={"entry_hash": "0" * 64}
         )
-        r_tamp = await rec.run_gate(["orders"], mode="verify")
+        r_tamp = await rec.verify(["orders"])
         self.assertFalse(r_tamp.ok)
         self.assertEqual(r_tamp.ledgers[0].streams[0].status, "tampered")
 
         # Corrupted producer head in direct-WORM verify
         prod_store.docs["orders"][-1]["version"] = "bad"
-        r_ch = await rec.run_gate(["orders"], mode="verify")
+        r_ch = await rec.verify(["orders"])
         self.assertFalse(r_ch.ok)
         self.assertEqual(r_ch.ledgers[0].streams[0].reasons, ["corrupted_head"])
 
@@ -921,9 +918,7 @@ class TestCronVerifierAndReconcileGate(unittest.IsolatedAsyncioTestCase):
             publisher=None,
             policy=self.policy,
         )
-        r_ahead = await rec.run_gate(
-            ["orders"], mode="verify", replay_ahead=False, fail_on_ahead=True
-        )
+        r_ahead = await rec.verify(["orders"], replay_ahead=False, fail_on_ahead=True)
         self.assertFalse(r_ahead.ok)
 
         # Fast-path replay_ahead with dry_run=True reports replayed without publishing
@@ -936,7 +931,7 @@ class TestCronVerifierAndReconcileGate(unittest.IsolatedAsyncioTestCase):
             policy=self.policy,
         )
         pub_count_before = len(pub.events)
-        r_dry = await dry_rec.run_gate(["orders"], mode="verify", replay_ahead=True, dry_run=True)
+        r_dry = await dry_rec.verify(["orders"], replay_ahead=True, dry_run=True)
         self.assertTrue(r_dry.ok)
         self.assertEqual(r_dry.ledgers[0].streams[0].replayed_versions, [3])
         self.assertEqual(len(pub.events), pub_count_before)
@@ -947,7 +942,7 @@ class TestCronVerifierAndReconcileGate(unittest.IsolatedAsyncioTestCase):
         cp_store.checkpoints[cp1_key] = cp1.model_copy(
             update={"checkpoint_hash": "f" * 64}
         ).model_dump_json()
-        r_full = await rec.run_gate(["orders"], mode="verify", full_verify=True)
+        r_full = await rec.verify(["orders"], full_verify=True)
         self.assertFalse(r_full.ok)
         self.assertEqual(r_full.ledgers[0].streams[0].status, "tampered")
 
@@ -974,14 +969,14 @@ class TestCronVerifierAndReconcileGate(unittest.IsolatedAsyncioTestCase):
             publisher=None,
             policy=self.policy,
         )
-        r_fork = await fork_rec.run_gate(["orders"], mode="verify", full_verify=True)
+        r_fork = await fork_rec.verify(["orders"], full_verify=True)
         self.assertFalse(r_fork.ok)
         self.assertEqual(r_fork.ledgers[0].streams[0].status, "fork_detected")
         self.assertTrue(any("fork_detected:v1" in r for r in r_fork.ledgers[0].streams[0].reasons))
 
         # Now halt stream via signed conflict and verify full_verify reports halted
         await rcv.handle_event(fork_pub.events[0].model_dump(mode="json"))
-        r_halted = await rec.run_gate(["orders"], mode="verify", full_verify=True)
+        r_halted = await rec.verify(["orders"], full_verify=True)
         self.assertFalse(r_halted.ok)
         self.assertEqual(r_halted.ledgers[0].streams[0].status, "halted")
         # Clear halt marker so subsequent timestamp check runs cleanly
@@ -1007,15 +1002,13 @@ class TestCronVerifierAndReconcileGate(unittest.IsolatedAsyncioTestCase):
             publisher=None,
             policy=self.policy,
         )
-        r_ts = await rec_ts.run_gate(
-            ["orders"], mode="verify", replay_ahead=False, max_ahead_age_seconds=10.0
-        )
+        r_ts = await rec_ts.verify(["orders"], replay_ahead=False, max_ahead_age_seconds=10.0)
         self.assertFalse(r_ts.ok)
         self.assertIn("timestamp_missing_or_invalid", r_ts.ledgers[0].streams[0].reasons[0])
 
-        # Unit test defensive invalid timestamp handling in _check_ahead_policy
+        # Unit test defensive invalid timestamp handling in check_ahead_policy
         self.assertEqual(
-            _check_ahead_policy(
+            check_ahead_policy(
                 ahead=[],
                 prod_by_ver={},
                 fail_on_ahead=True,
@@ -1024,7 +1017,7 @@ class TestCronVerifierAndReconcileGate(unittest.IsolatedAsyncioTestCase):
             ),
             (True, []),
         )
-        ok, reasons = _check_ahead_policy(
+        ok, reasons = check_ahead_policy(
             ahead=[3],
             prod_by_ver={3: {"timestamp": "bad"}},
             fail_on_ahead=False,

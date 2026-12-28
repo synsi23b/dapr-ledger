@@ -3,12 +3,14 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol, Self, cast
+from typing import Any, Literal, Protocol, Self, cast
 
 import httpx2
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from dapr_ledger._internal import utc_now_iso
 from dapr_ledger.azure import DEFAULT_BLOB_CONCURRENCY, AzureBlobClient
 from dapr_ledger.dapr_http import (
     ENV_API_TOKEN,
@@ -90,6 +92,100 @@ def validate_watermark_advance(
             )
         return False
     return True
+
+
+WatermarkIssueKind = Literal["rollback_detected", "fork_detected", "tampered"]
+
+
+@dataclass(frozen=True, slots=True)
+class WatermarkAnchor:
+    """Observed authoritative WORM hashes at one verified Stream version."""
+
+    version: int
+    entry_hash: str
+    checkpoint_hash: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class WatermarkCheckResult:
+    """Outcome of checking observed Stream state against a stored Verification Watermark."""
+
+    ok: bool
+    issue_kind: WatermarkIssueKind | None = None
+    reasons: tuple[str, ...] = ()
+
+
+def verify_against_watermark(
+    watermark: VerificationWatermark,
+    *,
+    worm_head_version: int | None,
+    producer_head_version: int | None,
+    anchor: WatermarkAnchor | None,
+    is_direct_records: bool = False,
+    require_producer_at_watermark: bool = True,
+) -> WatermarkCheckResult:
+    """Enforce Verification Watermark regression, presence, format, and fork invariants."""
+    wm_ver = watermark.verified_version
+    if (worm_head_version or 0) < wm_ver or (
+        require_producer_at_watermark and (producer_head_version or 0) < wm_ver
+    ):
+        return WatermarkCheckResult(
+            ok=False,
+            issue_kind="rollback_detected",
+            reasons=(f"rollback_detected:watermark_v{wm_ver}",),
+        )
+    if anchor is None:
+        return WatermarkCheckResult(
+            ok=False,
+            issue_kind="tampered",
+            reasons=(f"missing_worm_checkpoint:v{wm_ver}",),
+        )
+    if watermark.verified_checkpoint_hash is not None and (
+        is_direct_records or anchor.checkpoint_hash is None
+    ):
+        return WatermarkCheckResult(
+            ok=False,
+            issue_kind="tampered",
+            reasons=("mixed_worm_record_formats",),
+        )
+    if anchor.entry_hash != watermark.verified_entry_hash or (
+        watermark.verified_checkpoint_hash is not None
+        and anchor.checkpoint_hash != watermark.verified_checkpoint_hash
+    ):
+        return WatermarkCheckResult(
+            ok=False,
+            issue_kind="fork_detected",
+            reasons=(f"fork_detected:v{wm_ver}",),
+        )
+    return WatermarkCheckResult(ok=True)
+
+
+async def advance_watermark(
+    store: WatermarkStore | None,
+    *,
+    app_id: str,
+    ledger_id: str,
+    stream_key: str,
+    target: WatermarkAnchor | None,
+    current: VerificationWatermark | None = None,
+    dry_run: bool = False,
+) -> VerificationWatermark | None:
+    """Monotonically persist a Verification Watermark when target advances past current."""
+    if store is None or dry_run or target is None or target.version < 1:
+        return None
+    incoming = VerificationWatermark(
+        app_id=app_id,
+        ledger_id=ledger_id,
+        stream_key=stream_key,
+        verified_version=target.version,
+        verified_entry_hash=target.entry_hash,
+        verified_at=utc_now_iso(),
+        verified_checkpoint_hash=target.checkpoint_hash,
+    )
+    if current is not None and not validate_watermark_advance(current, incoming):
+        return None
+    await store.put_watermark(incoming)
+    return incoming
 
 
 def _parse_watermark_strict(

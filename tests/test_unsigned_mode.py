@@ -438,7 +438,7 @@ class TestUnsignedEndToEnd(unittest.IsolatedAsyncioTestCase):
             watermark_store=wm_store,
         )
         plan1 = await rec.inspect("ledger-1", "s1")
-        self.assertEqual(plan1.report.classification, "in_sync")
+        self.assertEqual(plan1.report.status, "in_sync")
 
         # Tamper DB payload and confirm tamper detection
         orig_payload = dict(storage.docs["ledger-1"][0]["payload"])

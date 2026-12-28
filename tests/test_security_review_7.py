@@ -145,7 +145,7 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
                 worm_reader=OfflineWormReader.from_jsonl(jsonl),
                 producer_storage=storage,
                 key_resolver=resolver,
-            ).run_gate(["led1"], mode="verify", replay_ahead=False)
+            ).verify(["led1"], replay_ahead=False)
             self.assertFalse(report.ok)
             self.assertEqual(report.ledgers[0].streams[0].status, "tampered")
 
@@ -165,7 +165,7 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
                 worm_reader=OfflineWormReader.from_jsonl(jsonl),
                 producer_storage=storage,
                 key_resolver=resolver,
-            ).run_gate(["led1"], mode="verify", replay_ahead=False)
+            ).verify(["led1"], replay_ahead=False)
             self.assertFalse(report2.ok)
             self.assertEqual(report2.ledgers[0].streams[0].status, "tampered")
 
@@ -300,7 +300,7 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
                 worm_reader=reader,
                 producer_storage=storage,
                 key_resolver=resolver,
-            ).run_gate(["led1"], mode="verify", replay_ahead=False)
+            ).verify(["led1"], replay_ahead=False)
             self.assertFalse(report.ok)
             outcomes = {s.stream_key: s for s in report.ledgers[0].streams}
             self.assertEqual(outcomes["s-spoof"].status, "in_sync")
@@ -340,7 +340,7 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
                 worm_reader=reader,
                 producer_storage=storage,
                 key_resolver=resolver,
-            ).run_gate(["led-rst"], stream_keys=["s-rst"], mode="verify", replay_ahead=False)
+            ).verify(["led-rst"], stream_keys=["s-rst"], replay_ahead=False)
             self.assertTrue(report_reset.ok)
 
     async def test_f1_jsonl_duplicate_fork_and_azure_misplaced_halt_blob_rejected(self) -> None:

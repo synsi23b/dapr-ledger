@@ -19,7 +19,6 @@ from dapr_ledger import (
     Ledger,
     LedgerEntry,
     LedgerRuntime,
-    LedgerTamperedError,
     LocalPemKeyResolver,
     LocalSigner,
     Reconciler,
@@ -594,10 +593,7 @@ async def op_reconcile(
                 policy=policy,
             )
             rec = await reconciler.inspect(cfg.ledger_id, stream)
-        if rec.missing_worm_versions:
-            raise LedgerTamperedError(
-                stream, [f"missing_worm_checkpoint:v{v}" for v in rec.missing_worm_versions]
-            )
+        rec.require_intact_worm()
         out: dict[str, Any] = {"report": rec.report.model_dump(mode="json")}
         if restore:
             res = await rec.restore(dry_run=dry_run)

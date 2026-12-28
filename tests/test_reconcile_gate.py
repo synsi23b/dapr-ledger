@@ -235,7 +235,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         )
         with patch.object(reader, "get_checkpoint", side_effect=AssertionError("point read")):
             inspection = await reconciler.inspect("orders", "s1")
-            report = await reconciler.run_gate(["orders"], mode="restore")
+            report = await reconciler.restore(["orders"])
         self.assertIn("v3:version_gap:expected_2_got_3", inspection.report.worm_tamper_reasons)
         outcome = report.ledgers[0].streams[0]
         self.assertEqual(outcome.status, "tampered")
@@ -376,7 +376,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 key_resolver=self.resolver,
                 publisher=replay_pub,
                 policy=self.policy,
-            ).run_gate(["orders", "payments"], mode="verify")
+            ).verify(["orders", "payments"])
             self.assertTrue(report.ok)
             self.assertEqual(len(replay_pub.events), 2)
             # Flush replayed events to receiver and confirm WORM catches up cleanly
@@ -391,7 +391,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 worm_reader=worm_reader,
                 key_resolver=self.resolver,
                 publisher=replay_pub,
-            ).run_gate(["orders", "payments"], mode="verify")
+            ).verify(["orders", "payments"])
             self.assertTrue(report_synced.ok)
             self.assertEqual(report_synced.ledgers[0].streams[0].status, "in_sync")
 
@@ -404,7 +404,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 producer_storage=self.prod_storage,
                 worm_reader=worm_reader,
                 key_resolver=self.resolver,
-            ).run_gate(["orders"], mode="verify")
+            ).verify(["orders"])
             self.assertFalse(fail_report.ok)
             self.assertEqual(fail_report.ledgers[0].streams[0].status, "rollback_detected")
 
@@ -414,7 +414,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 worm_reader=worm_reader,
                 key_resolver=self.resolver,
                 publisher=replay_pub,
-            ).run_gate(["orders"], mode="restore")
+            ).restore(["orders"])
             self.assertTrue(restore_report.ok)
             self.assertEqual(restore_report.ledgers[0].streams[0].status, "restored")
             self.assertEqual(restore_report.ledgers[0].streams[0].restored_versions, [1, 2, 3])
@@ -448,7 +448,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 producer_storage=self.prod_storage,
                 worm_reader=worm_reader,
                 key_resolver=self.resolver,
-            ).run_gate(["orders"], mode="verify", stream_keys=["a2"])
+            ).verify(["orders"], stream_keys=["a2"])
             self.assertFalse(halted_verify.ok)
             self.assertEqual(halted_verify.ledgers[0].streams[0].status, "halted")
 
@@ -457,7 +457,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 producer_storage=self.prod_storage,
                 worm_reader=worm_reader,
                 key_resolver=self.resolver,
-            ).run_gate(["orders"], mode="restore", stream_keys=["a2"])
+            ).restore(["orders"], stream_keys=["a2"])
             self.assertFalse(halted_restore.ok)
             self.assertEqual(halted_restore.ledgers[0].streams[0].status, "halted")
         finally:
@@ -470,7 +470,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 app_id="app1",
                 producer_storage=self.prod_storage,
                 key_resolver=self.resolver,
-            ).run_gate(["orders"])
+            ).verify(["orders"])
 
         # Empty ledger stream in verify mode
         transport, _ = self._make_receiver_transport()
@@ -481,7 +481,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 producer_storage=self.prod_storage,
                 worm_reader=worm_reader,
                 key_resolver=self.resolver,
-            ).run_gate(["orders"], stream_keys=["missing"])
+            ).verify(["orders"], stream_keys=["missing"])
             self.assertTrue(empty_rep.ok)
             self.assertEqual(empty_rep.ledgers[0].streams[0].status, "empty")
         finally:
@@ -587,7 +587,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             producer_storage=self.prod_storage,
             worm_reader=jsonl_reader,
             key_resolver=self.resolver,
-        ).run_gate(["orders"], mode="restore")
+        ).restore(["orders"])
         self.assertTrue(rep_jsonl.ok)
         self.assertEqual(rep_jsonl.ledgers[0].streams[0].restored_versions, [1, 2])
         await jsonl_reader.close()
@@ -609,7 +609,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             producer_storage=self.prod_storage,
             worm_reader=az_reader,
             key_resolver=self.resolver,
-        ).run_gate(["orders"], mode="restore")
+        ).restore(["orders"])
         self.assertTrue(rep_az.ok)
         self.assertEqual(rep_az.ledgers[0].streams[0].restored_versions, [1, 2])
         await az_reader.close()
@@ -896,7 +896,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 producer_storage=self.prod_storage,
                 worm_reader=reader,
                 key_resolver=self.resolver,
-            ).run_gate(["orders"], stream_keys=["br1"])
+            ).verify(["orders"], stream_keys=["br1"])
             self.assertFalse(rep_fork.ok)
             self.assertEqual(rep_fork.ledgers[0].streams[0].status, "fork_detected")
 
@@ -907,7 +907,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 producer_storage=self.prod_storage,
                 worm_reader=reader,
                 key_resolver=self.resolver,
-            ).run_gate(["orders"], stream_keys=["br1"])
+            ).verify(["orders"], stream_keys=["br1"])
             self.assertFalse(rep_corrupt.ok)
             self.assertEqual(rep_corrupt.ledgers[0].streams[0].status, "tampered")
         finally:
@@ -923,7 +923,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             producer_storage=self.prod_storage,
             worm_reader=gap_reader,
             key_resolver=self.resolver,
-        ).run_gate(["orders"], mode="restore", stream_keys=["br1"])
+        ).restore(["orders"], stream_keys=["br1"])
         self.assertFalse(rep_gap.ok)
         self.assertEqual(rep_gap.ledgers[0].streams[0].status, "tampered")
 
@@ -1119,7 +1119,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 producer_storage=self.prod_storage,
                 worm_reader=r_ok,
                 key_resolver=self.resolver,
-            ).run_gate(["orders"], stream_keys=["t1"])
+            ).verify(["orders"], stream_keys=["t1"])
             self.assertFalse(rep_t.ok)
             self.assertEqual(rep_t.ledgers[0].streams[0].status, "tampered")
 
@@ -1129,7 +1129,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 producer_storage=self.prod_storage,
                 worm_reader=r_ok,
                 key_resolver=self.resolver,
-            ).run_gate(["orders"], mode="restore", stream_keys=["t1"])
+            ).restore(["orders"], stream_keys=["t1"])
             self.assertFalse(rep_res_t.ok)
             self.assertEqual(rep_res_t.ledgers[0].streams[0].status, "tampered")
 
@@ -1141,7 +1141,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 worm_reader=r_ok,
                 key_resolver=self.resolver,
                 publisher=self.pub,
-            ).run_gate(["orders"], mode="restore", stream_keys=["t1"])
+            ).restore(["orders"], stream_keys=["t1"])
             self.assertTrue(rep_res_ahead.ok)
             self.assertEqual(rep_res_ahead.ledgers[0].streams[0].status, "producer_ahead")
             self.assertEqual(rep_res_ahead.ledgers[0].streams[0].replayed_versions, [2])
@@ -1431,7 +1431,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             producer_storage=self.prod_storage,
             worm_reader=OfflineWormReader.from_jsonl(cut_file),
             key_resolver=self.resolver,
-        ).run_gate(["orders"], mode="restore", stream_keys=["cut"])
+        ).restore(["orders"], stream_keys=["cut"])
         self.assertFalse(rep_cut.ok)
         self.assertIn("cutover_new_epoch_required", rep_cut.ledgers[0].streams[0].reasons)
 
@@ -1454,7 +1454,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             producer_storage=fork_p_store,
             worm_reader=OfflineWormReader.from_jsonl(cut_file),
             key_resolver=self.resolver,
-        ).run_gate(["orders"], mode="restore", stream_keys=["cut"])
+        ).restore(["orders"], stream_keys=["cut"])
         self.assertFalse(rep_pfork.ok)
         self.assertEqual(rep_pfork.ledgers[0].streams[0].status, "fork_detected")
         self.assertIn("fork_detected:v1", rep_pfork.ledgers[0].streams[0].reasons)
@@ -1484,7 +1484,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             producer_storage=clean_store,
             worm_reader=OfflineWormReader.from_jsonl(ok_worm),
             key_resolver=self.resolver,
-        ).run_gate(["orders"], mode="restore", dry_run=True, stream_keys=["sync1"])
+        ).restore(["orders"], dry_run=True, stream_keys=["sync1"])
         self.assertTrue(rep_dry.ok)
         self.assertEqual(rep_dry.ledgers[0].streams[0].status, "in_sync")
 
@@ -1710,7 +1710,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             producer_storage=pc_store,
             worm_reader=pc_cp,
             key_resolver=self.resolver,
-        ).run_gate(["orders"], mode="verify", replay_ahead=False)
+        ).verify(["orders"], replay_ahead=False)
         self.assertTrue(rep_cached.ok)
         self.assertEqual(pc_store.policy_reads, 1)
 
@@ -1751,7 +1751,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             producer_storage=deep_store,
             worm_reader=deep_cp,
             key_resolver=self.resolver,
-        ).run_gate(["orders"], mode="verify", stream_keys=["deep"], replay_ahead=False)
+        ).verify(["orders"], stream_keys=["deep"], replay_ahead=False)
         self.assertTrue(deep_rep.ok)
         self.assertEqual(deep_rep.ledgers[0].streams[0].worm_head_version, 64)
         self.assertLess(probes, 20)
@@ -1791,7 +1791,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             producer_storage=alt_store,
             worm_reader=af_cp,
             key_resolver=self.resolver,
-        ).run_gate(["orders"], mode="verify", stream_keys=["af"], replay_ahead=False)
+        ).verify(["orders"], stream_keys=["af"], replay_ahead=False)
         self.assertFalse(af_rep.ok)
         self.assertEqual(af_rep.ledgers[0].streams[0].status, "fork_detected")
         self.assertIn("fork_detected:v1", af_rep.ledgers[0].streams[0].reasons)
@@ -1819,7 +1819,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             producer_storage=empty_hist_store,
             worm_reader=af_cp,
             key_resolver=self.resolver,
-        ).run_gate(["orders"], mode="verify", stream_keys=["eh"], replay_ahead=False)
+        ).verify(["orders"], stream_keys=["eh"], replay_ahead=False)
         self.assertFalse(eh_rep.ok)
         self.assertEqual(eh_rep.ledgers[0].streams[0].status, "tampered")
         self.assertEqual(eh_rep.ledgers[0].streams[0].reasons, ["missing_version:v1"])
@@ -1861,7 +1861,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             worm_reader=rn_cp,
             key_resolver=self.resolver,
             policy=opt_in_policy,
-        ).run_gate(["orders"], mode="verify", stream_keys=["rn"], replay_ahead=False)
+        ).verify(["orders"], stream_keys=["rn"], replay_ahead=False)
         self.assertTrue(rn_rep.ok)
         self.assertEqual(rn_rep.ledgers[0].streams[0].status, "producer_ahead")
 
@@ -1899,7 +1899,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             worm_reader=skip_cp,
             key_resolver=self.resolver,
             policy=deny_policy,
-        ).run_gate(["orders"], mode="verify", stream_keys=["sk"], replay_ahead=False)
+        ).verify(["orders"], stream_keys=["sk"], replay_ahead=False)
         self.assertFalse(skip_rep.ok)
         self.assertEqual(skip_rep.ledgers[0].streams[0].status, "tampered")
 
@@ -1927,7 +1927,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             worm_reader=_LedgerCpReader(),
             key_resolver=self.resolver,
             policy=pin_pol,
-        ).run_gate(["orders"], mode="verify", stream_keys=["pin0"], replay_ahead=False)
+        ).verify(["orders"], stream_keys=["pin0"], replay_ahead=False)
         self.assertFalse(pin_rep.ok)
         self.assertIn("start_version_below_pin:1<5", pin_rep.ledgers[0].streams[0].reasons)
 
@@ -1944,7 +1944,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             worm_reader=_LedgerCpReader(),
             key_resolver=self.resolver,
             policy=pin_ok_pol,
-        ).run_gate(["orders"], mode="verify", stream_keys=["pin0"], replay_ahead=False)
+        ).verify(["orders"], stream_keys=["pin0"], replay_ahead=False)
         self.assertTrue(pin_ok_rep.ok)
 
 
