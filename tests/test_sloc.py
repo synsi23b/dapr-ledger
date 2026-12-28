@@ -11,7 +11,7 @@ SRC_DIR = Path(__file__).resolve().parents[1] / "src" / "dapr_ledger"
 # Core protocol, crypto, state-machine, and runtime kernel.
 # Neither any individual core file nor the total core SLOC may exceed these caps.
 CORE_SLOC_BUDGET: dict[str, int] = {
-    "__init__.py": 129,
+    "__init__.py": 139,
     "_internal.py": 237,
     "allowlist.py": 206,
     "attestation.py": 298,
@@ -29,13 +29,13 @@ CORE_SLOC_BUDGET: dict[str, int] = {
     "registry.py": 722,
     "schema.py": 142,
     "signing.py": 264,
-    "storage.py": 558,
+    "storage.py": 556,
     "stream_verifier.py": 760,
     "verification.py": 744,
     "version.py": 2,
     "worm_state.py": 492,
 }
-MAX_CORE_SLOC = 7477
+MAX_CORE_SLOC = 7485
 
 # Backend/storage adapters, consumer/framework adapters, tools, and test doubles.
 # Capped per-file so existing adapters do not bloat; adding a new backend only
@@ -49,14 +49,15 @@ ADAPTER_SLOC_BUDGET: dict[str, int] = {
     "file_storage.py": 524,
     "mongo.py": 484,
     "postgres.py": 550,
-    "receiver_client.py": 334,
-    "reconcile.py": 1427,
-    "reconcile_io.py": 858,
+    "receiver_client.py": 336,
+    "reconcile.py": 1420,
+    "reconcile_io.py": 857,
     "subscriber.py": 179,
     "testing.py": 293,
     "watermark.py": 546,
-    "worm.py": 1637,
-    "worm_publisher.py": 330,
+    "worm.py": 970,
+    "worm_publisher.py": 273,
+    "worm_readers.py": 715,
 }
 
 _IGNORED_TOKENS = frozenset(

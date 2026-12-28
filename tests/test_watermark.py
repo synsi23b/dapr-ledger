@@ -62,14 +62,14 @@ from dapr_ledger.watermark import (  # noqa: E402
     validate_watermark_advance,
     validate_watermark_identity,
 )
-from dapr_ledger.worm import (  # noqa: E402
-    AzureBlobWormReader,
-    DaprStateWormReader,
-)
 from dapr_ledger.worm_publisher import (  # noqa: E402
     AzureBlobWormPublisher,
     DaprStateWormPublisher,
     InMemoryWormPublisher,
+)
+from dapr_ledger.worm_readers import (  # noqa: E402
+    AzureBlobWormReader,
+    DaprStateWormReader,
 )
 
 
@@ -426,20 +426,15 @@ class TestAzureBlobWormReaderAndAnchorVerify(unittest.IsolatedAsyncioTestCase):
                 AzureBlobWormReader(concurrency=0, blob_service_client=svc)
 
             async with AzureBlobWormReader(blob_service_client=svc) as reader:
-                keys = await reader.list_stream_keys("app1", "orders")
-                self.assertEqual(keys, ["s1"])
-                cursors = await reader.list_stream_cursors("app1", "orders")
-                self.assertEqual([c.stream_key for c in cursors], ["s1"])
-                self.assertEqual(cursors[0].last_version, 5)
-                latest_cp = await reader.get_latest_checkpoint("app1", "orders", "s1")
-                self.assertIsNotNone(latest_cp)
-                self.assertEqual(latest_cp.entry.version, 5)  # type: ignore[union-attr]
-                cur, etag = await reader.get_cursor("app1", "orders", "s1")
-                self.assertIsNotNone(cur)
-                self.assertIsNone(etag)
+                discovered = await reader.discover_streams("app1", "orders")
+                self.assertEqual(discovered.stream_keys, ("s1",))
+                self.assertEqual(discovered.cursors, {})
+                loaded = await reader.load_stream("app1", "orders", "s1")
+                self.assertEqual(len(loaded.records), 5)
+                self.assertIsNone(loaded.cursor)
+                self.assertIsNone(loaded.halt)
+                self.assertEqual(loaded.missing_versions, ())
                 self.assertIsNone(await reader.get_halt("app1", "orders", "s1"))
-                self.assertIsNotNone(await reader.get_checkpoint("app1", "orders", "s1", 1))
-                self.assertIsNone(await reader.get_checkpoint("app1", "orders", "s1", 99))
 
                 # Tail bounds validation
                 with self.assertRaises(ValueError):
@@ -456,20 +451,20 @@ class TestAzureBlobWormReaderAndAnchorVerify(unittest.IsolatedAsyncioTestCase):
                     )
 
                 # Load tail with upward probe (v3..v5)
-                tail, missing = await reader.load_stream_tail(
+                tail = await reader.load_stream_tail(
                     "app1", "orders", "s1", after_version=2, through_version=3
                 )
-                self.assertEqual([r.entry.version for r in tail], [3, 4, 5])
-                self.assertEqual(missing, [])
+                self.assertEqual([r.entry.version for r in tail.records], [3, 4, 5])
+                self.assertEqual(tail.missing_versions, ())
 
                 # Empty tail beyond tip
-                empty_tail, empty_miss = await reader.load_stream_tail(
+                empty_tail = await reader.load_stream_tail(
                     "app1", "orders", "s1", after_version=5, through_version=5
                 )
-                self.assertEqual((empty_tail, empty_miss), ([], []))
+                self.assertEqual((empty_tail.records, empty_tail.missing_versions), ((), ()))
 
                 # Anchor verification: empty tail & valid continuation
-                v2 = await reader.get_record("app1", "orders", "s1", 2)
+                v2 = await reader._get_record("app1", "orders", "s1", 2)
                 assert v2 is not None
                 anchor = (2, v2.entry_hash, None)
                 empty_res = await verify_stream_checkpoints(
@@ -484,7 +479,7 @@ class TestAzureBlobWormReaderAndAnchorVerify(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(empty_res.report.last_version, 2)
 
                 cont_res = await verify_stream_checkpoints(
-                    tail,
+                    tail.records,
                     app_id="app1",
                     ledger_id="orders",
                     stream_key="s1",
@@ -498,7 +493,7 @@ class TestAzureBlobWormReaderAndAnchorVerify(unittest.IsolatedAsyncioTestCase):
                 # Bad anchor arguments
                 with self.assertRaises(ValueError):
                     await verify_stream_checkpoints(
-                        tail,
+                        tail.records,
                         app_id="app1",
                         ledger_id="orders",
                         stream_key="s1",
@@ -507,7 +502,7 @@ class TestAzureBlobWormReaderAndAnchorVerify(unittest.IsolatedAsyncioTestCase):
                     )
                 with self.assertRaises(ValueError):
                     await verify_stream_checkpoints(
-                        tail,
+                        tail.records,
                         app_id="app1",
                         ledger_id="orders",
                         stream_key="s1",
@@ -517,7 +512,7 @@ class TestAzureBlobWormReaderAndAnchorVerify(unittest.IsolatedAsyncioTestCase):
 
                 # Bad anchor hash triggers prev_hash_mismatch
                 bad_res = await verify_stream_checkpoints(
-                    tail,
+                    tail.records,
                     app_id="app1",
                     ledger_id="orders",
                     stream_key="s1",
@@ -529,22 +524,22 @@ class TestAzureBlobWormReaderAndAnchorVerify(unittest.IsolatedAsyncioTestCase):
 
                 # Gap in tail
                 del svc.containers["checkpoints"][checkpoint_blob_name("app1", "orders", "s1", 4)]
-                g_tail, g_miss = await reader.load_stream_tail(
+                g_tail = await reader.load_stream_tail(
                     "app1", "orders", "s1", after_version=2, through_version=5
                 )
-                self.assertEqual([r.entry.version for r in g_tail], [3, 5])
-                self.assertEqual(g_miss, [4])
+                self.assertEqual([r.entry.version for r in g_tail.records], [3, 5])
+                self.assertEqual(g_tail.missing_versions, (4,))
 
                 # Corrupt record raises LedgerTamperedError
                 svc.containers["checkpoints"][checkpoint_blob_name("app1", "orders", "s1", 4)] = (
                     b"{bad"
                 )
                 with self.assertRaises(LedgerTamperedError):
-                    await reader.get_record("app1", "orders", "s1", 4)
+                    await reader._get_record("app1", "orders", "s1", 4)
                 with self.assertRaises(LedgerTamperedError):
-                    await reader.load_stream_records("app1", "orders", "s1")
+                    await reader.load_stream("app1", "orders", "s1")
 
-                # Identity mismatch on get_record
+                # Identity mismatch on _get_record / load_stream
                 v1_raw = svc.containers["checkpoints"][
                     checkpoint_blob_name("app1", "orders", "s1", 1)
                 ]
@@ -552,14 +547,14 @@ class TestAzureBlobWormReaderAndAnchorVerify(unittest.IsolatedAsyncioTestCase):
                     v1_raw
                 )
                 with self.assertRaises(LedgerTamperedError):
-                    await reader.get_record("app1", "orders", "s1", 4)
+                    await reader._get_record("app1", "orders", "s1", 4)
                 with self.assertRaises(LedgerTamperedError):
-                    await reader.load_stream_records("app1", "orders", "s1")
+                    await reader.load_stream("app1", "orders", "s1")
 
-                # Transient error on get_record
+                # Transient error on _get_record
                 svc.fail_next = RuntimeError("net down")
                 with self.assertRaises(StorageUnavailableError):
-                    await reader.get_record("app1", "orders", "s1", 1)
+                    await reader._get_record("app1", "orders", "s1", 1)
 
             # Halt marker loading (valid, corrupt, invalid)
             halt = _make_halt()
@@ -594,6 +589,13 @@ class TestAzureBlobWormReaderAndAnchorVerify(unittest.IsolatedAsyncioTestCase):
                         yield _P(blob)
 
             class _NoWalkService:
+                def get_blob_client(self, container: str, blob: str) -> Any:
+                    class _B:
+                        async def download_blob(self):
+                            raise ResourceNotFoundError(blob)
+
+                    return _B()
+
                 def get_container_client(self, name: str) -> Any:
                     if name == "incidents":
 
@@ -606,8 +608,10 @@ class TestAzureBlobWormReaderAndAnchorVerify(unittest.IsolatedAsyncioTestCase):
                     return _NoWalkContainer()
 
             nw_reader = AzureBlobWormReader(blob_service_client=_NoWalkService())
-            self.assertEqual(await nw_reader.list_stream_keys("app1", "orders"), ["alpha"])
-            self.assertEqual(await nw_reader.load_stream_records("app1", "orders", "missing"), [])
+            self.assertEqual(
+                (await nw_reader.discover_streams("app1", "orders")).stream_keys, ("alpha",)
+            )
+            self.assertEqual((await nw_reader.load_stream("app1", "orders", "missing")).records, ())
 
 
 class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
@@ -1446,15 +1450,15 @@ class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
             v3_blob = checkpoint_blob_name("app1", "orders", "s1", 3)
             svc.containers["checkpoints"][v3_blob] = cp3.model_dump_json().encode()
             with self.assertRaises(LedgerTamperedError):
-                await AzureBlobWormReader(blob_service_client=svc).load_stream_records(
+                await AzureBlobWormReader(blob_service_client=svc).load_stream(
                     "app1", "orders", "s1"
                 )
             del svc.containers["checkpoints"][v3_blob]
 
-            # Download failure in load_stream_records and _load_halts
+            # Download failure in load_stream and get_halt
             svc.fail_next = RuntimeError("dl fail")
             with self.assertRaises(StorageUnavailableError):
-                await AzureBlobWormReader(blob_service_client=svc).load_stream_records(
+                await AzureBlobWormReader(blob_service_client=svc).load_stream(
                     "app1", "orders", "s1"
                 )
             svc.containers.setdefault("incidents", {})[halt_blob_name("app1", "orders", "s1")] = (
@@ -1464,7 +1468,7 @@ class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(StorageUnavailableError):
                 await AzureBlobWormReader(blob_service_client=svc).get_halt("app1", "orders", "s1")
 
-            # list_stream_keys ResourceNotFoundError and generic error
+            # discover_streams ResourceNotFoundError and generic error
             class _ListErrSvc:
                 def __init__(self, exc: Exception) -> None:
                     self._exc = exc
@@ -1495,16 +1499,20 @@ class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
                     return _C()
 
             self.assertEqual(
-                await AzureBlobWormReader(
-                    blob_service_client=_ListErrSvc(ResourceNotFoundError("x"))
-                ).list_stream_keys("app1", "orders"),
-                [],
+                (
+                    await AzureBlobWormReader(
+                        blob_service_client=_ListErrSvc(ResourceNotFoundError("x"))
+                    ).discover_streams("app1", "orders")
+                ).stream_keys,
+                (),
             )
             self.assertEqual(
-                await AzureBlobWormReader(
-                    blob_service_client=_ListErrSvc(ResourceNotFoundError("x"))
-                ).load_stream_records("app1", "orders", "s1"),
-                [],
+                (
+                    await AzureBlobWormReader(
+                        blob_service_client=_ListErrSvc(ResourceNotFoundError("x"))
+                    ).load_stream("app1", "orders", "s1")
+                ).records,
+                (),
             )
             with self.assertRaises(StorageUnavailableError):
                 await AzureBlobWormReader(
@@ -1513,11 +1521,11 @@ class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(StorageUnavailableError):
                 await AzureBlobWormReader(
                     blob_service_client=_ListErrSvc(RuntimeError("x"))
-                ).list_stream_keys("app1", "orders")
+                ).discover_streams("app1", "orders")
             with self.assertRaises(StorageUnavailableError):
                 await AzureBlobWormReader(
                     blob_service_client=_ListErrSvc(RuntimeError("x"))
-                ).load_stream_records("app1", "orders", "s1")
+                ).load_stream("app1", "orders", "s1")
 
             # Verify valid blob download works
             self.assertIn(v1_blob, svc.containers["checkpoints"])
@@ -1557,48 +1565,47 @@ class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
                 await d_ledger.flush()
 
                 # Empty tail beyond tip
-                e_tail, e_miss = await d_reader.load_stream_tail(
+                e_tail = await d_reader.load_stream_tail(
                     "app1", "orders", "s1", after_version=4, through_version=4
                 )
-                self.assertEqual((e_tail, e_miss), ([], []))
+                self.assertEqual((e_tail.records, e_tail.missing_versions), ((), ()))
 
                 # Upward probe finds v3, v4 when through_version=2
-                u_tail, u_miss = await d_reader.load_stream_tail(
+                u_tail = await d_reader.load_stream_tail(
                     "app1", "orders", "s1", after_version=1, through_version=2
                 )
-                self.assertEqual([r.entry.version for r in u_tail], [2, 3, 4])
-                self.assertEqual(u_miss, [])
+                self.assertEqual([r.entry.version for r in u_tail.records], [2, 3, 4])
+                self.assertEqual(u_tail.missing_versions, ())
 
-                # max_probes=1 caps upward probe at through_version + 1
-                c_tail, c_miss = await d_reader.load_stream_tail(
-                    "app1", "orders", "s1", after_version=1, through_version=2, max_probes=1
-                )
-                self.assertEqual([r.entry.version for r in c_tail], [2, 3])
-                self.assertEqual(c_miss, [])
+                # Single strict total max_probes=1 fails closed when upward probe exceeds budget
+                with self.assertRaises(StorageUnavailableError):
+                    await d_reader.load_stream_tail(
+                        "app1", "orders", "s1", after_version=1, through_version=2, max_probes=1
+                    )
 
                 # Missing version inside (after_version, through_version]
-                g_d_tail, g_d_miss = await d_reader.load_stream_tail(
+                g_d_tail = await d_reader.load_stream_tail(
                     "app1", "orders", "s1", after_version=2, through_version=6
                 )
-                self.assertEqual([r.entry.version for r in g_d_tail], [3, 4])
-                self.assertEqual(g_d_miss, [])
+                self.assertEqual([r.entry.version for r in g_d_tail.records], [3, 4])
+                self.assertEqual(g_d_tail.missing_versions, ())
 
-            # InMemoryWormPublisher.load_stream_tail empty, gap & max_probes cap
-            mem_empty, mem_miss = await pub.load_stream_tail(
+            # InMemoryWormPublisher.load_stream_tail empty, gap & strict max_probes budget
+            mem_empty = await pub.load_stream_tail(
                 "app1", "orders", "s1", after_version=10, through_version=10
             )
-            self.assertEqual((mem_empty, mem_miss), ([], []))
-            mem_gap, _ = await pub.load_stream_tail(
+            self.assertEqual((mem_empty.records, mem_empty.missing_versions), ((), ()))
+            mem_gap = await pub.load_stream_tail(
                 "app1", "orders", "s1", after_version=2, through_version=10
             )
-            self.assertEqual([r.entry.version for r in mem_gap], [3, 4])
-            mem_cap, _ = await pub.load_stream_tail(
-                "app1", "orders", "s1", after_version=1, through_version=2, max_probes=1
-            )
-            self.assertEqual([r.entry.version for r in mem_cap], [2, 3])
+            self.assertEqual([r.entry.version for r in mem_gap.records], [3, 4])
+            with self.assertRaises(StorageUnavailableError):
+                await pub.load_stream_tail(
+                    "app1", "orders", "s1", after_version=1, through_version=2, max_probes=1
+                )
 
-            # AzureBlobWormReader.list_stream_keys ignores non-stream leaf/empty prefixes
-            # and load_stream_tail honors max_probes cap
+            # AzureBlobWormReader.discover_streams ignores non-stream leaf/empty prefixes
+            # and load_stream_tail enforces strict max_probes budget
             svc_cap = FakeBlobServiceClient()
             az_cap_pub = AzureBlobWormPublisher(blob_service_client=svc_cap)
             az_cap_store = InMemoryLedgerStorage()
@@ -1614,11 +1621,13 @@ class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
             await az_cap_ledger.flush()
             svc_cap.containers["checkpoints"]["app1/orders//bad"] = b"ignore"
             az_cap_reader = AzureBlobWormReader(blob_service_client=svc_cap)
-            self.assertEqual(await az_cap_reader.list_stream_keys("app1", "orders"), ["s1"])
-            az_t_cap, _ = await az_cap_reader.load_stream_tail(
-                "app1", "orders", "s1", after_version=1, through_version=2, max_probes=1
+            self.assertEqual(
+                (await az_cap_reader.discover_streams("app1", "orders")).stream_keys, ("s1",)
             )
-            self.assertEqual([r.entry.version for r in az_t_cap], [2, 3])
+            with self.assertRaises(StorageUnavailableError):
+                await az_cap_reader.load_stream_tail(
+                    "app1", "orders", "s1", after_version=1, through_version=2, max_probes=1
+                )
 
             # list_blobs fallback also ignores non-stream leaf and empty segment
             class _NoWalkEdgeContainer:
@@ -1644,10 +1653,12 @@ class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
                     return _NoWalkEdgeContainer()
 
             self.assertEqual(
-                await AzureBlobWormReader(blob_service_client=_NoWalkEdgeSvc()).list_stream_keys(
-                    "app1", "orders"
-                ),
-                ["beta"],
+                (
+                    await AzureBlobWormReader(
+                        blob_service_client=_NoWalkEdgeSvc()
+                    ).discover_streams("app1", "orders")
+                ).stream_keys,
+                ("beta",),
             )
 
     async def test_direct_worm_incremental_chain_reset(self) -> None:

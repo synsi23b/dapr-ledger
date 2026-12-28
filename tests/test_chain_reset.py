@@ -47,7 +47,7 @@ from dapr_ledger.testing import (  # noqa: E402
     InMemoryLedgerStorage,
 )
 from dapr_ledger.verification import compute_checkpoint_hash, verify_chain  # noqa: E402
-from dapr_ledger.worm import OfflineWormReader  # noqa: E402
+from dapr_ledger.worm_readers import FileWormReader  # noqa: E402
 
 
 class _MutableStorage(InMemoryLedgerStorage):
@@ -504,7 +504,7 @@ class TestLedgerScopedOneWayChainReset(unittest.IsolatedAsyncioTestCase):
         gate_rep = await Reconciler(
             app_id="app1",
             producer_storage=clean_db,
-            worm_reader=OfflineWormReader.from_jsonl(worm_path),
+            worm_reader=FileWormReader(worm_path),
             key_resolver=self.resolver,
         ).restore(["orders"])
         self.assertTrue(gate_rep.ok)
@@ -1368,7 +1368,7 @@ class TestLedgerScopedOneWayChainReset(unittest.IsolatedAsyncioTestCase):
         gate_tamp = await Reconciler(
             app_id="app1",
             producer_storage=rec_prod,
-            worm_reader=OfflineWormReader.from_jsonl(empty_jsonl),
+            worm_reader=FileWormReader(empty_jsonl),
             key_resolver=self.resolver,
         ).verify(["orders"], replay_ahead=False)
         self.assertFalse(gate_tamp.ok)
@@ -1431,7 +1431,7 @@ class TestLedgerScopedOneWayChainReset(unittest.IsolatedAsyncioTestCase):
         gate_bad = await Reconciler(
             app_id="app1",
             producer_storage=norm_prod,
-            worm_reader=OfflineWormReader.from_jsonl(fcp_gate.checkpoints_path),
+            worm_reader=FileWormReader(fcp_gate.checkpoints_path),
             key_resolver=self.resolver,
             policy=self.policy,
         ).verify(["orders"], replay_ahead=False)

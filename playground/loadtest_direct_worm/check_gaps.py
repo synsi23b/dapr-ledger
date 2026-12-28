@@ -26,6 +26,7 @@ from typing import Any
 
 from dapr_ledger import (
     AllowlistPolicy,
+    AzureBlobWormReader,
     LedgerRuntime,
     LedgerTamperedError,
     NoopKeyResolver,
@@ -36,7 +37,6 @@ from dapr_ledger import (
 )
 from dapr_ledger.models import AllowlistConfig, AppAllowlistEntry, StoredLedgerEntry
 from dapr_ledger.mongo import MongoLedgerStorage
-from dapr_ledger.worm import AzureBlobWormReader
 
 _WINNER_RE = re.compile(r"\bwinner=([^\s]+)")
 _ATTEMPTS_RE = re.compile(r"\battempts=(\d+)")

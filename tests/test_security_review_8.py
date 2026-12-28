@@ -29,7 +29,7 @@ from dapr_ledger.testing import (  # noqa: E402
     InMemoryEventPublisher,
     InMemoryLedgerStorage,
 )
-from dapr_ledger.worm import OfflineWormReader  # noqa: E402
+from dapr_ledger.worm_readers import FileWormReader  # noqa: E402
 from dapr_ledger.worm_state import heal_worm_stream  # noqa: E402
 
 
@@ -254,7 +254,7 @@ class TestSecurityReview8(unittest.IsolatedAsyncioTestCase):
         rep_tamper = await Reconciler(
             app_id="app1",
             producer_storage=prod,
-            worm_reader=OfflineWormReader.from_jsonl(cp_file),
+            worm_reader=FileWormReader(cp_file),
             key_resolver=self.resolver,
             publisher=replay_pub,
             policy=opt_policy,
@@ -268,7 +268,7 @@ class TestSecurityReview8(unittest.IsolatedAsyncioTestCase):
         rep_del = await Reconciler(
             app_id="app1",
             producer_storage=prod,
-            worm_reader=OfflineWormReader.from_jsonl(cp_file),
+            worm_reader=FileWormReader(cp_file),
             key_resolver=self.resolver,
             publisher=replay_pub,
             policy=opt_policy,
@@ -295,7 +295,7 @@ class TestSecurityReview8(unittest.IsolatedAsyncioTestCase):
         rep_reset = await Reconciler(
             app_id="app1",
             producer_storage=prod,
-            worm_reader=OfflineWormReader.from_jsonl(cp_file),
+            worm_reader=FileWormReader(cp_file),
             key_resolver=self.resolver,
             publisher=replay_pub,
             policy=opt_policy,
@@ -325,7 +325,7 @@ class TestSecurityReview8(unittest.IsolatedAsyncioTestCase):
         rep_missing = await Reconciler(
             app_id="app1",
             producer_storage=vanishing,
-            worm_reader=OfflineWormReader.from_jsonl(empty_file),
+            worm_reader=FileWormReader(empty_file),
             key_resolver=self.resolver,
         ).verify(["orders"])
         self.assertFalse(rep_missing.ok)
@@ -1011,19 +1011,13 @@ class TestSecurityReview8(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await store.list_stream_keys("orders"), ["hidden_from_heads"])
 
     async def test_f7_explicit_incidents_jsonl_missing_raises(self) -> None:
-        from dapr_ledger.worm import OfflineWormReader
-
         cp_file = self.root / "f7_cp.jsonl"
         cp_file.write_text("", encoding="utf-8")
         missing = self.root / "does_not_exist.jsonl"
         with self.assertRaises(FileNotFoundError):
-            await OfflineWormReader.from_jsonl(cp_file, incidents_path=missing).get_halt(
-                "app1", "orders", "s1"
-            )
+            await FileWormReader(cp_file, incidents_path=missing).get_halt("app1", "orders", "s1")
         # Optional auto-discovery (incidents_path=None) still succeeds when sibling is absent
-        self.assertIsNone(
-            await OfflineWormReader.from_jsonl(cp_file).get_halt("app1", "orders", "s1")
-        )
+        self.assertIsNone(await FileWormReader(cp_file).get_halt("app1", "orders", "s1"))
 
     async def test_f8_outbox_lease_cache_pre_gather_and_bounded_pruning(self) -> None:
         from dapr_ledger.outbox import _MAX_LEASE_CACHE, Outbox

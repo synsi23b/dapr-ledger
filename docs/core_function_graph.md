@@ -137,7 +137,7 @@ flowchart TD
         pub_p["publisher.EventPublisher / DaprEventPublisher.publish"]
         http_c["dapr_http.DaprHttpClient.publish"]
         st_l["storage.LedgerStorage + Entry codec (inspect_stored_entry, stored_entry_to_dict, extract_stored_head, iter_chain_reset_candidates, checkpoint_to_stored_entry)"]
-        st_c["storage.WormStreamReader / WormLedgerReader / CheckpointStorage (incl. put_ledger_policy_if_absent / get_ledger_policy)"]
+        st_c["storage.WormStreamReader / CheckpointStorage (incl. put_ledger_policy_if_absent / get_ledger_policy)"]
     end
 
     %% Cross-module calls

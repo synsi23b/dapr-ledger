@@ -39,12 +39,13 @@ from dapr_ledger.watermark import (
     verify_against_watermark,
 )
 from dapr_ledger.worm import (
-    OfflineWormReader,
-    WormReader,
-    WormReaderCapabilities,
+    CursorTipWormReader,
+    DiscoveredStreams,
+    LoadedWormTail,
     parse_worm_record,
     probe_stream_tail,
 )
+from dapr_ledger.worm_readers import AzureBlobWormReader, FileWormReader
 
 
 class TestFinding1UntrustedIncidentIds(unittest.IsolatedAsyncioTestCase):
@@ -178,7 +179,7 @@ class TestFinding2FilePolicyLogAndConfig(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(cfg_inc.storage_backend, "file")
 
 
-class _DictWormReader(WormReader):
+class _DictWormReader(CursorTipWormReader):
     def __init__(self, storage: InMemoryCheckpointStorage) -> None:
         self._storage = storage
 
@@ -290,7 +291,7 @@ class TestFinding3CursorRecoveryAndIsolation(unittest.IsolatedAsyncioTestCase):
             await storage.put_cursor(tampered, etag)
             reader = _DictWormReader(storage)
             loaded = await reader.load_stream("app1", "orders", "s1")
-            self.assertEqual(loaded.missing_versions, [])
+            self.assertEqual(loaded.missing_versions, ())
             assert loaded.cursor is not None
             self.assertEqual(loaded.cursor.start_version, 1)
             self.assertEqual(loaded.cursor.last_version, 1)
@@ -351,18 +352,13 @@ class TestFinding3CursorRecoveryAndIsolation(unittest.IsolatedAsyncioTestCase):
 
 
 class _TailWormReader(_DictWormReader):
-    capabilities = WormReaderCapabilities(
-        supports_tail=True, prefers_full_load=False, can_run_gate=True
-    )
-
-    async def list_stream_keys(self, app_id: str, ledger_id: str) -> list[str]:
-        return sorted(
-            {
-                c.stream_key
-                for c in await self._storage.list_cursors()
-                if c.app_id == app_id and c.ledger_id == ledger_id
-            }
-        )
+    async def discover_streams(self, app_id: str, ledger_id: str) -> DiscoveredStreams:
+        keys = {
+            c.stream_key
+            for c in await self._storage.list_cursors()
+            if c.app_id == app_id and c.ledger_id == ledger_id
+        }
+        return DiscoveredStreams.from_keys(keys)
 
     async def load_stream_tail(
         self,
@@ -372,23 +368,26 @@ class _TailWormReader(_DictWormReader):
         *,
         after_version: int,
         through_version: int,
-    ):
+        max_probes: int = 10_000,
+    ) -> LoadedWormTail:
         recs = []
         for ver in range(after_version + 1, through_version + 1):
             rec = await self._storage.get_checkpoint(app_id, ledger_id, stream_key, ver)
             if rec is not None:
                 recs.append(rec)
-        return recs, []
+        return LoadedWormTail(records=tuple(recs), missing_versions=())
 
 
 class TestFinding4OfflineAndChainReset(unittest.IsolatedAsyncioTestCase):
-    async def test_offline_worm_reader_always_prefers_full_load(self) -> None:
+    async def test_file_worm_reader_returns_cursor_less_full_stream(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cp_path = Path(tmp) / "checkpoints.jsonl"
             cp_path.write_text("", encoding="utf-8")
-            reader = OfflineWormReader.from_jsonl(cp_path)
-            self.assertTrue(reader.capabilities.prefers_full_load)
-            self.assertTrue(reader.prefers_full_load_for("app1", "orders", "s1"))
+            reader = FileWormReader(cp_path)
+            loaded = await reader.load_stream("app1", "orders", "s1")
+            self.assertEqual(loaded.records, ())
+            self.assertIsNone(loaded.cursor)
+            self.assertFalse(isinstance(reader, CursorTipWormReader))
 
     async def test_incremental_gate_loads_worm_tail_first_and_allows_worm_chain_reset(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -580,14 +579,10 @@ class TestFinding4OfflineAndChainReset(unittest.IsolatedAsyncioTestCase):
             ).verify(["orders"])
             self.assertTrue(res_skip.ok, res_skip.ledgers[0].streams)
 
-            # Exercise fast-path (prefers_full_load=False, supports_tail=False) branches
+            # Exercise cursor-tip fast-path branches
             class _FastWormReader(_DictWormReader):
-                capabilities = WormReaderCapabilities(
-                    supports_tail=False, prefers_full_load=False, can_run_gate=True
-                )
-
-                async def list_stream_keys(self, app_id: str, ledger_id: str) -> list[str]:
-                    return ["s1"]
+                async def discover_streams(self, app_id: str, ledger_id: str) -> DiscoveredStreams:
+                    return DiscoveredStreams.from_keys(["s1"])
 
             fast_reader = _FastWormReader(cp)
             # 1) Fast path with tampered producer policy snapshot -> policy_reasons
@@ -962,11 +957,25 @@ class TestFinding7WormParsingProbeBudgetAndAzureHalt(unittest.IsolatedAsyncioTes
                 calls += 1
                 return ev
 
-            recs, missing = await probe_stream_tail(
-                _always_ev, after_version=0, through_version=1, max_probes=2
+            # Single strict total budget across range + upward rollback scan (ADR 0002)
+            with self.assertRaises(StorageUnavailableError):
+                await probe_stream_tail(
+                    _always_ev, after_version=0, through_version=1, max_probes=2
+                )
+            self.assertEqual(calls, 2)
+
+            calls = 0
+
+            async def _two_evs(v: int):
+                nonlocal calls
+                calls += 1
+                return ev if v <= 2 else None
+
+            tail = await probe_stream_tail(
+                _two_evs, after_version=0, through_version=1, max_probes=3
             )
-            self.assertEqual(len(recs), 3)
-            self.assertEqual(missing, [])
+            self.assertEqual(len(tail.records), 2)
+            self.assertEqual(tail.missing_versions, ())
             self.assertEqual(calls, 3)
         finally:
             signer_tmp.cleanup()
@@ -978,7 +987,6 @@ class TestFinding7WormParsingProbeBudgetAndAzureHalt(unittest.IsolatedAsyncioTes
         from _fake_azure import FakeBlobServiceClient
 
         from dapr_ledger.storage import halt_blob_name
-        from dapr_ledger.worm import AzureBlobWormReader
 
         svc = FakeBlobServiceClient()
         reader = AzureBlobWormReader(
@@ -986,9 +994,8 @@ class TestFinding7WormParsingProbeBudgetAndAzureHalt(unittest.IsolatedAsyncioTes
             checkpoints_container="checkpoints",
             incidents_container="incidents",
         )
-        # Prime cache with empty halts via list_stream_keys (and verify _load_halts cache hit)
-        await reader.list_stream_keys("app1", "orders")
-        self.assertEqual(await reader._load_halts("app1", "orders"), {})
+        # Discover streams with empty halts (no stale cache retained)
+        self.assertEqual((await reader.discover_streams("app1", "orders")).stream_keys, ())
         self.assertIsNone(await reader.get_halt("app1", "orders", "s1"))
 
         # Write a halt marker directly after cache was populated

@@ -37,7 +37,6 @@ from dapr_ledger.publisher import DaprEventPublisher, EventPublisher
 from dapr_ledger.receiver_client import CheckpointReceiverClient
 from dapr_ledger.signing import KeyResolver
 from dapr_ledger.storage import LedgerStorage
-from dapr_ledger.storage import WormLedgerReader as WormLedgerReader
 from dapr_ledger.storage import WormStreamReader as WormStreamReader
 from dapr_ledger.watermark import (
     DEFAULT_WATERMARK_KEY_PREFIX,
@@ -48,15 +47,17 @@ from dapr_ledger.watermark import (
 )
 from dapr_ledger.worm import (
     DEFAULT_WORM_KEY_PREFIX,
-    AzureBlobWormReader,
-    DaprStateWormReader,
-    OfflineWormReader,
     WormReader,
 )
 from dapr_ledger.worm_publisher import (
     AzureBlobWormPublisher,
     DaprStateWormPublisher,
     FileWormPublisher,
+)
+from dapr_ledger.worm_readers import (
+    AzureBlobWormReader,
+    DaprStateWormReader,
+    FileWormReader,
 )
 
 logger = logging.getLogger(__name__)
@@ -821,9 +822,7 @@ async def open_gate_resources(cfg: ReconcileGateConfig) -> AsyncIterator[GateRes
                     raise ValueError(
                         "WORM_SOURCE=jsonl requires --worm-jsonl or CHECKPOINT_WORM_FILE"
                     )
-                worm_reader = OfflineWormReader.from_jsonl(
-                    cfg.worm_jsonl, incidents_path=cfg.incidents_jsonl
-                )
+                worm_reader = FileWormReader(cfg.worm_jsonl, incidents_path=cfg.incidents_jsonl)
             elif cfg.worm_source == "azure":
                 worm_reader = AzureBlobWormReader(
                     blobs=azure_blobs,

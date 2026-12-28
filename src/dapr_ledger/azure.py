@@ -565,30 +565,6 @@ class AzureBlobClient:
             raise StorageUnavailableError(f"Failed writing {label}: {exc}") from exc
 
 
-async def download_blobs_with_prefix(
-    *,
-    container_name: str,
-    prefix: str,
-    connection_string: str | None = None,
-    account_url: str | None = None,
-    blob_service_client: Any = None,
-    concurrency: int = DEFAULT_BLOB_CONCURRENCY,
-    caller_name: str = "download_blobs_with_prefix",
-) -> list[tuple[str, bytes]]:
-    """List blobs matching `prefix` sorted by name and download their bytes concurrently."""
-    async with AzureBlobClient(
-        connection_string=connection_string,
-        account_url=account_url,
-        blob_service_client=blob_service_client,
-        concurrency=concurrency,
-        caller_name=caller_name,
-    ) as blobs:
-        pairs = await blobs.download_blobs_with_prefix(
-            container_name, prefix, label=caller_name, sort=True
-        )
-        return [(name, raw) for name, raw in pairs if raw is not None]
-
-
 class AzureBlobCheckpointStorage:
     """Three-container Azure Blob Storage adapter (checkpoints, incidents, mutable state)."""
 

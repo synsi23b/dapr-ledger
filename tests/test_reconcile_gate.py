@@ -47,7 +47,7 @@ from dapr_ledger.testing import (  # noqa: E402
     InMemoryLedgerStorage,
 )
 from dapr_ledger.verification import compute_checkpoint_hash  # noqa: E402
-from dapr_ledger.worm import AzureBlobWormReader, OfflineWormReader  # noqa: E402
+from dapr_ledger.worm_readers import AzureBlobWormReader, FileWormReader  # noqa: E402
 
 
 class _ConcurrentConflictStorage(InMemoryLedgerStorage):
@@ -228,14 +228,13 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         assert cp1 is not None and cp3 is not None
         path = self.root / "sparse.jsonl"
         path.write_text(f"{cp1.model_dump_json()}\n{cp3.model_dump_json()}\n", encoding="utf-8")
-        reader = OfflineWormReader.from_jsonl(path)
+        reader = FileWormReader(path)
         target = InMemoryLedgerStorage()
         reconciler = Reconciler(
             app_id="app1", producer_storage=target, worm_reader=reader, key_resolver=self.resolver
         )
-        with patch.object(reader, "get_checkpoint", side_effect=AssertionError("point read")):
-            inspection = await reconciler.inspect("orders", "s1")
-            report = await reconciler.restore(["orders"])
+        inspection = await reconciler.inspect("orders", "s1")
+        report = await reconciler.restore(["orders"])
         self.assertIn("v3:version_gap:expected_2_got_3", inspection.report.worm_tamper_reasons)
         outcome = report.ledgers[0].streams[0]
         self.assertEqual(outcome.status, "tampered")
@@ -464,8 +463,8 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             await worm_reader.close()
 
     async def test_replay_ahead_and_verify_edge_cases(self) -> None:
-        # run_gate without a WormLedgerReader raises ValueError
-        with self.assertRaisesRegex(ValueError, "WormLedgerReader"):
+        # verify/restore without a WormReader supporting stream discovery raises ValueError
+        with self.assertRaisesRegex(ValueError, "stream discovery"):
             await Reconciler(
                 app_id="app1",
                 producer_storage=self.prod_storage,
@@ -581,7 +580,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             cp1.model_dump_json() + "\n" + cp2.model_dump_json() + "\n",
             encoding="utf-8",
         )
-        jsonl_reader = OfflineWormReader.from_jsonl(cp_file)
+        jsonl_reader = FileWormReader(cp_file)
         rep_jsonl = await Reconciler(
             app_id="app1",
             producer_storage=self.prod_storage,
@@ -622,7 +621,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         )
         bad_az = AzureBlobWormReader(blob_service_client=bad_blobs)
         with self.assertRaises(LedgerTamperedError):
-            await bad_az.list_stream_cursors("app1", "orders")
+            await bad_az.load_stream("app1", "orders", "dl")
         await bad_az.close()
 
     async def test_dapr_sidecar_wait_and_shutdown(self) -> None:
@@ -728,7 +727,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
 
         @contextlib.asynccontextmanager
         async def _fake_open(_cfg: ReconcileGateConfig):
-            reader = OfflineWormReader.from_jsonl(cp_file)
+            reader = FileWormReader(cp_file)
             yield GateResources(
                 storage=self.prod_storage,
                 publisher=self.pub,
@@ -917,7 +916,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         self.prod_storage.docs["orders"] = orig_docs
         cp_gap_file = self.root / "gap.jsonl"
         cp_gap_file.write_text(cp2.model_dump_json() + "\n", encoding="utf-8")
-        gap_reader = OfflineWormReader.from_jsonl(cp_gap_file)
+        gap_reader = FileWormReader(cp_gap_file)
         rep_gap = await Reconciler(
             app_id="app1",
             producer_storage=self.prod_storage,
@@ -944,15 +943,13 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             await r_bad_json.get_cursor("app1", "orders", "br1")
         await r_bad_json.close()
 
-        # 5. JsonlWormReader & AzureBlobWormReader: incidents, missing/corrupt files
+        # 5. FileWormReader & AzureBlobWormReader: incidents, missing/corrupt files
         with self.assertRaises(FileNotFoundError):
-            await OfflineWormReader.from_jsonl(self.root / "nope.jsonl").list_stream_cursors(
-                "app1", "orders"
-            )
+            await FileWormReader(self.root / "nope.jsonl").discover_streams("app1", "orders")
         bad_jsonl = self.root / "bad.jsonl"
         bad_jsonl.write_text("{bad\n", encoding="utf-8")
         with self.assertRaises(LedgerTamperedError):
-            await OfflineWormReader.from_jsonl(bad_jsonl).list_stream_cursors("app1", "orders")
+            await FileWormReader(bad_jsonl).discover_streams("app1", "orders")
 
         inc_file = self.root / "incidents.jsonl"
         halt_inc = SecurityIncident(
@@ -969,10 +966,11 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         inc_file.write_text(halt_inc.model_dump_json() + "\n", encoding="utf-8")
         cp_ok_file = self.root / "checkpoints.jsonl"
         cp_ok_file.write_text(cp1.model_dump_json() + "\n", encoding="utf-8")
-        jr = OfflineWormReader.from_jsonl(cp_ok_file, incidents_path=inc_file)
-        self.assertIsNotNone(await jr.get_latest_checkpoint("app1", "orders", "br1"))
+        jr = FileWormReader(cp_ok_file, incidents_path=inc_file)
+        jr_loaded = await jr.load_stream("app1", "orders", "br1")
+        self.assertEqual(len(jr_loaded.records), 1)
+        self.assertIsNone(jr_loaded.cursor)
         self.assertIsNotNone(await jr.get_halt("app1", "orders", "br1"))
-        self.assertIsNotNone((await jr.get_cursor("app1", "orders", "br1"))[0])
 
         az_halt = AzureBlobWormReader(
             blob_service_client=_FakeBlobServiceClient(
@@ -988,9 +986,10 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 }
             )
         )
-        self.assertIsNotNone(await az_halt.get_latest_checkpoint("app1", "orders", "br1"))
+        az_loaded = await az_halt.load_stream("app1", "orders", "br1")
+        self.assertEqual(len(az_loaded.records), 1)
+        self.assertIsNone(az_loaded.cursor)
         self.assertIsNotNone(await az_halt.get_halt("app1", "orders", "br1"))
-        self.assertIsNotNone((await az_halt.get_cursor("app1", "orders", "br1"))[0])
 
         # 6. Dapr sidecar wait timeout <= 0 and shutdown transport error
         async with DaprHttpClient(dapr_http_url="http://127.0.0.1:3500") as http_zero:
@@ -1058,7 +1057,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             yield GateResources(
                 storage=self.prod_storage,
                 publisher=self.pub,
-                worm_reader=OfflineWormReader.from_jsonl(cp_clean_file),
+                worm_reader=FileWormReader(cp_clean_file),
                 key_resolver=self.resolver,
                 policy=None,
                 watermark_store=None,
@@ -1192,15 +1191,15 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             await r_lazy.close()
             self.assertTrue(fake_cred.closed)
 
-        # 5. JsonlWormReader corrupted incidents.jsonl & AzureBlobWormReader corrupted halt blob
+        # 5. FileWormReader corrupted incidents.jsonl & AzureBlobWormReader corrupted halt blob
         cp_valid = self.root / "cp_valid.jsonl"
         cp_valid.write_text("", encoding="utf-8")
         bad_inc = self.root / "bad_incidents.jsonl"
         bad_inc.write_text("{corrupt\n", encoding="utf-8")
         with self.assertRaises(LedgerTamperedError):
-            await OfflineWormReader.from_jsonl(
-                cp_valid, incidents_path=bad_inc
-            ).list_stream_cursors("app1", "orders")
+            await FileWormReader(cp_valid, incidents_path=bad_inc).discover_streams(
+                "app1", "orders"
+            )
 
         bad_halt_blobs = AzureBlobWormReader(
             blob_service_client=_FakeBlobServiceClient(
@@ -1211,7 +1210,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             )
         )
         with self.assertRaises(LedgerTamperedError):
-            await bad_halt_blobs.list_stream_cursors("app1", "orders")
+            await bad_halt_blobs.discover_streams("app1", "orders")
 
         # 6. open_gate_resources missing config errors
         for env_case in (
@@ -1287,12 +1286,12 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         cp_blanks.write_text("\n" + cp1.model_dump_json() + "\n\n", encoding="utf-8")
         inc_blanks = self.root / "blanks_inc.jsonl"
         inc_blanks.write_text("\n" + halt_only.model_dump_json() + "\n", encoding="utf-8")
-        jr = OfflineWormReader.from_jsonl(cp_blanks, incidents_path=inc_blanks)
-        self.assertIsNotNone(await jr.get_checkpoint("app1", "orders", "jl", 1))
-        self.assertIsNone(await jr.get_checkpoint("app1", "orders", "jl", 99))
-        self.assertEqual(len(await jr.list_stream_cursors("app1", "orders")), 2)
+        jr = FileWormReader(cp_blanks, incidents_path=inc_blanks)
+        jr_jl = await jr.load_stream("app1", "orders", "jl")
+        self.assertEqual(len(jr_jl.records), 1)
+        self.assertEqual(len((await jr.discover_streams("app1", "orders")).stream_keys), 2)
 
-        # 3. AzureBlobWormReader get_checkpoint & corrupted checkpoint blob
+        # 3. AzureBlobWormReader load_stream & corrupted checkpoint blob
         az_ok = AzureBlobWormReader(
             blob_service_client=_FakeBlobServiceClient(
                 {
@@ -1305,7 +1304,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 }
             )
         )
-        self.assertIsNotNone(await az_ok.get_checkpoint("app1", "orders", "jl", 1))
+        self.assertEqual(len((await az_ok.load_stream("app1", "orders", "jl")).records), 1)
         az_bad_cp = AzureBlobWormReader(
             blob_service_client=_FakeBlobServiceClient(
                 {
@@ -1315,7 +1314,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             )
         )
         with self.assertRaises(LedgerTamperedError):
-            await az_bad_cp.get_checkpoint("app1", "orders", "jl", 1)
+            await az_bad_cp.load_stream("app1", "orders", "jl")
 
         # 4. ReceiverHttpWormReader injected client, 404 cursor, halted cursor + /incidents 404
         halted_cur = halt_only.model_dump(mode="json")
@@ -1429,7 +1428,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         rep_cut = await Reconciler(
             app_id="app1",
             producer_storage=self.prod_storage,
-            worm_reader=OfflineWormReader.from_jsonl(cut_file),
+            worm_reader=FileWormReader(cut_file),
             key_resolver=self.resolver,
         ).restore(["orders"], stream_keys=["cut"])
         self.assertFalse(rep_cut.ok)
@@ -1452,7 +1451,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         rep_pfork = await Reconciler(
             app_id="app1",
             producer_storage=fork_p_store,
-            worm_reader=OfflineWormReader.from_jsonl(cut_file),
+            worm_reader=FileWormReader(cut_file),
             key_resolver=self.resolver,
         ).restore(["orders"], stream_keys=["cut"])
         self.assertFalse(rep_pfork.ok)
@@ -1482,7 +1481,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         rep_dry = await Reconciler(
             app_id="app1",
             producer_storage=clean_store,
-            worm_reader=OfflineWormReader.from_jsonl(ok_worm),
+            worm_reader=FileWormReader(ok_worm),
             key_resolver=self.resolver,
         ).restore(["orders"], dry_run=True, stream_keys=["sync1"])
         self.assertTrue(rep_dry.ok)
@@ -1508,9 +1507,9 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         ).replay_ahead(dry_run=True)
         self.assertEqual(ahead_dry, [1])
 
-        # 9. JsonlWormReader missing latest + ReceiverHttpWormReader 503 exhaustion
-        j_empty = OfflineWormReader.from_jsonl(ok_worm)
-        self.assertIsNone(await j_empty.get_latest_checkpoint("app1", "orders", "absent"))
+        # 9. FileWormReader missing stream + ReceiverHttpWormReader 503 exhaustion
+        j_empty = FileWormReader(ok_worm)
+        self.assertEqual((await j_empty.load_stream("app1", "orders", "absent")).records, ())
 
         async def always_503(_request: httpx2.Request) -> httpx2.Response:
             return httpx2.Response(503)
@@ -1547,7 +1546,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         )
         with patch("dapr_ledger.dapr_http.DaprHttpClient.wait_for_healthz", _noop_wait):
             async with open_gate_resources(cfg_jsonl) as res:
-                self.assertIsInstance(res.worm_reader, OfflineWormReader)
+                self.assertIsInstance(res.worm_reader, FileWormReader)
 
             cfg_no_url = dataclasses.replace(
                 cfg_jsonl,

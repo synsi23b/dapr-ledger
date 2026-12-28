@@ -52,7 +52,7 @@ from dapr_ledger.testing import (
     InMemoryLedgerStorage,
 )
 from dapr_ledger.verification import compute_checkpoint_hash
-from dapr_ledger.worm import OfflineWormReader
+from dapr_ledger.worm_readers import AzureBlobWormReader, FileWormReader
 
 
 def _make_checkpoints(
@@ -142,7 +142,7 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
 
             report = await Reconciler(
                 app_id="app1",
-                worm_reader=OfflineWormReader.from_jsonl(jsonl),
+                worm_reader=FileWormReader(jsonl),
                 producer_storage=storage,
                 key_resolver=resolver,
             ).verify(["led1"], replay_ahead=False)
@@ -162,7 +162,7 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
 
             report2 = await Reconciler(
                 app_id="app1",
-                worm_reader=OfflineWormReader.from_jsonl(jsonl),
+                worm_reader=FileWormReader(jsonl),
                 producer_storage=storage,
                 key_resolver=resolver,
             ).verify(["led1"], replay_ahead=False)
@@ -361,17 +361,13 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
             dup_jsonl = Path(td) / "dup.jsonl"
             _write_jsonl(dup_jsonl, [cp1, cp1])
             with self.assertRaisesRegex(LedgerTamperedError, "duplicate_version:v1"):
-                await OfflineWormReader.from_jsonl(dup_jsonl).get_checkpoint(
-                    "app1", "led1", "s1", 1
-                )
+                await FileWormReader(dup_jsonl).load_stream("app1", "led1", "s1")
 
             fork_jsonl = Path(td) / "fork.jsonl"
             cp_fork = cp1.model_copy(update={"entry_hash": "0" * 64})
             _write_jsonl(fork_jsonl, [cp1, cp_fork])
             with self.assertRaisesRegex(LedgerTamperedError, "fork_detected:v1"):
-                await OfflineWormReader.from_jsonl(fork_jsonl).get_checkpoint(
-                    "app1", "led1", "s1", 1
-                )
+                await FileWormReader(fork_jsonl).load_stream("app1", "led1", "s1")
 
             bad_halt = SecurityIncident(
                 incident_id="inc-bad",
@@ -394,33 +390,40 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
                     ]
                 return [(cp_blob, cp1.model_dump_json().encode("utf-8"))]
 
-            from dapr_ledger.worm import AzureBlobWormReader
+            try:
+                from _fake_azure import FakeBlobServiceClient
+            except ImportError:
+                from tests._fake_azure import FakeBlobServiceClient
 
-            az_reader = AzureBlobWormReader(blob_service_client=object())
-            with patch.object(
-                az_reader._blobs,
-                "download_blobs_with_prefix",
-                new=AsyncMock(
-                    return_value=[
-                        (
-                            "halts/app1/led1/wrong.json",
-                            bad_halt.model_dump_json().encode("utf-8"),
-                        )
-                    ]
-                ),
-            ):
-                with self.assertRaisesRegex(LedgerTamperedError, "invalid_halt_blob:"):
-                    await az_reader._load_halts("app1", "led1")
+            az_reader = AzureBlobWormReader(
+                blob_service_client=FakeBlobServiceClient(
+                    {
+                        "checkpoints": {},
+                        "incidents": {
+                            "halts/app1/led1/wrong.json": bad_halt.model_dump_json().encode("utf-8")
+                        },
+                    }
+                )
+            )
+            with self.assertRaisesRegex(LedgerTamperedError, "invalid_halt_blob:"):
+                await az_reader.discover_streams("app1", "led1")
 
             raw_cp = cp1.model_dump_json().encode("utf-8")
             az_dup = AzureBlobWormReader(blob_service_client=object())
-            with patch.object(
-                az_dup._blobs,
-                "download_blobs_with_prefix",
-                new=AsyncMock(return_value=[(cp_blob, raw_cp), (cp_blob, raw_cp)]),
+            with (
+                patch.object(
+                    az_dup._blobs,
+                    "download_blobs_with_prefix",
+                    new=AsyncMock(return_value=[(cp_blob, raw_cp), (cp_blob, raw_cp)]),
+                ),
+                patch.object(
+                    az_dup._blobs,
+                    "download_blob",
+                    new=AsyncMock(return_value=None),
+                ),
             ):
                 with self.assertRaisesRegex(LedgerTamperedError, "duplicate_version:v1"):
-                    await az_dup.load_stream_records("app1", "led1", "s1")
+                    await az_dup.load_stream("app1", "led1", "s1")
 
     async def test_f2_spoofed_mutable_halted_cursor_cannot_freeze_stream_or_suppress_attestation(
         self,

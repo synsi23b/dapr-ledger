@@ -17,6 +17,7 @@ from typing import Any
 
 from dapr_ledger import (
     AllowlistPolicy,
+    AzureBlobWormReader,
     DaprStateLedgerStorage,
     LedgerRuntime,
     LedgerTamperedError,
@@ -26,7 +27,6 @@ from dapr_ledger import (
 )
 from dapr_ledger.azure import AzureBlobCheckpointStorage, AzureKeyVaultKeyResolver
 from dapr_ledger.models import SecurityIncident, StoredLedgerEntry
-from dapr_ledger.worm import AzureBlobWormReader
 
 
 class _ReadOnlySigner:

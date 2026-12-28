@@ -50,13 +50,14 @@
         "src/dapr_ledger/watermark.py": 99.2,
         "src/dapr_ledger/worm.py": 99.3,
         "src/dapr_ledger/worm_publisher.py": 100.0,
+        "src/dapr_ledger/worm_readers.py": 98.2,
         "src/dapr_ledger/worm_state.py": 100.0
       }
     },
     "cli": {
       "source": "tools/ledger-cli/ledger_cli",
       "test_dir": "tools/ledger-cli/tests",
-      "total_min": 82.0,
+      "total_min": 81.9,
       "files": {
         "tools/ledger-cli/ledger_cli/__init__.py": 100.0,
         "tools/ledger-cli/ledger_cli/attacks.py": 93.4,

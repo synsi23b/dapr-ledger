@@ -16,6 +16,7 @@ from dapr_ledger import (
     AllowlistPolicy,
     DaprEventPublisher,
     DaprStateLedgerStorage,
+    FileWormReader,
     Ledger,
     LedgerEntry,
     LedgerRuntime,
@@ -40,7 +41,6 @@ from dapr_ledger.errors import StorageUnavailableError
 from dapr_ledger.models import validate_identifier
 from dapr_ledger.receiver_client import CheckpointReceiverClient
 from dapr_ledger.signing import KeyResolver
-from dapr_ledger.worm import OfflineWormReader
 
 
 def _utc_now_iso() -> str:
@@ -575,7 +575,7 @@ async def op_reconcile(
     if dry_run and not restore:
         raise ValueError("dry_run=True is only supported with restore=True")
     worm_reader = (
-        OfflineWormReader.from_jsonl(worm_jsonl)
+        FileWormReader(worm_jsonl)
         if worm_jsonl is not None
         else _open_receiver(cfg, transport=receiver_transport)
     )

@@ -72,7 +72,6 @@ from dapr_ledger.storage import (
     inspect_stored_entry,
     iter_chain_reset_candidates,
 )
-from dapr_ledger.storage import WormLedgerReader as WormLedgerReader
 from dapr_ledger.storage import WormStreamReader as WormStreamReader
 from dapr_ledger.verification import verify_chain
 from dapr_ledger.watermark import (
@@ -82,12 +81,13 @@ from dapr_ledger.watermark import (
     advance_watermark,
 )
 from dapr_ledger.worm import (
-    CheckpointStorageWormReader,
+    CursorTipWormReader,
     LoadedWormStream,
+    TailWormReader,
     WormReader,
+    as_worm_reader,
     verify_stream_checkpoints,
 )
-from dapr_ledger.worm_state import resolve_worm_stream
 
 _AcquisitionMode = Literal["incremental", "cursor_tip", "full_load"]
 _CLEAN_POLICY = ProducerPolicyStatus(state="unset", allows_chain_reset=False)
@@ -164,9 +164,6 @@ async def _restore_entries_from_worm(
 
 def _select_acquisition_mode(
     worm_reader: WormReader,
-    app_id: str,
-    ledger_id: str,
-    stream_key: str,
     *,
     intent: ReconcileIntent,
     full_verify: bool,
@@ -174,11 +171,11 @@ def _select_acquisition_mode(
 ) -> _AcquisitionMode:
     if intent in ("inspect", "restore") or full_verify:
         return "full_load"
-    if watermark is not None and worm_reader.capabilities.supports_tail:
+    if watermark is not None and isinstance(worm_reader, TailWormReader):
         return "incremental"
-    if worm_reader.prefers_full_load_for(app_id, ledger_id, stream_key):
-        return "full_load"
-    return "cursor_tip"
+    if isinstance(worm_reader, CursorTipWormReader):
+        return "cursor_tip"
+    return "full_load"
 
 
 @dataclass(frozen=True, slots=True)
@@ -352,13 +349,7 @@ class Reconciler:
         self._producer_storage = producer_storage
         self._key_resolver = key_resolver
         self._worm_reader: WormReader | None = (
-            None
-            if worm_reader is None
-            else (
-                worm_reader
-                if isinstance(worm_reader, WormReader)
-                else CheckpointStorageWormReader(worm_reader)
-            )
+            as_worm_reader(worm_reader) if worm_reader is not None else None
         )
         self._publisher = publisher
         self._topic_name = topic_name
@@ -446,7 +437,7 @@ class Reconciler:
         ledger_id: str,
         stream_key: str,
         *,
-        worm_reader: WormStreamReader,
+        worm_reader: CursorTipWormReader,
         worm_ver: int,
         can_reset_ahead: bool,
         start_version: int = 1,
@@ -675,7 +666,7 @@ class Reconciler:
         stream_key: str,
         *,
         watermark: VerificationWatermark,
-        worm_reader: WormReader,
+        worm_reader: TailWormReader,
         policy_inspector: ProducerChainResetInspector,
     ) -> StreamEvidence:
         sid = (self._app_id, ledger_id, stream_key)
@@ -760,16 +751,18 @@ class Reconciler:
                 allow_chain_reset=False,
                 start_version=wm_ver,
             )
-            tail_records, missing_worm = await worm_reader.load_stream_tail(
+            tail = await worm_reader.load_stream_tail(
                 *sid, after_version=wm_ver, through_version=wm_ver
             )
             is_direct = (
-                isinstance(tail_records[0], LedgerEntryAppendedEvent)
-                if tail_records
+                isinstance(tail.records[0], LedgerEntryAppendedEvent)
+                if tail.records
                 else watermark.verified_checkpoint_hash is None
             )
-            worm_tip = max((r.entry.version for r in tail_records), default=wm_ver)
-            worm_tamper: list[str] = [f"missing_worm_checkpoint:v{v}" for v in missing_worm]
+            worm_tip = max((r.entry.version for r in tail.records), default=wm_ver)
+            worm_tamper: list[str] = [
+                f"missing_worm_checkpoint:v{v}" for v in tail.missing_versions
+            ]
             return StreamEvidence(
                 app_id=self._app_id,
                 ledger_id=ledger_id,
@@ -781,7 +774,7 @@ class Reconciler:
                 is_direct_records=is_direct,
                 worm_hashes={wm_ver: watermark.verified_entry_hash},
                 worm_tamper_reasons=tuple(worm_tamper),
-                missing_worm_versions=tuple(missing_worm),
+                missing_worm_versions=tail.missing_versions,
                 watermark_anchor=base_anchor,
                 producer_head_version=prod_ver,
                 producer_head_entry_hash=prod_hash,
@@ -793,9 +786,11 @@ class Reconciler:
 
         # Load and verify WORM tail FIRST so Direct-to-WORM Chain Resets are normalized
         # before inspecting worm_reset_versions.
-        tail_records, missing_worm = await worm_reader.load_stream_tail(
+        tail = await worm_reader.load_stream_tail(
             *sid, after_version=wm_ver, through_version=prod_ver
         )
+        tail_records = tail.records
+        missing_worm = tail.missing_versions
         is_direct = (
             isinstance(tail_records[0], LedgerEntryAppendedEvent)
             if tail_records
@@ -906,7 +901,7 @@ class Reconciler:
         stream_key: str,
         *,
         cursor: StreamCursor | None,
-        worm_reader: WormReader,
+        worm_reader: CursorTipWormReader,
         policy_inspector: ProducerChainResetInspector,
         watermark: VerificationWatermark | None,
     ) -> StreamEvidence:
@@ -953,14 +948,11 @@ class Reconciler:
                 v for v in ((prod_ver or 0) + 1, prod_ver, pinned, 1) if v is not None and v >= 1
             ]
             cursor = (
-                await resolve_worm_stream(
-                    worm_reader,
+                await worm_reader.resolve_tip(
                     self._app_id,
                     ledger_id,
                     stream_key,
                     probe_versions=probes,
-                    known_cursor=None,
-                    known_halt=None,
                 )
             ).cursor
 
@@ -1226,8 +1218,8 @@ class Reconciler:
         ):
             raise ValueError("max_ahead_age_seconds must be finite and >= 0")
         worm_reader = self._worm_reader
-        if worm_reader is None or not worm_reader.capabilities.can_run_gate:
-            raise ValueError(f"{intent} requires a WormLedgerReader")
+        if worm_reader is None:
+            raise ValueError(f"{intent} requires a WormReader with stream discovery")
         clean_ledgers = _normalize_ledger_ids(ledger_ids)
         filter_streams = (
             [validate_identifier(s, field_name="stream_key") for s in stream_keys]
@@ -1239,9 +1231,11 @@ class Reconciler:
         ledger_reports: list[LedgerGateReport] = []
 
         for ledger_clean in clean_ledgers:
-            worm_keys, cursor_by_stream = await worm_reader.discover_streams(
-                self._app_id, ledger_clean
-            )
+            try:
+                discovered = await worm_reader.discover_streams(self._app_id, ledger_clean)
+            except NotImplementedError as exc:
+                raise ValueError(f"{intent} requires a WormReader with stream discovery") from exc
+            cursor_by_stream = discovered.cursors
             wm_by_stream = (
                 await self._watermark_store.list_watermarks(self._app_id, ledger_clean)
                 if self._watermark_store is not None
@@ -1251,23 +1245,22 @@ class Reconciler:
             targets = (
                 sorted(set(filter_streams))
                 if filter_streams is not None
-                else sorted(
-                    set(cursor_by_stream) | set(worm_keys) | set(prod_keys) | set(wm_by_stream)
-                )
+                else sorted(set(discovered.stream_keys) | set(prod_keys) | set(wm_by_stream))
             )
             outcomes: list[StreamGateOutcome] = []
             for sk in targets:
                 wm = wm_by_stream.get(sk)
                 mode = _select_acquisition_mode(
                     worm_reader,
-                    self._app_id,
-                    ledger_clean,
-                    sk,
                     intent=intent,
                     full_verify=full_verify,
                     watermark=wm,
                 )
-                if mode == "incremental" and wm is not None:
+                if (
+                    mode == "incremental"
+                    and wm is not None
+                    and isinstance(worm_reader, TailWormReader)
+                ):
                     evidence = await self._acquire_incremental(
                         ledger_clean,
                         sk,
@@ -1275,19 +1268,19 @@ class Reconciler:
                         worm_reader=worm_reader,
                         policy_inspector=gate_inspector,
                     )
-                elif mode == "full_load":
-                    evidence = await self._acquire_full_load(
+                elif mode == "cursor_tip" and isinstance(worm_reader, CursorTipWormReader):
+                    evidence = await self._acquire_cursor_tip(
                         ledger_clean,
                         sk,
+                        cursor=cursor_by_stream.get(sk),
                         worm_reader=worm_reader,
                         policy_inspector=gate_inspector,
                         watermark=wm,
                     )
                 else:
-                    evidence = await self._acquire_cursor_tip(
+                    evidence = await self._acquire_full_load(
                         ledger_clean,
                         sk,
-                        cursor=cursor_by_stream.get(sk),
                         worm_reader=worm_reader,
                         policy_inspector=gate_inspector,
                         watermark=wm,

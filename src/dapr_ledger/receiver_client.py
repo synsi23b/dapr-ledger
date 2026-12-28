@@ -22,7 +22,7 @@ from dapr_ledger.models import (
     validate_identifier,
 )
 from dapr_ledger.storage import halt_stream_id, validate_incident_limit
-from dapr_ledger.worm import WormReader
+from dapr_ledger.worm import CursorTipWormReader, DiscoveredStreams
 from dapr_ledger.worm_state import resolve_worm_stream
 
 _TRANSIENT_HTTP_STATUSES = frozenset({429, 502, 503, 504})
@@ -61,8 +61,8 @@ def _clean_header_value(raw: str | None, name: str) -> str | None:
     return cleaned
 
 
-class CheckpointReceiverClient(WormReader):
-    """Unified HTTP client for CheckpointReceiver read endpoints and WormReader."""
+class CheckpointReceiverClient(CursorTipWormReader):
+    """Unified HTTP client for CheckpointReceiver read endpoints and CursorTipWormReader."""
 
     def __init__(
         self,
@@ -314,6 +314,10 @@ class CheckpointReceiverClient(WormReader):
             halted=True,
             raw_event={},
         )
+
+    async def discover_streams(self, app_id: str, ledger_id: str) -> DiscoveredStreams:
+        """Discover Stream keys and refreshed authoritative Stream Cursors via GET /checkpoints."""
+        return DiscoveredStreams.from_cursors(await self.list_stream_cursors(app_id, ledger_id))
 
     async def list_stream_cursors(self, app_id: str, ledger_id: str) -> list[StreamCursor]:
         app_clean = validate_identifier(app_id, field_name="app_id")

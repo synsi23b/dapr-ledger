@@ -62,11 +62,8 @@ from dapr_ledger.testing import (  # noqa: E402
 )
 from dapr_ledger.worm import (  # noqa: E402
     DEFAULT_WORM_KEY_PREFIX,
-    DaprStateWormReader,
-    OfflineWormReader,
     direct_event_to_checkpoint,
     parse_worm_record,
-    verify_worm_dapr_state,
     worm_state_key,
 )
 from dapr_ledger.worm_publisher import (  # noqa: E402
@@ -75,6 +72,12 @@ from dapr_ledger.worm_publisher import (  # noqa: E402
     FileWormPublisher,
     InMemoryWormPublisher,
     events_equivalent,
+)
+from dapr_ledger.worm_readers import (  # noqa: E402
+    DaprStateWormReader,
+    FileWormReader,
+    decode_dapr_state_event,
+    verify_worm_dapr_state,
 )
 
 
@@ -389,16 +392,13 @@ class TestDaprStateWormPublisherAndReader(unittest.IsolatedAsyncioTestCase):
             await pub.close()  # must not close shared http
 
             reader = DaprStateWormReader("worm-store", http=http)
-            self.assertIsNone(await reader.get_latest_checkpoint("app1", "orders", "s1"))
-            self.assertEqual(await reader.get_cursor("app1", "orders", "s1"), (None, None))
+            self.assertEqual((await reader.discover_streams("app1", "orders")).stream_keys, ())
             self.assertIsNone(await reader.get_halt("app1", "orders", "s1"))
-            self.assertEqual(await reader.list_stream_cursors("app1", "orders"), [])
-            cp = await reader.get_checkpoint("app1", "orders", "s1", 1)
-            self.assertIsNotNone(cp)
-            self.assertIsNone(await reader.get_checkpoint("app1", "orders", "s1", 99))
 
             # Empty stream
-            self.assertEqual(await reader.load_stream_events("app1", "orders", "nope"), ([], []))
+            empty_loaded = await reader.load_stream("app1", "orders", "nope")
+            self.assertEqual((empty_loaded.records, empty_loaded.missing_versions), ((), ()))
+            self.assertIsNone(empty_loaded.cursor)
 
             # Missing v2 reported
             report = await verify_worm_dapr_state(
@@ -416,26 +416,37 @@ class TestDaprStateWormPublisherAndReader(unittest.IsolatedAsyncioTestCase):
                 any("missing_worm_checkpoint" in i.reasons for i in report.streams[0].issues)
             )
 
-            # Budget exceeded
+            # Budget exceeded via probe_full_stream
+            from dapr_ledger.worm import probe_full_stream
+
             with self.assertRaises(StorageUnavailableError):
-                await reader.load_stream_events(
-                    "app1", "orders", "s1", probe_versions=(1, 3), max_probes=2
+                await probe_full_stream(
+                    lambda v: reader._get_event("app1", "orders", "s1", v),
+                    app_id="app1",
+                    ledger_id="orders",
+                    stream_key="s1",
+                    seed_versions=(1, 3),
+                    max_probes=2,
                 )
 
             # Corrupted state record
-            bad_key = worm_state_key(DEFAULT_WORM_KEY_PREFIX, "app1", "orders", "s1", 4)
-            sidecar.items[bad_key] = ({"bad": True}, 1)
             with self.assertRaises(StorageUnavailableError):
-                await reader.get_event("app1", "orders", "s1", 4)
+                decode_dapr_state_event(
+                    {"bad": True}, app_id="app1", ledger_id="orders", stream_key="s1", version=4
+                )
 
             # Identity mismatch
-            sidecar.items[bad_key] = (events[0].model_dump(mode="json"), 1)
             with self.assertRaises(StorageUnavailableError):
-                await reader.get_event("app1", "orders", "s1", 4)
+                decode_dapr_state_event(
+                    events[0].model_dump(mode="json"),
+                    app_id="app1",
+                    ledger_id="orders",
+                    stream_key="s1",
+                    version=4,
+                )
 
-            # Re-probing an already-absent version hits the probed_absent cache
-            sidecar.items.pop(bad_key)
-            await reader.load_stream_events("app1", "orders", "s1", probe_versions=(1, 3, 4))
+            # Re-probing an already-absent version hits the absent memo
+            await reader.load_stream("app1", "orders", "s1", probe_versions=(1, 3, 4))
 
             # With pinned start version
             pinned_policy = AllowlistPolicy(
@@ -528,9 +539,13 @@ class TestFileAndInMemoryWormPublisher(unittest.IsolatedAsyncioTestCase):
             await pub.publish("t", events[0])
             with self.assertRaises(LedgerTamperedError):
                 await pub.publish("t", fork_events[0])
-            self.assertEqual(await pub.load_stream_events("app1", "orders", "nope"), ([], []))
-            self.assertEqual(len((await pub.load_stream_events("app1", "orders", "s1"))[0]), 1)
-            self.assertEqual(len(await pub.list_stream_cursors("app1", "orders")), 1)
+            empty_loaded = await pub.load_stream("app1", "orders", "nope")
+            self.assertEqual((empty_loaded.records, empty_loaded.missing_versions), ((), ()))
+            s1_loaded = await pub.load_stream("app1", "orders", "s1")
+            self.assertEqual(len(s1_loaded.records), 1)
+            self.assertIsNone(s1_loaded.cursor)
+            self.assertTrue(s1_loaded.is_direct)
+            self.assertEqual((await pub.discover_streams("app1", "orders")).stream_keys, ("s1",))
             self.assertIsNone(await pub.get_halt("app1", "orders", "s1"))
 
 
@@ -563,12 +578,12 @@ class TestDualFormatVerification(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(mixed_res.report.valid)
         self.assertIn("mixed_worm_record_formats", mixed_res.all_reasons)
 
-        # OfflineWormBatch rejects mixed formats strictly
+        # DecodedWormBatch rejects mixed formats strictly
         log = self.root / "mixed.jsonl"
         log.write_text(cp1.model_dump_json() + "\n" + ev2.model_dump_json() + "\n")
-        reader = OfflineWormReader.from_jsonl(log)
+        reader = FileWormReader(log)
         with self.assertRaises(LedgerTamperedError) as ctx:
-            await reader.get_stream_records("app1", "orders", "s1")
+            await reader.load_stream("app1", "orders", "s1")
         self.assertIn("mixed_worm_record_formats", ctx.exception.reasons)
 
         # Direct chain reset allowed vs denied by policy
@@ -734,11 +749,12 @@ class TestDualFormatVerification(unittest.IsolatedAsyncioTestCase):
         gap_log.write_text(
             ev_pub.events[0].model_dump_json() + "\n" + ev_pub.events[2].model_dump_json() + "\n"
         )
-        gap_reader = OfflineWormReader.from_jsonl(gap_log)
-        self.assertEqual(len(await gap_reader.get_stream_checkpoints("app1", "orders", "s1")), 2)
-        self.assertTrue(gap_reader.is_direct_stream("app1", "orders", "s1"))
-        self.assertIsNotNone(await gap_reader.get_checkpoint("app1", "orders", "s1", 1))
-        self.assertIsNotNone(await gap_reader.get_latest_checkpoint("app1", "orders", "s1"))
+        gap_reader = FileWormReader(gap_log)
+        gap_loaded = await gap_reader.load_stream("app1", "orders", "s1")
+        self.assertEqual(len(gap_loaded.records), 2)
+        self.assertTrue(gap_loaded.is_direct)
+        self.assertIsNone(gap_loaded.cursor)
+        self.assertEqual(gap_loaded.missing_versions, (2,))
 
 
 class TestCronVerifierAndReconcileGate(unittest.IsolatedAsyncioTestCase):
@@ -1108,7 +1124,7 @@ class TestCronVerifierAndReconcileGate(unittest.IsolatedAsyncioTestCase):
         with patch("dapr_ledger.reconcile_io.PostgresLedgerStorage"):
             async with open_gate_resources(cfg_file) as res:
                 self.assertIsInstance(res.publisher, FileWormPublisher)
-                self.assertIsInstance(res.worm_reader, OfflineWormReader)
+                self.assertIsInstance(res.worm_reader, FileWormReader)
 
         # open_gate_resources publisher_backend=azure-blob
         cfg_az = ReconcileGateConfig.from_env_and_args(
