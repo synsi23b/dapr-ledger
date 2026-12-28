@@ -10,7 +10,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from dapr_ledger._internal import _cap_str, utc_now_iso
+from dapr_ledger._internal import _cap_str, utc_now_iso, validate_pos_float
 from dapr_ledger.jcs import MAX_SAFE_INT
 from dapr_ledger.models import (
     LedgerEntryAppendedEvent,
@@ -98,8 +98,7 @@ class IncidentTracker:
         clock: Callable[[], float] = time.monotonic,
         meter: Any = None,
     ) -> None:
-        if gap_timeout_seconds is not None and gap_timeout_seconds <= 0:
-            raise ValueError("gap_timeout_seconds must be > 0 or None")
+        validate_pos_float("gap_timeout_seconds", gap_timeout_seconds, allow_none=True)
         self._storage = storage
         self._gap_timeout_seconds = gap_timeout_seconds
         self._clock = clock

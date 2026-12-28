@@ -646,10 +646,8 @@ class StreamVerifier(Generic[TPayload]):
         page_size: int = 500,
     ) -> AsyncIterator[LedgerEntry[TPayload]]:
         """Bounded paginated iterator verifying hashes, signatures, and cross-page links."""
-        if min_version < 1:
-            raise ValueError("min_version must be >= 1")
-        if page_size < 1:
-            raise ValueError("page_size must be >= 1")
+        validate_pos_int("min_version", min_version)
+        validate_pos_int("page_size", page_size)
         self._schema()
         cursor_ver = min_version
         expected_prev_hash: str | None = None

@@ -236,6 +236,17 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
 
             def handler(request: httpx2.Request) -> httpx2.Response:
                 if request.url.path == "/checkpoints":
+                    if request.url.params.get("ledger_id") == "led-rst":
+                        return httpx2.Response(
+                            200,
+                            json={
+                                "items": [],
+                                "total": 0,
+                                "limit": 1000,
+                                "offset": 0,
+                                "has_more": False,
+                            },
+                        )
                     return httpx2.Response(
                         200,
                         json={

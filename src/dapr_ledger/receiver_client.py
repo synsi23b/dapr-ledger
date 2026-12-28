@@ -4,11 +4,11 @@ import asyncio
 import math
 import time
 from collections.abc import Awaitable, Callable
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 from urllib.parse import quote
 
 import httpx2
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from dapr_ledger._internal import close_resources
 from dapr_ledger.dapr_http import validate_dapr_url
@@ -38,6 +38,16 @@ def _require_default_azure_credential() -> type[Any]:
             'pip install "dapr-ledger[azure]"'
         ) from exc
     return DefaultAzureCredential
+
+
+_ModelT = TypeVar("_ModelT", bound=BaseModel)
+
+
+def _validate_model(model_cls: type[_ModelT], data: Any, label: str) -> _ModelT:
+    try:
+        return model_cls.model_validate(data)
+    except (ValidationError, ValueError, TypeError, RecursionError) as exc:
+        raise StorageUnavailableError(f"Malformed receiver {label} response: {exc}") from exc
 
 
 def _stream_path(app_id: str, ledger_id: str, stream_key: str) -> str:
@@ -200,7 +210,7 @@ class CheckpointReceiverClient(CursorTipWormReader):
                 )
             try:
                 return resp.json()
-            except ValueError as exc:
+            except (ValueError, RecursionError) as exc:
                 raise StorageUnavailableError(f"Invalid JSON from receiver {path}: {exc}") from exc
         raise AssertionError("unreachable")  # pragma: no cover
 
@@ -212,14 +222,16 @@ class CheckpointReceiverClient(CursorTipWormReader):
 
     async def get_metrics(self) -> MetricsSummary:
         """Fetch receiver operational metrics from GET /metrics."""
-        return MetricsSummary.model_validate(await self._get_json("/metrics"))
+        return _validate_model(MetricsSummary, await self._get_json("/metrics"), "metrics")
 
     async def list_incidents(self, *, limit: int = 100) -> list[SecurityIncident]:
         """Fetch recent Security Incidents from GET /incidents."""
         if validate_incident_limit(limit) == 0:
             return []
         data = await self._get_json("/incidents", params={"limit": limit})
-        return [SecurityIncident.model_validate(item) for item in data]
+        if not isinstance(data, list):
+            raise StorageUnavailableError("Malformed receiver incidents response: expected list")
+        return [_validate_model(SecurityIncident, item, "incident") for item in data]
 
     async def list_cursors(
         self,
@@ -246,7 +258,11 @@ class CheckpointReceiverClient(CursorTipWormReader):
             params["ledger_id"] = validate_identifier(
                 ledger_id, field_name="ledger_id", is_ledger_id=True
             )
-        return StreamCursorPage.model_validate(await self._get_json("/checkpoints", params=params))
+        return _validate_model(
+            StreamCursorPage,
+            await self._get_json("/checkpoints", params=params),
+            "cursor page",
+        )
 
     async def get_cursor(
         self, app_id: str, ledger_id: str, stream_key: str
@@ -254,10 +270,7 @@ class CheckpointReceiverClient(CursorTipWormReader):
         data = await self._get_json(_stream_path(app_id, ledger_id, stream_key), allow_404=True)
         if data is None:
             return None, None
-        try:
-            cursor = StreamCursor.model_validate(data)
-        except ValidationError as exc:
-            raise StorageUnavailableError(f"Malformed receiver cursor response: {exc}") from exc
+        cursor = _validate_model(StreamCursor, data, "cursor")
         if (cursor.app_id, cursor.ledger_id, cursor.stream_key) != (app_id, ledger_id, stream_key):
             raise StorageUnavailableError("Receiver cursor identity does not match request")
         return cursor, None
@@ -272,7 +285,7 @@ class CheckpointReceiverClient(CursorTipWormReader):
         )
         if data is None:
             return None
-        record = CheckpointRecord.model_validate(data)
+        record = _validate_model(CheckpointRecord, data, "checkpoint")
         e = record.entry
         if (e.app_id, e.ledger_id, e.stream_key, e.version) != (
             app_id,
@@ -293,7 +306,7 @@ class CheckpointReceiverClient(CursorTipWormReader):
             cache: dict[tuple[str, str, str], SecurityIncident] = {}
             if isinstance(raw_list, list):
                 for item in raw_list:
-                    inc = SecurityIncident.model_validate(item)
+                    inc = _validate_model(SecurityIncident, item, "incident")
                     if sid := halt_stream_id(inc):
                         cache.setdefault(sid, inc)
             self._halted_incidents_cache = cache
@@ -328,6 +341,9 @@ class CheckpointReceiverClient(CursorTipWormReader):
             page = await self.list_cursors(
                 app_id=app_clean, ledger_id=ledger_clean, limit=1000, offset=offset
             )
+            for cur in page.items:
+                if (cur.app_id, cur.ledger_id) != (app_clean, ledger_clean):
+                    raise StorageUnavailableError("Receiver cursor identity does not match request")
             cursors.extend(page.items)
             if not page.has_more or not page.items:
                 break

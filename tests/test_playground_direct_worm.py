@@ -406,6 +406,42 @@ class TestCombinedDirectWormLoadtest(unittest.IsolatedAsyncioTestCase):
             counts_after_complete,
         )
 
+    async def test_writer_start_cleans_up_on_ensure_container_failure(self) -> None:
+        db = FakeAsyncDatabase()
+        blobs = FakeBlobServiceClient()
+        cfg = _make_config("rep-fail", baseline_writes=0, auto_start=False)
+        writer = DirectWormWriter(cfg, database=db, blob_service_client=blobs)
+        with (
+            patch(
+                "writer.AzureBlobWormPublisher.ensure_container",
+                side_effect=RuntimeError("azurite down"),
+            ),
+            self.assertRaises(RuntimeError),
+        ):
+            await writer.start()
+        self.assertIsNone(writer._publisher)
+        self.assertIsNone(writer._runtime)
+        self.assertIsNone(writer._mongo_client)
+
+    async def test_dashboard_read_worm_blob_catches_recursion_error(self) -> None:
+        import json as _json
+
+        db = FakeAsyncDatabase()
+        blobs = FakeBlobServiceClient()
+        blobs.containers.setdefault("checkpoints", {})["a/b/c/1"] = b"{}"
+        reader = DashboardReader(
+            _make_config("dashboard-rec"), database=db, blob_service_client=blobs
+        )
+        with patch.object(_json, "loads", side_effect=RecursionError("depth")):
+            out = await reader.read_worm_blob("a/b/c/1")
+        self.assertIsNone(out["parsed"])
+
+    def test_compose_dashboard_healthcheck_disables_proxies(self) -> None:
+        compose = (ROOT / "playground" / "loadtest_direct_worm" / "docker-compose.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("ProxyHandler({})", compose)
+
 
 if __name__ == "__main__":
     unittest.main()

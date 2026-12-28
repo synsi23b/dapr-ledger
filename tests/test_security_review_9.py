@@ -775,8 +775,8 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(LedgerTamperedError):
                 await az_wm.list_watermarks(APP, LEDGER)
 
-        # 5) DaprStateWatermarkStore: non-string index entries do not crash put_watermark;
-        #    corrupted non-list, non-string, or invalid-identifier index fails closed on list.
+        # 5) DaprStateWatermarkStore: corrupted non-list, non-string, or invalid-identifier
+        #    index fails closed with LedgerTamperedError on both put_watermark and list_watermarks.
         sidecar = FakeDaprSidecar("statestore")
         async with DaprStateWatermarkStore(
             store_name="statestore",
@@ -786,18 +786,17 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
         ) as dstore:
             idx_key = dstore._streams_key(APP, LEDGER)
             sidecar.items[idx_key] = ([123, {"bad": 1}], 1)
-            await dstore.put_watermark(
-                VerificationWatermark(
-                    app_id=APP,
-                    ledger_id=LEDGER,
-                    stream_key=STREAM,
-                    verified_version=1,
-                    verified_entry_hash="h1",
-                    verified_at="2026-12-24T00:00:00Z",
+            with self.assertRaises(LedgerTamperedError):
+                await dstore.put_watermark(
+                    VerificationWatermark(
+                        app_id=APP,
+                        ledger_id=LEDGER,
+                        stream_key=STREAM,
+                        verified_version=1,
+                        verified_entry_hash="h1",
+                        verified_at="2026-12-24T00:00:00Z",
+                    )
                 )
-            )
-            listed = await dstore.list_watermarks(APP, LEDGER)
-            self.assertEqual(list(listed.keys()), [STREAM])
 
             # Empty list -> {}
             sidecar.items[idx_key] = ([], 2)

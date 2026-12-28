@@ -118,6 +118,7 @@ class AllowlistPolicy:
 
     @config.setter
     def config(self, value: AllowlistConfig) -> None:
+        self._validate_config(value)
         self._reloader.set(value)
 
     def reload(self, *, force: bool = False) -> bool:

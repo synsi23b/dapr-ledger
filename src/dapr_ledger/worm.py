@@ -253,6 +253,8 @@ class _BoundedVersionProber:
             if rec is None:
                 self.absent.add(ver)
             else:
+                if self._validate_record is not None:
+                    self._validate_record(ver, rec)
                 self.fetched[ver] = rec
 
     async def scan_upward(self, after_version: int) -> int:
@@ -580,11 +582,13 @@ class CheckpointStorageWormReader(CheckpointStreamWormReader):
     async def discover_streams(self, app_id: str, ledger_id: str) -> DiscoveredStreams:
         list_fn = getattr(self._storage, "list_stream_cursors", None)
         if callable(list_fn):
-            return DiscoveredStreams.from_cursors(await list_fn(app_id, ledger_id))
-        cursors = await WormStreamCoordinator(cast(CheckpointStorage, self._storage)).list_cursors(
-            app_id=app_id, ledger_id=ledger_id
-        )
-        return DiscoveredStreams.from_cursors(cursors)
+            cursors = await list_fn(app_id, ledger_id)
+        else:
+            cursors = await WormStreamCoordinator(
+                cast(CheckpointStorage, self._storage)
+            ).list_cursors(app_id=app_id, ledger_id=ledger_id)
+        refreshed = await WormStreamView(self).refresh_cursors(cursors)
+        return DiscoveredStreams.from_cursors(refreshed)
 
 
 def as_worm_reader(source: WormReader | WormStreamReader) -> WormReader:

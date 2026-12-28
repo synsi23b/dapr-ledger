@@ -342,7 +342,7 @@ class DaprHttpClient:
         etag = resp.headers.get("etag") or resp.headers.get("ETag")
         try:
             return resp.json(), etag
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             raise StorageUnavailableError(f"Invalid JSON from Dapr state get: {exc}") from exc
 
     async def state_save(
@@ -443,7 +443,7 @@ class DaprHttpClient:
             )
             try:
                 items = resp.json()
-            except ValueError as exc:
+            except (ValueError, RecursionError) as exc:
                 raise StorageUnavailableError(
                     f"Invalid JSON from Dapr state bulk_get: {exc}"
                 ) from exc
@@ -462,7 +462,7 @@ class DaprHttpClient:
                     if isinstance(data, (bytes, bytearray)):
                         try:
                             data = json.loads(data.decode("utf-8"))
-                        except (UnicodeDecodeError, ValueError) as exc:
+                        except (UnicodeDecodeError, ValueError, RecursionError) as exc:
                             raise StorageUnavailableError(
                                 f"Invalid UTF-8/JSON in Dapr state bulk_get for key {key!r}: {exc}"
                             ) from exc

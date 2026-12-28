@@ -13,8 +13,8 @@ SRC_DIR = Path(__file__).resolve().parents[1] / "src" / "dapr_ledger"
 CORE_SLOC_BUDGET: dict[str, int] = {
     "__init__.py": 139,
     "_internal.py": 237,
-    "allowlist.py": 229,
-    "attestation.py": 315,
+    "allowlist.py": 230,
+    "attestation.py": 321,
     "dapr_http.py": 454,
     "checkpoint.py": 476,
     "errors.py": 16,
@@ -35,13 +35,13 @@ CORE_SLOC_BUDGET: dict[str, int] = {
     "version.py": 2,
     "worm_state.py": 715,
 }
-MAX_CORE_SLOC = 7789
+MAX_CORE_SLOC = 7796
 
 # Backend/storage adapters, consumer/framework adapters, tools, and test doubles.
 # Capped per-file so existing adapters do not bloat; adding a new backend only
 # requires registering its own per-file entry here without raising MAX_CORE_SLOC.
 ADAPTER_SLOC_BUDGET: dict[str, int] = {
-    "_reconcile_eval.py": 695,
+    "_reconcile_eval.py": 697,
     "azure.py": 642,
     "config.py": 269,
     "dapr_state.py": 655,
@@ -49,13 +49,13 @@ ADAPTER_SLOC_BUDGET: dict[str, int] = {
     "file_storage.py": 488,
     "mongo.py": 484,
     "postgres.py": 550,
-    "receiver_client.py": 304,
-    "reconcile.py": 1424,
-    "reconcile_io.py": 1036,
+    "receiver_client.py": 316,
+    "reconcile.py": 1444,
+    "reconcile_io.py": 1041,
     "subscriber.py": 179,
     "testing.py": 276,
-    "watermark.py": 545,
-    "worm.py": 960,
+    "watermark.py": 548,
+    "worm.py": 964,
     "worm_publisher.py": 273,
     "worm_readers.py": 715,
 }

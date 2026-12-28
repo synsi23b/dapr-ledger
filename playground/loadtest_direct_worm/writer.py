@@ -93,45 +93,61 @@ class DirectWormWriter:
             )
             self._db = self._mongo_client[self.cfg.mongo_db]
 
-        self._storage = MongoLedgerStorage(
-            self._db, auto_create_indexes=self.cfg.mongo_auto_create_indexes
-        )
-        self._publisher = AzureBlobWormPublisher(
-            connection_string=self.cfg.azure_connection_string,
-            account_url=self.cfg.azure_account_url,
-            container_name=self.cfg.checkpoints_container,
-            blob_service_client=self._external_blob_service,
-        )
-        if self.cfg.azure_ensure_container:
-            await self._publisher.ensure_container()
+        try:
+            self._storage = MongoLedgerStorage(
+                self._db, auto_create_indexes=self.cfg.mongo_auto_create_indexes
+            )
+            self._publisher = AzureBlobWormPublisher(
+                connection_string=self.cfg.azure_connection_string,
+                account_url=self.cfg.azure_account_url,
+                container_name=self.cfg.checkpoints_container,
+                blob_service_client=self._external_blob_service,
+            )
+            if self.cfg.azure_ensure_container:
+                await self._publisher.ensure_container()
 
-        self._runtime = LedgerRuntime.create(
-            app_id=self.cfg.app_id,
-            storage=self._storage,
-            signer=NoopSigner(),
-            publisher=self._publisher,
-            attest_interval=None,
-            outbox_interval=self.cfg.outbox_interval,
-            outbox_lease_ttl=self.cfg.outbox_lease_ttl,
-            background_worker=True,
-        )
+            self._runtime = LedgerRuntime.create(
+                app_id=self.cfg.app_id,
+                storage=self._storage,
+                signer=NoopSigner(),
+                publisher=self._publisher,
+                attest_interval=None,
+                outbox_interval=self.cfg.outbox_interval,
+                outbox_lease_ttl=self.cfg.outbox_lease_ttl,
+                background_worker=True,
+            )
 
-        self._stats_ledger = self._runtime.get_ledger(
-            self.cfg.stats_ledger_id, stream_key="replica"
-        )
-        for lid in (*self.cfg.ledger_ids, self.cfg.stress_ledger_id):
-            if lid not in self._ledgers:
-                self._ledgers[lid] = self._runtime.get_ledger(lid, stream_key="stream")
+            self._stats_ledger = self._runtime.get_ledger(
+                self.cfg.stats_ledger_id, stream_key="replica"
+            )
+            for lid in (*self.cfg.ledger_ids, self.cfg.stress_ledger_id):
+                if lid not in self._ledgers:
+                    self._ledgers[lid] = self._runtime.get_ledger(lid, stream_key="stream")
 
-        if self.cfg.mongo_auto_create_indexes:
-            for ledger in (self._stats_ledger, *self._ledgers.values()):
-                await self._ensure_indexes_safe(ledger)
+            if self.cfg.mongo_auto_create_indexes:
+                for ledger in (self._stats_ledger, *self._ledgers.values()):
+                    await self._ensure_indexes_safe(ledger)
 
-        self._stop_event.clear()
-        self._writing_stopped = False
-        self._completed = False
-        if self.cfg.baseline_writes > 0:
-            await self.run_startup_baseline()
+            self._stop_event.clear()
+            self._writing_stopped = False
+            self._completed = False
+            if self.cfg.baseline_writes > 0:
+                await self.run_startup_baseline()
+        except BaseException:
+            if self._runtime is not None:
+                await self._runtime.aclose()
+                self._runtime = None
+            if self._publisher is not None:
+                await self._publisher.close()
+                self._publisher = None
+            if self._mongo_client is not None:
+                await self._mongo_client.close()
+                self._mongo_client = None
+            self._db = None
+            self._storage = None
+            self._stats_ledger = None
+            self._ledgers.clear()
+            raise
 
         if self.cfg.auto_start:
             if self.cfg.replica_rps > 0 and self._multi_targets:

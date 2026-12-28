@@ -887,7 +887,7 @@ class ReconcileGateConfig:
         )
 
         # --- Active WormSourceSpec ---
-        worm_raw = args.worm_source or env.get("WORM_SOURCE", "receiver").strip().lower()
+        worm_raw = args.worm_source or env.get("WORM_SOURCE", "").strip().lower() or "receiver"
         worm: WormSourceSpec
         if worm_raw == "jsonl":
             if worm_jsonl is None:
@@ -991,7 +991,9 @@ class ReconcileGateConfig:
 
         # --- Active PublisherSpec ("auto" resolved eagerly here) ---
         pub_raw = (
-            args.publisher_backend or env.get("RECONCILE_PUBLISHER_BACKEND", "auto").strip().lower()
+            args.publisher_backend
+            or env.get("RECONCILE_PUBLISHER_BACKEND", "").strip().lower()
+            or "auto"
         )
         if pub_raw == "auto":
             if isinstance(worm, DaprStateWormSpec):
@@ -1069,7 +1071,12 @@ class ReconcileGateConfig:
             )
 
         # --- KeyResolverSpec & AllowlistSource ---
-        kv_hosts = split_env_csv(args.key_vault_allowed_hosts or env.get("KEY_VAULT_ALLOWED_HOSTS"))
+        if args.key_vault_allowed_hosts is not None:
+            if not args.key_vault_allowed_hosts.strip():
+                raise ValueError("--key-vault-allowed-hosts must not be blank")
+            kv_hosts = split_env_csv(args.key_vault_allowed_hosts)
+        else:
+            kv_hosts = split_env_csv(env.get("KEY_VAULT_ALLOWED_HOSTS"))
         kv_names = split_env_csv(
             args.key_vault_allowed_key_names or env.get("KEY_VAULT_ALLOWED_KEY_NAMES")
         )
@@ -1088,11 +1095,13 @@ class ReconcileGateConfig:
             allowed_key_names=kv_names,
             auto_detect_azure=True,
         )
-        allowed_kids = (
-            tuple(args.allowed_key_ids)
-            if args.allowed_key_ids
-            else (split_env_csv(env.get("ALLOWED_KEY_IDS")) or None)
-        )
+        if args.allowed_key_ids:
+            cleaned_kids = tuple(k.strip() for k in args.allowed_key_ids)
+            if any(not k for k in cleaned_kids):
+                raise ValueError("--allowed-key-id entries must not be blank")
+            allowed_kids: tuple[str, ...] | None = cleaned_kids
+        else:
+            allowed_kids = split_env_csv(env.get("ALLOWED_KEY_IDS")) or None
         allowlist = AllowlistSource.from_env(env, allowlist_path=args.allowlist_path)
         json_output = bool(args.json or env.get("LOG_FORMAT", "").strip().lower() == "json")
 

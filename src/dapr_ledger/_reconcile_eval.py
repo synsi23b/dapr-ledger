@@ -724,6 +724,8 @@ def evaluate_stream(
 
     # 6. Restore path: strictly fail-closed on pre-reset tampering, forks, extra versions
     if intent == "restore":
+        if prod_head is not None and prod_head not in evidence.producer_docs:
+            return _fail("tampered", (f"missing_version:v{prod_head}",))
         rest_report = cast(ReconcileReport, report)
         if rest_report.status in ("tampered", "fork_detected"):
             return _fail(rest_report.status, rest_report.problems)

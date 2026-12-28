@@ -71,7 +71,7 @@ def _validate_direct_event_match(existing_raw: Any, incoming: LedgerEntryAppende
                 else existing_raw
             )
         )
-    except (ValidationError, ValueError, TypeError) as exc:
+    except (ValidationError, ValueError, TypeError, RecursionError) as exc:
         raise LedgerTamperedError(e.stream_key, [f"fork_detected:v{e.version}"]) from exc
     ex = existing.entry
     if (ex.app_id, ex.ledger_id, ex.stream_key, ex.version) != (
