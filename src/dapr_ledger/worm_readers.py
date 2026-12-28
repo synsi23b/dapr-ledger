@@ -436,6 +436,8 @@ class AzureBlobWormReader(WormReader):
         try:
             if callable(walk_fn):
                 async for item in walk_fn(name_starts_with=prefix, delimiter="/"):
+                    if not item.name.endswith("/"):
+                        continue
                     rel = item.name[len(prefix) :].strip("/")
                     if rel and "/" not in rel:
                         streams.add(validate_identifier(unquote(rel), field_name="stream_key"))

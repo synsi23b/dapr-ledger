@@ -21,6 +21,7 @@ from dapr_ledger.models import (
 )
 from dapr_ledger.receiver_client import CheckpointReceiverClient
 from dapr_ledger.reconcile import Reconciler
+from dapr_ledger.reconcile_io import ReconcileGateConfig
 from dapr_ledger.signing import LocalPemKeyResolver, LocalSigner
 from dapr_ledger.testing import (
     InMemoryCheckpointStorage,
@@ -39,6 +40,7 @@ from dapr_ledger.worm import (
     _BoundedVersionProber,
 )
 from dapr_ledger.worm_publisher import _validate_direct_event_match
+from dapr_ledger.worm_readers import AzureBlobWormReader
 
 
 class TestFinding1CursorDiscoveryAndHaltTip(unittest.IsolatedAsyncioTestCase):
@@ -589,3 +591,78 @@ class TestFinding5ProberValidationAndRecursionGuards(unittest.IsolatedAsyncioTes
                 await http2.state_bulk_get("statestore", ["k1"])
         finally:
             await http2.close()
+
+
+class TestFinding6PolicySetterWalkBlobsAndGateConfig(unittest.IsolatedAsyncioTestCase):
+    def test_allowlist_policy_config_setter_enforces_strict_and_forbid_unsigned(self) -> None:
+        base = AllowlistConfig(apps={"app1": AppAllowlistEntry(ledgers=["orders"], key_ids=["k1"])})
+        policy = AllowlistPolicy(base, strict=True, forbid_unsigned=True)
+        with self.assertRaises(ValueError):
+            policy.config = AllowlistConfig(allow_all_local=True, apps={})
+        with self.assertRaises(ValueError):
+            policy.config = AllowlistConfig(
+                apps={"app1": AppAllowlistEntry(ledgers=["orders"], allow_unsigned=True)}
+            )
+        self.assertEqual(policy.config, base)
+
+    async def test_azure_discover_streams_walk_blobs_skips_leaf_blobs(self) -> None:
+        class _Prefix:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+        class _Container:
+            async def walk_blobs(self, *, name_starts_with: str, delimiter: str):
+                yield _Prefix(f"{name_starts_with}s1/")
+                yield _Prefix(f"{name_starts_with}stray-file.json")
+
+            async def list_blobs(self, *, name_starts_with: str):
+                if False:
+                    yield
+
+        class _Svc:
+            def get_container_client(self, name: str):
+                return _Container()
+
+        reader = AzureBlobWormReader(blob_service_client=_Svc())
+        discovered = await reader.discover_streams("app1", "orders")
+        self.assertEqual(discovered.stream_keys, ("s1",))
+
+    def test_reconcile_gate_config_blank_env_and_flags(self) -> None:
+        env = {
+            "DAPR_APP_ID": "app1",
+            "LEDGER_IDS": "orders",
+            "WORM_SOURCE": "",
+            "RECONCILE_PUBLISHER_BACKEND": "",
+            "RECEIVER_URL": "http://rx.local",
+            "KEY_RESOLVER_BACKEND": "none",
+        }
+        cfg = ReconcileGateConfig.from_env_and_args([], environ=env)
+        self.assertEqual(type(cfg.worm).__name__, "ReceiverWormSpec")
+        self.assertEqual(type(cfg.publisher).__name__, "PubSubPublisherSpec")
+
+        with self.assertRaises(ValueError):
+            ReconcileGateConfig.from_env_and_args(
+                ["--key-vault-allowed-hosts", "   "],
+                environ={
+                    **env,
+                    "KEY_RESOLVER_BACKEND": "azure",
+                    "KEY_VAULT_ALLOWED_HOSTS": "vault.azure.net",
+                },
+            )
+        with self.assertRaises(ValueError):
+            ReconcileGateConfig.from_env_and_args(["--allowed-key-id", "   "], environ=env)
+
+        cfg_explicit = ReconcileGateConfig.from_env_and_args(
+            [
+                "--key-vault-allowed-hosts",
+                "vault.azure.net",
+                "--allowed-key-id",
+                " kid-1 ",
+            ],
+            environ={
+                **env,
+                "KEY_RESOLVER_BACKEND": "azure",
+                "KEY_VAULT_URL": "https://myvault.vault.azure.net",
+            },
+        )
+        self.assertEqual(cfg_explicit.allowed_key_ids, ("kid-1",))
