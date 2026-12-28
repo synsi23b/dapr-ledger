@@ -49,18 +49,13 @@ from dapr_ledger.models import (  # noqa: E402
     StreamHead,
 )
 from dapr_ledger.storage import (  # noqa: E402
-    LEDGER_POLICY_MARKERS,
     checkpoint_blob_name,
     cursor_blob_name,
     encode_storage_segment,
     halt_blob_name,
     halt_stream_id,
-    latest_checkpoint_blob,
-    parse_cursor_payload,
-    parse_cursor_records,
-    parse_incident_records,
-    parse_ledger_policy_markers,
     policy_blob_name,
+    select_latest_checkpoint_blob,
     stream_blob_prefix,
     validate_incident_limit,
 )
@@ -958,10 +953,10 @@ class TestCheckpointStorageHelpers(unittest.TestCase):
             f"{prefix}0000000003.json",
         ]
         self.assertEqual(
-            latest_checkpoint_blob(candidates, "app1", "orders", "s1"),
-            f"{prefix}0000000005.json",
+            select_latest_checkpoint_blob(candidates, "app1", "orders", "s1"),
+            (5, f"{prefix}0000000005.json"),
         )
-        self.assertIsNone(latest_checkpoint_blob(candidates[:5], "app1", "orders", "s1"))
+        self.assertIsNone(select_latest_checkpoint_blob(candidates[:5], "app1", "orders", "s1"))
 
     def test_limit_and_halt_stream_guards(self) -> None:
         self.assertEqual(validate_incident_limit(0), 0)
@@ -987,90 +982,6 @@ class TestCheckpointStorageHelpers(unittest.TestCase):
                 SecurityIncident(**base, halted=True, app_id="a", ledger_id=None, stream_key="s")
             )
         )
-
-    def test_cursor_incident_and_policy_parsers(self) -> None:
-        cur_b = StreamCursor(
-            app_id="a",
-            ledger_id="l",
-            stream_key="b",
-            start_version=1,
-            last_version=1,
-            last_entry_hash="1" * 64,
-            last_checkpoint_hash="2" * 64,
-            updated_at="2026-12-12T00:00:00Z",
-        )
-        cur_a = cur_b.model_copy(update={"stream_key": "a"})
-
-        with self.assertLogs("dapr_ledger.storage", level="WARNING"):
-            self.assertIsNone(parse_cursor_payload(b"{bad", "a", "l", "b"))
-            self.assertIsNone(
-                parse_cursor_payload(cur_b.model_dump(mode="json"), "a", "l", "other")
-            )
-        self.assertEqual(parse_cursor_payload(cur_b.model_dump_json(), "a", "l", "b"), cur_b)
-
-        with self.assertLogs("dapr_ledger.storage", level="WARNING") as cur_logs:
-            parsed_cursors = parse_cursor_records(
-                [
-                    ("gone", None),
-                    ("bad", b"{bad"),
-                    (cursor_blob_name("a", "l", "wrong"), cur_b.model_dump(mode="json")),
-                    (cursor_blob_name("a", "l", "b"), cur_b.model_dump_json()),
-                    (cursor_blob_name("a", "l", "a"), cur_a.model_dump(mode="json")),
-                ]
-            )
-        self.assertEqual([c.stream_key for c in parsed_cursors], ["a", "b"])
-        self.assertTrue(any("Skipping corrupted cursor" in m for m in cur_logs.output))
-        self.assertTrue(any("Ignoring mismatched cursor" in m for m in cur_logs.output))
-
-        custom_cursors = parse_cursor_records(
-            [("custom:b", cur_b.model_dump_json())],
-            expected_key=lambda _a, _l, s: f"custom:{s}",
-        )
-        self.assertEqual(custom_cursors, [cur_b])
-
-        inc1 = SecurityIncident(
-            incident_id="i1", detected_at="2026-12-12T00:00:01Z", reason="r1", raw_event={}
-        )
-        inc2 = SecurityIncident(
-            incident_id="i2", detected_at="2026-12-12T00:00:02Z", reason="r2", raw_event={}
-        )
-        with self.assertLogs("dapr_ledger.storage", level="WARNING") as inc_logs:
-            parsed_incs = parse_incident_records(
-                [
-                    ("gone", None),
-                    ("k2", inc2.model_dump_json()),
-                    ("bad", "not-json"),
-                    ("k1", inc1.model_dump(mode="json")),
-                ],
-                label="halt",
-            )
-        self.assertEqual([i.incident_id for i in parsed_incs], ["i2", "i1"])
-        self.assertTrue(any("Skipping corrupted halt" in m for m in inc_logs.output))
-
-        self.assertEqual(LEDGER_POLICY_MARKERS, ("opt_in", "sealed"))
-        self.assertEqual(parse_ledger_policy_markers({}, "a", "l"), frozenset())
-        self.assertEqual(
-            parse_ledger_policy_markers({"opt_in": None, "sealed": None}, "a", "l"), frozenset()
-        )
-        opt_json = (
-            '{"app_id":"a","ledger_id":"l","marker":"opt_in","recorded_at":"2026-12-12T00:00:00Z"}'
-        )
-        sealed_dict = {
-            "app_id": "a",
-            "ledger_id": "l",
-            "marker": "sealed",
-            "recorded_at": "2026-12-12T00:00:01Z",
-        }
-        self.assertEqual(
-            parse_ledger_policy_markers({"opt_in": opt_json, "sealed": sealed_dict}, "a", "l"),
-            frozenset({"opt_in", "sealed"}),
-        )
-        with self.assertRaises(ValueError):
-            parse_ledger_policy_markers({"bogus": None}, "a", "l")  # type: ignore[dict-item]
-        with self.assertRaises(StorageUnavailableError):
-            parse_ledger_policy_markers({"opt_in": b"{bad"}, "a", "l")
-        with self.assertRaises(StorageUnavailableError):
-            parse_ledger_policy_markers({"opt_in": {**sealed_dict, "marker": "sealed"}}, "a", "l")
 
 
 if __name__ == "__main__":

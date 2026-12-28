@@ -9,7 +9,7 @@ import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Generic, TypeVar
+from typing import Any, Generic, TypeVar
 
 from pydantic import ValidationError
 
@@ -26,12 +26,11 @@ from dapr_ledger.models import (
     StreamCursor,
 )
 from dapr_ledger.storage import (
+    LEDGER_POLICY_MARKERS,
+    BaseCheckpointStorage,
     cursor_blob_name,
+    halt_blob_name,
     halt_stream_id,
-    parse_cursor_payload,
-    parse_cursor_records,
-    parse_incident_records,
-    validate_incident_limit,
 )
 
 try:
@@ -244,7 +243,7 @@ class IndexedJsonlLog(Generic[_TRecord]):
         return _read_slice(self.path, offset, length)
 
 
-class FileCheckpointStorage:
+class FileCheckpointStorage(BaseCheckpointStorage):
     """Local filesystem CheckpointStorage using append-only JSONL WORM logs and atomic cursors."""
 
     def __init__(
@@ -275,7 +274,7 @@ class FileCheckpointStorage:
         self._cp_offsets: dict[tuple[str, str, str, int], tuple[int, int]] = {}
         self._inc_offsets: dict[str, tuple[str, int, int]] = {}
         self._halt_offsets: dict[tuple[str, str, str], tuple[int, int]] = {}
-        self._policy_markers: dict[tuple[str, str], set[LedgerPolicyMarker]] = {}
+        self._policy_offsets: dict[tuple[str, str, LedgerPolicyMarker], tuple[int, int]] = {}
 
         self._cp_log = IndexedJsonlLog(
             self.checkpoints_path,
@@ -296,7 +295,7 @@ class FileCheckpointStorage:
             label="Policy",
             parse=LedgerPolicyRecord.model_validate_json,
             on_record=self._on_policy_record,
-            on_reset=self._policy_markers.clear,
+            on_reset=self._policy_offsets.clear,
             strict=True,
         )
 
@@ -319,11 +318,22 @@ class FileCheckpointStorage:
         self._inc_offsets.clear()
         self._halt_offsets.clear()
 
-    def _on_policy_record(self, rec: LedgerPolicyRecord, _pos: int, _length: int) -> None:
-        self._policy_markers.setdefault((rec.app_id, rec.ledger_id), set()).add(rec.marker)
+    def _on_policy_record(self, rec: LedgerPolicyRecord, pos: int, length: int) -> None:
+        self._policy_offsets.setdefault((rec.app_id, rec.ledger_id, rec.marker), (pos, length))
 
     def _cursor_path(self, app_id: str, ledger_id: str, stream_key: str) -> Path:
         return self.root_dir / cursor_blob_name(app_id, ledger_id, stream_key)
+
+    def _cursor_storage_key(self, app_id: str, ledger_id: str, stream_key: str) -> Path:
+        return self._cursor_path(app_id, ledger_id, stream_key)
+
+    async def _run_io(self, action: str, fn: Callable[..., Any], *args: Any) -> Any:
+        try:
+            return await asyncio.to_thread(fn, *args)
+        except (BlobAlreadyExistsError, PreconditionFailedError, StorageUnavailableError):
+            raise
+        except OSError as exc:
+            raise StorageUnavailableError(f"Failed {action}: {exc}") from exc
 
     def _ensure_containers_sync(self) -> None:
         with self._lock:
@@ -333,37 +343,33 @@ class FileCheckpointStorage:
             self._policy_log.ensure_exists()
 
     async def ensure_containers(self) -> None:
-        try:
-            await asyncio.to_thread(self._ensure_containers_sync)
-        except OSError as exc:
-            raise StorageUnavailableError(f"Failed initializing file storage: {exc}") from exc
+        await self._run_io("initializing file storage", self._ensure_containers_sync)
 
     def _get_checkpoint_sync(
         self, app_id: str, ledger_id: str, stream_key: str, version: int
-    ) -> CheckpointRecord | None:
+    ) -> bytes | None:
         with self._lock:
             self._cp_log.sync()
             loc = self._cp_offsets.get((app_id, ledger_id, stream_key, version))
             if loc is None:
                 return None
-            raw = self._cp_log.read_slice(loc[0], loc[1])
-        return CheckpointRecord.model_validate_json(raw)
+            return self._cp_log.read_slice(loc[0], loc[1])
 
-    async def get_checkpoint(
+    async def _raw_get_checkpoint(
         self, app_id: str, ledger_id: str, stream_key: str, version: int
-    ) -> CheckpointRecord | None:
-        try:
-            return await asyncio.to_thread(
-                self._get_checkpoint_sync, app_id, ledger_id, stream_key, version
-            )
-        except StorageUnavailableError:
-            raise
-        except (OSError, ValidationError) as exc:
-            raise StorageUnavailableError(f"Failed reading checkpoint: {exc}") from exc
+    ) -> bytes | None:
+        return await self._run_io(
+            "reading checkpoint",
+            self._get_checkpoint_sync,
+            app_id,
+            ledger_id,
+            stream_key,
+            version,
+        )
 
     def _get_latest_checkpoint_sync(
         self, app_id: str, ledger_id: str, stream_key: str
-    ) -> CheckpointRecord | None:
+    ) -> tuple[int, bytes] | None:
         with self._lock:
             self._cp_log.sync()
             best_ver = max(
@@ -377,20 +383,18 @@ class FileCheckpointStorage:
             if best_ver < 1:
                 return None
             loc = self._cp_offsets[(app_id, ledger_id, stream_key, best_ver)]
-            raw = self._cp_log.read_slice(loc[0], loc[1])
-        return CheckpointRecord.model_validate_json(raw)
+            return best_ver, self._cp_log.read_slice(loc[0], loc[1])
 
-    async def get_latest_checkpoint(
+    async def _raw_get_latest_checkpoint(
         self, app_id: str, ledger_id: str, stream_key: str
-    ) -> CheckpointRecord | None:
-        try:
-            return await asyncio.to_thread(
-                self._get_latest_checkpoint_sync, app_id, ledger_id, stream_key
-            )
-        except StorageUnavailableError:
-            raise
-        except (OSError, ValidationError) as exc:
-            raise StorageUnavailableError(f"Failed reading latest checkpoint: {exc}") from exc
+    ) -> tuple[int, bytes] | None:
+        return await self._run_io(
+            "reading latest checkpoint",
+            self._get_latest_checkpoint_sync,
+            app_id,
+            ledger_id,
+            stream_key,
+        )
 
     def _put_checkpoint_if_absent_sync(self, record: CheckpointRecord) -> None:
         key = (
@@ -412,35 +416,25 @@ class FileCheckpointStorage:
             self._cp_offsets[key] = (offset, length)
 
     async def put_checkpoint_if_absent(self, record: CheckpointRecord) -> None:
-        try:
-            await asyncio.to_thread(self._put_checkpoint_if_absent_sync, record)
-        except (BlobAlreadyExistsError, StorageUnavailableError):
-            raise
-        except OSError as exc:
-            raise StorageUnavailableError(f"Failed writing checkpoint: {exc}") from exc
+        await self._run_io("writing checkpoint", self._put_checkpoint_if_absent_sync, record)
 
     def _get_cursor_sync(
         self, app_id: str, ledger_id: str, stream_key: str
-    ) -> tuple[StreamCursor | None, str | None]:
+    ) -> tuple[bytes | None, str | None]:
         path = self._cursor_path(app_id, ledger_id, stream_key)
         with self._lock:
             try:
                 raw = path.read_bytes()
             except FileNotFoundError:
                 return None, None
-        etag = hashlib.sha256(raw).hexdigest()
-        cursor = parse_cursor_payload(
-            raw, app_id, ledger_id, stream_key, log=logger, label=path.name
-        )
-        return cursor, etag
+        return raw, hashlib.sha256(raw).hexdigest()
 
-    async def get_cursor(
+    async def _raw_get_cursor(
         self, app_id: str, ledger_id: str, stream_key: str
-    ) -> tuple[StreamCursor | None, str | None]:
-        try:
-            return await asyncio.to_thread(self._get_cursor_sync, app_id, ledger_id, stream_key)
-        except OSError as exc:
-            raise StorageUnavailableError(f"Failed reading cursor: {exc}") from exc
+    ) -> tuple[bytes | None, str | None]:
+        return await self._run_io(
+            "reading cursor", self._get_cursor_sync, app_id, ledger_id, stream_key
+        )
 
     def _put_cursor_sync(self, cursor: StreamCursor, etag: str | None) -> None:
         path = self._cursor_path(cursor.app_id, cursor.ledger_id, cursor.stream_key)
@@ -459,14 +453,9 @@ class FileCheckpointStorage:
                 atomic_write_bytes(path, data)
 
     async def put_cursor(self, cursor: StreamCursor, etag: str | None) -> None:
-        try:
-            await asyncio.to_thread(self._put_cursor_sync, cursor, etag)
-        except PreconditionFailedError:
-            raise
-        except OSError as exc:
-            raise StorageUnavailableError(f"Failed writing cursor: {exc}") from exc
+        await self._run_io("writing cursor", self._put_cursor_sync, cursor, etag)
 
-    def _list_cursors_sync(self) -> list[StreamCursor]:
+    def _list_cursors_sync(self) -> list[tuple[Path, bytes]]:
         with self._lock:
             if not self.cursors_dir.exists():
                 return []
@@ -478,32 +467,28 @@ class FileCheckpointStorage:
                     items.append((p, p.read_bytes()))
                 except FileNotFoundError:
                     continue
-        return parse_cursor_records(items, expected_key=self._cursor_path, log=logger)
+        return items
 
-    async def list_cursors(self) -> list[StreamCursor]:
-        try:
-            return await asyncio.to_thread(self._list_cursors_sync)
-        except OSError as exc:
-            raise StorageUnavailableError(f"Failed listing cursors: {exc}") from exc
+    async def _raw_list_cursors(self) -> list[tuple[Path, bytes]]:
+        return await self._run_io("listing cursors", self._list_cursors_sync)
 
-    def _put_incident_sync(self, incident: SecurityIncident) -> None:
+    def _put_incident_sync(
+        self, incident: SecurityIncident, halt_stream: tuple[str, str, str] | None
+    ) -> None:
         body = incident.model_dump_json().encode("utf-8")
         sort_key = f"{incident.detected_at}_{incident.incident_id}"
         with self._lock:
             offset, length = self._inc_log.append(body)
             self._inc_offsets.setdefault(incident.incident_id, (sort_key, offset, length))
-            if sid := halt_stream_id(incident):
-                self._halt_offsets.setdefault(sid, (offset, length))
+            if halt_stream is not None:
+                self._halt_offsets.setdefault(halt_stream, (offset, length))
 
-    async def put_incident(self, incident: SecurityIncident) -> None:
-        try:
-            await asyncio.to_thread(self._put_incident_sync, incident)
-        except StorageUnavailableError:
-            raise
-        except OSError as exc:
-            raise StorageUnavailableError(f"Failed writing incident: {exc}") from exc
+    async def _raw_put_incident(
+        self, incident: SecurityIncident, halt_stream: tuple[str, str, str] | None
+    ) -> None:
+        await self._run_io("writing incident", self._put_incident_sync, incident, halt_stream)
 
-    def _list_incidents_sync(self, limit: int) -> list[SecurityIncident]:
+    def _list_incidents_sync(self, limit: int) -> list[tuple[str, bytes]]:
         with self._lock:
             self._inc_log.sync()
             targets = sorted(
@@ -511,96 +496,77 @@ class FileCheckpointStorage:
                 key=lambda item: item[0],
                 reverse=True,
             )[:limit]
-            items = [
+            return [
                 (sort_key, self._inc_log.read_slice(off, length))
                 for sort_key, off, length in targets
             ]
-        return parse_incident_records(items, log=logger)
 
-    async def list_incidents(self, limit: int = 100) -> list[SecurityIncident]:
-        if validate_incident_limit(limit) == 0:
-            return []
-        try:
-            return await asyncio.to_thread(self._list_incidents_sync, limit)
-        except StorageUnavailableError:
-            raise
-        except OSError as exc:
-            raise StorageUnavailableError(f"Failed listing incidents: {exc}") from exc
+    async def _raw_list_incidents(self, limit: int) -> list[tuple[str, bytes]]:
+        return await self._run_io("listing incidents", self._list_incidents_sync, limit)
 
-    def _get_halt_sync(
-        self, app_id: str, ledger_id: str, stream_key: str
-    ) -> SecurityIncident | None:
+    def _get_halt_sync(self, app_id: str, ledger_id: str, stream_key: str) -> bytes | None:
         with self._lock:
             self._inc_log.sync()
             loc = self._halt_offsets.get((app_id, ledger_id, stream_key))
             if loc is None:
                 return None
-            raw = self._inc_log.read_slice(loc[0], loc[1])
-        return SecurityIncident.model_validate_json(raw)
+            return self._inc_log.read_slice(loc[0], loc[1])
 
-    async def get_halt(
-        self, app_id: str, ledger_id: str, stream_key: str
-    ) -> SecurityIncident | None:
-        try:
-            return await asyncio.to_thread(self._get_halt_sync, app_id, ledger_id, stream_key)
-        except StorageUnavailableError:
-            raise
-        except (OSError, ValidationError) as exc:
-            raise StorageUnavailableError(f"Failed reading halt marker: {exc}") from exc
+    async def _raw_get_halt(self, app_id: str, ledger_id: str, stream_key: str) -> bytes | None:
+        return await self._run_io(
+            "reading halt marker", self._get_halt_sync, app_id, ledger_id, stream_key
+        )
 
-    def _list_halts_sync(self) -> list[SecurityIncident]:
+    def _list_halts_sync(self) -> list[tuple[str, bytes]]:
         with self._lock:
             self._inc_log.sync()
-            items = [
-                (k, self._inc_log.read_slice(*self._halt_offsets[k]))
-                for k in sorted(self._halt_offsets)
+            return [
+                (halt_blob_name(*k), self._inc_log.read_slice(*loc))
+                for k, loc in self._halt_offsets.items()
             ]
-        return parse_incident_records(items, label="halt", log=logger)
 
-    async def list_halts(self) -> list[SecurityIncident]:
-        try:
-            return await asyncio.to_thread(self._list_halts_sync)
-        except StorageUnavailableError:
-            raise
-        except OSError as exc:
-            raise StorageUnavailableError(f"Failed listing halt markers: {exc}") from exc
+    async def _raw_list_halts(self) -> list[tuple[str, bytes]]:
+        return await self._run_io("listing halt markers", self._list_halts_sync)
 
     def _put_ledger_policy_sync(self, record: LedgerPolicyRecord) -> None:
-        key = (record.app_id, record.ledger_id)
+        key = (record.app_id, record.ledger_id, record.marker)
 
         def _precheck() -> None:
-            if record.marker in self._policy_markers.get(key, ()):
+            if key in self._policy_offsets:
                 raise BlobAlreadyExistsError("Policy marker already present")
 
         with self._lock:
             try:
-                self._policy_log.append(
+                offset, length = self._policy_log.append(
                     record.model_dump_json().encode("utf-8"), precheck=_precheck
                 )
             except BlobAlreadyExistsError:
                 return
-            self._policy_markers.setdefault(key, set()).add(record.marker)
+            self._policy_offsets.setdefault(key, (offset, length))
 
     async def put_ledger_policy_if_absent(self, record: LedgerPolicyRecord) -> None:
-        try:
-            await asyncio.to_thread(self._put_ledger_policy_sync, record)
-        except StorageUnavailableError:
-            raise
-        except OSError as exc:
-            raise StorageUnavailableError(f"Failed writing ledger policy: {exc}") from exc
+        await self._run_io("writing ledger policy", self._put_ledger_policy_sync, record)
 
-    def _get_ledger_policy_sync(self, app_id: str, ledger_id: str) -> frozenset[LedgerPolicyMarker]:
+    def _get_ledger_policy_sync(
+        self, app_id: str, ledger_id: str
+    ) -> dict[LedgerPolicyMarker, bytes | None]:
         with self._lock:
             self._policy_log.sync()
-            return frozenset(self._policy_markers.get((app_id, ledger_id), ()))
+            return {
+                m: (
+                    self._policy_log.read_slice(*loc)
+                    if (loc := self._policy_offsets.get((app_id, ledger_id, m))) is not None
+                    else None
+                )
+                for m in LEDGER_POLICY_MARKERS
+            }
 
-    async def get_ledger_policy(self, app_id: str, ledger_id: str) -> frozenset[LedgerPolicyMarker]:
-        try:
-            return await asyncio.to_thread(self._get_ledger_policy_sync, app_id, ledger_id)
-        except StorageUnavailableError:
-            raise
-        except OSError as exc:
-            raise StorageUnavailableError(f"Failed reading ledger policy: {exc}") from exc
+    async def _raw_get_ledger_policy(
+        self, app_id: str, ledger_id: str
+    ) -> dict[LedgerPolicyMarker, bytes | None]:
+        return await self._run_io(
+            "reading ledger policy", self._get_ledger_policy_sync, app_id, ledger_id
+        )
 
     async def close(self) -> None:
         return None

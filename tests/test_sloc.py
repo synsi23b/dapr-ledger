@@ -29,32 +29,32 @@ CORE_SLOC_BUDGET: dict[str, int] = {
     "registry.py": 722,
     "schema.py": 142,
     "signing.py": 264,
-    "storage.py": 556,
+    "storage.py": 652,
     "stream_verifier.py": 760,
     "verification.py": 744,
     "version.py": 2,
     "worm_state.py": 715,
 }
-MAX_CORE_SLOC = 7670
+MAX_CORE_SLOC = 7766
 
 # Backend/storage adapters, consumer/framework adapters, tools, and test doubles.
 # Capped per-file so existing adapters do not bloat; adding a new backend only
 # requires registering its own per-file entry here without raising MAX_CORE_SLOC.
 ADAPTER_SLOC_BUDGET: dict[str, int] = {
     "_reconcile_eval.py": 695,
-    "azure.py": 692,
+    "azure.py": 642,
     "config.py": 134,
-    "dapr_state.py": 680,
+    "dapr_state.py": 655,
     "fastapi.py": 128,
-    "file_storage.py": 524,
+    "file_storage.py": 488,
     "mongo.py": 484,
     "postgres.py": 550,
     "receiver_client.py": 304,
     "reconcile.py": 1420,
     "reconcile_io.py": 857,
     "subscriber.py": 179,
-    "testing.py": 293,
-    "watermark.py": 546,
+    "testing.py": 276,
+    "watermark.py": 545,
     "worm.py": 960,
     "worm_publisher.py": 273,
     "worm_readers.py": 715,

@@ -9,7 +9,6 @@ from typing import Any, Self
 from urllib.parse import urlparse
 
 from cryptography.hazmat.primitives.asymmetric import ec
-from pydantic import ValidationError
 
 from dapr_ledger._internal import close_resources
 from dapr_ledger.errors import (
@@ -28,19 +27,14 @@ from dapr_ledger.models import (
 )
 from dapr_ledger.storage import (
     LEDGER_POLICY_MARKERS,
+    BaseCheckpointStorage,
     checkpoint_blob_name,
     cursor_blob_name,
     halt_blob_name,
-    halt_stream_id,
     incident_blob_name,
-    latest_checkpoint_blob,
-    parse_cursor_payload,
-    parse_cursor_records,
-    parse_incident_records,
-    parse_ledger_policy_markers,
     policy_blob_name,
+    select_latest_checkpoint_blob,
     stream_blob_prefix,
-    validate_incident_limit,
 )
 
 logger = logging.getLogger(__name__)
@@ -565,7 +559,7 @@ class AzureBlobClient:
             raise StorageUnavailableError(f"Failed writing {label}: {exc}") from exc
 
 
-class AzureBlobCheckpointStorage:
+class AzureBlobCheckpointStorage(BaseCheckpointStorage):
     """Three-container Azure Blob Storage adapter (checkpoints, incidents, mutable state)."""
 
     def __init__(
@@ -609,40 +603,30 @@ class AzureBlobCheckpointStorage:
         ):
             await self._blobs.ensure_container(container_name)
 
-    async def get_checkpoint(
+    async def _raw_get_checkpoint(
         self, app_id: str, ledger_id: str, stream_key: str, version: int
-    ) -> CheckpointRecord | None:
-        raw = await self._blobs.download_blob(
+    ) -> bytes | None:
+        return await self._blobs.download_blob(
             self._checkpoints_container,
             checkpoint_blob_name(app_id, ledger_id, stream_key, version),
             label="checkpoint",
         )
-        if raw is None:
-            return None
-        try:
-            return CheckpointRecord.model_validate_json(raw)
-        except ValidationError as exc:
-            raise StorageUnavailableError(f"Corrupted checkpoint blob: {exc}") from exc
 
-    async def get_latest_checkpoint(
+    async def _raw_get_latest_checkpoint(
         self, app_id: str, ledger_id: str, stream_key: str
-    ) -> CheckpointRecord | None:
+    ) -> tuple[int, bytes | None] | None:
         prefix = stream_blob_prefix(app_id, ledger_id, stream_key)
         names = await self._blobs.list_blob_names(
             self._checkpoints_container, prefix, label="checkpoints"
         )
-        best_name = latest_checkpoint_blob(names, app_id, ledger_id, stream_key)
-        if best_name is None:
+        selected = select_latest_checkpoint_blob(names, app_id, ledger_id, stream_key)
+        if selected is None:
             return None
+        best_ver, best_name = selected
         raw = await self._blobs.download_blob(
             self._checkpoints_container, best_name, label=f"checkpoint {best_name}"
         )
-        if raw is None:
-            return None
-        try:
-            return CheckpointRecord.model_validate_json(raw)
-        except ValidationError as exc:
-            raise StorageUnavailableError(f"Corrupted checkpoint blob {best_name}: {exc}") from exc
+        return (best_ver, raw) if raw is not None else None
 
     async def put_checkpoint_if_absent(self, record: CheckpointRecord) -> None:
         name = checkpoint_blob_name(
@@ -658,17 +642,12 @@ class AzureBlobCheckpointStorage:
             label="checkpoint",
         )
 
-    async def get_cursor(
+    async def _raw_get_cursor(
         self, app_id: str, ledger_id: str, stream_key: str
-    ) -> tuple[StreamCursor | None, str | None]:
-        name = cursor_blob_name(app_id, ledger_id, stream_key)
-        raw, etag = await self._blobs.download_blob_with_etag(
-            self._state_container, name, label="cursor"
+    ) -> tuple[bytes | None, str | None]:
+        return await self._blobs.download_blob_with_etag(
+            self._state_container, cursor_blob_name(app_id, ledger_id, stream_key), label="cursor"
         )
-        if raw is None:
-            return None, None
-        cursor = parse_cursor_payload(raw, app_id, ledger_id, stream_key, log=logger, label=name)
-        return cursor, etag
 
     async def put_cursor(self, cursor: StreamCursor, etag: str | None) -> None:
         name = cursor_blob_name(cursor.app_id, cursor.ledger_id, cursor.stream_key)
@@ -680,13 +659,14 @@ class AzureBlobCheckpointStorage:
             label="cursor",
         )
 
-    async def list_cursors(self) -> list[StreamCursor]:
-        pairs = await self._blobs.download_blobs_with_prefix(
+    async def _raw_list_cursors(self) -> list[tuple[str, bytes | None]]:
+        return await self._blobs.download_blobs_with_prefix(
             self._state_container, "cursors/", label="cursors", sort=False, ignore_missing_blob=True
         )
-        return parse_cursor_records(pairs, log=logger)
 
-    async def put_incident(self, incident: SecurityIncident) -> None:
+    async def _raw_put_incident(
+        self, incident: SecurityIncident, halt_stream: tuple[str, str, str] | None
+    ) -> None:
         payload = incident.model_dump_json().encode("utf-8")
         try:
             await self._blobs.upload_blob_if_absent(
@@ -697,39 +677,31 @@ class AzureBlobCheckpointStorage:
             )
         except BlobAlreadyExistsError:
             pass
-        if sid := halt_stream_id(incident):
+        if halt_stream is not None:
             try:
                 await self._blobs.upload_blob_if_absent(
-                    self._incidents_container, halt_blob_name(*sid), payload, label="halt marker"
+                    self._incidents_container,
+                    halt_blob_name(*halt_stream),
+                    payload,
+                    label="halt marker",
                 )
             except BlobAlreadyExistsError:
                 pass
 
-    async def get_halt(
-        self, app_id: str, ledger_id: str, stream_key: str
-    ) -> SecurityIncident | None:
-        raw = await self._blobs.download_blob(
+    async def _raw_get_halt(self, app_id: str, ledger_id: str, stream_key: str) -> bytes | None:
+        return await self._blobs.download_blob(
             self._incidents_container,
             halt_blob_name(app_id, ledger_id, stream_key),
             label="halt marker",
         )
-        if raw is None:
-            return None
-        try:
-            return SecurityIncident.model_validate_json(raw)
-        except ValidationError as exc:
-            raise StorageUnavailableError(f"Corrupted halt blob: {exc}") from exc
 
-    async def list_halts(self) -> list[SecurityIncident]:
-        pairs = await self._blobs.download_blobs_with_prefix(
+    async def _raw_list_halts(self) -> list[tuple[str, bytes | None]]:
+        return await self._blobs.download_blobs_with_prefix(
             self._incidents_container, "halts/", label="halts", sort=False, ignore_missing_blob=True
         )
-        return parse_incident_records(pairs, label="halt", log=logger)
 
-    async def list_incidents(self, limit: int = 100) -> list[SecurityIncident]:
-        if validate_incident_limit(limit) == 0:
-            return []
-        pairs = await self._blobs.download_blobs_with_prefix(
+    async def _raw_list_incidents(self, limit: int) -> list[tuple[str, bytes | None]]:
+        return await self._blobs.download_blobs_with_prefix(
             self._incidents_container,
             "incidents/",
             label="incidents",
@@ -737,7 +709,6 @@ class AzureBlobCheckpointStorage:
             reverse=True,
             ignore_missing_blob=True,
         )
-        return parse_incident_records(pairs, log=logger)
 
     async def put_ledger_policy_if_absent(self, record: LedgerPolicyRecord) -> None:
         try:
@@ -750,7 +721,9 @@ class AzureBlobCheckpointStorage:
         except BlobAlreadyExistsError:
             pass
 
-    async def get_ledger_policy(self, app_id: str, ledger_id: str) -> frozenset[LedgerPolicyMarker]:
+    async def _raw_get_ledger_policy(
+        self, app_id: str, ledger_id: str
+    ) -> dict[LedgerPolicyMarker, bytes | None]:
         sem = asyncio.Semaphore(len(LEDGER_POLICY_MARKERS))
 
         async def _get(marker: LedgerPolicyMarker) -> bytes | None:
@@ -762,6 +735,4 @@ class AzureBlobCheckpointStorage:
                 )
 
         raws = await asyncio.gather(*(_get(marker) for marker in LEDGER_POLICY_MARKERS))
-        return parse_ledger_policy_markers(
-            dict(zip(LEDGER_POLICY_MARKERS, raws, strict=True)), app_id, ledger_id
-        )
+        return dict(zip(LEDGER_POLICY_MARKERS, raws, strict=True))
