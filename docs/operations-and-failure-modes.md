@@ -1,6 +1,6 @@
 # Operations and failure modes
 
-`dapr-ledger` records business changes so that nobody can alter or erase history without leaving proof. It supports two deployment modes. Mode A uses a message bus with one independent `CheckpointReceiver`. Mode B (Direct-to-WORM) writes signed entries straight from producer outboxes to locked WORM storage and inspects them with a scheduled cron job. WORM storage is write-once storage where nobody can edit or delete saved files. You can read any section of this guide on its own when an alarm fires or when you plan maintenance.
+`dapr-ledger` records business changes so that nobody can alter or erase history without leaving proof. It supports two deployment modes. Mode A uses a message bus with one independent `CheckpointReceiver`. Mode B (Direct-to-WORM) writes signed (or optional unsigned hash-chained) entries straight from producer outboxes to locked WORM storage and inspects them with a scheduled cron job. WORM storage is write-once storage where nobody can edit or delete saved files. You can read any section of this guide on its own when an alarm fires or when you plan maintenance.
 
 ## Why this system exists
 
@@ -17,7 +17,7 @@ The table below compares the two deployment modes:
 | WORM writer | `CheckpointReceiver` | Producer `BackgroundWorker` via Direct-to-WORM publisher |
 | Tamper and rollback detection timing | Real time on writes and every 5 minutes on attestations | On the next scheduled `dapr-ledger-reconcile` run |
 | Stream halt markers | Written to WORM by `CheckpointReceiver` | None (cron job exits with code `2` on conflicts) |
-| Read API and dashboard | Included (`/checkpoints`, `/incidents`, `/dashboard`) | None (use cron job JSON output or `verify-worm`) |
+| Read API and dashboard | Included (`/checkpoints`, `/incidents`, `/metrics`, `/dashboard`) | None (use cron job JSON output or `verify-worm`) |
 | Typical use | Shared multi-app platforms that need live APIs | Small or low-cost private deployments |
 
 ## How normal operations work
@@ -32,21 +32,21 @@ In Mode A, every write passes through five stages from the producer to WORM stor
 
 - The producer service creates the next numbered entry (for example version 5) on the stream for `alice`.
 - The producer computes the entry fingerprint (including the version 4 fingerprint) and signs it with its private key.
-- The producer inserts the signed entry into its database and adds a pointer to its outbox (a local send queue).
-- The producer publishes the signed entry over Dapr Pub/Sub (the message bus) to `CheckpointReceiver` and clears the outbox pointer.
+- The producer inserts the signed entry into its database and updates the stream write head (a small pointer to the newest stored version).
+- The producer wakes `BackgroundWorker`, which drains unpublished entries via the outbox (comparing the stream write head against its publish cursor), publishes them over Dapr Pub/Sub (the message bus) to `CheckpointReceiver`, and advances the publish cursor.
 - `CheckpointReceiver` makes sure that the signature and version 4 fingerprint match, then writes a permanent checkpoint (receipt) into WORM storage.
 
 Producers never wait for `CheckpointReceiver` during a write. If the message bus or receiver is busy, the entry stays in the producer outbox and a background timer sends it later. Every five minutes by default, each producer also sends a signed head attestation (a summary of the newest version per stream). `CheckpointReceiver` compares that summary against WORM storage so that it can detect deleted database rows even on quiet streams.
 
 ### Mode B: Direct-to-WORM and cron verifier
 
-In Mode B, producers write signed events straight to locked WORM storage without a message bus or receiver. A scheduled `dapr-ledger-reconcile` container inspects the producer database against WORM storage on a timer:
+In Mode B, producers write signed (or optional unsigned hash-chained) events straight to locked WORM storage without a message bus or receiver. A scheduled `dapr-ledger-reconcile` container inspects the producer database against WORM storage on a timer:
 
-- The producer signs the next numbered entry and inserts it into its database.
+- The producer hashes (and optionally signs) the next numbered entry and inserts it into its database.
 - The producer `BackgroundWorker` drains its outbox and calls `AzureBlobWormPublisher`, `DaprStateWormPublisher`, or `FileWormPublisher`.
-- The publisher writes the signed event once to locked WORM storage and refuses to overwrite differing content.
+- The publisher writes the event once to locked WORM storage and refuses to overwrite differing content.
 - The producer runs with `attest_interval=None` because no live receiver processes head attestations.
-- A scheduled `dapr-ledger-reconcile` job reads producer storage, WORM storage, and public keys to detect tampering or rollbacks.
+- A scheduled `dapr-ledger-reconcile` job reads producer storage, WORM storage, and (when signed) public keys to detect tampering or rollbacks.
 
 A verification watermark stores the newest inspected version and hash per stream. With it, routine cron runs read only new entries after the watermark plus one probe past the producer head. Run a periodic `--full-verify` sweep (for example once per month) to inspect every historical record in WORM storage and cross-match the watermark.
 
@@ -65,7 +65,7 @@ The system also has four explicit limits that operators and product owners must 
 
 - Unverified fast reads (`get_latest_unverified` and `get_history_unverified`) skip fingerprint replay for speed and do not detect altered database rows.
 - A signature proves which service wrote an entry, not whether business logic calculated the right price or trusted the right user.
-- If an attacker deletes both a brand-new database row and its outbox row before delivery to WORM, WORM has no copy.
+- If an attacker deletes a brand-new database row (and its write head) before delivery to WORM, WORM has no copy.
 - When a stream fails an integrity test, that stream stops accepting writes until an operator repairs it or cuts over.
 
 In Mode B, rollback and tamper alarms fire on the next cron run instead of within seconds. Each producer identity also holds create permission on its own locked WORM container instead of sending messages through a separate receiver process. The locked WORM retention policy still blocks edits or deletes after a write.
@@ -131,12 +131,12 @@ Producer services never update or delete ledger rows during normal operation. Da
 
 ![Producer database accounts allow only SELECT and INSERT while operations monitor receiver health and incident metrics.](images/07-roles-and-monitoring.svg)
 
-In Mode A, monitor `GET /readyz` and `GET /metrics/prometheus` on `CheckpointReceiver`. Alert on any increase in `halted_streams` or `incidents_recorded`.
+In Mode A, monitor `GET /readyz` and `GET /metrics/prometheus` on `CheckpointReceiver`. Alert on any increase in `dapr_ledger_streams_halted` (`halted_streams`) or `dapr_ledger_incidents_recorded_total` (`incidents_recorded`).
 
 In Mode B, assign separate permissions to the producer and the cron job:
 
-- Producer identity: grant blob-create permission on its dedicated locked WORM container, and grant Key Vault sign permission.
-- Cron job identity: grant read-only access on the WORM container, the producer database, and Key Vault public keys.
+- Producer identity: grant blob-create permission on its dedicated locked WORM container, and grant Key Vault sign permission (when signed; omit in unsigned mode).
+- Cron job identity: grant read-only access on the WORM container, the producer database, and (when signed; omit in unsigned mode) Key Vault public keys.
 - Watermark container: grant read and write access on the separate non-WORM `reconcile-state` container to the cron job identity only.
 - Monitoring: alert on cron exit code `2`, cron exit code `1`, and missed scheduled runs.
 
@@ -169,7 +169,7 @@ Use this procedure when you wipe a staging database or intentionally restore an 
 In Mode A, follow these steps:
 
 1. Scale all producer pods for the application to zero replicas.
-2. Point `CheckpointReceiver` at new WORM storage locations (`CHECKPOINTS_CONTAINER`, `INCIDENTS_CONTAINER`, and `RECEIVER_STATE_CONTAINER`, or new JSONL file paths).
+2. Point `CheckpointReceiver` at new WORM storage locations (`CHECKPOINTS_CONTAINER`, `INCIDENTS_CONTAINER`, and `RECEIVER_STATE_CONTAINER`, or new JSONL file paths including `CHECKPOINT_POLICIES_FILE`).
 3. If the replacement database is a non-empty backup, set `expected_start_versions` to `"any"` in the receiver allowlist.
 4. Restart `CheckpointReceiver`.
 5. Start the producer pods against the replacement database.
@@ -211,7 +211,7 @@ Every section below describes one failure mode on its own. You do not need to re
 
 ### Failure mode 1: Unauthenticated or forged message on the message bus
 
-`CheckpointReceiver` records a warning `SecurityIncident` (such as `invalid_signature`, `unauthorized_app_id`, `unauthorized_key_id`, or malformed JSON) with `halted=False` and drops the message. Every real producer signs messages with a private key, and the receiver accepts only keys listed on its allowlist (permitted apps and keys). This alarm means a message arrived on the bus without a valid signature from a permitted key for that application. Two causes produce this alarm: an unauthorized actor sent fake messages to the bus, or an operator rotated keys before updating the allowlist.
+`CheckpointReceiver` records a warning `SecurityIncident` (such as `signature_invalid`, `unauthorized_app_id`, `unauthorized_key_id`, or malformed JSON) with `halted=False` and drops the message. Every real producer signs messages with a private key, and the receiver accepts only keys listed on its allowlist (permitted apps and keys). This alarm means a message arrived on the bus without a valid signature from a permitted key for that application. Two causes produce this alarm: an unauthorized actor sent fake messages to the bus, or an operator rotated keys before updating the allowlist.
 
 ![CheckpointReceiver drops forged or unlisted-key messages with a 4 KB warning incident without locking any stream.](images/13-fm1-unauthenticated-message.svg)
 
@@ -302,7 +302,7 @@ Treat in-place database modification as a security or hardware-corruption incide
 
 ### Failure mode 7: False tamper alarm after key rotation or data-model change
 
-Producer reads or writes raise `LedgerTamperedError` with `unknown_signing_key` or `invalid_payload_schema`, while WORM shows zero tampering incidents. When a producer performs a safe read, it inspects every historical signature with public keys and parses entries against its data schema. `unknown_signing_key` happens when a key rotated (or was deleted in Key Vault) and the producer lacks a multi-version key resolver. By default, `SignerKeyResolver` knows only the newest signing key, so pods forget the previous key after a restart. `invalid_payload_schema` happens when a new code release adds a required field to the Pydantic model that older saved entries do not have.
+Producer reads or writes raise `LedgerTamperedError` with `unknown_signing_key` or `schema_violation`, while WORM shows zero tampering incidents. When a producer performs a safe read, it inspects every historical signature with public keys and parses entries against its data schema. `unknown_signing_key` happens when a key rotated (or was deleted in Key Vault) and the producer lacks a multi-version key resolver. By default, `SignerKeyResolver` knows only the newest signing key, so pods forget the previous key after a restart. `schema_violation` happens when a new code release adds a required field to the Pydantic model that older saved entries do not have.
 
 ![Missing old key resolvers or strict schema changes trigger false tamper alarms even when both databases are intact.](images/19-fm7-false-positive-config.svg)
 
@@ -312,7 +312,7 @@ Do not wipe the database or cut over stream names. Fix the deployment configurat
 
 1. For `unknown_signing_key`, pass `AzureKeyVaultKeyResolver` or `LocalPemKeyResolver` to `dapr_ledger.configure()`.
 2. If an old Key Vault key was soft-deleted, recover it and set it to disabled instead of deleted.
-3. For `invalid_payload_schema`, make new fields optional with defaults on the Pydantic model so that historical entries parse cleanly.
+3. For `schema_violation`, make new fields optional with defaults on the Pydantic model or register versioned schemas (`schema=[(1, ModelV1), (0, ModelV0)]`) so that historical entries parse cleanly.
 4. Redeploy the producer pods.
 
 ### Failure mode 8: Receiver offline or WORM storage temporarily unreachable
@@ -335,7 +335,7 @@ Either the receiver loses its mutable cursor folder (`receiver-state`), or offli
 
 ![Offline `verify-worm` separates harmless cursor cache loss from missing write-once storage locks.](images/21-fm9-cursors-vs-worm.svg)
 
-When only mutable cursors disappear, `CheckpointReceiver` automatically rebuilds each stream cursor from WORM the next time an event arrives for that stream. If both the producer database and mutable cursors disappear together, HTTP cursor listings look empty even though WORM receipts still exist. If WORM receipts themselves fail signature inspection, auditors can no longer trust the damaged WORM container as intact legal evidence.
+When only mutable cursors disappear, `CheckpointReceiver` automatically rebuilds a deleted stream cursor from WORM the next time an event arrives for that stream or on a single-stream `get_cursor` read (while `list_cursors` still relies on cursor listings and halt markers). If both the producer database and mutable cursors disappear together, HTTP cursor listings look empty even though WORM receipts still exist. If WORM receipts themselves fail signature inspection, auditors can no longer trust the damaged WORM container as intact legal evidence.
 
 Separate a harmless cursor-cache loss from real WORM corruption with these steps:
 

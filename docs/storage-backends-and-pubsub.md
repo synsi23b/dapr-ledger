@@ -97,7 +97,7 @@ async def append(payload, actor, notes, stream_key):
         version, prev_hash = verify_append_base(stream_key)
         record = sign_entry(stream_key, version, prev_hash, payload, actor, notes)
         stored = await storage.append_entry(ledger_id, record)  # updates entry + write head
-        _outbox.notify(ledger_id, stream_key)
+        on_append(ledger_id, stream_key)  # wakes BackgroundWorker
         return to_ledger_entry(stored)
 
 # Short-lived scripts call flush() or runtime.close(drain=True)
@@ -303,23 +303,24 @@ async def list_unpublished(ledger_id, limit=None, stream_keys=None, exclude_stre
 
 ### 4.4 `InMemoryLedgerStorage` ([`src/dapr_ledger/testing.py`](../src/dapr_ledger/testing.py))
 
-Stores `self.docs: dict[str, list[dict]]` with an inline `"published": False/True` field on each entry dict, guarded by a per-`(ledger_id, stream_key)` `KeyedAsyncLock`. Intended for unit tests and ephemeral local ledgers.
+Stores `self.docs: dict[str, list[dict]]`, per-stream publish cursors in `self.pub_cursors: dict[tuple[str, str], dict[str, Any]]`, and stream leases in `self.leases: dict[tuple[str, str], tuple[str, float]]`, guarded by a per-`(ledger_id, stream_key)` `KeyedAsyncLock`. Intended for unit tests and ephemeral local ledgers.
 
 ```python
 # InMemoryLedgerStorage pseudocode
 async def append_entry(ledger_id, record):
     async with locks.acquire((ledger_id, record.stream_key)):
         validate_append_continuity(record.stream_key, record, max_version_in_stream(docs[ledger_id]))
-        docs[ledger_id].append({**record, "published": False})
+        docs[ledger_id].append(record)
 
-async def mark_published(ledger_id, stream_key, version):
-    for doc in docs.get(ledger_id, []):
-        if doc["stream_key"] == stream_key and doc["version"] == version:
-            doc["published"] = True; return
+async def mark_published(ledger_id, stream_key, versions):
+    key = (ledger_id, stream_key)
+    updated = PublishCursor.from_raw(pub_cursors.get(key)).advance(versions)
+    if updated is not None:
+        pub_cursors[key] = updated.to_dict(omit_empty_extra=True)
 
-async def list_unpublished(ledger_id, limit=None):
-    matches = sorted([d for d in docs[ledger_id] if d["published"] is False], key=(stream_key, version))
-    return matches[:limit]
+async def list_unpublished(ledger_id, limit=None, stream_keys=None, exclude_streams=None):
+    # Filter docs where version > cursor.published_through and version not in cursor.extra
+    ...
 ```
 
 ---

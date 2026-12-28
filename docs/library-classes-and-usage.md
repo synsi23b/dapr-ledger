@@ -21,17 +21,17 @@ Use this table as a table of contents for the library classes. Each row links to
 | [BackgroundWorker](#backgroundworker-and-backgroundworkerstats) | `dapr_ledger.BackgroundWorker` | Runs periodic asyncio tasks for outbox retries and head attestations. |
 | [BackgroundWorkerStats](#backgroundworker-and-backgroundworkerstats) | `dapr_ledger.BackgroundWorkerStats` | Counts outbox ticks, attestation ticks, published attestations, and errors. |
 | [Outbox](#backgroundworker-and-backgroundworkerstats) | `dapr_ledger.Outbox` | Lease-cached, FIFO-per-stream outbox drainer between `LedgerStorage` and `EventPublisher`. |
-| [LedgerStorage](#producer-storage-protocol-and-daprstateledgerstorage) | `dapr_ledger.storage.LedgerStorage` | Structural protocol implemented by all transactional producer storage adapters. |
+| [LedgerStorage](#producer-storage-protocol-and-daprstateledgerstorage) | `dapr_ledger.storage.LedgerStorage` | Abstract base class (`ABC`) implemented by all producer storage adapters. |
 | [DaprStateLedgerStorage](#producer-storage-protocol-and-daprstateledgerstorage) | `dapr_ledger.DaprStateLedgerStorage` | Stores producer entries and snapshots in a transactional Dapr State Store. |
-| [MongoLedgerStorage](#mongoledgerstorage) | `dapr_ledger.mongo.MongoLedgerStorage` | Stores append-only producer entries, snapshots, and outbox pointers in MongoDB (`dapr-ledger[mongo]`). |
-| [PostgresLedgerStorage](#postgresledgerstorage) | `dapr_ledger.postgres.PostgresLedgerStorage` | Stores producer entries, publication markers, and snapshots in PostgreSQL (`dapr-ledger[postgres]`). |
+| [MongoLedgerStorage](#mongoledgerstorage) | `dapr_ledger.mongo.MongoLedgerStorage` | Stores append-only producer entries, snapshots, write heads, and publish cursors in MongoDB (`dapr-ledger[mongo]`). |
+| [PostgresLedgerStorage](#postgresledgerstorage) | `dapr_ledger.postgres.PostgresLedgerStorage` | Stores producer entries, snapshots, write heads, and publish cursors in PostgreSQL (`dapr-ledger[postgres]`). |
 | [DaprEventPublisher](#dapreventpublisher-and-nullpublisher) | `dapr_ledger.DaprEventPublisher` | Publishes entry and head-attestation events over HTTP to a Dapr sidecar. |
 | [NullPublisher](#dapreventpublisher-and-nullpublisher) | `dapr_ledger.NullPublisher` | Drops outbound publish calls for standalone or local ledgers without Dapr Pub/Sub. |
 | [AzureBlobWormPublisher](#direct-to-worm-publishers-and-readers) | `dapr_ledger.worm_publisher.AzureBlobWormPublisher` | Writes immutable signed events straight to Azure Blob Storage (`dapr-ledger[azure]`). |
 | [DaprStateWormPublisher](#direct-to-worm-publishers-and-readers) | `dapr_ledger.worm_publisher.DaprStateWormPublisher` | Writes immutable signed events straight to a Dapr state store. |
 | [FileWormPublisher](#direct-to-worm-publishers-and-readers) | `dapr_ledger.worm_publisher.FileWormPublisher` | Appends signed events straight to a local append-only JSONL file. |
-| [AzureBlobWormReader](#direct-to-worm-publishers-and-readers) | `dapr_ledger.worm_publisher.AzureBlobWormReader` | Reads targeted Azure Blob WORM records for incremental cron runs (`dapr-ledger[azure]`). |
-| [DaprStateWormReader](#direct-to-worm-publishers-and-readers) | `dapr_ledger.worm_publisher.DaprStateWormReader` | Reads Direct-to-WORM events from a Dapr state store. |
+| [AzureBlobWormReader](#direct-to-worm-publishers-and-readers) | `dapr_ledger.worm.AzureBlobWormReader` | Reads targeted Azure Blob WORM records for incremental cron runs (`dapr-ledger[azure]`). |
+| [DaprStateWormReader](#direct-to-worm-publishers-and-readers) | `dapr_ledger.worm.DaprStateWormReader` | Reads Direct-to-WORM events from a Dapr state store. |
 | [InMemoryWormPublisher](#direct-to-worm-publishers-and-readers) | `dapr_ledger.worm_publisher.InMemoryWormPublisher` | Provides an in-memory Direct-to-WORM publisher and reader for unit tests. |
 | [WatermarkStore](#verification-watermark-stores) | `dapr_ledger.watermark.WatermarkStore` | Structural protocol for persisting incremental verification watermarks. |
 | [VerificationWatermark](#verification-watermark-stores) | `dapr_ledger.watermark.VerificationWatermark` | Pydantic model holding the newest inspected version and hash per stream. |
@@ -62,20 +62,21 @@ Use this table as a table of contents for the library classes. Each row links to
 
 ### Runtime, ledger, and worker methods
 
-`LedgerRuntime` manages producer configuration, registered `Ledger` objects, and the `BackgroundWorker`. Top-level functions `dapr_ledger.configure`, `get_ledger`, `start_background_worker`, `stop_background_worker`, `get_background_worker`, `close`, and `reset` delegate to one default `LedgerRuntime`. Use this table to look up every public method and property on these classes.
+`LedgerRuntime` manages producer configuration, registered `Ledger` objects, and the `BackgroundWorker`. Top-level functions `dapr_ledger.configure`, `get_ledger`, `flush`, `start_background_worker`, `stop_background_worker`, `get_background_worker`, `close`, and `reset` delegate to one default `LedgerRuntime`. Use this table to look up every public method and property on these classes.
 
 | Class | Method or property | Description |
 |---|---|---|
 | `LedgerRuntime` | `create(*, storage, signer, ...)` | Create and configure an isolated runtime instance. |
 | `LedgerRuntime` | `configure(*, storage, signer, ...)` | Set storage, signer, publisher, and worker parameters on this runtime. |
-| `LedgerRuntime` | `get_ledger(ledger_id, schema=None, *, schema_version=None, stream_key=None, topic=None)` | Return a cached `Ledger` or register a new one. |
+| `LedgerRuntime` | `get_ledger(ledger_id, schema=None, *, schema_version=None, stream_key=None, topic=None, on_tamper=None)` | Return a cached `Ledger` or register a new one. |
+| `LedgerRuntime` | `flush(*, ledger_ids=None, stream_keys=None, use_lease=False)` | Drain unpublished outbox entries for target ledgers; return `True` if clean. |
 | `LedgerRuntime` | `start_background_worker(*, outbox_interval=5.0, attest_interval=300.0, ...)` | Start background outbox retry and head attestation loops. |
 | `LedgerRuntime` | `stop_background_worker()` | Stop the active background worker and await task shutdown. |
-| `LedgerRuntime` | `close()` | Stop the worker, close runtime-owned publishers, and reset state. |
+| `LedgerRuntime` | `close(*, drain=False)` | Stop the worker, optionally drain the outbox, close runtime-owned publishers, and reset state. |
 | `LedgerRuntime` | `reset()` | Cancel worker tasks and clear configuration and cached ledgers. |
 | `LedgerRuntime` | `ledgers` | Read-only mapping of registered `Ledger` objects on this runtime. |
 | `LedgerRuntime` | `background_worker` | Active `BackgroundWorker` on this runtime, or `None`. |
-| `Ledger` | `append(payload, *, actor, notes, stream_key=None, require_empty=False)` | Sign and append an entry, then publish to Dapr Pub/Sub. |
+| `Ledger` | `append(payload, *, actor, notes, stream_key=None, require_empty=False)` | Sign and append an entry, and wake the outbox background worker (outbox-only publishing). |
 | `Ledger` | `best_effort_append(payload, *, actor, notes, ..., on_error=None)` | Attempt `append`, log `LedgerError` or I/O errors, and return `None`. |
 | `Ledger` | `get_latest(stream_key)` | Replay the stream chain and return the newest entry or `None`. |
 | `Ledger` | `get_latest_unverified(stream_key)` | Return the newest stored entry without replaying the hash chain. |
@@ -91,7 +92,7 @@ Use this table as a table of contents for the library classes. Each row links to
 | `Ledger` | `list_streams()` | List unverified `StreamSummary` items for all streams in storage. |
 | `Ledger` | `ensure_indexes()` | Ask the storage backend to create indexes or tables. |
 | `Ledger` | `validate_payload(payload)` | Parse a payload against `schema` and return a model and dictionary. |
-| `Ledger` | `reconcile_registration(*, topic=None, schema=None, schema_version=None, stream_key=None)` | Make sure that repeated `get_ledger` calls match existing registration. |
+| `Ledger` | `reconcile_registration(*, topic=None, schema=None, schema_version=None, stream_key=None, on_tamper=None)` | Make sure that repeated `get_ledger` calls match existing registration. |
 | `Ledger` | `schema` | Active Pydantic model class registered with this ledger, or `None`. |
 | `Ledger` | `schema_version` | Integer schema version stamped onto newly appended entries. |
 | `Ledger` | `schema_for_version(schema_version)` | Return the registered payload model class for `schema_version`. |
@@ -115,9 +116,11 @@ Every producer storage adapter implements the `LedgerStorage` protocol. `DaprSta
 | Class | Method or property | Description |
 |---|---|---|
 | `LedgerStorage` | `ensure_indexes(ledger_id)` | Create required indexes or tables for `ledger_id`. |
-| `LedgerStorage` | `append_entry(ledger_id, record)` | Atomically persist one entry and queue it in the outbox. |
-| `LedgerStorage` | `mark_published(ledger_id, stream_key, version)` | Clear the outbox marker after Dapr Pub/Sub accepts the event. |
-| `LedgerStorage` | `list_unpublished(ledger_id, *, limit=None)` | Return stored entries still waiting in the outbox. |
+| `LedgerStorage` | `append_entry(ledger_id, record)` | Atomically persist one entry and advance the stream write head. |
+| `LedgerStorage` | `mark_published(ledger_id, stream_key, versions)` | Advance the stream publish cursor for one or more published versions. |
+| `LedgerStorage` | `list_unpublished(ledger_id, *, limit=None, stream_keys=None, exclude_streams=None)` | Return stored entries whose version is ahead of the stream publish cursor. |
+| `LedgerStorage` | `iter_unpublished_batches(ledger_id, *, limit, stream_keys=None, exclude_streams=None)` | Async generator yielding unpublished entry batches across streams. |
+| `LedgerStorage` | `try_acquire_stream_lease(ledger_id, stream_key, owner, *, ttl_seconds)` | Try to claim a time-bounded lease on one stream for outbox draining. |
 | `LedgerStorage` | `get_latest(ledger_id, stream_key)` | Return the newest stored entry for one stream, or `None`. |
 | `LedgerStorage` | `get_history(ledger_id, stream_key, *, min_version=1, max_version=None, limit=None)` | Return ordered entries for one stream within optional bounds. |
 | `LedgerStorage` | `put_snapshot(ledger_id, snapshot)` | Persist a signed `StreamSnapshot` for cold-start reads. |
@@ -126,8 +129,8 @@ Every producer storage adapter implements the `LedgerStorage` protocol. `DaprSta
 | `DaprStateLedgerStorage` | `close()` | Close the internally owned `httpx2.AsyncClient`. |
 | `DaprStateLedgerStorage` | `close_nowait()` | Schedule client closure without awaiting. |
 | `MongoLedgerStorage` | `grant_append_only_role_js(role_name, *, database, ledger_ids, ...)` | Return a `mongosh` script for a `find` and `insert` role. |
-| `PostgresLedgerStorage` | `schema_ddl(*, schema="public", table_prefix="dapr_ledger")` | Return idempotent SQL DDL for entries, published, and snapshots tables. |
-| `PostgresLedgerStorage` | `grant_append_only_role_sql(role_name, *, schema="public", table_prefix="dapr_ledger")` | Return SQL granting only `SELECT` and `INSERT` to `role_name`. |
+| `PostgresLedgerStorage` | `schema_ddl(*, schema="public", table_prefix="dapr_ledger")` | Return idempotent SQL DDL for entries, stream heads, publish cursors, and snapshots tables. |
+| `PostgresLedgerStorage` | `grant_append_only_role_sql(role_name, *, schema="public", table_prefix="dapr_ledger")` | Return SQL granting `SELECT` and `INSERT` on entries/snapshots, plus `UPDATE` on heads/cursors. |
 | `PostgresLedgerStorage` | `close()` | Close the internally owned connection pool. |
 | `DaprEventPublisher` | `publish(topic, event)` | Publish an entry or head-attestation event to Dapr Pub/Sub. |
 | `DaprEventPublisher` | `close()` | Close the internally owned `httpx2.AsyncClient`. |
@@ -137,7 +140,7 @@ Every producer storage adapter implements the `LedgerStorage` protocol. `DaprSta
 | `DaprStateWormPublisher` | `publish(topic, event)`, `close()` | Write a signed event once to a Dapr state store with `first-write`. |
 | `FileWormPublisher` | `publish(topic, event)` | Append a signed event to a local JSONL file with `flock` and `fsync`. |
 | `AzureBlobWormReader` | `list_stream_keys(...)`, `load_stream_tail(...)`, `load_stream_records(...)`, `get_record(...)`, `close()` | Read targeted Azure Blob WORM records without downloading full history. |
-| `DaprStateWormReader` | `list_stream_keys(...)`, `load_stream_tail(...)`, `load_stream_records(...)`, `get_record(...)`, `close()` | Read Direct-to-WORM events from a Dapr state store. |
+| `DaprStateWormReader` | `discover_streams(...)`, `load_stream(...)`, `load_stream_tail(...)`, `load_stream_events(...)`, `get_event(...)`, `get_checkpoint(...)`, `close()` | Read Direct-to-WORM events from a Dapr state store. |
 
 ### Signer and key resolver methods
 
@@ -212,6 +215,8 @@ Every checkpoint storage adapter implements the `CheckpointStorage` protocol. In
 | `CheckpointStorage` | `list_incidents(limit=100)` | Return newest `SecurityIncident` records up to `limit`. |
 | `CheckpointStorage` | `get_halt(app_id, ledger_id, stream_key)` | Return the WORM halt `SecurityIncident` for a stream, or `None`. |
 | `CheckpointStorage` | `list_halts()` | Return all WORM halt `SecurityIncident` records. |
+| `CheckpointStorage` | `put_ledger_policy_if_absent(record)` | Persist an immutable `LedgerPolicyRecord` marker for a ledger. |
+| `CheckpointStorage` | `get_ledger_policy(app_id, ledger_id)` | Return persisted `LedgerPolicyMarker` flags for a ledger. |
 | `AzureBlobCheckpointStorage` | `close()` | Close owned Azure Blob clients and credentials. |
 | `FileCheckpointStorage` | `close()` | Async close hook for interface compatibility. |
 | `DaprStateCheckpointStorage` | `close()` | Close the internally owned `httpx2.AsyncClient`. |
@@ -223,7 +228,7 @@ Every checkpoint storage adapter implements the `CheckpointStorage` protocol. In
 | `canonicalize(value)` | Function | Serialize JSON-compatible data to RFC 8785 JCS UTF-8 bytes. |
 | `verify_worm_jsonl(path, ...)` | Function | Audit a `FileCheckpointStorage` JSONL log offline with public keys. |
 | `verify_worm_azure_blob(...)` | Function | Audit an Azure Blob checkpoints container offline with public keys. |
-| `verify_worm_dapr_state(...)` | Function | Audit Direct-to-WORM events in a Dapr state store with public keys. |
+| `dapr_ledger.worm.verify_worm_dapr_state(...)` | Function | Audit Direct-to-WORM events in a Dapr state store with public keys. |
 | `WatermarkStore` | `get_watermark(...)`, `put_watermark(...)`, `list_watermarks(...)` | Read, advance, and list persisted verification watermarks. |
 | `verify_checkpoint_chain(records, ...)` | Function | Audit an in-memory sequence of `CheckpointRecord` items. |
 | `verify_stream_checkpoints(records, ...)` | Function | Audit all WORM checkpoints for a single stream. |
@@ -402,9 +407,9 @@ async with DaprStateLedgerStorage(
 
 ### MongoLedgerStorage
 
-Install `dapr-ledger[mongo]` to use `MongoLedgerStorage` from `dapr_ledger.mongo`. It writes immutable entries to `{ledger_id}` and snapshots to `{ledger_id}__snapshots` using `insert_one` only. It tracks unpublished entries in `outbox_collection` (default `dapr_ledger_outbox`) keyed by `(ledger_id, stream_key, version, entry_hash)` so concurrent writes stay race-safe without multi-document transactions.
+Install `dapr-ledger[mongo]` to use `MongoLedgerStorage` from `dapr_ledger.mongo`. It writes immutable entries to `{ledger_id}` and snapshots to `{ledger_id}__snapshots` using `insert_one` only. It tracks per-stream write heads in `heads_collection` (default `dapr_ledger_stream_heads`, write-ahead `$max`) and publisher watermarks/leases in `cursors_collection` (default `dapr_ledger_pub_cursors`) so concurrent writes stay race-safe without multi-document transactions.
 
-Use `MongoLedgerStorage.grant_append_only_role_js(...)` to generate a custom `mongosh` role with `find` and `insert` on ledger collections and `find`, `insert`, and `remove` on the outbox collection. Run `await storage.ensure_indexes(...)` with an admin account, then set `auto_create_indexes=False` for the runtime role.
+Use `MongoLedgerStorage.grant_append_only_role_js(...)` to generate a custom `mongosh` role with `find` and `insert` on ledger/snapshot collections and `find`, `insert`, and `update` (no `remove`) on the heads and cursors collections. Run `await storage.ensure_indexes(...)` with an admin account, then set `auto_create_indexes=False` for the runtime role.
 
 ```python
 from pymongo import AsyncMongoClient
@@ -428,7 +433,7 @@ storage = MongoLedgerStorage(app_client["time_tracker_db"], auto_create_indexes=
 
 ### PostgresLedgerStorage
 
-Install `dapr-ledger[postgres]` to use `PostgresLedgerStorage` from `dapr_ledger.postgres`. It writes to `{schema}.{table_prefix}_entries`, `{table_prefix}_published`, and `{table_prefix}_snapshots` using `INSERT` statements only and never runs `UPDATE` or `DELETE`. Because it never updates or deletes rows, the runtime database role needs only `SELECT` and `INSERT`.
+Install `dapr-ledger[postgres]` to use `PostgresLedgerStorage` from `dapr_ledger.postgres`. It writes immutable entries to `{schema}.{table_prefix}_entries` and snapshots to `{table_prefix}_snapshots` using `INSERT` statements only, while updating operational write heads in `{table_prefix}_stream_heads` and publish cursors/leases in `{table_prefix}_pub_cursors`. The runtime database role needs only `SELECT` and `INSERT` on ledger/snapshot tables and `SELECT`, `INSERT`, and `UPDATE` (no `DELETE`) on the head and cursor tables.
 
 Run `PostgresLedgerStorage.schema_ddl(...)` and `PostgresLedgerStorage.grant_append_only_role_sql(...)` as a database administrator, then set `auto_create_tables=False` for the runtime role. Pass `pool=...` to reuse an existing pool, or use `async with PostgresLedgerStorage(...) as storage:` to manage its internal pool.
 
@@ -488,11 +493,10 @@ When a write collides with an existing record, each publisher reads the existing
 ```python
 from dapr_ledger import LedgerRuntime, LocalSigner
 from dapr_ledger.testing import InMemoryLedgerStorage
+from dapr_ledger.worm import AzureBlobWormReader, DaprStateWormReader
 from dapr_ledger.worm_publisher import (
     AzureBlobWormPublisher,
-    AzureBlobWormReader,
     DaprStateWormPublisher,
-    DaprStateWormReader,
     FileWormPublisher,
 )
 
@@ -763,6 +767,7 @@ file_cp = FileCheckpointStorage(
     root_dir="/var/lib/dapr-ledger/state",
     checkpoints_path="/var/lib/dapr-ledger/worm/checkpoints.jsonl",
     incidents_path="/var/lib/dapr-ledger/worm/incidents.jsonl",
+    policies_path="/var/lib/dapr-ledger/worm/policies.jsonl",
 )
 await file_cp.ensure_containers()
 

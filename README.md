@@ -8,7 +8,7 @@
 - Deterministic hashing: the package includes an RFC 8785 (JCS) canonicalizer (a formatter that turns JSON into one exact byte sequence) and `ES256` (`IEEE P1363`) signing. ES256 is an elliptic-curve digital signature algorithm.
 - Logging-style producer API: call `dapr_ledger.configure(...)` once at startup, get ledgers with `dapr_ledger.get_ledger(...)`, append entries, and read the newest state.
 - Safe reads by default: safe reads (`get_latest()`) replay the hash chain (entries where each hash includes the previous hash) and raise `LedgerTamperedError` on tampering. For fast reads without chain replay, call `get_latest_unverified()`, `get_history_unverified()`, or `iter_history_unverified()`.
-- Two deployment modes: Mode A uses Dapr Pub/Sub with an embedded or standalone `CheckpointReceiver`. Mode B (Direct-to-WORM) writes signed events straight to write-once storage and inspects them with a scheduled `dapr-ledger-reconcile` job.
+- Two deployment modes: Mode A uses Dapr Pub/Sub with an embedded or standalone `CheckpointReceiver`. Mode B (Direct-to-WORM) writes signed (or optional unsigned hash-chained) events straight to write-once storage and inspects them with a scheduled `dapr-ledger-reconcile` job.
 
 | Guide | What it covers |
 |---|---|
@@ -28,22 +28,22 @@ Choose Mode A when you need real-time inspection, a central read API, or a dashb
 | Message broker | Required (for example Azure Service Bus or Kafka) | None |
 | Receiver service | Always-on `CheckpointReceiver` | None (uses a scheduled `dapr-ledger-reconcile` job) |
 | Verification timing | Real time on every delivered event | Scheduled on each cron run |
-| Read API and dashboard | Included (`/checkpoints`, `/incidents`, `/dashboard`) | None (inspect reports from the cron job or CLI) |
+| Read API and dashboard | Included (`/checkpoints`, `/incidents`, `/metrics`, `/dashboard`) | None (inspect reports from the cron job or CLI) |
 | Best for | Shared multi-app platforms that need live APIs | Small or cost-sensitive deployments |
 
 ### Mode A: Pub/Sub and CheckpointReceiver
 
-A producer appends signed entries to its local storage and queues them in its outbox (a local record of entries waiting to publish). It publishes events over Dapr Pub/Sub to the `ledger-entries` topic. An independent `CheckpointReceiver` authorizes each event against an allowlist (a list of permitted apps, ledgers, and keys) and writes immutable checkpoints to WORM storage.
+A producer appends signed entries to its local storage. Its `BackgroundWorker` drains unpublished entries via the outbox (comparing the stream's write head against its publish cursor) and publishes them over Dapr Pub/Sub to the `ledger-entries` topic. An independent `CheckpointReceiver` authorizes each event against an allowlist (a list of permitted apps, ledgers, and keys) and writes immutable checkpoints to WORM storage.
 
 ```mermaid
 flowchart LR
     subgraph ReceiverZone["Independent Checkpoint Receiver"]
         Receiver["CheckpointReceiver / dapr-ledger-checkpoint"]
-        Policy["AllowlistPolicy (app_id -> ledgers & key_ids)"]
+        Policy["AllowlistPolicy (app_id -> ledgers, key_ids & pins)"]
         Resolver["KeyResolver (Public Keys Only)"]
-        WORM["WORM Checkpoints & Incidents (Azure Blob / chattr +a File / Dapr State)"]
+        WORM["WORM Checkpoints, Incidents, Halts & Policies (Azure Blob / chattr +a File / Dapr State)"]
         Cursor["Stream Cursors"]
-        ReadAPI["Read API (/checkpoints, /incidents, /metrics, /metrics/prometheus)"]
+        ReadAPI["Read API (/checkpoints, /incidents, /metrics, /metrics/live, /metrics/prometheus, /dashboard)"]
 
         Receiver --> Policy
         Receiver --> Resolver
@@ -59,50 +59,71 @@ flowchart LR
     subgraph ProducerZone["Producer Microservice"]
         App["Service Code"] --> Ledger["dapr-ledger Producer"]
         Ledger -->|"JCS + SHA-256 + ES256"| Signer["Signer (Azure Key Vault / Local PEM)"]
-        Ledger -->|"Transactional append + outbox"| ProdStore["Producer Storage (MongoDB / PostgreSQL / Dapr State)"]
+        Ledger -->|"Append entry + write head"| ProdStore["Producer Storage (MongoDB / PostgreSQL / Dapr State)"]
+        Ledger -.->|"Wake"| Outbox["Outbox / BackgroundWorker"]
+        Outbox <-->|"Lease, read & advance cursor"| ProdStore
     end
 
-    Ledger -->|"LedgerEntryAppendedEvent & HeadAttestationEvent"| Topic
+    Outbox -->|"LedgerEntryAppendedEvent & HeadAttestationEvent"| Topic
     Topic -->|"dapr-api-token (APP_API_TOKEN)"| Receiver
 ```
 
 ### Mode B: Direct-to-WORM and cron verifier
 
-A producer signs each entry and saves it to its local storage. Its `BackgroundWorker` drains the outbox and writes the signed event straight to locked WORM storage. A scheduled `dapr-ledger-reconcile` job reads producer storage, WORM storage, and public keys. It can also read a verification watermark (the newest inspected version per stream) to detect tampering or rollbacks.
+A producer hashes (and optionally signs) each entry and saves it to its local storage. Its `BackgroundWorker` drains the outbox and writes the event straight to locked WORM storage. A scheduled `dapr-ledger-reconcile` job reads producer storage, WORM storage, and (when signed) public keys. It can also read a verification watermark (the newest inspected version per stream) to detect tampering or rollbacks.
 
 ```mermaid
 flowchart LR
     subgraph ProducerZone["Producer Microservice"]
         AppB["Service Code"] --> LedgerB["dapr-ledger Producer"]
-        LedgerB -->|"Transactional append"| ProdStoreB["Producer Storage (MongoDB / PostgreSQL / Dapr State)"]
-        LedgerB --> OutboxB["Outbox / BackgroundWorker"]
+        LedgerB -->|"JCS + SHA-256 (+ optional ES256)"| SignerB["Signer (Azure Key Vault / Local PEM / Optional NoopSigner)"]
+        LedgerB -->|"Append entry + write head"| ProdStoreB["Producer Storage (MongoDB / PostgreSQL / Dapr State)"]
+        LedgerB -.->|"Wake"| OutboxB["Outbox / BackgroundWorker"]
+        OutboxB <-->|"Lease, read & advance cursor"| ProdStoreB
         OutboxB --> DirectPub["Direct WORM Publisher"]
     end
 
     WORMB["Locked WORM Storage (Azure Blob / Dapr State / JSONL)"]
-    KeysB["Public Keys (Azure Key Vault / Local PEM)"]
-    WM["Verification Watermark Store (Optional)"]
+    KeysB["Public Keys (Azure Key Vault / Local PEM / None in Unsigned Mode)"]
+    PolicyB["AllowlistPolicy (Optional)"]
+    WM["Verification Watermark Store (Optional: Azure Blob / Dapr State / File)"]
     Cron["Scheduled dapr-ledger-reconcile Job"]
 
     DirectPub -->|"First-write immutable"| WORMB
     Cron -->|"Read new entries"| ProdStoreB
     Cron -->|"Read new records and probe"| WORMB
-    Cron -->|"Fetch public keys"| KeysB
+    Cron -->|"Fetch public keys (if signed)"| KeysB
+    Cron -->|"Authorize (optional)"| PolicyB
     Cron <-->|"Read and advance"| WM
 ```
 
 ## What gets stored
 
-Every write appends an immutable signed entry to a stream (one ordered sequence of entries under a key). Each entry stores the hash of the previous entry (`prev_hash: null` on `v1`). WORM storage keeps a matching chain of immutable receipts in Mode A, or the signed events themselves in Mode B.
+Every write appends an immutable entry to a stream (one ordered sequence of entries under a key). Each entry stores the hash of the previous entry (`prev_hash: null` on `v1`). WORM storage keeps a matching chain of immutable receipts in Mode A, or the direct events themselves (ES256-signed or unsigned) in Mode B.
 
 ```mermaid
 flowchart LR
-    E1["Entry v1 (prev_hash: null)"] -->|"entry_hash_1"| E2["Entry v2 (prev_hash: entry_hash_1)"]
-    E2 -->|"entry_hash_2"| E3["Entry v3 (prev_hash: entry_hash_2)"]
-    E1 -.->|"ES256 sig -> WORM"| C1["Checkpoint v1 (prev_cp_hash: null)"]
-    E2 -.->|"ES256 sig -> WORM"| C2["Checkpoint v2"]
-    E3 -.->|"ES256 sig -> WORM"| C3["Checkpoint v3"]
-    C1 -->|"cp_hash_1"| C2 -->|"cp_hash_2"| C3
+    subgraph ProducerChain["Producer Storage (Hash Chain)"]
+        E1["Entry v1 (prev_hash: null)"] -->|"entry_hash_1"| E2["Entry v2 (prev_hash: entry_hash_1)"]
+        E2 -->|"entry_hash_2"| E3["Entry v3 (prev_hash: entry_hash_2)"]
+    end
+
+    subgraph ModeAWorm["Mode A: WORM CheckpointRecord Chain"]
+        C1["Checkpoint v1 (prev_checkpoint_hash: null)"] -->|"checkpoint_hash_1"| C2["Checkpoint v2 (prev_checkpoint_hash: checkpoint_hash_1)"]
+        C2 -->|"checkpoint_hash_2"| C3["Checkpoint v3 (prev_checkpoint_hash: checkpoint_hash_2)"]
+    end
+
+    subgraph ModeBWorm["Mode B: WORM Direct LedgerEntryAppendedEvent"]
+        W1["Event v1 (prev_hash: null)"] -->|"entry_hash_1"| W2["Event v2 (prev_hash: entry_hash_1)"]
+        W2 -->|"entry_hash_2"| W3["Event v3 (prev_hash: entry_hash_2)"]
+    end
+
+    E1 -.->|"ES256 sig -> Mode A WORM"| C1
+    E2 -.->|"ES256 sig -> Mode A WORM"| C2
+    E3 -.->|"ES256 sig -> Mode A WORM"| C3
+    E1 -.->|"ES256 or unsigned -> Mode B WORM"| W1
+    E2 -.->|"ES256 or unsigned -> Mode B WORM"| W2
+    E3 -.->|"ES256 or unsigned -> Mode B WORM"| W3
 ```
 
 ### Example entry and event JSON
@@ -120,6 +141,8 @@ Producers emit `LedgerEntryAppendedEvent` as plain JSON. The `entry_hash` field 
     "ledger_module_version": "0.4.1",
     "stream_key": "alice",
     "version": 1,
+    "schema_version": 0,
+    "allow_chain_reset": false,
     "actor": "alice@example.com",
     "notes": "verify monday hours",
     "timestamp": "2026-12-12T15:30:00Z",
@@ -148,7 +171,7 @@ Producers emit `LedgerEntryAppendedEvent` as plain JSON. The `entry_hash` field 
 | Producer entries | PostgreSQL `_entries` rows, or MongoDB and Dapr State documents with compact keys (`sk`, `v`, `p`, `eh`, `sig`) and default fields omitted | Append-only (`INSERT` only) |
 | Producer tracking heads | Two O(1)-per-stream operational records: the write head and the publish cursor with a short per-stream lease | Updated separately so appends never contend with outbox draining |
 | Producer snapshots (optional) | Signed `StreamSnapshot` anchors (created with `snapshot_interval=100` or `create_snapshot()`) | Append-only (`INSERT` only). Lets cold starts skip full history replay |
-| WORM storage | Mode A: immutable `CheckpointRecord` blobs or JSONL lines plus `SecurityIncident` halt markers. Mode B: immutable `LedgerEntryAppendedEvent` records | First-write immutable |
+| WORM storage | Mode A: immutable `CheckpointRecord` blobs or JSONL lines, `SecurityIncident` records (including halt markers), and `LedgerPolicyRecord` seal markers. Mode B: immutable `LedgerEntryAppendedEvent` records | First-write immutable |
 
 Read [Storage backends and Pub/Sub](docs/storage-backends-and-pubsub.md) for exact SQL DDL, MongoDB collection names, and Dapr state key prefixes.
 
@@ -250,7 +273,7 @@ You can also use `DaprStateWormPublisher` for Dapr state stores or `FileWormPubl
 
 ## Storage, reads, and tamper protection
 
-`dapr-ledger` requires transactional storage (storage that commits writes atomically without race conditions). Do not use `state.redis` for `DaprStateLedgerStorage`. It ignores `first-write` without an ETag inside `/transaction`.
+`dapr-ledger` requires atomic, race-safe append storage (transactional stores for PostgreSQL and Dapr State, or unique-index plus write-ahead head updates for MongoDB). Do not use `state.redis` for `DaprStateLedgerStorage`. It ignores `first-write` without an ETag inside `/transaction`.
 
 | Backend | Extra | Runtime permissions and notes |
 |---|---|---|
@@ -273,7 +296,7 @@ Keep these four production rules in mind:
 - Cold-start speed and primary reads: pass `snapshot_interval=100` (or call `create_snapshot()`) for fast cold starts. Read from the primary node (for example Mongo `readPreference=primary` or Dapr `consistency=strong`) so that replica lag does not look like a rollback.
 - Key rotation: pass `AzureKeyVaultKeyResolver` or `LocalPemKeyResolver` to `dapr_ledger.configure(...)`. Keep historical key IDs in the allowlist, and disable retired Key Vault key versions instead of deleting them.
 - Tamper policy: `append()` fails closed by default. Use `best_effort_append()` for non-blocking audit writes, or use `on_tamper="continue"` with `chain_reset_ledgers` for new ledgers that must stay in one stream.
-- Shutdown: call `await dapr_ledger.close()` (or `await runtime.close()`) to stop `BackgroundWorker` and close owned HTTP clients. Close injected adapters with `await storage.close()` or `async with storage:`.
+- Shutdown: call `await dapr_ledger.close()` (or `await runtime.close()`) to stop `BackgroundWorker` and close owned HTTP clients. Close injected adapters that own clients (`PostgresLedgerStorage`, `DaprStateLedgerStorage`, and WORM publishers/resolvers) with `await adapter.close()` or `async with adapter:`. For `MongoLedgerStorage`, close the caller-owned `AsyncMongoClient` directly.
 
 ## Running the verifier
 
@@ -314,13 +337,13 @@ The default `Dockerfile` builds with `EXTRAS=azure,fastapi`. If the cron contain
 
 ### Pre-start restore, offline audits, and topic subscribers
 
-In Mode A, run `python -m dapr_ledger.reconcile --json` before producer pods start. If a producer database must be rebuilt from WORM storage, scale producer replicas to zero and run `RECONCILE_MODE=restore python -m dapr_ledger.reconcile --json`. For offline audits with public keys only, call `verify_checkpoint_chain`, `verify_worm_jsonl`, `verify_worm_azure_blob`, or `verify_worm_dapr_state` (or run `dapr-ledger-cli verify-worm`). To consume ledger events in a downstream Python app, mount `LedgerSubscriber` with `DaprPubSubRoute` and `mount_dapr_pubsub`. Read [Operations and failure modes](docs/operations-and-failure-modes.md) and [Library classes and usage](docs/library-classes-and-usage.md) for full examples.
+In Mode A, run `python -m dapr_ledger.reconcile --json` before producer pods start. If a producer database must be rebuilt from WORM storage, scale producer replicas to zero and run `RECONCILE_MODE=restore python -m dapr_ledger.reconcile --json`. For offline audits with public keys only, call `verify_checkpoint_chain`, `verify_worm_jsonl`, `verify_worm_azure_blob`, or `dapr_ledger.worm.verify_worm_dapr_state` (or run `dapr-ledger-cli verify-worm`). To consume ledger events in a downstream Python app, mount `LedgerSubscriber` with `DaprPubSubRoute` and `mount_dapr_pubsub`. Read [Operations and failure modes](docs/operations-and-failure-modes.md) and [Library classes and usage](docs/library-classes-and-usage.md) for full examples.
 
 ## Tools and playground
 
 Use [`tools/ledger-cli`](tools/ledger-cli/README.md) (`dapr-ledger-cli`) to run append, read, `verify`, and attest operations against a Dapr sidecar. It also supports `receiver checkpoints`, `verify-worm`, `reconcile`, and attack simulations such as forks, bad signatures, and storage rollbacks.
 
-Run local Docker or Podman Compose projects from [`playground`](playground/README.md). The [basic project](playground/basic/README.md) starts Redis, the receiver, Dapr sidecars, a producer, and `cli`. The [load-test project](playground/loadtest/README.md) runs a Redis-free ramped scale-out across multiple worker replicas with MongoDB, RabbitMQ, Azurite, and Lowkey Vault.
+Run local Docker or Podman Compose projects from [`playground`](playground/README.md). The [basic project](playground/basic/README.md) starts Redis, the receiver, Dapr sidecars, a producer, and `cli`. The [load-test project](playground/loadtest/README.md) runs a Redis-free ramped scale-out across multiple worker replicas with MongoDB, RabbitMQ, Azurite, and Lowkey Vault. You can also run the [direct-to-WORM load test](playground/loadtest_direct_worm/README.md), the [benchmark](playground/benchmark/README.md), and the [failure-modes lab](playground/failure-modes/README.md) (`fm1`–`fm9`).
 
 ## License
 

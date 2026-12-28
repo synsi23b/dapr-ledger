@@ -30,6 +30,7 @@ flowchart TD
     EDropHalted["Record stream_halted - Return DROP"]
     EVer{"Compare entry.version vs cursor"}
     EWrite["Write WORM & Advance Cursor - Return SUCCESS"]
+    EReset["Record chain_reset_detected (No Halt), Write WORM & Advance Cursor - Return SUCCESS"]
     EDup["Accept Duplicate - Return SUCCESS"]
     EFork["Record fork_detected & HALT - Return DROP"]
     EGap["Defer Gap (Timeout After gap_timeout_seconds) - Return RETRY"]
@@ -41,6 +42,7 @@ flowchart TD
     EHalted -->|"Yes"| EDropHalted
     EHalted -->|"No"| EVer
     EVer -->|"== last_version + 1 & prev_hash OK"| EWrite
+    EVer -->|"== last_version + 1 & opted-in chain_reset"| EReset
     EVer -->|"<= last_version & Same Content"| EDup
     EVer -->|"<= last_version & Different Hash"| EFork
     EVer -->|"> last_version + 1 (or missing v1)"| EGap
@@ -76,10 +78,10 @@ The reference FastAPI server (`dapr-ledger-checkpoint`) refuses to start with in
 On Linux hosts that use `FileCheckpointStorage`, lock the append-only `.jsonl` files as root with `chattr +a` before you start the receiver:
 
 ```bash
-sudo mkdir -p /var/lib/dapr-ledger/worm /var/lib/dapr-ledger/state && sudo touch /var/lib/dapr-ledger/worm/{checkpoints,incidents}.jsonl
+sudo mkdir -p /var/lib/dapr-ledger/worm /var/lib/dapr-ledger/state && sudo touch /var/lib/dapr-ledger/worm/{checkpoints,incidents,policies}.jsonl
 sudo chown root:ledger-cp /var/lib/dapr-ledger/worm && sudo chmod 0750 /var/lib/dapr-ledger/worm
 sudo chown ledger-cp:ledger-cp /var/lib/dapr-ledger/state /var/lib/dapr-ledger/worm/*.jsonl && sudo chmod 0640 /var/lib/dapr-ledger/worm/*.jsonl
-sudo chattr +a /var/lib/dapr-ledger/worm/checkpoints.jsonl /var/lib/dapr-ledger/worm/incidents.jsonl
+sudo chattr +a /var/lib/dapr-ledger/worm/checkpoints.jsonl /var/lib/dapr-ledger/worm/incidents.jsonl /var/lib/dapr-ledger/worm/policies.jsonl
 ```
 
 The container uses a two-stage distroless image (a minimal container image without a shell). It runs as `nonroot` (uid 65532) with read-only application files. Run the FastAPI server from Python or build and run the container from the repository root:
@@ -106,7 +108,7 @@ These environment variables control the FastAPI server:
 |---|---|
 | `CHECKPOINT_STORAGE_BACKEND` | `azure`, `file`, or `dapr` (`memory` loses all state on restart) |
 | `CHECKPOINT_DIR` | Directory for `FileCheckpointStorage` state and logs (default `/data/checkpoint-store`) |
-| `CHECKPOINT_WORM_FILE` / `CHECKPOINT_INCIDENTS_FILE` | Separate append-only `.jsonl` paths, such as a `chattr +a` mount |
+| `CHECKPOINT_WORM_FILE` / `CHECKPOINT_INCIDENTS_FILE` / `CHECKPOINT_POLICIES_FILE` | Separate append-only `.jsonl` paths, such as a `chattr +a` mount |
 | `AUTH_MODE` | `entra` or `easyauth` (`local` uses HS256 with a 32-byte `DEV_JWT_SECRET`, and `insecure-headers` trusts `X-Actor` for development only) |
 | `APP_API_TOKEN` | Required in all modes (including `DAPR_LEDGER_INSECURE_DEV=1`). Dapr must send it as `dapr-api-token` on the event route. On Azure Container Apps with managed Dapr, leave this unset in your container environment configuration. ACA [automatically injects `APP_API_TOKEN` per revision](https://learn.microsoft.com/en-us/azure/container-apps/dapr-authentication-token), and setting it manually causes a mismatch with the sidecar header |
 | `ALLOWLIST_JSON` / `ALLOWLIST_PATH` | Required |

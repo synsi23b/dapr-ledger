@@ -13,7 +13,7 @@ One ordered, append-only sequence of **Entries** identified by a stream key insi
 _Avoid_: Log, chain, sequence.
 
 **Entry**:
-A single versioned, signed record appended to a **Stream**, cryptographically linked to the previous **Entry**.
+A single versioned, signed (or unsigned hash-chained in Mode B with `NoopSigner`) record appended to a **Stream**, cryptographically linked to the previous **Entry**.
 _Avoid_: Row, event, message.
 
 **Compensating Entry**:
@@ -29,7 +29,7 @@ The ordered sequence of **Checkpoints** for one **Stream**, where each **Checkpo
 _Avoid_: Audit trail, WORM log.
 
 **WORM Stream**:
-The authoritative set of **Checkpoints** persisted in write-once-read-many storage for a single **Stream**.
+The authoritative set of **Checkpoints** (Mode A) or direct `LedgerEntryAppendedEvent` records (Mode B) persisted in write-once-read-many storage for a single **Stream**.
 _Avoid_: Backup, archive.
 
 **Stream Cursor**:
@@ -89,7 +89,7 @@ An unsigned integer (`0..65535`, signed inside each **Entry** hash) identifying 
 _Avoid_: Format version, module version, migration ID.
 
 **Direct-to-WORM**:
-A deployment mode where producer outboxes write signed **Entries** straight to write-once storage without a message broker or `CheckpointReceiver`.
+A deployment mode where producer outboxes write signed (or optional unsigned hash-chained) **Entries** straight to write-once storage without a message broker or `CheckpointReceiver`.
 _Avoid_: Serverless mode, brokerless mode, direct blob mode.
 
 **Verification Watermark**:
