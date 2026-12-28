@@ -20,6 +20,7 @@ from dapr_ledger.testing import (
     InMemoryEventPublisher,
     InMemoryLedgerStorage,
 )
+from dapr_ledger.watermark import InMemoryWatermarkStore
 from dapr_ledger.worm import CursorTipWormReader, DiscoveredStreams, WormStreamTip
 
 
@@ -225,3 +226,109 @@ class TestFinding1CursorDiscoveryAndHaltTip(unittest.IsolatedAsyncioTestCase):
                 st = res.ledgers[0].streams[0]
                 self.assertEqual(st.status, "halted")
                 self.assertEqual(st.reasons, [expected_reason])
+
+
+class _SkewedHeadLedgerStorage(InMemoryLedgerStorage):
+    """Test double whose get_latest returns a different doc than get_history."""
+
+    def __init__(self, *, latest_version: int, history_versions: set[int]) -> None:
+        super().__init__()
+        self._latest_version = latest_version
+        self._history_versions = history_versions
+
+    async def get_latest(self, ledger_id: str, stream_key: str):
+        for d in await super().get_history(ledger_id, stream_key):
+            if d.version == self._latest_version:
+                return d
+        return await super().get_latest(ledger_id, stream_key)
+
+    async def get_history(self, ledger_id: str, stream_key: str, *, min_version: int = 1):
+        docs = await super().get_history(ledger_id, stream_key, min_version=min_version)
+        return [d for d in docs if d.version in self._history_versions]
+
+
+class TestFinding2VanishingProducerHead(unittest.IsolatedAsyncioTestCase):
+    async def test_restore_fails_closed_on_vanishing_producer_head(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            signer = LocalSigner(Path(tmp) / "k.pem")
+            resolver = LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
+            prod = _SkewedHeadLedgerStorage(latest_version=3, history_versions={1, 2})
+            pub = InMemoryEventPublisher()
+            cp = InMemoryCheckpointStorage()
+            wm_store = InMemoryWatermarkStore()
+            policy = AllowlistPolicy(
+                AllowlistConfig(
+                    apps={"app1": AppAllowlistEntry(ledgers=["orders"], key_ids=[signer.key_id])}
+                )
+            )
+            rx = CheckpointReceiver(storage=cp, key_resolver=resolver, policy=policy)
+            ledger = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="stream_key",
+                storage=prod,
+                signer=signer,
+                publisher=pub,
+                key_resolver=resolver,
+            )
+            for i in range(1, 4):
+                await ledger.append({"n": i}, actor="u", notes=f"v{i}", stream_key="s1")
+            await ledger.flush()
+            for ev in pub.events[:2]:
+                self.assertEqual(
+                    (await rx.handle_event(ev.model_dump(mode="json"))).action, "SUCCESS"
+                )
+
+            res = await Reconciler(
+                app_id="app1",
+                producer_storage=prod,
+                worm_reader=cp,
+                key_resolver=resolver,
+                policy=policy,
+                watermark_store=wm_store,
+            ).restore(["orders"])
+            self.assertFalse(res.ok)
+            st = res.ledgers[0].streams[0]
+            self.assertEqual(st.status, "tampered")
+            self.assertEqual(st.reasons, ["missing_version:v3"])
+            self.assertIsNone(await wm_store.get_watermark("app1", "orders", "s1"))
+
+    async def test_verify_preserves_newer_producer_head_from_history(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            signer = LocalSigner(Path(tmp) / "k.pem")
+            resolver = LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
+            prod = _SkewedHeadLedgerStorage(latest_version=1, history_versions={1, 2})
+            pub = InMemoryEventPublisher()
+            cp = InMemoryCheckpointStorage()
+            policy = AllowlistPolicy(
+                AllowlistConfig(
+                    apps={"app1": AppAllowlistEntry(ledgers=["orders"], key_ids=[signer.key_id])}
+                )
+            )
+            rx = CheckpointReceiver(storage=cp, key_resolver=resolver, policy=policy)
+            ledger = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="stream_key",
+                storage=prod,
+                signer=signer,
+                publisher=pub,
+                key_resolver=resolver,
+            )
+            for i in range(1, 3):
+                await ledger.append({"n": i}, actor="u", notes=f"v{i}", stream_key="s1")
+            await ledger.flush()
+            self.assertEqual(
+                (await rx.handle_event(pub.events[0].model_dump(mode="json"))).action, "SUCCESS"
+            )
+
+            res = await Reconciler(
+                app_id="app1",
+                producer_storage=prod,
+                worm_reader=cp,
+                key_resolver=resolver,
+                policy=policy,
+            ).verify(["orders"], full_verify=True, replay_ahead=False)
+            self.assertTrue(res.ok)
+            st = res.ledgers[0].streams[0]
+            self.assertEqual(st.producer_head_version, 2)

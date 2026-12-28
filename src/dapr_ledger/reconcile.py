@@ -649,8 +649,8 @@ class Reconciler:
             policy_inspector=policy_inspector,
             watermark=watermark,
         )
-        # Preserve observed get_latest head when it diverges from get_history (vanishing head).
-        if prod_ver is not None and evidence.producer_head_version != prod_ver:
+        # Preserve observed get_latest head when it is absent from get_history (vanishing head).
+        if prod_ver is not None and prod_ver not in evidence.producer_docs:
             return StreamEvidence(
                 **{
                     **{f: getattr(evidence, f) for f in evidence.__slots__},
