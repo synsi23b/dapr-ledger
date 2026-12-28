@@ -5,9 +5,11 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import httpx2
+
 from dapr_ledger.allowlist import AllowlistPolicy
 from dapr_ledger.checkpoint import CheckpointReceiver
-from dapr_ledger.errors import LedgerTamperedError
+from dapr_ledger.errors import LedgerTamperedError, StorageUnavailableError
 from dapr_ledger.ledger import Ledger
 from dapr_ledger.models import (
     AllowlistConfig,
@@ -15,6 +17,7 @@ from dapr_ledger.models import (
     SecurityIncident,
     StreamCursor,
 )
+from dapr_ledger.receiver_client import CheckpointReceiverClient
 from dapr_ledger.reconcile import Reconciler
 from dapr_ledger.signing import LocalPemKeyResolver, LocalSigner
 from dapr_ledger.testing import (
@@ -393,3 +396,88 @@ class TestFinding3WatermarkIndexIntegrity(unittest.IsolatedAsyncioTestCase):
             self.assertRaises(LedgerTamperedError),
         ):
             await wm_store.get_watermark("app1", "orders", "s1")
+
+
+class TestFinding4ReceiverClientValidation(unittest.IsolatedAsyncioTestCase):
+    async def test_sibling_methods_wrap_malformed_responses_in_storage_unavailable(self) -> None:
+        def _handler(request: httpx2.Request) -> httpx2.Response:
+            path = request.url.path
+            if path == "/metrics":
+                return httpx2.Response(200, json={"bad": True})
+            if path == "/incidents":
+                return httpx2.Response(200, json={"not": "a-list"})
+            if path == "/checkpoints":
+                return httpx2.Response(200, json={"items": "bad"})
+            if path == "/checkpoints/app1/orders/s1":
+                return httpx2.Response(200, json={"bad": True})
+            if path == "/checkpoints/app1/orders/s1/1":
+                return httpx2.Response(200, json={"bad": True})
+            return httpx2.Response(404)
+
+        async with CheckpointReceiverClient(
+            "http://rx.local", transport=httpx2.MockTransport(_handler)
+        ) as client:
+            with self.assertRaises(StorageUnavailableError):
+                await client.get_metrics()
+            with self.assertRaises(StorageUnavailableError):
+                await client.list_incidents()
+            with self.assertRaises(StorageUnavailableError):
+                await client.list_cursors()
+            with self.assertRaises(StorageUnavailableError):
+                await client.get_cursor("app1", "orders", "s1")
+            with self.assertRaises(StorageUnavailableError):
+                await client.get_checkpoint("app1", "orders", "s1", 1)
+
+    async def test_get_halt_wraps_malformed_incident_item(self) -> None:
+        def _handler(request: httpx2.Request) -> httpx2.Response:
+            return httpx2.Response(200, json=[{"bad": "incident"}])
+
+        async with CheckpointReceiverClient(
+            "http://rx.local", transport=httpx2.MockTransport(_handler)
+        ) as client:
+            with self.assertRaises(StorageUnavailableError):
+                await client.get_halt("app1", "orders", "s1")
+
+    async def test_get_json_wraps_recursion_error(self) -> None:
+        def _handler(request: httpx2.Request) -> httpx2.Response:
+            return httpx2.Response(200, content=b"{}", headers={"content-type": "application/json"})
+
+        async with CheckpointReceiverClient(
+            "http://rx.local", transport=httpx2.MockTransport(_handler)
+        ) as client:
+            with (
+                mock.patch.object(httpx2.Response, "json", side_effect=RecursionError("depth")),
+                self.assertRaises(StorageUnavailableError),
+            ):
+                await client.get_metrics()
+
+    async def test_list_stream_cursors_rejects_mismatched_identity(self) -> None:
+        bad_cursor = {
+            "app_id": "other-app",
+            "ledger_id": "orders",
+            "stream_key": "s1",
+            "start_version": 1,
+            "last_version": 1,
+            "last_entry_hash": "a" * 64,
+            "last_checkpoint_hash": "b" * 64,
+            "status": "active",
+            "updated_at": "2026-12-28T00:00:00Z",
+        }
+
+        def _handler(request: httpx2.Request) -> httpx2.Response:
+            return httpx2.Response(
+                200,
+                json={
+                    "items": [bad_cursor],
+                    "total": 1,
+                    "limit": 1000,
+                    "offset": 0,
+                    "has_more": False,
+                },
+            )
+
+        async with CheckpointReceiverClient(
+            "http://rx.local", transport=httpx2.MockTransport(_handler)
+        ) as client:
+            with self.assertRaises(StorageUnavailableError):
+                await client.list_stream_cursors("app1", "orders")
