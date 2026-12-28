@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,6 +10,7 @@ import httpx2
 
 from dapr_ledger.allowlist import AllowlistPolicy
 from dapr_ledger.checkpoint import CheckpointReceiver
+from dapr_ledger.dapr_http import DaprHttpClient
 from dapr_ledger.errors import LedgerTamperedError, StorageUnavailableError
 from dapr_ledger.ledger import Ledger
 from dapr_ledger.models import (
@@ -30,7 +32,13 @@ from dapr_ledger.watermark import (
     InMemoryWatermarkStore,
     VerificationWatermark,
 )
-from dapr_ledger.worm import CursorTipWormReader, DiscoveredStreams, WormStreamTip
+from dapr_ledger.worm import (
+    CursorTipWormReader,
+    DiscoveredStreams,
+    WormStreamTip,
+    _BoundedVersionProber,
+)
+from dapr_ledger.worm_publisher import _validate_direct_event_match
 
 
 class TestFinding1CursorDiscoveryAndHaltTip(unittest.IsolatedAsyncioTestCase):
@@ -481,3 +489,103 @@ class TestFinding4ReceiverClientValidation(unittest.IsolatedAsyncioTestCase):
         ) as client:
             with self.assertRaises(StorageUnavailableError):
                 await client.list_stream_cursors("app1", "orders")
+
+
+class TestFinding5ProberValidationAndRecursionGuards(unittest.IsolatedAsyncioTestCase):
+    async def test_probe_many_validates_records_under_concurrency(self) -> None:
+        validated: list[int] = []
+
+        async def _fetch(ver: int):
+            return type("_Rec", (), {"entry": type("_E", (), {"version": ver})()})()
+
+        def _validate(ver: int, rec: object) -> None:
+            validated.append(ver)
+            if ver == 2:
+                raise StorageUnavailableError("bad record identity")
+
+        prober = _BoundedVersionProber(
+            _fetch,
+            max_probes=10,
+            concurrency=4,
+            validate_record=_validate,
+        )
+        with self.assertRaises(StorageUnavailableError):
+            await prober.probe_many([1, 2, 3])
+        self.assertIn(2, validated)
+
+    def test_validate_direct_event_match_catches_recursion_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            signer = LocalSigner(Path(tmp) / "k.pem")
+            resolver = LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
+            prod = InMemoryLedgerStorage()
+            pub = InMemoryEventPublisher()
+            ledger = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="stream_key",
+                storage=prod,
+                signer=signer,
+                publisher=pub,
+                key_resolver=resolver,
+            )
+            import asyncio
+
+            asyncio.run(ledger.append({"n": 1}, actor="u", notes="v1", stream_key="s1"))
+            asyncio.run(ledger.flush())
+            ev = pub.events[0]
+            with (
+                mock.patch.object(json, "loads", side_effect=RecursionError("depth")),
+                self.assertRaises(LedgerTamperedError),
+            ):
+                _validate_direct_event_match("{}", ev)
+
+    async def test_dapr_http_state_get_and_bulk_get_catch_recursion_error(self) -> None:
+        def _handler(request: httpx2.Request) -> httpx2.Response:
+            if request.url.path.endswith("/bulk"):
+                return httpx2.Response(
+                    200,
+                    content=b'[{"key":"k1","data":"{}"}]',
+                    headers={"content-type": "application/json"},
+                )
+            return httpx2.Response(200, content=b"{}", headers={"content-type": "application/json"})
+
+        http = DaprHttpClient(
+            dapr_http_url="http://dapr.local",
+            api_token=None,
+            transport=httpx2.MockTransport(_handler),
+        )
+        try:
+            with (
+                mock.patch.object(httpx2.Response, "json", side_effect=RecursionError("depth")),
+                self.assertRaises(StorageUnavailableError),
+            ):
+                await http.state_get("statestore", "k1")
+            with (
+                mock.patch.object(httpx2.Response, "json", side_effect=RecursionError("depth")),
+                self.assertRaises(StorageUnavailableError),
+            ):
+                await http.state_bulk_get("statestore", ["k1"])
+        finally:
+            await http.close()
+
+        def _bytes_handler(request: httpx2.Request) -> httpx2.Response:
+            return httpx2.Response(200, json=[{"key": "k1", "data": "{}"}])
+
+        http2 = DaprHttpClient(
+            dapr_http_url="http://dapr.local",
+            api_token=None,
+            transport=httpx2.MockTransport(_bytes_handler),
+        )
+        try:
+            with (
+                mock.patch.object(
+                    httpx2.Response,
+                    "json",
+                    return_value=[{"key": "k1", "data": b"{}"}],
+                ),
+                mock.patch.object(json, "loads", side_effect=RecursionError("depth")),
+                self.assertRaises(StorageUnavailableError),
+            ):
+                await http2.state_bulk_get("statestore", ["k1"])
+        finally:
+            await http2.close()

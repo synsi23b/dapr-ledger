@@ -253,6 +253,8 @@ class _BoundedVersionProber:
             if rec is None:
                 self.absent.add(ver)
             else:
+                if self._validate_record is not None:
+                    self._validate_record(ver, rec)
                 self.fetched[ver] = rec
 
     async def scan_upward(self, after_version: int) -> int:

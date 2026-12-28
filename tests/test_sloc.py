@@ -55,7 +55,7 @@ ADAPTER_SLOC_BUDGET: dict[str, int] = {
     "subscriber.py": 179,
     "testing.py": 276,
     "watermark.py": 548,
-    "worm.py": 962,
+    "worm.py": 964,
     "worm_publisher.py": 273,
     "worm_readers.py": 715,
 }
