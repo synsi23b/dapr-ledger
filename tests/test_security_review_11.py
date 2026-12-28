@@ -9,9 +9,11 @@ from unittest import mock
 import httpx2
 
 from dapr_ledger.allowlist import AllowlistPolicy
+from dapr_ledger.attestation import AttestationEvaluator
 from dapr_ledger.checkpoint import CheckpointReceiver
 from dapr_ledger.dapr_http import DaprHttpClient
 from dapr_ledger.errors import LedgerTamperedError, StorageUnavailableError
+from dapr_ledger.incidents import IncidentTracker
 from dapr_ledger.ledger import Ledger
 from dapr_ledger.models import (
     AllowlistConfig,
@@ -666,3 +668,58 @@ class TestFinding6PolicySetterWalkBlobsAndGateConfig(unittest.IsolatedAsyncioTes
             },
         )
         self.assertEqual(cfg_explicit.allowed_key_ids, ("kid-1",))
+
+
+class TestFinding7NumericValidation(unittest.IsolatedAsyncioTestCase):
+    def test_incident_tracker_rejects_non_finite_and_bool_gap_timeout(self) -> None:
+        cp = InMemoryCheckpointStorage()
+        for bad in (float("nan"), float("inf"), float("-inf"), True, False, 0, -1.0):
+            with self.assertRaises(ValueError):
+                IncidentTracker(cp, gap_timeout_seconds=bad)  # type: ignore[arg-type]
+
+    def test_attestation_evaluator_rejects_non_finite_and_bool_clock_skew(self) -> None:
+        for bad in (float("nan"), float("inf"), float("-inf"), True, False, -1.0, "10"):
+            with self.assertRaises(ValueError):
+                AttestationEvaluator(
+                    storage=None,  # type: ignore[arg-type]
+                    policy=None,  # type: ignore[arg-type]
+                    policy_seal=None,  # type: ignore[arg-type]
+                    incidents=None,  # type: ignore[arg-type]
+                    worm=None,  # type: ignore[arg-type]
+                    stream_locks=None,  # type: ignore[arg-type]
+                    clock_skew_seconds=bad,  # type: ignore[arg-type]
+                )
+
+    async def test_ledger_and_stream_verifier_reject_bool_pagination_and_chunk(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            signer = LocalSigner(Path(tmp) / "k.pem")
+            resolver = LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
+            ledger = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="s1",
+                storage=InMemoryLedgerStorage(),
+                signer=signer,
+                publisher=InMemoryEventPublisher(),
+                key_resolver=resolver,
+            )
+            with self.assertRaises(ValueError):
+                await ledger.publish_head_attestation(max_streams_per_event=True)
+            with self.assertRaises(ValueError):
+                async for _ in ledger.iter_history("s1", min_version=True):
+                    pass
+            with self.assertRaises(ValueError):
+                async for _ in ledger.iter_history("s1", page_size=True):
+                    pass
+            with self.assertRaises(ValueError):
+                async for _ in ledger.iter_history_unverified("s1", min_version=True):
+                    pass
+            with self.assertRaises(ValueError):
+                async for _ in ledger.iter_history_unverified("s1", page_size=True):
+                    pass
+            with self.assertRaises(ValueError):
+                async for _ in ledger._verifier.iter_history("s1", min_version=True):
+                    pass
+            with self.assertRaises(ValueError):
+                async for _ in ledger._verifier.iter_history("s1", page_size=True):
+                    pass

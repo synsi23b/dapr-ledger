@@ -491,8 +491,7 @@ class Ledger(Generic[TPayload]):
 
     async def publish_head_attestation(self, *, max_streams_per_event: int = 500) -> int:
         """Publish signed Head Attestation event(s) listing every stream head in storage."""
-        if max_streams_per_event < 1:
-            raise ValueError("max_streams_per_event must be >= 1")
+        validate_pos_int("max_streams_per_event", max_streams_per_event)
         await self._policy_seal.enforce()
         attested_at = utc_now_iso()
         batch_id = uuid.uuid4().hex
@@ -591,10 +590,8 @@ class Ledger(Generic[TPayload]):
         page_size: int = 500,
     ) -> AsyncIterator[LedgerEntry[TPayload]]:
         """Bounded paginated iterator verifying entry hashes, signatures, and cross-page links."""
-        if min_version < 1:
-            raise ValueError("min_version must be >= 1")
-        if page_size < 1:
-            raise ValueError("page_size must be >= 1")
+        validate_pos_int("min_version", min_version)
+        validate_pos_int("page_size", page_size)
         await self._policy_seal.enforce()
         async for entry in self._verifier.iter_history(
             self._clean_stream_key(stream_key), min_version=min_version, page_size=page_size
@@ -609,10 +606,8 @@ class Ledger(Generic[TPayload]):
         page_size: int = 500,
     ) -> AsyncIterator[LedgerEntry[TPayload] | dict[str, Any]]:
         """Bounded paginated iterator returning stored history without chain verification."""
-        if min_version < 1:
-            raise ValueError("min_version must be >= 1")
-        if page_size < 1:
-            raise ValueError("page_size must be >= 1")
+        validate_pos_int("min_version", min_version)
+        validate_pos_int("page_size", page_size)
         await self._policy_seal.enforce()
         stream_clean = self._clean_stream_key(stream_key)
         cursor_ver = min_version

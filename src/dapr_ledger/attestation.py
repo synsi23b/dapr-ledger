@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Literal
@@ -67,8 +68,13 @@ class AttestationEvaluator:
         stream_locks: KeyedAsyncLock[StreamId],
         clock_skew_seconds: float = 60.0,
     ) -> None:
-        if clock_skew_seconds < 0:
-            raise ValueError("attestation_clock_skew_seconds must be >= 0")
+        if (
+            isinstance(clock_skew_seconds, bool)
+            or not isinstance(clock_skew_seconds, (int, float))
+            or not math.isfinite(clock_skew_seconds)
+            or clock_skew_seconds < 0
+        ):
+            raise ValueError("attestation_clock_skew_seconds must be finite and >= 0")
         self._storage = storage
         self._policy = policy
         self._policy_seal = policy_seal

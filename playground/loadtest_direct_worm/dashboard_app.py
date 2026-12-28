@@ -747,7 +747,7 @@ class DashboardReader:
         sha256 = hashlib.sha256(raw).hexdigest()
         try:
             parsed: Any = json.loads(raw_text)
-        except ValueError:
+        except (ValueError, RecursionError):
             parsed = None
 
         path_info = _parse_blob_path_info(clean_name)
