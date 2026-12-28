@@ -3,9 +3,11 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from dapr_ledger.allowlist import AllowlistPolicy
 from dapr_ledger.checkpoint import CheckpointReceiver
+from dapr_ledger.errors import LedgerTamperedError
 from dapr_ledger.ledger import Ledger
 from dapr_ledger.models import (
     AllowlistConfig,
@@ -20,7 +22,11 @@ from dapr_ledger.testing import (
     InMemoryEventPublisher,
     InMemoryLedgerStorage,
 )
-from dapr_ledger.watermark import InMemoryWatermarkStore
+from dapr_ledger.watermark import (
+    DaprStateWatermarkStore,
+    InMemoryWatermarkStore,
+    VerificationWatermark,
+)
 from dapr_ledger.worm import CursorTipWormReader, DiscoveredStreams, WormStreamTip
 
 
@@ -332,3 +338,58 @@ class TestFinding2VanishingProducerHead(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(res.ok)
             st = res.ledgers[0].streams[0]
             self.assertEqual(st.producer_head_version, 2)
+
+
+class _StubDaprHttp:
+    def __init__(self, initial: dict[str, object] | None = None) -> None:
+        self.state: dict[str, object] = dict(initial or {})
+
+    async def state_get(self, store_name: str, key: str):
+        return self.state.get(key), "etag-1" if key in self.state else None
+
+    async def state_update_cas(self, store_name: str, key: str, transform, *, max_retries: int = 5):
+        updated = transform(self.state.get(key))
+        if updated is not None:
+            self.state[key] = updated
+
+    async def state_bulk_get(self, store_name: str, keys: list[str]):
+        return {k: self.state.get(k) for k in keys if k in self.state}
+
+    async def close(self) -> None:
+        return None
+
+
+class TestFinding3WatermarkIndexIntegrity(unittest.IsolatedAsyncioTestCase):
+    async def test_register_stream_fails_closed_on_corrupted_index(self) -> None:
+        wm = VerificationWatermark(
+            app_id="app1",
+            ledger_id="orders",
+            stream_key="s1",
+            verified_version=1,
+            verified_entry_hash="a" * 64,
+            verified_at="2026-12-28T00:00:00Z",
+        )
+        for bad_index in ("corrupted", [123], ["bad/key"]):
+            http = _StubDaprHttp()
+            store = DaprStateWatermarkStore("statestore", http=http)  # type: ignore[arg-type]
+            idx_key = store._streams_key("app1", "orders")
+            http.state[idx_key] = bad_index
+            with self.assertRaises(LedgerTamperedError):
+                await store.put_watermark(wm)
+            self.assertEqual(http.state[idx_key], bad_index)
+
+    async def test_get_watermark_catches_recursion_error(self) -> None:
+        wm_store = DaprStateWatermarkStore("statestore", http=_StubDaprHttp())  # type: ignore[arg-type]
+        wm_key = wm_store._wm_key("app1", "orders", "s1")
+        wm_store._http.state[wm_key] = "[" * 2000 + "]" * 2000  # type: ignore[attr-defined]
+        with self.assertRaises(LedgerTamperedError):
+            await wm_store.get_watermark("app1", "orders", "s1")
+        with (
+            mock.patch.object(
+                VerificationWatermark,
+                "model_validate_json",
+                side_effect=RecursionError("depth"),
+            ),
+            self.assertRaises(LedgerTamperedError),
+        ):
+            await wm_store.get_watermark("app1", "orders", "s1")
