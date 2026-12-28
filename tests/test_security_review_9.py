@@ -51,12 +51,12 @@ from dapr_ledger.watermark import (
     InMemoryWatermarkStore,
     VerificationWatermark,
 )
-from dapr_ledger.worm import AzureBlobWormReader
 from dapr_ledger.worm_publisher import (
     AzureBlobWormPublisher,
     InMemoryWormPublisher,
 )
-from dapr_ledger.worm_state import _active_cursor, heal_worm_stream
+from dapr_ledger.worm_readers import AzureBlobWormReader
+from dapr_ledger.worm_state import WormStreamCoordinator, _active_cursor
 
 APP = "app1"
 LEDGER = "orders"
@@ -122,6 +122,8 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
             # Delete mutable cursor so heal_worm_stream recovers found = cp3
             cp.cursors.clear()
 
+            coord = WormStreamCoordinator(cp)
+
             # 1) Downgraded cursor (v1 < found v3) on CAS conflict must raise
             cur1 = _active_cursor(cp1)
             with (
@@ -131,7 +133,7 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
                 ),
                 self.assertRaises(PreconditionFailedError),
             ):
-                await heal_worm_stream(cp, APP, LEDGER, STREAM, probe_versions=(1,))
+                await coord.heal(APP, LEDGER, STREAM, hint=1)
 
             # 2) Tampered metadata at matching version (v3 with bogus start_version/hashes)
             tampered_cur3 = _active_cursor(cp3).model_copy(
@@ -144,7 +146,7 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
                 ),
                 self.assertRaises(PreconditionFailedError),
             ):
-                await heal_worm_stream(cp, APP, LEDGER, STREAM, probe_versions=(1,))
+                await coord.heal(APP, LEDGER, STREAM, hint=1)
 
             # 3) Missing cursor on CAS conflict during recovery must raise PreconditionFailedError
             with (
@@ -154,7 +156,7 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
                 ),
                 self.assertRaises(PreconditionFailedError),
             ):
-                await heal_worm_stream(cp, APP, LEDGER, STREAM, probe_versions=(1,))
+                await coord.heal(APP, LEDGER, STREAM, hint=1)
 
             # 4) Concurrent advance to an unbacked version (v99) must raise PreconditionFailedError
             unbacked = StreamCursor(
@@ -175,7 +177,7 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
                 ),
                 self.assertRaises(PreconditionFailedError),
             ):
-                await heal_worm_stream(cp, APP, LEDGER, STREAM, probe_versions=(1,))
+                await coord.heal(APP, LEDGER, STREAM, hint=1)
 
             # 5) Legitimate concurrent advance from v2 -> v3 matching WORM cp3 succeeds
             cur2 = _active_cursor(cp2)
@@ -189,9 +191,9 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
                     return_value=(cur3, "e-3", False),
                 ),
             ):
-                st = await heal_worm_stream(cp, APP, LEDGER, STREAM, fast_forward=True)
+                st = await coord.heal(APP, LEDGER, STREAM)
             self.assertEqual(st.status, "active")
-            assert st.cursor is not None and st.tip is not None
+            assert st.status == "active"
             self.assertEqual(st.cursor.last_version, 3)
             self.assertEqual(st.tip.entry.version, 3)
             self.assertEqual(cur2.last_version, 2)
@@ -486,7 +488,7 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
                     worm_reader=client,
                     key_resolver=resolver,
                     policy=policy,
-                ).run_gate([LEDGER], mode="verify", replay_ahead=False)
+                ).verify([LEDGER], replay_ahead=False)
                 self.assertFalse(report.ok)
                 self.assertEqual(report.ledgers[0].streams[0].status, "rollback_detected")
 
@@ -530,7 +532,7 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
                 worm_reader=worm_pub,
                 key_resolver=resolver,
                 watermark_store=wm_store,
-            ).run_gate([LEDGER], mode="verify", full_verify=True)
+            ).verify([LEDGER], full_verify=True)
             self.assertFalse(rep_miss.ok)
             self.assertEqual(rep_miss.ledgers[0].streams[0].status, "tampered")
             self.assertIn("missing_worm_checkpoint:v3", rep_miss.ledgers[0].streams[0].reasons)
@@ -583,7 +585,7 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
                 watermark_store=wm2,
             )
             # Producer ahead (v3 vs WORM v2): persists watermark at v2
-            r_ahead = await rec2.run_gate([LEDGER], mode="verify", replay_ahead=False)
+            r_ahead = await rec2.verify([LEDGER], replay_ahead=False)
             self.assertTrue(r_ahead.ok)
             w_v2 = await wm2.get_watermark(APP, LEDGER, STREAM)
             assert w_v2 is not None
@@ -594,14 +596,14 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 (await rx2.handle_event(pub2.events[2].model_dump(mode="json"))).action, "SUCCESS"
             )
-            r_sync = await rec2.run_gate([LEDGER], mode="verify", replay_ahead=False)
+            r_sync = await rec2.verify([LEDGER], replay_ahead=False)
             self.assertTrue(r_sync.ok)
             w_v3 = await wm2.get_watermark(APP, LEDGER, STREAM)
             assert w_v3 is not None
             self.assertEqual(w_v3.verified_version, 3)
 
             # Fast-path idle in_sync with matching watermark at v3
-            r_sync2 = await rec2.run_gate([LEDGER], mode="verify", replay_ahead=False)
+            r_sync2 = await rec2.verify([LEDGER], replay_ahead=False)
             self.assertTrue(r_sync2.ok)
 
             # Fast-path fork at worm_ver == wm_ver
@@ -616,7 +618,7 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
                 policy=policy2,
                 watermark_store=wm_fork_eq,
-            ).run_gate([LEDGER], mode="verify", replay_ahead=False)
+            ).verify([LEDGER], replay_ahead=False)
             self.assertFalse(r_feq.ok)
             self.assertEqual(r_feq.ledgers[0].streams[0].status, "fork_detected")
 
@@ -632,7 +634,7 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
                 policy=policy2,
                 watermark_store=wm_fork_gt,
-            ).run_gate([LEDGER], mode="verify", replay_ahead=False)
+            ).verify([LEDGER], replay_ahead=False)
             self.assertFalse(r_fgt.ok)
             self.assertEqual(r_fgt.ledgers[0].streams[0].status, "fork_detected")
 
@@ -648,7 +650,7 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
                 policy=policy2,
                 watermark_store=wm_at_v2,
-            ).run_gate([LEDGER], mode="verify", replay_ahead=False)
+            ).verify([LEDGER], replay_ahead=False)
             self.assertFalse(r_mgt.ok)
             self.assertEqual(r_mgt.ledgers[0].streams[0].status, "tampered")
             self.assertIn("missing_worm_checkpoint:v2", r_mgt.ledgers[0].streams[0].reasons)
@@ -662,7 +664,7 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
                 policy=policy2,
                 watermark_store=wm2,
-            ).run_gate([LEDGER], mode="verify", replay_ahead=False)
+            ).verify([LEDGER], replay_ahead=False)
             self.assertFalse(r_wipe.ok)
             self.assertEqual(r_wipe.ledgers[0].streams[0].status, "rollback_detected")
 
@@ -703,7 +705,7 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
                 watermark_store=az_wm,
             )
-            self.assertTrue((await az_rec.run_gate([LEDGER])).ok)
+            self.assertTrue((await az_rec.verify([LEDGER])).ok)
             halt = SecurityIncident(
                 incident_id="inc-halt-1",
                 detected_at="2026-12-24T00:00:00Z",
@@ -718,7 +720,7 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
             svc.containers.setdefault("incidents", {})[halt_blob_name(APP, LEDGER, STREAM)] = (
                 halt.model_dump_json().encode("utf-8")
             )
-            res_halted = await az_rec.run_gate([LEDGER])
+            res_halted = await az_rec.verify([LEDGER])
             self.assertFalse(res_halted.ok)
             self.assertEqual(res_halted.ledgers[0].streams[0].status, "halted")
 

@@ -708,9 +708,9 @@ class TestAzureBlobStorageProductionAndErrorPaths(unittest.IsolatedAsyncioTestCa
 
         # Corrupted checkpoint in get_checkpoint and get_latest_checkpoint
         svc.containers["checkpoints"][f"{prefix}0000000003.json"] = (b"{corrupt", '"1"')
-        with self.assertRaisesRegex(StorageUnavailableError, "Corrupted checkpoint blob"):
+        with self.assertRaisesRegex(StorageUnavailableError, "Corrupted checkpoint"):
             await storage.get_checkpoint("orders", "orders_ledger", "ord-1", 3)
-        with self.assertRaisesRegex(StorageUnavailableError, "Corrupted checkpoint blob"):
+        with self.assertRaisesRegex(StorageUnavailableError, "Corrupted checkpoint"):
             await storage.get_latest_checkpoint("orders", "orders_ledger", "ord-1")
 
         # Non-conflict errors on put_checkpoint_if_absent, get_cursor, put_cursor
@@ -821,7 +821,7 @@ class TestAzureBlobStorageProductionAndErrorPaths(unittest.IsolatedAsyncioTestCa
             await storage.get_halt("orders", "orders_ledger", "ord-1")
 
         svc.containers["incidents"][halt_blob_key] = (b"{bad", '"1"')
-        with self.assertRaisesRegex(StorageUnavailableError, "Corrupted halt blob"):
+        with self.assertRaisesRegex(StorageUnavailableError, "Corrupted halt record"):
             await storage.get_halt("orders", "orders_ledger", "ord-1")
 
 

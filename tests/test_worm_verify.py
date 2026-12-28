@@ -28,7 +28,10 @@ from dapr_ledger import (  # noqa: E402
     verify_worm_azure_blob,
     verify_worm_jsonl,
 )
-from dapr_ledger.azure import AzureBlobCheckpointStorage  # noqa: E402
+from dapr_ledger.azure import (
+    AzureBlobCheckpointStorage,  # noqa: E402
+    AzureBlobClient,  # noqa: E402
+)
 from dapr_ledger.models import (  # noqa: E402
     AllowlistConfig,
     AppAllowlistEntry,
@@ -42,7 +45,7 @@ from dapr_ledger.testing import (  # noqa: E402
     InMemoryLedgerStorage,
 )
 from dapr_ledger.verification import compute_checkpoint_hash  # noqa: E402
-from dapr_ledger.worm import _load_worm_azure_blob  # noqa: E402
+from dapr_ledger.worm_readers import decode_worm_azure_blobs  # noqa: E402
 
 
 async def _make_checkpoints(
@@ -608,8 +611,9 @@ class TestOfflineWormVerifier(unittest.IsolatedAsyncioTestCase):
             raw_event={},
         )
         await storage.put_incident(halt)
-        batch = await _load_worm_azure_blob(
-            blob_service_client=svc,
+        blobs = AzureBlobClient(blob_service_client=svc)
+        batch = await decode_worm_azure_blobs(
+            blobs,
             app_id="app1",
             ledger_id="orders",
             stream_key="s1",
@@ -618,10 +622,13 @@ class TestOfflineWormVerifier(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(batch.records), 1)
         self.assertEqual(batch.halts.get(("app1", "orders", "s1")), halt)
 
-        from dapr_ledger.worm import AzureBlobWormReader
+        from dapr_ledger.worm_readers import AzureBlobWormReader
 
         async with AzureBlobWormReader(blob_service_client=svc) as reader:
-            self.assertIsNotNone(await reader.get_checkpoint("app1", "orders", "s1", 1))
+            loaded = await reader.load_stream("app1", "orders", "s1")
+            self.assertEqual(len(loaded.records), 1)
+            self.assertIsNone(loaded.cursor)
+            self.assertEqual(loaded.halt, halt)
 
         # Corrupt and misplaced halt blobs recorded as parse_issues in offline batch
         from _fake_azure import FakeBlobServiceClient
@@ -635,23 +642,21 @@ class TestOfflineWormVerifier(unittest.IsolatedAsyncioTestCase):
                 },
             }
         )
-        bad_batch = await _load_worm_azure_blob(
-            blob_service_client=bad_halt_svc,
+        bad_batch = await decode_worm_azure_blobs(
+            AzureBlobClient(blob_service_client=bad_halt_svc),
             app_id="app1",
             ledger_id="orders",
             include_halts=True,
         )
         self.assertEqual(len(bad_batch.parse_issues), 2)
 
-        # WormReader default contract & CheckpointStorageWormReader
-        from dapr_ledger.worm import CheckpointStorageWormReader, WormReader
-
-        async with WormReader() as base_reader:
-            self.assertIsNone(await base_reader.get_checkpoint("a", "l", "s", 1))
-            with self.assertRaises(NotImplementedError):
-                await base_reader.load_stream_tail(
-                    "a", "l", "s", after_version=0, through_version=1
-                )
+        # Bare WormStreamReader adapts to CheckpointStreamWormReader (no discovery),
+        # while full CheckpointStorage adapts to CheckpointStorageWormReader (auto-discovery).
+        from dapr_ledger.worm import (
+            CheckpointStorageWormReader,
+            CheckpointStreamWormReader,
+            as_worm_reader,
+        )
 
         class _MinimalStorage:
             async def get_checkpoint(self, *_a: Any):
@@ -666,9 +671,16 @@ class TestOfflineWormVerifier(unittest.IsolatedAsyncioTestCase):
             async def get_halt(self, *_a: Any):
                 return None
 
-        async with CheckpointStorageWormReader(_MinimalStorage()) as wrapped:  # type: ignore[arg-type]
-            self.assertFalse(wrapped.capabilities.can_run_gate)
-            self.assertEqual(await wrapped.list_stream_cursors("a", "l"), [])
+        async with as_worm_reader(_MinimalStorage()) as wrapped:  # type: ignore[arg-type]
+            self.assertIsInstance(wrapped, CheckpointStreamWormReader)
+            self.assertNotIsInstance(wrapped, CheckpointStorageWormReader)
+            with self.assertRaises(NotImplementedError):
+                await wrapped.discover_streams("a", "l")
+
+        full_cp = InMemoryCheckpointStorage()
+        async with as_worm_reader(full_cp) as full_wrapped:
+            self.assertIsInstance(full_wrapped, CheckpointStorageWormReader)
+            self.assertEqual((await full_wrapped.discover_streams("a", "l")).stream_keys, ())
 
         # Reconciler._load_worm with allowlist expected_start_versions="any" (pinned is None)
         from dapr_ledger.allowlist import AllowlistPolicy
@@ -691,6 +703,229 @@ class TestOfflineWormVerifier(unittest.IsolatedAsyncioTestCase):
         )
         loaded = await rec.inspect("orders", "s1")
         self.assertEqual(loaded.report.stream_key, "s1")
+
+    async def test_deepened_worm_reader_seam_invariants(self) -> None:
+        from dapr_ledger.allowlist import AllowlistPolicy
+        from dapr_ledger.checkpoint import CheckpointReceiver
+        from dapr_ledger.errors import StorageUnavailableError
+        from dapr_ledger.ledger import Ledger
+        from dapr_ledger.models import AllowlistConfig, AppAllowlistEntry
+        from dapr_ledger.reconcile import Reconciler
+        from dapr_ledger.testing import InMemoryLedgerStorage
+        from dapr_ledger.worm import (
+            CursorTipWormReader,
+            TailWormReader,
+            probe_full_stream,
+            probe_stream_tail,
+        )
+        from dapr_ledger.worm_publisher import InMemoryWormPublisher
+        from dapr_ledger.worm_readers import (
+            AzureBlobWormReader,
+            DaprStateWormReader,
+            FileWormReader,
+        )
+
+        # 1. Structural seam checks across all adapters
+        with tempfile.TemporaryDirectory() as td:
+            cp_path = Path(td) / "checkpoints.jsonl"
+            cp_path.write_text("", encoding="utf-8")
+            file_r = FileWormReader(cp_path)
+            self.assertFalse(isinstance(file_r, TailWormReader))
+            self.assertFalse(isinstance(file_r, CursorTipWormReader))
+
+            mem_pub = InMemoryWormPublisher()
+            self.assertTrue(isinstance(mem_pub, TailWormReader))
+            self.assertFalse(isinstance(mem_pub, CursorTipWormReader))
+
+            az_r = AzureBlobWormReader(blob_service_client=_FakeBlobService())
+            self.assertTrue(isinstance(az_r, TailWormReader))
+            self.assertFalse(isinstance(az_r, CursorTipWormReader))
+
+            dapr_r = DaprStateWormReader(dapr_http_url="http://127.0.0.1:3500")
+            self.assertTrue(isinstance(dapr_r, TailWormReader))
+            self.assertFalse(isinstance(dapr_r, CursorTipWormReader))
+            await dapr_r.close()
+
+            # 2. Single strict total max_probes budget on probe_full_stream & probe_stream_tail
+            records, resolver, _ = await _make_checkpoints(self.signer, stream_counts={"s1": 3})
+            by_ver = {r.entry.version: r for r in records}
+
+            async def _fetch(v: int) -> CheckpointRecord | None:
+                return by_ver.get(v)
+
+            with self.assertRaises(StorageUnavailableError):
+                await probe_stream_tail(_fetch, after_version=0, through_version=2, max_probes=2)
+            with self.assertRaises(StorageUnavailableError):
+                await probe_stream_tail(_fetch, after_version=0, through_version=4, max_probes=3)
+            with self.assertRaises(StorageUnavailableError):
+                await probe_full_stream(
+                    _fetch,
+                    app_id="app1",
+                    ledger_id="orders",
+                    stream_key="s1",
+                    seed_versions=(1,),
+                    max_probes=2,
+                )
+            # Fail fast before gap backfill when remaining budget cannot cover missing span
+            sparse = {
+                1: records[0],
+                5: records[2].model_copy(
+                    update={"entry": records[2].entry.model_copy(update={"version": 5})}
+                ),
+            }
+
+            async def _fetch_sparse(v: int) -> CheckpointRecord | None:
+                return sparse.get(v)
+
+            with self.assertRaises(StorageUnavailableError):
+                await probe_full_stream(
+                    _fetch_sparse,
+                    app_id="app1",
+                    ledger_id="orders",
+                    stream_key="s1",
+                    seed_versions=(1, 5),
+                    max_probes=3,
+                    check_checkpoint_bounds=True,
+                )
+            # Corrupt single-stream halt blob recorded as parse_issue in decode_worm_azure_blobs
+            corrupt_halt_svc = _FakeBlobService()
+            corrupt_halt_svc.containers.setdefault("incidents", {})["halts/app1/orders/s1.json"] = (
+                b"{bad"
+            )
+            corrupt_batch = await decode_worm_azure_blobs(
+                AzureBlobClient(blob_service_client=corrupt_halt_svc),
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="s1",
+                include_halts=True,
+            )
+            self.assertEqual(len(corrupt_batch.parse_issues), 1)
+
+            # Valid halt blob in multi-stream prefix scan (include_halts=True, stream_key=None)
+            valid_halt = SecurityIncident(
+                incident_id="inc-ms",
+                detected_at="2026-12-12T12:00:00Z",
+                reason="fork_detected:v1",
+                halted=True,
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="s1",
+                raw_event={},
+            )
+            ms_svc = _FakeBlobService()
+            ms_svc.containers.setdefault("incidents", {})["halts/app1/orders/s1.json"] = (
+                valid_halt.model_dump_json().encode()
+            )
+            ms_batch = await decode_worm_azure_blobs(
+                AzureBlobClient(blob_service_client=ms_svc),
+                app_id="app1",
+                ledger_id="orders",
+                include_halts=True,
+            )
+            self.assertEqual(ms_batch.halts.get(("app1", "orders", "s1")), valid_halt)
+
+            # Prefix backfill budget overflow (min_rec_start < start_ver)
+            cp_v5 = records[2].model_copy(
+                update={
+                    "entry": records[2].entry.model_copy(update={"version": 5}),
+                    "start_version": 5,
+                }
+            )
+            cp_v6 = records[2].model_copy(
+                update={
+                    "entry": records[2].entry.model_copy(update={"version": 6}),
+                    "start_version": 1,
+                }
+            )
+            prefix_map = {1: records[0], 5: cp_v5, 6: cp_v6}
+
+            async def _fetch_prefix(v: int) -> CheckpointRecord | None:
+                return prefix_map.get(v)
+
+            with self.assertRaises(StorageUnavailableError):
+                await probe_full_stream(
+                    _fetch_prefix,
+                    app_id="app1",
+                    ledger_id="orders",
+                    stream_key="s1",
+                    initial_records=[cp_v5, cp_v6],
+                    seed_versions=(),
+                    max_probes=3,
+                    check_checkpoint_bounds=True,
+                )
+
+            # 3. CheckpointStorageWormReader auto-discovers on plain InMemoryCheckpointStorage;
+            #    bare WormStreamReader raises ValueError on verify()/restore()
+            prod = InMemoryLedgerStorage()
+            pub = InMemoryEventPublisher()
+            policy = AllowlistPolicy(
+                AllowlistConfig(
+                    apps={
+                        "app1": AppAllowlistEntry(ledgers=["orders"], key_ids=[self.signer.key_id])
+                    }
+                )
+            )
+            ledger = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="stream_key",
+                storage=prod,
+                signer=self.signer,
+                publisher=pub,
+            )
+            await ledger.append({"v": 1}, actor="a", notes="v1", stream_key="s1")
+            await ledger.flush()
+            cp_store = InMemoryCheckpointStorage()
+            rx = CheckpointReceiver(storage=cp_store, key_resolver=resolver, policy=policy)
+            await rx.handle_event(pub.events[0].model_dump(mode="json"))
+
+            gate_rep = await Reconciler(
+                app_id="app1",
+                producer_storage=prod,
+                worm_reader=cp_store,
+                key_resolver=resolver,
+                policy=policy,
+            ).verify(["orders"])
+            self.assertTrue(gate_rep.ok)
+            self.assertEqual([s.stream_key for s in gate_rep.ledgers[0].streams], ["s1"])
+
+            class _BareStreamReader:
+                async def get_checkpoint(self, *_a: Any):
+                    return None
+
+                async def get_latest_checkpoint(self, *_a: Any):
+                    return None
+
+                async def get_cursor(self, *_a: Any):
+                    return None, None
+
+                async def get_halt(self, *_a: Any):
+                    return None
+
+            bare_rec = Reconciler(
+                app_id="app1",
+                producer_storage=prod,
+                worm_reader=_BareStreamReader(),  # type: ignore[arg-type]
+                key_resolver=resolver,
+            )
+            with self.assertRaisesRegex(ValueError, "stream discovery"):
+                await bare_rec.verify(["orders"])
+            with self.assertRaisesRegex(ValueError, "stream discovery"):
+                await bare_rec.restore(["orders"])
+
+            # 4. Shared AzureBlobClient reuse between verify_worm_azure_blob and AzureBlobWormReader
+            svc = _FakeBlobService()
+            az_cp = AzureBlobCheckpointStorage(blob_service_client=svc)
+            await az_cp.put_checkpoint_if_absent(records[0])
+            async with AzureBlobClient(blob_service_client=svc) as shared_blobs:
+                offline_rep = await verify_worm_azure_blob(
+                    blobs=shared_blobs, key_resolver=resolver
+                )
+                self.assertTrue(offline_rep.valid)
+                async with AzureBlobWormReader(blobs=shared_blobs) as live_reader:
+                    live_loaded = await live_reader.load_stream("app1", "orders", "s1")
+                    self.assertEqual(len(live_loaded.records), 1)
+                    self.assertIsNone(live_loaded.cursor)
 
 
 if __name__ == "__main__":

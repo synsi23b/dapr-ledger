@@ -17,6 +17,7 @@ from typing import Any
 
 from dapr_ledger import (
     AllowlistPolicy,
+    AzureBlobWormReader,
     DaprStateLedgerStorage,
     LedgerRuntime,
     LedgerTamperedError,
@@ -26,7 +27,6 @@ from dapr_ledger import (
 )
 from dapr_ledger.azure import AzureBlobCheckpointStorage, AzureKeyVaultKeyResolver
 from dapr_ledger.models import SecurityIncident, StoredLedgerEntry
-from dapr_ledger.worm import AzureBlobWormReader
 
 
 class _ReadOnlySigner:
@@ -399,24 +399,19 @@ class GapChecker:
         except LedgerTamperedError as exc:
             res.problems.append(f"WORM log unreadable: {exc}")
         if result is not None:
-            res.worm_missing = list(result.missing_worm_versions)
+            rec = result.report
+            res.worm_missing = list(rec.missing_worm_versions)
             if res.worm_missing:
                 res.problems.append(f"WORM version gap: missing v{short(res.worm_missing)}")
-            rec = result.report
-            res.classification = rec.classification
+            res.classification = rec.status
             res.cursor_status = rec.cursor_status
             res.missing_in_worm = list(rec.missing_in_worm_versions)
             res.missing_in_db = list(rec.missing_in_producer_versions)
             res.forked = list(rec.forked_versions)
-            worm_head = rec.worm_head_version or 0
-            if rec.classification == "producer_ahead" and all(
-                v > worm_head for v in res.missing_in_worm
-            ):
+            if rec.is_lagging:
                 res.lagging = True
-            elif rec.classification not in ("in_sync", "empty"):
-                res.problems.append(
-                    f"DB vs WORM: {rec.classification} (action: {rec.recommended_action})"
-                )
+            elif not rec.ok:
+                res.problems.append(f"DB vs WORM: {rec.status} (action: {rec.recommended_action})")
             if res.missing_in_db:
                 res.problems.append(f"in WORM but missing in DB: v{short(res.missing_in_db)}")
             if res.forked:

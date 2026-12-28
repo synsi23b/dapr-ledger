@@ -4,9 +4,9 @@ import asyncio
 import json
 import logging
 import threading
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, ClassVar, Self, cast
+from typing import Any, Self, cast
 
 import httpx2
 from pydantic import ValidationError
@@ -28,10 +28,8 @@ from dapr_ledger.errors import (
 )
 from dapr_ledger.file_storage import IndexedJsonlLog
 from dapr_ledger.models import (
-    CheckpointRecord,
     HeadAttestationEvent,
     LedgerEntryAppendedEvent,
-    StreamCursor,
 )
 from dapr_ledger.publisher import PublishableEvent
 from dapr_ledger.storage import checkpoint_blob_name
@@ -39,15 +37,14 @@ from dapr_ledger.verification import checkpoint_records_equivalent
 from dapr_ledger.worm import (
     DEFAULT_WORM_KEY_PREFIX,
     MAX_WORM_PROBES,
+    DiscoveredStreams,
     LoadedWormStream,
+    LoadedWormTail,
     WormReader,
-    WormReaderCapabilities,
-    direct_event_to_checkpoint,
     parse_worm_record,
     probe_stream_tail,
     worm_state_key,
 )
-from dapr_ledger.worm_state import synthesize_cursor
 
 logger = logging.getLogger(__name__)
 
@@ -216,9 +213,7 @@ class FileWormPublisher:
             on_reset=self._offsets.clear,
         )
 
-    def _on_record(
-        self, rec: CheckpointRecord | LedgerEntryAppendedEvent, pos: int, length: int
-    ) -> None:
+    def _on_record(self, rec: Any, pos: int, length: int) -> None:
         e = rec.entry
         self._offsets.setdefault((e.app_id, e.ledger_id, e.stream_key, e.version), (pos, length))
 
@@ -260,11 +255,7 @@ class FileWormPublisher:
 
 
 class InMemoryWormPublisher(WormReader):
-    """In-memory direct-WORM EventPublisher and WormReader for tests."""
-
-    capabilities: ClassVar[WormReaderCapabilities] = WormReaderCapabilities(
-        supports_tail=True, prefers_full_load=True, can_run_gate=True
-    )
+    """In-memory direct-WORM EventPublisher and WormReader (TailWormReader) for tests."""
 
     def __init__(self) -> None:
         self.events: dict[tuple[str, str, str, int], LedgerEntryAppendedEvent] = {}
@@ -281,28 +272,9 @@ class InMemoryWormPublisher(WormReader):
             return None
         self.events[key] = event
 
-    async def get_event(
-        self, app_id: str, ledger_id: str, stream_key: str, version: int
-    ) -> LedgerEntryAppendedEvent | None:
-        return self.events.get((app_id, ledger_id, stream_key, version))
-
-    async def load_stream_events(
-        self,
-        app_id: str,
-        ledger_id: str,
-        stream_key: str,
-        *,
-        probe_versions: Iterable[int] = (1,),
-        max_probes: int = MAX_WORM_PROBES,
-    ) -> tuple[list[LedgerEntryAppendedEvent], list[int]]:
-        sid = (app_id, ledger_id, stream_key)
-        ev_map = {k[3]: ev for k, ev in self.events.items() if k[:3] == sid}
-        if not ev_map:
-            return [], []
-        start_ver, end_ver = min(ev_map), max(ev_map)
-        events = [ev_map[v] for v in sorted(ev_map)]
-        missing = [v for v in range(start_ver, end_ver + 1) if v not in ev_map]
-        return events, missing
+    async def discover_streams(self, app_id: str, ledger_id: str) -> DiscoveredStreams:
+        streams = {k[2] for k in self.events if k[0] == app_id and k[1] == ledger_id}
+        return DiscoveredStreams.from_keys(streams)
 
     async def load_stream(
         self,
@@ -312,25 +284,18 @@ class InMemoryWormPublisher(WormReader):
         *,
         probe_versions: Sequence[int] = (),
     ) -> LoadedWormStream:
-        events, missing_list = await self.load_stream_events(
-            app_id, ledger_id, stream_key, probe_versions=(1, *probe_versions)
-        )
-        cursor: StreamCursor | None = None
-        if events:
-            last_ev = events[-1]
-            cursor = StreamCursor(
-                app_id=last_ev.entry.app_id,
-                ledger_id=last_ev.entry.ledger_id,
-                stream_key=last_ev.entry.stream_key,
-                start_version=events[0].entry.version,
-                last_version=last_ev.entry.version,
-                last_entry_hash=last_ev.entry_hash,
-                last_checkpoint_hash="",
-                status="active",
-                updated_at=last_ev.entry.timestamp,
-            )
+        sid = (app_id, ledger_id, stream_key)
+        ev_map = {k[3]: ev for k, ev in self.events.items() if k[:3] == sid}
+        if not ev_map:
+            return LoadedWormStream()
+        start_ver, end_ver = min(ev_map), max(ev_map)
+        records = tuple(ev_map[v] for v in sorted(ev_map))
+        missing = tuple(v for v in range(start_ver, end_ver + 1) if v not in ev_map)
         return LoadedWormStream(
-            records=list(events), cursor=cursor, halt=None, missing_versions=missing_list
+            records=records,
+            cursor=None,
+            halt=None,
+            missing_versions=missing,
         )
 
     async def load_stream_tail(
@@ -342,43 +307,15 @@ class InMemoryWormPublisher(WormReader):
         after_version: int,
         through_version: int,
         max_probes: int = MAX_WORM_PROBES,
-    ) -> tuple[list[CheckpointRecord | LedgerEntryAppendedEvent], list[int]]:
+    ) -> LoadedWormTail:
         """Return direct events after after_version plus missing gaps up to highest found."""
+
+        async def _get(ver: int) -> LedgerEntryAppendedEvent | None:
+            return self.events.get((app_id, ledger_id, stream_key, ver))
+
         return await probe_stream_tail(
-            lambda ver: self.get_event(app_id, ledger_id, stream_key, ver),
+            _get,
             after_version=after_version,
             through_version=through_version,
             max_probes=max_probes,
         )
-
-    async def get_checkpoint(
-        self, app_id: str, ledger_id: str, stream_key: str, version: int
-    ) -> CheckpointRecord | None:
-        ev = await self.get_event(app_id, ledger_id, stream_key, version)
-        return (
-            direct_event_to_checkpoint(ev, start_version=1, prev_checkpoint_hash=None)
-            if ev is not None
-            else None
-        )
-
-    async def get_latest_checkpoint(
-        self, app_id: str, ledger_id: str, stream_key: str
-    ) -> CheckpointRecord | None:
-        sid = (app_id, ledger_id, stream_key)
-        vers = [k[3] for k in self.events if k[:3] == sid]
-        return await self.get_checkpoint(*sid, max(vers)) if vers else None
-
-    async def get_cursor(
-        self, app_id: str, ledger_id: str, stream_key: str
-    ) -> tuple[StreamCursor | None, str | None]:
-        tip = await self.get_latest_checkpoint(app_id, ledger_id, stream_key)
-        return (
-            synthesize_cursor(app_id=app_id, ledger_id=ledger_id, stream_key=stream_key, tip=tip),
-            None,
-        )
-
-    async def list_stream_cursors(self, app_id: str, ledger_id: str) -> list[StreamCursor]:
-        streams = sorted({k[2] for k in self.events if k[0] == app_id and k[1] == ledger_id})
-        return [
-            cast(StreamCursor, (await self.get_cursor(app_id, ledger_id, sk))[0]) for sk in streams
-        ]

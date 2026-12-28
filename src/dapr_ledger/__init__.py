@@ -30,7 +30,7 @@ from dapr_ledger.reconcile import (
     Reconciler,
     ReconcileReport,
     RestoreResult,
-    StreamReconciliation,
+    StreamInspection,
     VersionDiff,
 )
 from dapr_ledger.registry import (
@@ -62,7 +62,13 @@ from dapr_ledger.worm import (
     WormVerificationReport,
     verify_checkpoint_chain,
     verify_stream_checkpoints,
+)
+from dapr_ledger.worm_readers import (
+    AzureBlobWormReader,
+    DaprStateWormReader,
+    FileWormReader,
     verify_worm_azure_blob,
+    verify_worm_dapr_state,
     verify_worm_jsonl,
 )
 
@@ -71,6 +77,7 @@ __all__ = [
     "AllowlistDecision",
     "AllowlistDenialReason",
     "AllowlistPolicy",
+    "AzureBlobWormReader",
     "BackgroundWorker",
     "BackgroundWorkerStats",
     "CheckpointReceiver",
@@ -78,11 +85,13 @@ __all__ = [
     "DaprEventPublisher",
     "DaprStateCheckpointStorage",
     "DaprStateLedgerStorage",
+    "DaprStateWormReader",
     "DeliveryResult",
     "DropReason",
     "DroppedEvent",
     "EpochCutoverResult",
     "FileCheckpointStorage",
+    "FileWormReader",
     "Ledger",
     "LedgerEntry",
     "LedgerEntryAppendedEvent",
@@ -106,7 +115,7 @@ __all__ = [
     "Reconciler",
     "RestoreResult",
     "SchemaSpec",
-    "StreamReconciliation",
+    "StreamInspection",
     "StreamSnapshot",
     "StreamSnapshotData",
     "StreamVerificationResult",
@@ -127,5 +136,6 @@ __all__ = [
     "verify_checkpoint_chain",
     "verify_stream_checkpoints",
     "verify_worm_azure_blob",
+    "verify_worm_dapr_state",
     "verify_worm_jsonl",
 ]

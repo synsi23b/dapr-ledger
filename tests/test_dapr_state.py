@@ -495,6 +495,13 @@ class TestDaprStateEdgeCases(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(StorageUnavailableError, "Corrupted halt record"):
                 await cp_storage.get_halt("app", "orders", "s1")
 
+            akey = cp_storage._cp_anchor_key("app", "orders", "s1")
+            orig_anchor = sidecar.items[akey]
+            sidecar.items[akey] = ("bad-anchor", 99)
+            with self.assertRaisesRegex(StorageUnavailableError, "Corrupted checkpoint anchor"):
+                await cp_storage.get_latest_checkpoint("app", "orders", "s1")
+            sidecar.items[akey] = orig_anchor
+
             # Non-dict incident payload in index is skipped cleanly by parse_incident_records
             sidecar.items["bad-inc-key"] = ("not-a-dict", 1)
             idx_key = cp_storage._incidents_index_key()

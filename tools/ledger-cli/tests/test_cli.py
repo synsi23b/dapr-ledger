@@ -635,7 +635,7 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
                 public_key=self.pub_path,
                 transport=tr,
             )
-            self.assertEqual(diff_res["report"]["classification"], "rollback_detected")
+            self.assertEqual(diff_res["report"]["status"], "rollback_detected")
             self.assertEqual(diff_res["report"]["missing_in_producer_versions"], [2])
 
             # Restore via receiver HTTP mock transport
@@ -834,9 +834,10 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
                     worm_reader=reader,
                     key_resolver=LocalPemKeyResolver(key_path=self.pub_path),
                 ).inspect(self.cfg.ledger_id, "f5-s1")
-            if loaded.missing_worm_versions:
+            if loaded.report.missing_worm_versions:
                 raise LedgerTamperedError(
-                    "f5-s1", [f"missing_worm_checkpoint:v{v}" for v in loaded.missing_worm_versions]
+                    "f5-s1",
+                    [f"missing_worm_checkpoint:v{v}" for v in loaded.report.missing_worm_versions],
                 )
             return loaded.worm_records, loaded.cursor, loaded.halt_incident, calls
 
@@ -939,7 +940,7 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
                 public_key=self.pub_path,
                 transport=httpx2.MockTransport(lambda _r: httpx2.Response(204)),
             )
-            self.assertEqual(ro_res["report"]["classification"], "empty")
+            self.assertEqual(ro_res["report"]["status"], "empty")
             self.assertFalse(missing_dir_key.exists())
             self.assertFalse(missing_export.exists())
 
@@ -1488,7 +1489,10 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
         fake_report = MagicMock(valid=True)
         fake_report.model_dump.return_value = {"valid": True}
         with (
-            patch("ledger_cli.client.build_key_resolver", return_value=fake_resolver),
+            patch(
+                "dapr_ledger.config.AzureKeyVaultResolverSpec.build",
+                return_value=fake_resolver,
+            ),
             patch(
                 "ledger_cli.client.verify_worm_azure_blob",
                 new=AsyncMock(return_value=fake_report),
@@ -1509,7 +1513,10 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
 
         # Also cover resolver without close() in finally block
         with (
-            patch("ledger_cli.client.build_key_resolver", return_value=object()),
+            patch(
+                "dapr_ledger.config.AzureKeyVaultResolverSpec.build",
+                return_value=object(),
+            ),
             patch(
                 "ledger_cli.client.verify_worm_azure_blob",
                 new=AsyncMock(return_value=fake_report),
@@ -1527,6 +1534,8 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rc_nc, 0)
 
     async def test_verify_worm_rejects_blank_key_vault_hosts(self) -> None:
+        from unittest.mock import AsyncMock, MagicMock, patch
+
         from ledger_cli.client import op_verify_worm
 
         with self.assertRaisesRegex(ValueError, "must not be blank"):
@@ -1535,6 +1544,26 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
                 key_vault_allowed_hosts="   ,  ",
                 unsigned=True,
             )
+
+        # Injected key_vault_client_factory seam bypasses monkeypatching AzureKeyVaultResolverSpec
+        seen_urls: list[str] = []
+        fake_report = MagicMock(valid=True)
+        fake_report.model_dump.return_value = {"valid": True}
+        with patch(
+            "ledger_cli.client.verify_worm_azure_blob",
+            new=AsyncMock(return_value=fake_report),
+        ):
+            rc, res = await op_verify_worm(
+                azure_account_url="https://acct.blob.core.windows.net",
+                key_vault_allowed_hosts="vault.vault.azure.net",
+                key_vault_client_factory=lambda url: seen_urls.append(url) or object(),
+            )
+        self.assertEqual(rc, 0)
+        self.assertTrue(res["valid"])
+
+        rc_ki, ki = await cli.run_cli(["key-info"], config=self.cfg)
+        self.assertEqual(rc_ki, 0)
+        self.assertIn("key_id", ki)
 
 
 if __name__ == "__main__":

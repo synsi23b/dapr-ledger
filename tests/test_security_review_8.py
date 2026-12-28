@@ -29,8 +29,8 @@ from dapr_ledger.testing import (  # noqa: E402
     InMemoryEventPublisher,
     InMemoryLedgerStorage,
 )
-from dapr_ledger.worm import OfflineWormReader  # noqa: E402
-from dapr_ledger.worm_state import heal_worm_stream  # noqa: E402
+from dapr_ledger.worm_readers import FileWormReader  # noqa: E402
+from dapr_ledger.worm_state import WormStreamCoordinator  # noqa: E402
 
 
 class _ConcurrentHaltCpStorage(InMemoryCheckpointStorage):
@@ -181,10 +181,10 @@ class TestSecurityReview8(unittest.IsolatedAsyncioTestCase):
         # Delete mutable cursor so _recover runs via probe_versions
         cp_store.cursors.clear()
         cp_store.inject_halt_on_next_put_cursor = True
-        st = await heal_worm_stream(cp_store, "app1", "orders", "s1", probe_versions=(1,))
+        st = await WormStreamCoordinator(cp_store).heal("app1", "orders", "s1", hint=1)
         self.assertEqual(st.status, "halted")
+        assert st.status == "halted"
         self.assertIsNotNone(st.halt_incident)
-        assert st.cursor is not None
         self.assertEqual(st.cursor.status, "halted")
 
         # Uncorroborated halted cursor recovery hitting concurrent halt CAS
@@ -195,8 +195,9 @@ class TestSecurityReview8(unittest.IsolatedAsyncioTestCase):
         assert cur is not None
         await cp_store2.put_cursor(cur.model_copy(update={"status": "halted"}), etag)
         cp_store2.inject_halt_on_next_put_cursor = True
-        st2 = await heal_worm_stream(cp_store2, "app1", "orders", "s1", probe_versions=(1,))
+        st2 = await WormStreamCoordinator(cp_store2).heal("app1", "orders", "s1", hint=1)
         self.assertEqual(st2.status, "halted")
+        assert st2.status == "halted"
         self.assertIsNotNone(st2.halt_incident)
 
         # Mismatched active cursor recovery hitting concurrent halt CAS
@@ -207,8 +208,9 @@ class TestSecurityReview8(unittest.IsolatedAsyncioTestCase):
         assert cur3 is not None
         await cp_store3.put_cursor(cur3.model_copy(update={"last_entry_hash": "bad"}), etag3)
         cp_store3.inject_halt_on_next_put_cursor = True
-        st3 = await heal_worm_stream(cp_store3, "app1", "orders", "s1", probe_versions=(1,))
+        st3 = await WormStreamCoordinator(cp_store3).heal("app1", "orders", "s1", hint=1)
         self.assertEqual(st3.status, "halted")
+        assert st3.status == "halted"
         self.assertIsNotNone(st3.halt_incident)
 
     async def test_f2_reconcile_gate_producer_ahead_prefix_and_missing_head(self) -> None:
@@ -254,11 +256,11 @@ class TestSecurityReview8(unittest.IsolatedAsyncioTestCase):
         rep_tamper = await Reconciler(
             app_id="app1",
             producer_storage=prod,
-            worm_reader=OfflineWormReader.from_jsonl(cp_file),
+            worm_reader=FileWormReader(cp_file),
             key_resolver=self.resolver,
             publisher=replay_pub,
             policy=opt_policy,
-        ).run_gate(["orders"], mode="verify")
+        ).verify(["orders"])
         self.assertFalse(rep_tamper.ok)
         self.assertEqual(rep_tamper.ledgers[0].streams[0].status, "tampered")
         self.assertEqual(replay_pub.events, [])
@@ -268,11 +270,11 @@ class TestSecurityReview8(unittest.IsolatedAsyncioTestCase):
         rep_del = await Reconciler(
             app_id="app1",
             producer_storage=prod,
-            worm_reader=OfflineWormReader.from_jsonl(cp_file),
+            worm_reader=FileWormReader(cp_file),
             key_resolver=self.resolver,
             publisher=replay_pub,
             policy=opt_policy,
-        ).run_gate(["orders"], mode="verify")
+        ).verify(["orders"])
         self.assertFalse(rep_del.ok)
         self.assertEqual(rep_del.ledgers[0].streams[0].status, "tampered")
         self.assertEqual(replay_pub.events, [])
@@ -295,11 +297,11 @@ class TestSecurityReview8(unittest.IsolatedAsyncioTestCase):
         rep_reset = await Reconciler(
             app_id="app1",
             producer_storage=prod,
-            worm_reader=OfflineWormReader.from_jsonl(cp_file),
+            worm_reader=FileWormReader(cp_file),
             key_resolver=self.resolver,
             publisher=replay_pub,
             policy=opt_policy,
-        ).run_gate(["orders"], mode="verify")
+        ).verify(["orders"])
         self.assertTrue(rep_reset.ok)
         self.assertEqual(rep_reset.ledgers[0].streams[0].status, "producer_ahead")
         self.assertEqual(rep_reset.ledgers[0].streams[0].replayed_versions, [4])
@@ -325,9 +327,9 @@ class TestSecurityReview8(unittest.IsolatedAsyncioTestCase):
         rep_missing = await Reconciler(
             app_id="app1",
             producer_storage=vanishing,
-            worm_reader=OfflineWormReader.from_jsonl(empty_file),
+            worm_reader=FileWormReader(empty_file),
             key_resolver=self.resolver,
-        ).run_gate(["orders"], mode="verify")
+        ).verify(["orders"])
         self.assertFalse(rep_missing.ok)
         self.assertEqual(rep_missing.ledgers[0].streams[0].status, "tampered")
         self.assertEqual(rep_missing.ledgers[0].streams[0].reasons, ["missing_version:v1"])
@@ -778,7 +780,7 @@ class TestSecurityReview8(unittest.IsolatedAsyncioTestCase):
         )
         rep2 = await rec2.inspect("orders", "s_pin")
         self.assertEqual(rep2.report.worm_head_version, 5)
-        gate2 = await rec2.run_gate(["orders"], mode="verify", stream_keys=["s_pin"])
+        gate2 = await rec2.verify(["orders"], stream_keys=["s_pin"])
         self.assertFalse(gate2.ok)
         self.assertEqual(gate2.ledgers[0].streams[0].status, "rollback_detected")
         cp_store2.get_latest_checkpoint = orig_latest  # type: ignore[method-assign]
@@ -1011,19 +1013,13 @@ class TestSecurityReview8(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await store.list_stream_keys("orders"), ["hidden_from_heads"])
 
     async def test_f7_explicit_incidents_jsonl_missing_raises(self) -> None:
-        from dapr_ledger.worm import OfflineWormReader
-
         cp_file = self.root / "f7_cp.jsonl"
         cp_file.write_text("", encoding="utf-8")
         missing = self.root / "does_not_exist.jsonl"
         with self.assertRaises(FileNotFoundError):
-            await OfflineWormReader.from_jsonl(cp_file, incidents_path=missing).get_halt(
-                "app1", "orders", "s1"
-            )
+            await FileWormReader(cp_file, incidents_path=missing).get_halt("app1", "orders", "s1")
         # Optional auto-discovery (incidents_path=None) still succeeds when sibling is absent
-        self.assertIsNone(
-            await OfflineWormReader.from_jsonl(cp_file).get_halt("app1", "orders", "s1")
-        )
+        self.assertIsNone(await FileWormReader(cp_file).get_halt("app1", "orders", "s1"))
 
     async def test_f8_outbox_lease_cache_pre_gather_and_bounded_pruning(self) -> None:
         from dapr_ledger.outbox import _MAX_LEASE_CACHE, Outbox
@@ -1115,28 +1111,50 @@ class TestSecurityReview8(unittest.IsolatedAsyncioTestCase):
     async def test_f8_open_gate_resources_shuts_down_on_healthz_failure_and_json_log(self) -> None:
         import io
         from contextlib import redirect_stdout
-        from unittest.mock import AsyncMock, MagicMock, patch
+        from unittest.mock import MagicMock, patch
 
+        import httpx2
+
+        from dapr_ledger.errors import StorageUnavailableError
         from dapr_ledger.reconcile import main as reconcile_main
-        from dapr_ledger.reconcile_io import ReconcileGateConfig, open_gate_resources
+        from dapr_ledger.reconcile_io import (
+            GateTransports,
+            ReconcileGateConfig,
+            open_gate_resources,
+        )
+
+        shutdown_paths: list[str] = []
+
+        async def _handler(req: httpx2.Request) -> httpx2.Response:
+            if req.url.path == "/v1.0/healthz/outbound":
+                return httpx2.Response(503)
+            if req.url.path == "/v1.0/shutdown":
+                shutdown_paths.append(req.url.path)
+                return httpx2.Response(204)
+            return httpx2.Response(404)
 
         cfg = ReconcileGateConfig.from_env_and_args(
-            ["--ledger", "orders", "--shutdown-dapr-sidecar"],
+            [
+                "--ledger",
+                "orders",
+                "--shutdown-dapr-sidecar",
+                "--dapr-wait-timeout",
+                "0.01",
+                "--key-resolver-backend",
+                "none",
+            ],
             environ={
                 "APP_ID": "app1",
                 "STORAGE_BACKEND": "dapr",
                 "DAPR_HTTP_URL": "http://localhost:3500",
             },
         )
-        fake_http = AsyncMock()
-        fake_http.wait_for_healthz.side_effect = RuntimeError("healthz down")
-        with (
-            patch("dapr_ledger.reconcile_io.DaprHttpClient", return_value=fake_http),
-            self.assertRaisesRegex(RuntimeError, "healthz down"),
-        ):
-            async with open_gate_resources(cfg):
+        with self.assertRaises(StorageUnavailableError):
+            async with open_gate_resources(
+                cfg, transports=GateTransports(dapr=httpx2.MockTransport(_handler))
+            ):
                 pass
-        fake_http.shutdown.assert_awaited_once()
+        self.assertEqual(shutdown_paths, ["/v1.0/shutdown"])
 
         buf = io.StringIO()
         with (

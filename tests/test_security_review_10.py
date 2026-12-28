@@ -34,15 +34,18 @@ from dapr_ledger.watermark import (
     DaprStateWatermarkStore,
     FileWatermarkStore,
     VerificationWatermark,
+    WatermarkAnchor,
     validate_watermark_advance,
+    verify_against_watermark,
 )
 from dapr_ledger.worm import (
-    OfflineWormReader,
-    WormReader,
-    WormReaderCapabilities,
+    CursorTipWormReader,
+    DiscoveredStreams,
+    LoadedWormTail,
     parse_worm_record,
     probe_stream_tail,
 )
+from dapr_ledger.worm_readers import AzureBlobWormReader, FileWormReader
 
 
 class TestFinding1UntrustedIncidentIds(unittest.IsolatedAsyncioTestCase):
@@ -91,7 +94,6 @@ class TestFinding1UntrustedIncidentIds(unittest.IsolatedAsyncioTestCase):
             app_id="a" * 500,
             ledger_id="l" * 500,
             stream_key="s" * 500,
-            halt_stream=False,
         )
         self.assertLessEqual(len(incident.app_id or ""), 256)
         self.assertLessEqual(len(incident.ledger_id or ""), 256)
@@ -176,7 +178,7 @@ class TestFinding2FilePolicyLogAndConfig(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(cfg_inc.storage_backend, "file")
 
 
-class _DictWormReader(WormReader):
+class _DictWormReader(CursorTipWormReader):
     def __init__(self, storage: InMemoryCheckpointStorage) -> None:
         self._storage = storage
 
@@ -288,7 +290,7 @@ class TestFinding3CursorRecoveryAndIsolation(unittest.IsolatedAsyncioTestCase):
             await storage.put_cursor(tampered, etag)
             reader = _DictWormReader(storage)
             loaded = await reader.load_stream("app1", "orders", "s1")
-            self.assertEqual(loaded.missing_versions, [])
+            self.assertEqual(loaded.missing_versions, ())
             assert loaded.cursor is not None
             self.assertEqual(loaded.cursor.start_version, 1)
             self.assertEqual(loaded.cursor.last_version, 1)
@@ -349,18 +351,13 @@ class TestFinding3CursorRecoveryAndIsolation(unittest.IsolatedAsyncioTestCase):
 
 
 class _TailWormReader(_DictWormReader):
-    capabilities = WormReaderCapabilities(
-        supports_tail=True, prefers_full_load=False, can_run_gate=True
-    )
-
-    async def list_stream_keys(self, app_id: str, ledger_id: str) -> list[str]:
-        return sorted(
-            {
-                c.stream_key
-                for c in await self._storage.list_cursors()
-                if c.app_id == app_id and c.ledger_id == ledger_id
-            }
-        )
+    async def discover_streams(self, app_id: str, ledger_id: str) -> DiscoveredStreams:
+        keys = {
+            c.stream_key
+            for c in await self._storage.list_cursors()
+            if c.app_id == app_id and c.ledger_id == ledger_id
+        }
+        return DiscoveredStreams.from_keys(keys)
 
     async def load_stream_tail(
         self,
@@ -370,23 +367,26 @@ class _TailWormReader(_DictWormReader):
         *,
         after_version: int,
         through_version: int,
-    ):
+        max_probes: int = 10_000,
+    ) -> LoadedWormTail:
         recs = []
         for ver in range(after_version + 1, through_version + 1):
             rec = await self._storage.get_checkpoint(app_id, ledger_id, stream_key, ver)
             if rec is not None:
                 recs.append(rec)
-        return recs, []
+        return LoadedWormTail(records=tuple(recs), missing_versions=())
 
 
 class TestFinding4OfflineAndChainReset(unittest.IsolatedAsyncioTestCase):
-    async def test_offline_worm_reader_always_prefers_full_load(self) -> None:
+    async def test_file_worm_reader_returns_cursor_less_full_stream(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cp_path = Path(tmp) / "checkpoints.jsonl"
             cp_path.write_text("", encoding="utf-8")
-            reader = OfflineWormReader.from_jsonl(cp_path)
-            self.assertTrue(reader.capabilities.prefers_full_load)
-            self.assertTrue(reader.prefers_full_load_for("app1", "orders", "s1"))
+            reader = FileWormReader(cp_path)
+            loaded = await reader.load_stream("app1", "orders", "s1")
+            self.assertEqual(loaded.records, ())
+            self.assertIsNone(loaded.cursor)
+            self.assertFalse(isinstance(reader, CursorTipWormReader))
 
     async def test_incremental_gate_loads_worm_tail_first_and_allows_worm_chain_reset(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -454,7 +454,7 @@ class TestFinding4OfflineAndChainReset(unittest.IsolatedAsyncioTestCase):
                 policy=policy,
                 watermark_store=wm_store,
             )
-            res_gate = await reconciler.run_gate(["orders"], mode="verify")
+            res_gate = await reconciler.verify(["orders"])
             self.assertTrue(res_gate.ok, res_gate.ledgers[0].streams)
             updated_wm = await wm_store.get_watermark("app1", "orders", "s1")
             assert updated_wm is not None
@@ -473,7 +473,7 @@ class TestFinding4OfflineAndChainReset(unittest.IsolatedAsyncioTestCase):
                 policy=policy,
                 publisher=replay_pub,
                 watermark_store=wm_store,
-            ).run_gate(["orders"], mode="verify")
+            ).verify(["orders"])
             self.assertTrue(res_next.ok, res_next.ledgers[0].streams)
             self.assertEqual(res_next.ledgers[0].streams[0].replayed_versions, [3])
 
@@ -484,7 +484,7 @@ class TestFinding4OfflineAndChainReset(unittest.IsolatedAsyncioTestCase):
                 worm_reader=tail_reader,
                 key_resolver=resolver,
                 policy=policy,
-            ).run_gate(["orders"], mode="verify", full_verify=True)
+            ).verify(["orders"], full_verify=True)
             self.assertTrue(res_full.ok, res_full.ledgers[0].streams)
 
             # Ingest v3 so prod_ver == worm_ver with reset_superseded -> in_sync
@@ -496,7 +496,7 @@ class TestFinding4OfflineAndChainReset(unittest.IsolatedAsyncioTestCase):
                 worm_reader=tail_reader,
                 key_resolver=resolver,
                 policy=policy,
-            ).run_gate(["orders"], mode="verify", full_verify=True)
+            ).verify(["orders"], full_verify=True)
             self.assertTrue(res_full_sync.ok, res_full_sync.ledgers[0].streams)
             self.assertEqual(res_full_sync.ledgers[0].streams[0].status, "in_sync")
 
@@ -508,7 +508,7 @@ class TestFinding4OfflineAndChainReset(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
                 policy=policy,
                 watermark_store=wm_store,
-            ).run_gate(["orders"], mode="verify")
+            ).verify(["orders"])
             self.assertTrue(res_inc_reset.ok, res_inc_reset.ledgers[0].streams)
 
             # Full-load gate catches vanishing producer head (empty WORM -> missing_version)
@@ -525,7 +525,7 @@ class TestFinding4OfflineAndChainReset(unittest.IsolatedAsyncioTestCase):
                 worm_reader=_TailWormReader(empty_cp),
                 key_resolver=resolver,
                 policy=policy,
-            ).run_gate(["orders"], mode="verify", full_verify=True)
+            ).verify(["orders"], full_verify=True)
             self.assertFalse(res_van.ok)
             self.assertEqual(res_van.ledgers[0].streams[0].status, "tampered")
 
@@ -552,7 +552,7 @@ class TestFinding4OfflineAndChainReset(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
                 policy=policy,
                 watermark_store=del_v2_wm,
-            ).run_gate(["orders"], mode="verify")
+            ).verify(["orders"])
             self.assertTrue(res_del_v2.ok, res_del_v2.ledgers[0].streams)
 
             # Exercise `ver < verify_start` directly with wm at v1 and WORM containing v2 + reset v3
@@ -575,17 +575,13 @@ class TestFinding4OfflineAndChainReset(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
                 policy=policy,
                 watermark_store=wm_v1_again,
-            ).run_gate(["orders"], mode="verify")
+            ).verify(["orders"])
             self.assertTrue(res_skip.ok, res_skip.ledgers[0].streams)
 
-            # Exercise fast-path (prefers_full_load=False, supports_tail=False) branches
+            # Exercise cursor-tip fast-path branches
             class _FastWormReader(_DictWormReader):
-                capabilities = WormReaderCapabilities(
-                    supports_tail=False, prefers_full_load=False, can_run_gate=True
-                )
-
-                async def list_stream_keys(self, app_id: str, ledger_id: str) -> list[str]:
-                    return ["s1"]
+                async def discover_streams(self, app_id: str, ledger_id: str) -> DiscoveredStreams:
+                    return DiscoveredStreams.from_keys(["s1"])
 
             fast_reader = _FastWormReader(cp)
             # 1) Fast path with tampered producer policy snapshot -> policy_reasons
@@ -603,7 +599,7 @@ class TestFinding4OfflineAndChainReset(unittest.IsolatedAsyncioTestCase):
                 worm_reader=fast_reader,
                 key_resolver=resolver,
                 policy=policy,
-            ).run_gate(["orders"], mode="verify")
+            ).verify(["orders"])
             self.assertFalse(res_fast_pol.ok)
 
             # 2) Fast path with prod_ver == worm_ver and tampered producer entry -> tampered
@@ -616,7 +612,7 @@ class TestFinding4OfflineAndChainReset(unittest.IsolatedAsyncioTestCase):
                 worm_reader=fast_reader,
                 key_resolver=resolver,
                 policy=policy,
-            ).run_gate(["orders"], mode="verify")
+            ).verify(["orders"])
             self.assertFalse(res_fast_tamp.ok)
 
             # 3) Fast path _verify_producer_slice with mismatched reset candidate v3
@@ -628,7 +624,7 @@ class TestFinding4OfflineAndChainReset(unittest.IsolatedAsyncioTestCase):
                 "allow_chain_reset": True,
                 "entry_hash": "f" * 64,
             }
-            _, slice_reasons, _ = await Reconciler(
+            _, _, slice_reasons, _, _, _ = await Reconciler(
                 app_id="app1",
                 producer_storage=fake_reset_prod,
                 worm_reader=fast_reader,
@@ -720,17 +716,15 @@ class TestFinding5WatermarksAndRestore(unittest.IsolatedAsyncioTestCase):
             verified_checkpoint_hash="c" * 64,
             verified_at="2026-01-01T00:00:00Z",
         )
-        fail = Reconciler._check_watermark_match(
-            "s1",
-            watermark=wm,
-            prod_ver=2,
-            worm_ver=2,
-            entry_hash="a" * 64,
-            checkpoint_hash=None,
-            check_checkpoint_hash=False,
+        fail = verify_against_watermark(
+            wm,
+            worm_head_version=2,
+            producer_head_version=2,
+            anchor=WatermarkAnchor(version=2, entry_hash="a" * 64, checkpoint_hash=None),
+            is_direct_records=True,
         )
-        assert fail is not None
-        self.assertEqual(fail.status, "tampered")
+        self.assertFalse(fail.ok)
+        self.assertEqual(fail.issue_kind, "tampered")
         self.assertIn("mixed_worm_record_formats", fail.reasons)
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -767,7 +761,7 @@ class TestFinding5WatermarksAndRestore(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
                 policy=policy,
                 watermark_store=wm_store,
-            ).run_gate(["orders"], mode="restore")
+            ).restore(["orders"])
             self.assertFalse(res_rb.ok)
             self.assertEqual(res_rb.ledgers[0].streams[0].status, "rollback_detected")
 
@@ -785,7 +779,7 @@ class TestFinding5WatermarksAndRestore(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
                 policy=policy,
                 watermark_store=wm_fork,
-            ).run_gate(["orders"], mode="restore")
+            ).restore(["orders"])
             self.assertFalse(res_fk.ok)
 
             # Clean restore persists watermark on restore_from_worm, retry_unpublished, and in_sync
@@ -798,7 +792,7 @@ class TestFinding5WatermarksAndRestore(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
                 policy=policy,
                 watermark_store=wm_ok,
-            ).run_gate(["orders"], mode="restore", stream_keys=["s1"])
+            ).restore(["orders"], stream_keys=["s1"])
             self.assertTrue(res_restored.ok)
             persisted = await wm_ok.get_watermark("app1", "orders", "s1")
             assert persisted is not None
@@ -811,7 +805,7 @@ class TestFinding5WatermarksAndRestore(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
                 policy=policy,
                 watermark_store=wm_ok,
-            ).run_gate(["orders"], mode="restore", stream_keys=["s1"])
+            ).restore(["orders"], stream_keys=["s1"])
             self.assertTrue(res_sync.ok)
 
             await ledger.append({"n": 2}, actor="u", notes="v2", stream_key="s1")
@@ -823,7 +817,7 @@ class TestFinding5WatermarksAndRestore(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
                 policy=policy,
                 watermark_store=wm_ok,
-            ).run_gate(["orders"], mode="restore", stream_keys=["s1"], replay_ahead=False)
+            ).restore(["orders"], stream_keys=["s1"], replay_ahead=False)
             self.assertTrue(res_ahead.ok)
 
             # Empty stream restore skips watermark persistence cleanly
@@ -834,7 +828,7 @@ class TestFinding5WatermarksAndRestore(unittest.IsolatedAsyncioTestCase):
                 key_resolver=resolver,
                 policy=policy,
                 watermark_store=wm_ok,
-            ).run_gate(["orders"], mode="restore", stream_keys=["empty-stream"])
+            ).restore(["orders"], stream_keys=["empty-stream"])
             self.assertTrue(res_empty.ok)
 
 
@@ -893,7 +887,7 @@ class TestFinding6ForbidUnsignedAndUnusedReceiverUrl(unittest.TestCase):
                 cfg.build_policy()
 
     def test_reconcile_io_skips_unused_receiver_url_validation(self) -> None:
-        from dapr_ledger.reconcile_io import ReconcileGateConfig
+        from dapr_ledger.reconcile_io import JsonlWormSpec, ReconcileGateConfig
 
         with tempfile.TemporaryDirectory() as tmp:
             worm = Path(tmp) / "checkpoints.jsonl"
@@ -919,7 +913,7 @@ class TestFinding6ForbidUnsignedAndUnusedReceiverUrl(unittest.TestCase):
                     "RECEIVER_URL": "ftp://invalid-unused-scheme.example",
                 },
             )
-            self.assertIsNone(cfg.receiver_url)
+            self.assertIsInstance(cfg.worm, JsonlWormSpec)
 
 
 class TestFinding7WormParsingProbeBudgetAndAzureHalt(unittest.IsolatedAsyncioTestCase):
@@ -962,11 +956,25 @@ class TestFinding7WormParsingProbeBudgetAndAzureHalt(unittest.IsolatedAsyncioTes
                 calls += 1
                 return ev
 
-            recs, missing = await probe_stream_tail(
-                _always_ev, after_version=0, through_version=1, max_probes=2
+            # Single strict total budget across range + upward rollback scan (ADR 0002)
+            with self.assertRaises(StorageUnavailableError):
+                await probe_stream_tail(
+                    _always_ev, after_version=0, through_version=1, max_probes=2
+                )
+            self.assertEqual(calls, 2)
+
+            calls = 0
+
+            async def _two_evs(v: int):
+                nonlocal calls
+                calls += 1
+                return ev if v <= 2 else None
+
+            tail = await probe_stream_tail(
+                _two_evs, after_version=0, through_version=1, max_probes=3
             )
-            self.assertEqual(len(recs), 3)
-            self.assertEqual(missing, [])
+            self.assertEqual(len(tail.records), 2)
+            self.assertEqual(tail.missing_versions, ())
             self.assertEqual(calls, 3)
         finally:
             signer_tmp.cleanup()
@@ -978,7 +986,6 @@ class TestFinding7WormParsingProbeBudgetAndAzureHalt(unittest.IsolatedAsyncioTes
         from _fake_azure import FakeBlobServiceClient
 
         from dapr_ledger.storage import halt_blob_name
-        from dapr_ledger.worm import AzureBlobWormReader
 
         svc = FakeBlobServiceClient()
         reader = AzureBlobWormReader(
@@ -986,9 +993,8 @@ class TestFinding7WormParsingProbeBudgetAndAzureHalt(unittest.IsolatedAsyncioTes
             checkpoints_container="checkpoints",
             incidents_container="incidents",
         )
-        # Prime cache with empty halts via list_stream_keys (and verify _load_halts cache hit)
-        await reader.list_stream_keys("app1", "orders")
-        self.assertEqual(await reader._load_halts("app1", "orders"), {})
+        # Discover streams with empty halts (no stale cache retained)
+        self.assertEqual((await reader.discover_streams("app1", "orders")).stream_keys, ())
         self.assertIsNone(await reader.get_halt("app1", "orders", "s1"))
 
         # Write a halt marker directly after cache was populated

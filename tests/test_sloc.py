@@ -11,51 +11,53 @@ SRC_DIR = Path(__file__).resolve().parents[1] / "src" / "dapr_ledger"
 # Core protocol, crypto, state-machine, and runtime kernel.
 # Neither any individual core file nor the total core SLOC may exceed these caps.
 CORE_SLOC_BUDGET: dict[str, int] = {
-    "__init__.py": 129,
+    "__init__.py": 139,
     "_internal.py": 237,
-    "allowlist.py": 206,
-    "attestation.py": 298,
+    "allowlist.py": 229,
+    "attestation.py": 315,
     "dapr_http.py": 454,
-    "checkpoint.py": 532,
+    "checkpoint.py": 476,
     "errors.py": 16,
-    "incidents.py": 298,
+    "incidents.py": 307,
     "jcs.py": 102,
     "ledger.py": 592,
     "models.py": 254,
     "outbox.py": 242,
     "policy.py": 240,
     "publisher.py": 59,
-    "receiver_policy.py": 134,
+    "receiver_policy.py": 126,
     "registry.py": 722,
     "schema.py": 142,
     "signing.py": 264,
-    "storage.py": 558,
+    "storage.py": 652,
     "stream_verifier.py": 760,
     "verification.py": 744,
     "version.py": 2,
-    "worm_state.py": 492,
+    "worm_state.py": 715,
 }
-MAX_CORE_SLOC = 7477
+MAX_CORE_SLOC = 7789
 
 # Backend/storage adapters, consumer/framework adapters, tools, and test doubles.
 # Capped per-file so existing adapters do not bloat; adding a new backend only
 # requires registering its own per-file entry here without raising MAX_CORE_SLOC.
 ADAPTER_SLOC_BUDGET: dict[str, int] = {
-    "azure.py": 692,
-    "config.py": 134,
-    "dapr_state.py": 680,
+    "_reconcile_eval.py": 695,
+    "azure.py": 642,
+    "config.py": 269,
+    "dapr_state.py": 655,
     "fastapi.py": 128,
-    "file_storage.py": 524,
+    "file_storage.py": 488,
     "mongo.py": 484,
     "postgres.py": 550,
-    "receiver_client.py": 334,
-    "reconcile.py": 1880,
-    "reconcile_io.py": 858,
+    "receiver_client.py": 304,
+    "reconcile.py": 1424,
+    "reconcile_io.py": 1036,
     "subscriber.py": 179,
-    "testing.py": 293,
-    "watermark.py": 466,
-    "worm.py": 1637,
-    "worm_publisher.py": 330,
+    "testing.py": 276,
+    "watermark.py": 545,
+    "worm.py": 960,
+    "worm_publisher.py": 273,
+    "worm_readers.py": 715,
 }
 
 _IGNORED_TOKENS = frozenset(

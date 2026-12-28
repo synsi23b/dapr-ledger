@@ -584,6 +584,18 @@ class TestPackageImports(unittest.TestCase):
                 + "\n".join(f"  {v}" for v in violations)
             )
 
+    def test_incidents_does_not_import_worm_state(self) -> None:
+        incidents_mod = f"{PACKAGE_NAME}.incidents"
+        worm_state_mod = f"{PACKAGE_NAME}.worm_state"
+        violations = [
+            e for e in self.edges if e.source == incidents_mod and e.target == worm_state_mod
+        ]
+        if violations:
+            details = "\n".join(
+                f"  {e.source}:L{e.lineno} ({e.kind}) -> {e.target}" for e in violations
+            )
+            self.fail(f"incidents.py must not import worm_state.py:\n{details}")
+
     def test_producer_policy_is_isolated_from_receiver_modules(self) -> None:
         policy_mod = f"{PACKAGE_NAME}.policy"
         forbidden = {

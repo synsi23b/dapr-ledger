@@ -13,8 +13,6 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-import httpx2
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -40,6 +38,7 @@ from dapr_ledger import (  # noqa: E402
     verify_worm_azure_blob,
     verify_worm_jsonl,
 )
+from dapr_ledger._reconcile_eval import check_ahead_policy  # noqa: E402
 from dapr_ledger.dapr_http import DaprHttpClient  # noqa: E402
 from dapr_ledger.errors import PreconditionFailedError, StorageUnavailableError  # noqa: E402
 from dapr_ledger.models import (  # noqa: E402
@@ -51,8 +50,13 @@ from dapr_ledger.models import (  # noqa: E402
     LedgerEntryAppendedEvent,
     StreamCursor,
 )
-from dapr_ledger.reconcile import _check_ahead_policy, async_main  # noqa: E402
-from dapr_ledger.reconcile_io import ReconcileGateConfig, open_gate_resources  # noqa: E402
+from dapr_ledger.reconcile import async_main  # noqa: E402
+from dapr_ledger.reconcile_io import (  # noqa: E402
+    DaprStateWormSpec,
+    GateTransports,
+    ReconcileGateConfig,
+    open_gate_resources,
+)
 from dapr_ledger.storage import checkpoint_blob_name  # noqa: E402
 from dapr_ledger.testing import (  # noqa: E402
     InMemoryCheckpointStorage,
@@ -61,11 +65,8 @@ from dapr_ledger.testing import (  # noqa: E402
 )
 from dapr_ledger.worm import (  # noqa: E402
     DEFAULT_WORM_KEY_PREFIX,
-    DaprStateWormReader,
-    OfflineWormReader,
     direct_event_to_checkpoint,
     parse_worm_record,
-    verify_worm_dapr_state,
     worm_state_key,
 )
 from dapr_ledger.worm_publisher import (  # noqa: E402
@@ -74,6 +75,12 @@ from dapr_ledger.worm_publisher import (  # noqa: E402
     FileWormPublisher,
     InMemoryWormPublisher,
     events_equivalent,
+)
+from dapr_ledger.worm_readers import (  # noqa: E402
+    DaprStateWormReader,
+    FileWormReader,
+    decode_dapr_state_event,
+    verify_worm_dapr_state,
 )
 
 
@@ -388,16 +395,13 @@ class TestDaprStateWormPublisherAndReader(unittest.IsolatedAsyncioTestCase):
             await pub.close()  # must not close shared http
 
             reader = DaprStateWormReader("worm-store", http=http)
-            self.assertIsNone(await reader.get_latest_checkpoint("app1", "orders", "s1"))
-            self.assertEqual(await reader.get_cursor("app1", "orders", "s1"), (None, None))
+            self.assertEqual((await reader.discover_streams("app1", "orders")).stream_keys, ())
             self.assertIsNone(await reader.get_halt("app1", "orders", "s1"))
-            self.assertEqual(await reader.list_stream_cursors("app1", "orders"), [])
-            cp = await reader.get_checkpoint("app1", "orders", "s1", 1)
-            self.assertIsNotNone(cp)
-            self.assertIsNone(await reader.get_checkpoint("app1", "orders", "s1", 99))
 
             # Empty stream
-            self.assertEqual(await reader.load_stream_events("app1", "orders", "nope"), ([], []))
+            empty_loaded = await reader.load_stream("app1", "orders", "nope")
+            self.assertEqual((empty_loaded.records, empty_loaded.missing_versions), ((), ()))
+            self.assertIsNone(empty_loaded.cursor)
 
             # Missing v2 reported
             report = await verify_worm_dapr_state(
@@ -415,26 +419,37 @@ class TestDaprStateWormPublisherAndReader(unittest.IsolatedAsyncioTestCase):
                 any("missing_worm_checkpoint" in i.reasons for i in report.streams[0].issues)
             )
 
-            # Budget exceeded
+            # Budget exceeded via probe_full_stream
+            from dapr_ledger.worm import probe_full_stream
+
             with self.assertRaises(StorageUnavailableError):
-                await reader.load_stream_events(
-                    "app1", "orders", "s1", probe_versions=(1, 3), max_probes=2
+                await probe_full_stream(
+                    lambda v: reader._get_event("app1", "orders", "s1", v),
+                    app_id="app1",
+                    ledger_id="orders",
+                    stream_key="s1",
+                    seed_versions=(1, 3),
+                    max_probes=2,
                 )
 
             # Corrupted state record
-            bad_key = worm_state_key(DEFAULT_WORM_KEY_PREFIX, "app1", "orders", "s1", 4)
-            sidecar.items[bad_key] = ({"bad": True}, 1)
             with self.assertRaises(StorageUnavailableError):
-                await reader.get_event("app1", "orders", "s1", 4)
+                decode_dapr_state_event(
+                    {"bad": True}, app_id="app1", ledger_id="orders", stream_key="s1", version=4
+                )
 
             # Identity mismatch
-            sidecar.items[bad_key] = (events[0].model_dump(mode="json"), 1)
             with self.assertRaises(StorageUnavailableError):
-                await reader.get_event("app1", "orders", "s1", 4)
+                decode_dapr_state_event(
+                    events[0].model_dump(mode="json"),
+                    app_id="app1",
+                    ledger_id="orders",
+                    stream_key="s1",
+                    version=4,
+                )
 
-            # Re-probing an already-absent version hits the probed_absent cache
-            sidecar.items.pop(bad_key)
-            await reader.load_stream_events("app1", "orders", "s1", probe_versions=(1, 3, 4))
+            # Re-probing an already-absent version hits the absent memo
+            await reader.load_stream("app1", "orders", "s1", probe_versions=(1, 3, 4))
 
             # With pinned start version
             pinned_policy = AllowlistPolicy(
@@ -527,9 +542,13 @@ class TestFileAndInMemoryWormPublisher(unittest.IsolatedAsyncioTestCase):
             await pub.publish("t", events[0])
             with self.assertRaises(LedgerTamperedError):
                 await pub.publish("t", fork_events[0])
-            self.assertEqual(await pub.load_stream_events("app1", "orders", "nope"), ([], []))
-            self.assertEqual(len((await pub.load_stream_events("app1", "orders", "s1"))[0]), 1)
-            self.assertEqual(len(await pub.list_stream_cursors("app1", "orders")), 1)
+            empty_loaded = await pub.load_stream("app1", "orders", "nope")
+            self.assertEqual((empty_loaded.records, empty_loaded.missing_versions), ((), ()))
+            s1_loaded = await pub.load_stream("app1", "orders", "s1")
+            self.assertEqual(len(s1_loaded.records), 1)
+            self.assertIsNone(s1_loaded.cursor)
+            self.assertTrue(s1_loaded.is_direct)
+            self.assertEqual((await pub.discover_streams("app1", "orders")).stream_keys, ("s1",))
             self.assertIsNone(await pub.get_halt("app1", "orders", "s1"))
 
 
@@ -562,12 +581,12 @@ class TestDualFormatVerification(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(mixed_res.report.valid)
         self.assertIn("mixed_worm_record_formats", mixed_res.all_reasons)
 
-        # OfflineWormBatch rejects mixed formats strictly
+        # DecodedWormBatch rejects mixed formats strictly
         log = self.root / "mixed.jsonl"
         log.write_text(cp1.model_dump_json() + "\n" + ev2.model_dump_json() + "\n")
-        reader = OfflineWormReader.from_jsonl(log)
+        reader = FileWormReader(log)
         with self.assertRaises(LedgerTamperedError) as ctx:
-            await reader.get_stream_records("app1", "orders", "s1")
+            await reader.load_stream("app1", "orders", "s1")
         self.assertIn("mixed_worm_record_formats", ctx.exception.reasons)
 
         # Direct chain reset allowed vs denied by policy
@@ -733,11 +752,12 @@ class TestDualFormatVerification(unittest.IsolatedAsyncioTestCase):
         gap_log.write_text(
             ev_pub.events[0].model_dump_json() + "\n" + ev_pub.events[2].model_dump_json() + "\n"
         )
-        gap_reader = OfflineWormReader.from_jsonl(gap_log)
-        self.assertEqual(len(await gap_reader.get_stream_checkpoints("app1", "orders", "s1")), 2)
-        self.assertTrue(gap_reader.is_direct_stream("app1", "orders", "s1"))
-        self.assertIsNotNone(await gap_reader.get_checkpoint("app1", "orders", "s1", 1))
-        self.assertIsNotNone(await gap_reader.get_latest_checkpoint("app1", "orders", "s1"))
+        gap_reader = FileWormReader(gap_log)
+        gap_loaded = await gap_reader.load_stream("app1", "orders", "s1")
+        self.assertEqual(len(gap_loaded.records), 2)
+        self.assertTrue(gap_loaded.is_direct)
+        self.assertIsNone(gap_loaded.cursor)
+        self.assertEqual(gap_loaded.missing_versions, (2,))
 
 
 class TestCronVerifierAndReconcileGate(unittest.IsolatedAsyncioTestCase):
@@ -800,7 +820,7 @@ class TestCronVerifierAndReconcileGate(unittest.IsolatedAsyncioTestCase):
                 )
             ),
         )
-        r_ok = await pinned_rec.run_gate(["orders"], mode="verify")
+        r_ok = await pinned_rec.verify(["orders"])
         self.assertTrue(r_ok.ok)
         self.assertEqual(r_ok.ledgers[0].streams[0].status, "in_sync")
 
@@ -814,33 +834,29 @@ class TestCronVerifierAndReconcileGate(unittest.IsolatedAsyncioTestCase):
             key_resolver=self.resolver,
             policy=None,
         )
-        r_empty = await empty_rec.run_gate(["orders"], mode="verify", stream_keys=["empty"])
+        r_empty = await empty_rec.verify(["orders"], stream_keys=["empty"])
         self.assertTrue(r_empty.ok)
         self.assertEqual(r_empty.ledgers[0].streams[0].status, "empty")
 
         # Producer ahead: fail_on_ahead, max_ahead_age (fresh/stale/invalid), and replay
         await ledger.append({"seq": 3}, actor="a", notes="v3", stream_key="s1")
-        r_fail = await rec.run_gate(
-            ["orders"], mode="verify", replay_ahead=False, fail_on_ahead=True
-        )
+        r_fail = await rec.verify(["orders"], replay_ahead=False, fail_on_ahead=True)
         self.assertFalse(r_fail.ok)
         self.assertEqual(r_fail.ledgers[0].streams[0].status, "producer_ahead")
 
         entry3_ts = datetime.fromisoformat(
             prod_store.docs["orders"][2]["timestamp"].replace("Z", "+00:00")
         )
-        r_fresh = await rec.run_gate(
+        r_fresh = await rec.verify(
             ["orders"],
-            mode="verify",
             replay_ahead=False,
             max_ahead_age_seconds=60.0,
             now=lambda: entry3_ts + timedelta(seconds=10),
         )
         self.assertTrue(r_fresh.ok)
 
-        r_stale = await rec.run_gate(
+        r_stale = await rec.verify(
             ["orders"],
-            mode="verify",
             replay_ahead=False,
             max_ahead_age_seconds=60.0,
             now=lambda: entry3_ts + timedelta(seconds=120),
@@ -849,22 +865,22 @@ class TestCronVerifierAndReconcileGate(unittest.IsolatedAsyncioTestCase):
         self.assertIn("producer_ahead_stale", r_stale.ledgers[0].streams[0].reasons[0])
 
         # Replay ahead publishes v3 to direct-WORM
-        r_replay = await rec.run_gate(["orders"], mode="verify", replay_ahead=True)
+        r_replay = await rec.verify(["orders"], replay_ahead=True)
         self.assertTrue(r_replay.ok)
         self.assertEqual(r_replay.ledgers[0].streams[0].replayed_versions, [3])
 
         # Invalid max_ahead_age_seconds
         with self.assertRaises(ValueError):
-            await rec.run_gate(["orders"], max_ahead_age_seconds=-1)
+            await rec.verify(["orders"], max_ahead_age_seconds=-1)
 
         # Rollback detected
         prod_store.docs["orders"].pop()
-        r_rb = await rec.run_gate(["orders"], mode="verify")
+        r_rb = await rec.verify(["orders"])
         self.assertFalse(r_rb.ok)
         self.assertEqual(r_rb.ledgers[0].streams[0].status, "rollback_detected")
 
         # Restore hydrates v3 back from direct-WORM
-        r_rest = await rec.run_gate(["orders"], mode="restore")
+        r_rest = await rec.restore(["orders"])
         self.assertTrue(r_rest.ok)
         self.assertEqual(r_rest.ledgers[0].streams[0].restored_versions, [3])
 
@@ -873,13 +889,13 @@ class TestCronVerifierAndReconcileGate(unittest.IsolatedAsyncioTestCase):
         worm_pub.events[("app1", "orders", "s1", 2)] = bad_ev.model_copy(
             update={"entry_hash": "0" * 64}
         )
-        r_tamp = await rec.run_gate(["orders"], mode="verify")
+        r_tamp = await rec.verify(["orders"])
         self.assertFalse(r_tamp.ok)
         self.assertEqual(r_tamp.ledgers[0].streams[0].status, "tampered")
 
         # Corrupted producer head in direct-WORM verify
         prod_store.docs["orders"][-1]["version"] = "bad"
-        r_ch = await rec.run_gate(["orders"], mode="verify")
+        r_ch = await rec.verify(["orders"])
         self.assertFalse(r_ch.ok)
         self.assertEqual(r_ch.ledgers[0].streams[0].reasons, ["corrupted_head"])
 
@@ -921,9 +937,7 @@ class TestCronVerifierAndReconcileGate(unittest.IsolatedAsyncioTestCase):
             publisher=None,
             policy=self.policy,
         )
-        r_ahead = await rec.run_gate(
-            ["orders"], mode="verify", replay_ahead=False, fail_on_ahead=True
-        )
+        r_ahead = await rec.verify(["orders"], replay_ahead=False, fail_on_ahead=True)
         self.assertFalse(r_ahead.ok)
 
         # Fast-path replay_ahead with dry_run=True reports replayed without publishing
@@ -936,7 +950,7 @@ class TestCronVerifierAndReconcileGate(unittest.IsolatedAsyncioTestCase):
             policy=self.policy,
         )
         pub_count_before = len(pub.events)
-        r_dry = await dry_rec.run_gate(["orders"], mode="verify", replay_ahead=True, dry_run=True)
+        r_dry = await dry_rec.verify(["orders"], replay_ahead=True, dry_run=True)
         self.assertTrue(r_dry.ok)
         self.assertEqual(r_dry.ledgers[0].streams[0].replayed_versions, [3])
         self.assertEqual(len(pub.events), pub_count_before)
@@ -947,7 +961,7 @@ class TestCronVerifierAndReconcileGate(unittest.IsolatedAsyncioTestCase):
         cp_store.checkpoints[cp1_key] = cp1.model_copy(
             update={"checkpoint_hash": "f" * 64}
         ).model_dump_json()
-        r_full = await rec.run_gate(["orders"], mode="verify", full_verify=True)
+        r_full = await rec.verify(["orders"], full_verify=True)
         self.assertFalse(r_full.ok)
         self.assertEqual(r_full.ledgers[0].streams[0].status, "tampered")
 
@@ -974,14 +988,14 @@ class TestCronVerifierAndReconcileGate(unittest.IsolatedAsyncioTestCase):
             publisher=None,
             policy=self.policy,
         )
-        r_fork = await fork_rec.run_gate(["orders"], mode="verify", full_verify=True)
+        r_fork = await fork_rec.verify(["orders"], full_verify=True)
         self.assertFalse(r_fork.ok)
         self.assertEqual(r_fork.ledgers[0].streams[0].status, "fork_detected")
         self.assertTrue(any("fork_detected:v1" in r for r in r_fork.ledgers[0].streams[0].reasons))
 
         # Now halt stream via signed conflict and verify full_verify reports halted
         await rcv.handle_event(fork_pub.events[0].model_dump(mode="json"))
-        r_halted = await rec.run_gate(["orders"], mode="verify", full_verify=True)
+        r_halted = await rec.verify(["orders"], full_verify=True)
         self.assertFalse(r_halted.ok)
         self.assertEqual(r_halted.ledgers[0].streams[0].status, "halted")
         # Clear halt marker so subsequent timestamp check runs cleanly
@@ -1007,15 +1021,13 @@ class TestCronVerifierAndReconcileGate(unittest.IsolatedAsyncioTestCase):
             publisher=None,
             policy=self.policy,
         )
-        r_ts = await rec_ts.run_gate(
-            ["orders"], mode="verify", replay_ahead=False, max_ahead_age_seconds=10.0
-        )
+        r_ts = await rec_ts.verify(["orders"], replay_ahead=False, max_ahead_age_seconds=10.0)
         self.assertFalse(r_ts.ok)
         self.assertIn("timestamp_missing_or_invalid", r_ts.ledgers[0].streams[0].reasons[0])
 
-        # Unit test defensive invalid timestamp handling in _check_ahead_policy
+        # Unit test defensive invalid timestamp handling in check_ahead_policy
         self.assertEqual(
-            _check_ahead_policy(
+            check_ahead_policy(
                 ahead=[],
                 prod_by_ver={},
                 fail_on_ahead=True,
@@ -1024,7 +1036,7 @@ class TestCronVerifierAndReconcileGate(unittest.IsolatedAsyncioTestCase):
             ),
             (True, []),
         )
-        ok, reasons = _check_ahead_policy(
+        ok, reasons = check_ahead_policy(
             ahead=[3],
             prod_by_ver={3: {"timestamp": "bad"}},
             fail_on_ahead=False,
@@ -1060,15 +1072,17 @@ class TestCronVerifierAndReconcileGate(unittest.IsolatedAsyncioTestCase):
             ["--worm-source", "dapr", "--worm-statestore", "ws", "--publisher-backend", "none"],
             environ={**base_env, "WORM_KEY_PREFIX": ""},
         )
-        self.assertEqual(cfg_empty.worm_key_prefix, "")
-        self.assertTrue(cfg_empty.has_dapr_sidecar)
+        self.assertIsInstance(cfg_empty.worm, DaprStateWormSpec)
+        self.assertEqual(cfg_empty.worm.worm_key_prefix, "")
+        self.assertIsNotNone(cfg_empty.dapr)
 
         # --worm-key-prefix CLI flag
         cfg_flag = ReconcileGateConfig.from_env_and_args(
             ["--worm-source", "dapr", "--worm-key-prefix", "custom", "--full-verify"],
             environ=base_env,
         )
-        self.assertEqual(cfg_flag.worm_key_prefix, "custom")
+        self.assertIsInstance(cfg_flag.worm, DaprStateWormSpec)
+        self.assertEqual(cfg_flag.worm.worm_key_prefix, "custom")
         self.assertTrue(cfg_flag.full_verify)
 
         # open_gate_resources with WORM_SOURCE=dapr + auto publisher -> DaprStateWormPublisher
@@ -1083,16 +1097,11 @@ class TestCronVerifierAndReconcileGate(unittest.IsolatedAsyncioTestCase):
             environ=base_env,
         )
         sidecar = FakeDaprSidecar("worm-statestore")
-        with (
-            patch.object(DaprHttpClient, "wait_for_healthz", return_value=None),
-            patch(
-                "dapr_ledger.dapr_http.httpx2.AsyncClient",
-                return_value=httpx2.AsyncClient(transport=sidecar.transport()),
-            ),
-        ):
-            async with open_gate_resources(cfg_dapr) as res:
-                self.assertIsInstance(res.publisher, DaprStateWormPublisher)
-                self.assertIsInstance(res.worm_reader, DaprStateWormReader)
+        async with open_gate_resources(
+            cfg_dapr, transports=GateTransports(dapr=sidecar.transport())
+        ) as res:
+            self.assertIsInstance(res.publisher, DaprStateWormPublisher)
+            self.assertIsInstance(res.worm_reader, DaprStateWormReader)
 
         # open_gate_resources publisher_backend=file
         worm_file = self.root / "w.jsonl"
@@ -1112,10 +1121,11 @@ class TestCronVerifierAndReconcileGate(unittest.IsolatedAsyncioTestCase):
             ],
             environ=base_env,
         )
-        with patch("dapr_ledger.reconcile_io.PostgresLedgerStorage"):
-            async with open_gate_resources(cfg_file) as res:
-                self.assertIsInstance(res.publisher, FileWormPublisher)
-                self.assertIsInstance(res.worm_reader, OfflineWormReader)
+        async with open_gate_resources(
+            cfg_file, transports=GateTransports(postgres_pool=object())
+        ) as res:
+            self.assertIsInstance(res.publisher, FileWormPublisher)
+            self.assertIsInstance(res.worm_reader, FileWormReader)
 
         # open_gate_resources publisher_backend=azure-blob
         cfg_az = ReconcileGateConfig.from_env_and_args(
@@ -1133,19 +1143,48 @@ class TestCronVerifierAndReconcileGate(unittest.IsolatedAsyncioTestCase):
             ],
             environ=base_env,
         )
-        with (
-            patch("dapr_ledger.reconcile_io.PostgresLedgerStorage"),
-            patch(
-                "dapr_ledger.azure._open_blob_service_client",
-                return_value=(FakeBlobServiceClient(), None, False),
+        async with open_gate_resources(
+            cfg_az,
+            transports=GateTransports(
+                postgres_pool=object(),
+                blob_service_client=FakeBlobServiceClient(),
             ),
-        ):
-            async with open_gate_resources(cfg_az) as res:
-                self.assertIsInstance(res.publisher, AzureBlobWormPublisher)
-                self.assertIs(res.publisher._blobs, res.worm_reader._blobs)
+        ) as res:
+            self.assertIsInstance(res.publisher, AzureBlobWormPublisher)
+            self.assertIs(res.publisher._blobs, res.worm_reader._blobs)
 
-        # Missing required args for explicit publisher backends
+        # Missing required args for explicit publisher backends fail eagerly
         for bad_cfg_args in (
+            [
+                "--storage-backend",
+                "postgres",
+                "--postgres-dsn",
+                "postgresql://u:p@localhost/db",
+                "--worm-source",
+                "jsonl",
+                "--worm-jsonl",
+                str(worm_file),
+                "--publisher-backend",
+                "azure-blob",
+            ],
+            [
+                "--storage-backend",
+                "postgres",
+                "--postgres-dsn",
+                "postgresql://u:p@localhost/db",
+                "--worm-source",
+                "azure",
+                "--azure-account-url",
+                "https://acct.blob.core.windows.net",
+                "--publisher-backend",
+                "file",
+            ],
+        ):
+            with self.assertRaises(ValueError):
+                ReconcileGateConfig.from_env_and_args(bad_cfg_args, environ=base_env)
+
+        # Cross-spec __post_init__ rejects Dapr publishers without dapr sidecar spec
+        for dapr_pub_args in (
             [
                 "--storage-backend",
                 "postgres",
@@ -1168,40 +1207,12 @@ class TestCronVerifierAndReconcileGate(unittest.IsolatedAsyncioTestCase):
                 "--worm-jsonl",
                 str(worm_file),
                 "--publisher-backend",
-                "azure-blob",
-            ],
-            [
-                "--storage-backend",
-                "postgres",
-                "--postgres-dsn",
-                "postgresql://u:p@localhost/db",
-                "--worm-source",
-                "jsonl",
-                "--worm-jsonl",
-                str(worm_file),
-                "--publisher-backend",
                 "dapr-state",
             ],
-            [
-                "--storage-backend",
-                "postgres",
-                "--postgres-dsn",
-                "postgresql://u:p@localhost/db",
-                "--worm-source",
-                "azure",
-                "--azure-account-url",
-                "https://acct.blob.core.windows.net",
-                "--publisher-backend",
-                "file",
-            ],
         ):
-            bad_cfg = ReconcileGateConfig.from_env_and_args(bad_cfg_args, environ=base_env)
-            if bad_cfg.publisher_backend in ("pubsub", "dapr-state"):
-                bad_cfg = dataclasses.replace(bad_cfg, has_dapr_sidecar=False)
-            with patch("dapr_ledger.reconcile_io.PostgresLedgerStorage"):
-                with self.assertRaises(ValueError):
-                    async with open_gate_resources(bad_cfg):
-                        pass
+            dapr_pub_cfg = ReconcileGateConfig.from_env_and_args(dapr_pub_args, environ=base_env)
+            with self.assertRaisesRegex(ValueError, "requires ReconcileGateConfig.dapr"):
+                dataclasses.replace(dapr_pub_cfg, dapr=None)
 
         # async_main smoke check with empty JSONL and mocked producer storage
         with patch(

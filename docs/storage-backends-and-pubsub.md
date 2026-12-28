@@ -444,7 +444,7 @@ High-volume deployments with hundreds of thousands of entries per year cannot sc
 
 Three watermark backends are available:
 
-- Azure Blob: set `RECONCILE_WATERMARK_BACKEND=azure` and `WATERMARK_CONTAINER=reconcile-state` (a separate non-WORM container writable only by the cron job identity). With `--worm-source azure` and `--mode verify`, the job selects `AzureBlobWormReader` (`walk_blobs` plus targeted `get_record` reads).
+- Azure Blob: set `RECONCILE_WATERMARK_BACKEND=azure` and `WATERMARK_CONTAINER=reconcile-state` (a separate non-WORM container writable only by the cron job identity). With `--worm-source azure` and `--mode verify`, the job selects `AzureBlobWormReader` (`walk_blobs` plus targeted blob point reads).
 - Local JSON file: set `RECONCILE_WATERMARK_BACKEND=file` and `RECONCILE_WATERMARK_FILE=/var/lib/dapr-ledger/watermarks.json`.
 - Dapr State Store: set `RECONCILE_WATERMARK_BACKEND=dapr` and `WATERMARK_STATESTORE_NAME=statestore` (with optional `WATERMARK_KEY_PREFIX`, default `dapr-ledger-wm`).
 

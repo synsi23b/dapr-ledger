@@ -29,6 +29,7 @@ COPY tests ./tests
 COPY tools/ledger-cli ./tools/ledger-cli
 COPY playground ./playground
 COPY scripts ./scripts
+COPY Dockerfile ./Dockerfile
 COPY .dockerignore ./.dockerignore
 COPY .github ./.github
 

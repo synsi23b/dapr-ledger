@@ -9,7 +9,7 @@ import logging.config
 import secrets
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi import Path as PathParam
@@ -82,17 +82,14 @@ def render_dashboard_response() -> HTMLResponse:
     )
 
 
-def _enforce_insecure_settings(
-    problems: list[str], *, insecure_dev: bool, seen: set[str] | None = None
-) -> None:
-    new_problems = [p for p in problems if seen is None or p not in seen]
-    if new_problems and not insecure_dev:
+def _enforce_insecure_settings(problems: list[str], *, insecure_dev: bool) -> None:
+    if problems and not insecure_dev:
         raise ValueError(
             "Refusing to start with insecure settings: "
-            + "; ".join(new_problems)
+            + "; ".join(problems)
             + f". Set {INSECURE_DEV_ENV}=1 for local development only."
         )
-    for problem in new_problems:
+    for problem in problems:
         logger.warning("INSECURE (dev mode): %s", problem)
 
 
@@ -246,16 +243,25 @@ def create_app(
             "APP_API_TOKEN is required (even with DAPR_LEDGER_INSECURE_DEV=1): "
             "set APP_API_TOKEN or pass app_api_token to create_app()."
         )
+    resolved_policy = policy
+    policy_error: ValueError | None = None
+    if resolved_policy is None:
+        try:
+            resolved_policy = cfg.build_policy()
+        except ValueError as exc:
+            policy_error = exc
     problems = insecure_settings(
         storage=storage,
         storage_backend=cfg.storage_backend,
-        auth_mode=authenticator.mode if authenticator is not None else cfg.auth_mode,
+        auth_mode=authenticator.mode if authenticator is not None else cfg.auth.mode,
         key_resolver=key_resolver,
         key_resolver_backend=cfg.key_resolver_backend,
         allowed_vault_hosts=cfg.allowed_vault_hosts,
-        policy=policy,
+        policy=resolved_policy,
     )
     _enforce_insecure_settings(problems, insecure_dev=cfg.insecure_dev)
+    if policy_error is not None:
+        raise policy_error
     owns_storage = storage is None
     owns_key_resolver = key_resolver is None
 
@@ -285,27 +291,10 @@ def create_app(
             resolved_key = key_resolver or cfg.build_key_resolver()
             if owns_key_resolver:
                 stack.push_async_callback(close_resource, resolved_key)
-            resolved_policy = policy or cfg.build_policy()
-            if policy is None:
-                _enforce_insecure_settings(
-                    insecure_settings(
-                        storage=resolved_storage,
-                        storage_backend=cfg.storage_backend,
-                        auth_mode=authenticator.mode
-                        if authenticator is not None
-                        else cfg.auth_mode,
-                        key_resolver=resolved_key,
-                        key_resolver_backend=cfg.key_resolver_backend,
-                        allowed_vault_hosts=cfg.allowed_vault_hosts,
-                        policy=resolved_policy,
-                    ),
-                    insecure_dev=cfg.insecure_dev,
-                    seen=set(problems),
-                )
             receiver = CheckpointReceiver(
                 storage=resolved_storage,
                 key_resolver=resolved_key,
-                policy=resolved_policy,
+                policy=cast(AllowlistPolicy, resolved_policy),
                 attestation_clock_skew_seconds=cfg.attestation_clock_skew_seconds,
                 gap_timeout_seconds=cfg.gap_timeout_seconds,
             )
