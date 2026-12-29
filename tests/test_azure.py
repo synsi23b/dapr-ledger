@@ -272,10 +272,11 @@ class TestAzureHelpersAndEdgeCases(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(injected.closed)
 
         owned = _FakeBlobServiceClient()
-        with patch(
-            "azure.storage.blob.aio.BlobServiceClient.from_connection_string",
-            return_value=owned,
-        ):
+        blob_aio_mod = ModuleType("azure.storage.blob.aio")
+        blob_aio_mod.BlobServiceClient = SimpleNamespace(  # type: ignore[attr-defined]
+            from_connection_string=lambda _conn: owned
+        )
+        with patch.dict(sys.modules, {"azure.storage.blob.aio": blob_aio_mod}):
             async with AzureBlobCheckpointStorage(
                 connection_string="UseDevelopmentStorage=true"
             ) as storage:

@@ -40,8 +40,6 @@ from dapr_ledger.models import (
     StreamSnapshotData,
 )
 from dapr_ledger.reconcile_io import GateTransports, ReconcileGateConfig, open_gate_resources
-from dapr_ledger.reference.auth import AuthConfig
-from dapr_ledger.reference.config import ReferenceConfig, insecure_settings
 from dapr_ledger.signing import SignerKeyResolver, is_authorized_signer, is_supported_algorithm
 from dapr_ledger.testing import InMemoryCheckpointStorage, InMemoryLedgerStorage
 from dapr_ledger.verification import (
@@ -339,11 +337,14 @@ class TestUnsignedPrimitives(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(inc_ok.event.key_id, UNSIGNED_KEY_ID)  # type: ignore[union-attr]
 
-    @unittest.skipUnless(
-        importlib.util.find_spec("fastapi") is not None, "fastapi extra not installed"
+    @unittest.skipIf(
+        importlib.util.find_spec("fastapi") is None or importlib.util.find_spec("jwt") is None,
+        "fastapi/pyjwt not installed",
     )
     def test_reference_insecure_settings_blocks_unsigned_mode(self) -> None:
         from dapr_ledger.reference.app import create_app
+        from dapr_ledger.reference.auth import AuthConfig
+        from dapr_ledger.reference.config import ReferenceConfig, insecure_settings
 
         probs_backend = insecure_settings(
             storage=InMemoryCheckpointStorage(),

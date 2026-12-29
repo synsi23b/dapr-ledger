@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.util
 import tempfile
 import unittest
 from pathlib import Path
@@ -23,7 +24,6 @@ from dapr_ledger.models import (
 )
 from dapr_ledger.receiver_client import CheckpointReceiverClient
 from dapr_ledger.reconcile import Reconciler
-from dapr_ledger.reference.config import ReferenceConfig
 from dapr_ledger.signing import LocalPemKeyResolver, LocalSigner, NoopKeyResolver
 from dapr_ledger.testing import (
     InMemoryCheckpointStorage,
@@ -162,7 +162,13 @@ class TestFinding2FilePolicyLogAndConfig(unittest.IsolatedAsyncioTestCase):
                 await storage.get_ledger_policy("app1", "orders"), frozenset({"sealed"})
             )
 
+    @unittest.skipIf(
+        importlib.util.find_spec("fastapi") is None or importlib.util.find_spec("jwt") is None,
+        "fastapi/pyjwt not installed",
+    )
     def test_reference_config_exposes_checkpoint_policies_file_and_autodetects(self) -> None:
+        from dapr_ledger.reference.config import ReferenceConfig
+
         with tempfile.TemporaryDirectory() as tmp:
             policies = Path(tmp) / "custom-policies.jsonl"
             cfg = ReferenceConfig.from_env({"CHECKPOINT_POLICIES_FILE": str(policies)})
@@ -863,8 +869,14 @@ class TestFinding6ForbidUnsignedAndUnusedReceiverUrl(unittest.TestCase):
             self.assertFalse(pol.reload(force=True))
             self.assertFalse(pol.config.apps["app1"].allow_unsigned)
 
+    @unittest.skipIf(
+        importlib.util.find_spec("fastapi") is None or importlib.util.find_spec("jwt") is None,
+        "fastapi/pyjwt not installed",
+    )
     def test_reference_config_sets_forbid_unsigned_outside_insecure_dev(self) -> None:
         import json
+
+        from dapr_ledger.reference.config import ReferenceConfig
 
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "allowlist.json"
