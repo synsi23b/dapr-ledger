@@ -214,54 +214,25 @@ def format_prometheus_metrics(summary: MetricsSummary) -> str:
     return "\n".join(lines) + "\n"
 
 
-def create_app(
-    *,
-    storage: CheckpointStorage | None = None,
-    key_resolver: KeyResolver | None = None,
-    policy: AllowlistPolicy | None = None,
-    authenticator: Authenticator | None = None,
-    pubsub_name: str | None = None,
-    ledger_topic: str | None = None,
-    app_api_token: str | None = None,
-    read_role: str | None = None,
-    readyz_fail_on_halted: bool | None = None,
-    dashboard_enabled: bool | None = None,
-    live_stats: LiveStatsCollector | None = None,
-    config: ReferenceConfig | None = None,
-) -> FastAPI:
-    """Create the reference FastAPI Checkpoint Receiver application.
+def _validate_path_ids(app_id: str, ledger_id: str, stream_key: str) -> None:
+    try:
+        validate_identifier(app_id, field_name="app_id")
+        validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
+        validate_identifier(stream_key, field_name="stream_key")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    Requires APP_API_TOKEN (or an explicit non-empty app_api_token argument) in all modes,
-    including DAPR_LEDGER_INSECURE_DEV=1. Refuses other insecure settings (in-memory storage,
-    dev auth modes) unless DAPR_LEDGER_INSECURE_DEV=1 is set.
-    """
-    cfg = config or ReferenceConfig.from_env()
-    raw_app_api_token = app_api_token if app_api_token is not None else cfg.app_api_token
-    resolved_app_api_token = (raw_app_api_token or "").strip()
-    if not resolved_app_api_token:
-        raise ValueError(
-            "APP_API_TOKEN is required (even with DAPR_LEDGER_INSECURE_DEV=1): "
-            "set APP_API_TOKEN or pass app_api_token to create_app()."
-        )
-    resolved_policy = policy
-    policy_error: ValueError | None = None
-    if resolved_policy is None:
-        try:
-            resolved_policy = cfg.build_policy()
-        except ValueError as exc:
-            policy_error = exc
-    problems = insecure_settings(
-        storage=storage,
-        storage_backend=cfg.storage_backend,
-        auth_mode=authenticator.mode if authenticator is not None else cfg.auth.mode,
-        key_resolver=key_resolver,
-        key_resolver_backend=cfg.key_resolver_backend,
-        allowed_vault_hosts=cfg.allowed_vault_hosts,
-        policy=resolved_policy,
-    )
-    _enforce_insecure_settings(problems, insecure_dev=cfg.insecure_dev)
-    if policy_error is not None:
-        raise policy_error
+
+def _build_lifespan(
+    *,
+    cfg: ReferenceConfig,
+    storage: CheckpointStorage | None,
+    key_resolver: KeyResolver | None,
+    resolved_policy: AllowlistPolicy,
+    authenticator: Authenticator | None,
+    pubsub_name: str | None,
+    ledger_topic: str | None,
+):
     owns_storage = storage is None
     owns_key_resolver = key_resolver is None
 
@@ -294,7 +265,7 @@ def create_app(
             receiver = CheckpointReceiver(
                 storage=resolved_storage,
                 key_resolver=resolved_key,
-                policy=cast(AllowlistPolicy, resolved_policy),
+                policy=resolved_policy,
                 attestation_clock_skew_seconds=cfg.attestation_clock_skew_seconds,
                 gap_timeout_seconds=cfg.gap_timeout_seconds,
             )
@@ -305,19 +276,10 @@ def create_app(
             app.state.authenticator = authenticator or cfg.build_authenticator()
             yield
 
-    app = FastAPI(
-        title="dapr-ledger-checkpoint",
-        description="Reference WORM Checkpoint Receiver powered by dapr-ledger.",
-        version=__version__,
-        lifespan=lifespan,
-    )
-    app.state.app_api_token = resolved_app_api_token
-    app.state.read_role = (read_role.strip() or None) if read_role is not None else cfg.read_role
-    app.state.readyz_fail_on_halted = (
-        cfg.readyz_fail_on_halted if readyz_fail_on_halted is None else readyz_fail_on_halted
-    )
-    app.state.live_stats = live_stats or LiveStatsCollector()
+    return lifespan
 
+
+def _register_operational_routes(app: FastAPI, *, dashboard_enabled: bool) -> None:
     @app.exception_handler(StorageUnavailableError)
     async def _storage_unavailable_handler(_request: Request, _exc: StorageUnavailableError):
         return JSONResponse(
@@ -329,10 +291,7 @@ def create_app(
     async def health():
         return {"status": "ok", "service": "dapr-ledger-checkpoint"}
 
-    resolved_dashboard_enabled = (
-        cfg.dashboard_enabled if dashboard_enabled is None else dashboard_enabled
-    )
-    if resolved_dashboard_enabled:
+    if dashboard_enabled:
 
         @app.get("/dashboard", include_in_schema=False)
         @app.get("/dashboard/", include_in_schema=False)
@@ -373,18 +332,8 @@ def create_app(
             },
         )
 
-    mount_dapr_pubsub(
-        app,
-        DaprPubSubRoute(
-            handler=lambda request: request.app.state.observed_handler,
-            pubsub_name=pubsub_name or cfg.pubsub_name,
-            topic=ledger_topic or cfg.ledger_topic,
-            route="/events/ledger-entries",
-        ),
-        app_api_token=lambda request: getattr(request.app.state, "app_api_token", None),
-        max_event_bytes=MAX_EVENT_BYTES,
-    )
 
+def _register_api_routes(app: FastAPI) -> None:
     @app.get("/metrics", response_model=MetricsSummary)
     async def get_metrics(
         request: Request,
@@ -414,14 +363,6 @@ def create_app(
             format_prometheus_metrics(summary),
             media_type="text/plain; version=0.0.4; charset=utf-8",
         )
-
-    def _validate_path_ids(app_id: str, ledger_id: str, stream_key: str) -> None:
-        try:
-            validate_identifier(app_id, field_name="app_id")
-            validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
-            validate_identifier(stream_key, field_name="stream_key")
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.get("/checkpoints", response_model=StreamCursorPage)
     async def list_stream_cursors(
@@ -500,6 +441,93 @@ def create_app(
         receiver: CheckpointReceiver = request.app.state.receiver
         return await receiver.list_incidents(limit=limit)
 
+
+def create_app(
+    *,
+    storage: CheckpointStorage | None = None,
+    key_resolver: KeyResolver | None = None,
+    policy: AllowlistPolicy | None = None,
+    authenticator: Authenticator | None = None,
+    pubsub_name: str | None = None,
+    ledger_topic: str | None = None,
+    app_api_token: str | None = None,
+    read_role: str | None = None,
+    readyz_fail_on_halted: bool | None = None,
+    dashboard_enabled: bool | None = None,
+    live_stats: LiveStatsCollector | None = None,
+    config: ReferenceConfig | None = None,
+) -> FastAPI:
+    """Create the reference FastAPI Checkpoint Receiver application.
+
+    Requires APP_API_TOKEN (or an explicit non-empty app_api_token argument) in all modes,
+    including DAPR_LEDGER_INSECURE_DEV=1. Refuses other insecure settings (in-memory storage,
+    dev auth modes) unless DAPR_LEDGER_INSECURE_DEV=1 is set.
+    """
+    cfg = config or ReferenceConfig.from_env()
+    raw_app_api_token = app_api_token if app_api_token is not None else cfg.app_api_token
+    resolved_app_api_token = (raw_app_api_token or "").strip()
+    if not resolved_app_api_token:
+        raise ValueError(
+            "APP_API_TOKEN is required (even with DAPR_LEDGER_INSECURE_DEV=1): "
+            "set APP_API_TOKEN or pass app_api_token to create_app()."
+        )
+    resolved_policy = policy
+    policy_error: ValueError | None = None
+    if resolved_policy is None:
+        try:
+            resolved_policy = cfg.build_policy()
+        except ValueError as exc:
+            policy_error = exc
+    problems = insecure_settings(
+        storage=storage,
+        storage_backend=cfg.storage_backend,
+        auth_mode=authenticator.mode if authenticator is not None else cfg.auth.mode,
+        key_resolver=key_resolver,
+        key_resolver_backend=cfg.key_resolver_backend,
+        allowed_vault_hosts=cfg.allowed_vault_hosts,
+        policy=resolved_policy,
+    )
+    _enforce_insecure_settings(problems, insecure_dev=cfg.insecure_dev)
+    if policy_error is not None:
+        raise policy_error
+
+    app = FastAPI(
+        title="dapr-ledger-checkpoint",
+        description="Reference WORM Checkpoint Receiver powered by dapr-ledger.",
+        version=__version__,
+        lifespan=_build_lifespan(
+            cfg=cfg,
+            storage=storage,
+            key_resolver=key_resolver,
+            resolved_policy=cast(AllowlistPolicy, resolved_policy),
+            authenticator=authenticator,
+            pubsub_name=pubsub_name,
+            ledger_topic=ledger_topic,
+        ),
+    )
+    app.state.app_api_token = resolved_app_api_token
+    app.state.read_role = (read_role.strip() or None) if read_role is not None else cfg.read_role
+    app.state.readyz_fail_on_halted = (
+        cfg.readyz_fail_on_halted if readyz_fail_on_halted is None else readyz_fail_on_halted
+    )
+    app.state.live_stats = live_stats or LiveStatsCollector()
+
+    resolved_dashboard_enabled = (
+        cfg.dashboard_enabled if dashboard_enabled is None else dashboard_enabled
+    )
+    _register_operational_routes(app, dashboard_enabled=resolved_dashboard_enabled)
+    mount_dapr_pubsub(
+        app,
+        DaprPubSubRoute(
+            handler=lambda request: request.app.state.observed_handler,
+            pubsub_name=pubsub_name or cfg.pubsub_name,
+            topic=ledger_topic or cfg.ledger_topic,
+            route="/events/ledger-entries",
+        ),
+        app_api_token=lambda request: getattr(request.app.state, "app_api_token", None),
+        max_event_bytes=MAX_EVENT_BYTES,
+    )
+    _register_api_routes(app)
     return app
 
 

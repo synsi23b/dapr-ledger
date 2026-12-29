@@ -8,13 +8,63 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-try:
-    from tests.test_sloc import ADAPTER_SLOC_BUDGET, CORE_SLOC_BUDGET
-except ImportError:
-    from test_sloc import ADAPTER_SLOC_BUDGET, CORE_SLOC_BUDGET
-
 SRC_DIR = Path(__file__).resolve().parents[1] / "src" / "dapr_ledger"
 PACKAGE_NAME = "dapr_ledger"
+
+# Architectural layer classification for top-level modules in src/dapr_ledger/.
+# Core modules contain the protocol, crypto, state-machine, and runtime kernel and
+# must not import adapter or reference modules.
+CORE_MODULES: frozenset[str] = frozenset(
+    {
+        "__init__.py",
+        "_internal.py",
+        "allowlist.py",
+        "attestation.py",
+        "checkpoint.py",
+        "dapr_http.py",
+        "errors.py",
+        "incidents.py",
+        "jcs.py",
+        "ledger.py",
+        "models.py",
+        "outbox.py",
+        "policy.py",
+        "publisher.py",
+        "receiver_policy.py",
+        "registry.py",
+        "schema.py",
+        "signing.py",
+        "storage.py",
+        "stream_verifier.py",
+        "verification.py",
+        "version.py",
+        "worm_state.py",
+    }
+)
+
+# Backend/storage adapters, consumer/framework adapters, reconciler/WORM tooling,
+# and test doubles. Adapter modules may import core modules, never reference/.
+ADAPTER_MODULES: frozenset[str] = frozenset(
+    {
+        "_reconcile_eval.py",
+        "azure.py",
+        "config.py",
+        "dapr_state.py",
+        "fastapi.py",
+        "file_storage.py",
+        "mongo.py",
+        "postgres.py",
+        "receiver_client.py",
+        "reconcile.py",
+        "reconcile_io.py",
+        "subscriber.py",
+        "testing.py",
+        "watermark.py",
+        "worm.py",
+        "worm_publisher.py",
+        "worm_readers.py",
+    }
+)
 
 ImportKind = Literal["top_level", "type_checking", "local"]
 
@@ -507,11 +557,33 @@ class TestPackageImports(unittest.TestCase):
                 f"{PACKAGE_NAME}:\n{details}"
             )
 
+    def test_module_classification_is_disjoint_and_complete(self) -> None:
+        overlap = CORE_MODULES & ADAPTER_MODULES
+        self.assertEqual(overlap, set(), f"Modules listed in both layers: {sorted(overlap)}")
+
+        actual_files = {p.name for p in SRC_DIR.glob("*.py")}
+        classified = CORE_MODULES | ADAPTER_MODULES
+
+        unclassified = sorted(actual_files - classified)
+        if unclassified:
+            self.fail(
+                f"Unclassified top-level module(s) in src/dapr_ledger: {', '.join(unclassified)}. "
+                "Register each new top-level module in CORE_MODULES or ADAPTER_MODULES in "
+                "tests/test_imports.py."
+            )
+
+        stale = sorted(classified - actual_files)
+        if stale:
+            self.fail(
+                f"Removed module(s) still listed in CORE_MODULES/ADAPTER_MODULES: "
+                f"{', '.join(stale)}. Remove them from tests/test_imports.py."
+            )
+
     def test_core_modules_do_not_import_adapters_or_reference(self) -> None:
         core_modules = {
-            f"{PACKAGE_NAME}.{name[:-3]}" for name in CORE_SLOC_BUDGET if name != "__init__.py"
+            f"{PACKAGE_NAME}.{name[:-3]}" for name in CORE_MODULES if name != "__init__.py"
         }
-        adapter_modules = {f"{PACKAGE_NAME}.{name[:-3]}" for name in ADAPTER_SLOC_BUDGET}
+        adapter_modules = {f"{PACKAGE_NAME}.{name[:-3]}" for name in ADAPTER_MODULES}
         reference_modules = {
             m
             for m in self.modules
@@ -531,7 +603,7 @@ class TestPackageImports(unittest.TestCase):
             )
 
     def test_adapter_modules_do_not_import_reference(self) -> None:
-        adapter_modules = {f"{PACKAGE_NAME}.{name[:-3]}" for name in ADAPTER_SLOC_BUDGET}
+        adapter_modules = {f"{PACKAGE_NAME}.{name[:-3]}" for name in ADAPTER_MODULES}
         reference_modules = {
             m
             for m in self.modules

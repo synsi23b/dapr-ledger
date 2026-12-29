@@ -277,6 +277,88 @@ class DaprStateLedgerStorage(DaprClientMixin, LedgerStorage):
         except PreconditionFailedError:
             return False
 
+    async def _find_behind_streams(
+        self, ledger_id: str, streams: Sequence[str], meta: dict[str, str]
+    ) -> list[tuple[str, int, PublishCursor]]:
+        head_keys = [self.head_key(ledger_id, sk) for sk in streams]
+        cursor_keys = [self.pub_cursor_key(ledger_id, sk) for sk in streams]
+        fetched_meta = await self._http.state_bulk_get(
+            self.store_name, head_keys + cursor_keys, metadata=meta, chunk_size=_SCAN_WAVE_SIZE
+        )
+        behind: list[tuple[str, int, PublishCursor]] = []
+        for sk, hkey, ckey in zip(streams, head_keys, cursor_keys, strict=True):
+            head_ver = _parse_head_version(fetched_meta.get(hkey))
+            if head_ver is None:
+                continue
+            cursor = PublishCursor.from_raw(fetched_meta.get(ckey))
+            if cursor.published_through < head_ver:
+                behind.append((sk, head_ver, cursor))
+        return behind
+
+    def _collect_wave_keys(
+        self, ledger_id: str, wave_active: list[list[Any]], wave_size: int
+    ) -> tuple[list[str], list[tuple[list[Any], list[str]]]]:
+        wave_keys: list[str] = []
+        wave_spans: list[tuple[list[Any], list[str]]] = []
+        for st in wave_active:
+            sk, head_ver, cur_v, extra = st
+            skeys: list[str] = []
+            while cur_v <= head_ver and len(skeys) < wave_size:
+                if cur_v not in extra:
+                    skeys.append(self.entry_key(ledger_id, sk, cur_v))
+                cur_v += 1
+            st[2] = cur_v
+            if skeys:
+                wave_keys.extend(skeys)
+                wave_spans.append((st, skeys))
+        return wave_keys, wave_spans
+
+    async def _probe_empty_streams(
+        self,
+        ledger_id: str,
+        empty_streams: list[list[Any]],
+        meta: dict[str, str],
+    ) -> list[list[Any]]:
+        probe_keys = [self.entry_key(ledger_id, st[0], st[1]) for st in empty_streams]
+        probed = await self._http.state_bulk_get(
+            self.store_name, probe_keys, metadata=meta, chunk_size=_SCAN_WAVE_SIZE
+        )
+        recovered: list[list[Any]] = []
+        for st, pkey in zip(empty_streams, probe_keys, strict=True):
+            if isinstance(probed.get(pkey), dict):
+                st[2] = max(st[2], st[1] - _SCAN_WAVE_SIZE + 1)
+                recovered.append(st)
+        return recovered
+
+    def _process_wave_results(
+        self,
+        wave_spans: list[tuple[list[Any], list[str]]],
+        fetched: dict[str, Any],
+        *,
+        limit: int | None,
+        by_stream: dict[str, list[StoredEntry]],
+    ) -> tuple[list[list[Any]], list[list[Any]], list[list[StoredEntry]]]:
+        next_active: list[list[Any]] = []
+        empty_streams: list[list[Any]] = []
+        found_by_stream: list[list[StoredEntry]] = []
+        for st, skeys in wave_spans:
+            sk, head_ver, cur_v, _extra = st
+            found_docs = [
+                deserialize_stored_entry(doc)
+                for k in skeys
+                if isinstance((doc := fetched.get(k)), dict)
+            ]
+            if found_docs:
+                if limit is None:
+                    by_stream.setdefault(sk, []).extend(found_docs)
+                else:
+                    found_by_stream.append(found_docs)
+                if cur_v <= head_ver:
+                    next_active.append(st)
+            elif cur_v <= head_ver:
+                empty_streams.append(st)
+        return next_active, empty_streams, found_by_stream
+
     async def list_unpublished(
         self,
         ledger_id: str,
@@ -297,19 +379,7 @@ class DaprStateLedgerStorage(DaprClientMixin, LedgerStorage):
         if not streams:
             return []
         meta = state_ledger_metadata(ledger_id)
-        head_keys = [self.head_key(ledger_id, sk) for sk in streams]
-        cursor_keys = [self.pub_cursor_key(ledger_id, sk) for sk in streams]
-        fetched_meta = await self._http.state_bulk_get(
-            self.store_name, head_keys + cursor_keys, metadata=meta, chunk_size=_SCAN_WAVE_SIZE
-        )
-        behind: list[tuple[str, int, PublishCursor]] = []
-        for sk, hkey, ckey in zip(streams, head_keys, cursor_keys, strict=True):
-            head_ver = _parse_head_version(fetched_meta.get(hkey))
-            if head_ver is None:
-                continue
-            cursor = PublishCursor.from_raw(fetched_meta.get(ckey))
-            if cursor.published_through < head_ver:
-                behind.append((sk, head_ver, cursor))
+        behind = await self._find_behind_streams(ledger_id, streams, meta)
         if not behind:
             return []
         active: list[list[Any]] = [
@@ -321,58 +391,24 @@ class DaprStateLedgerStorage(DaprClientMixin, LedgerStorage):
         while active and (limit is None or len(entries) < limit):
             remaining = (limit - len(entries)) if limit is not None else None
             wave_active = active[:remaining] if remaining is not None else active
-            rest_active = active[remaining:] if remaining is not None else []
+            next_active: list[list[Any]] = list(active[remaining:]) if remaining is not None else []
             wave_size = (
                 min(_SCAN_WAVE_SIZE, max(remaining, 64))
                 if remaining is not None
                 else _SCAN_WAVE_SIZE
             )
-            wave_keys: list[str] = []
-            wave_spans: list[tuple[list[Any], list[str]]] = []
-            for st in wave_active:
-                sk, head_ver, cur_v, extra = st
-                skeys: list[str] = []
-                while cur_v <= head_ver and len(skeys) < wave_size:
-                    if cur_v not in extra:
-                        skeys.append(self.entry_key(ledger_id, sk, cur_v))
-                    cur_v += 1
-                st[2] = cur_v
-                if skeys:
-                    wave_keys.extend(skeys)
-                    wave_spans.append((st, skeys))
+            wave_keys, wave_spans = self._collect_wave_keys(ledger_id, wave_active, wave_size)
             if not wave_keys:
                 break
             fetched = await self._http.state_bulk_get(
                 self.store_name, wave_keys, metadata=meta, chunk_size=_SCAN_WAVE_SIZE
             )
-            empty_streams: list[list[Any]] = []
-            found_by_stream: list[list[StoredEntry]] = []
-            next_active: list[list[Any]] = list(rest_active)
-            for st, skeys in wave_spans:
-                sk, head_ver, cur_v, _extra = st
-                found_docs = [
-                    deserialize_stored_entry(doc)
-                    for k in skeys
-                    if isinstance((doc := fetched.get(k)), dict)
-                ]
-                if found_docs:
-                    if limit is None:
-                        by_stream.setdefault(sk, []).extend(found_docs)
-                    else:
-                        found_by_stream.append(found_docs)
-                    if cur_v <= head_ver:
-                        next_active.append(st)
-                elif cur_v <= head_ver:
-                    empty_streams.append(st)
+            more_active, empty_streams, found_by_stream = self._process_wave_results(
+                wave_spans, fetched, limit=limit, by_stream=by_stream
+            )
+            next_active.extend(more_active)
             if empty_streams:
-                probe_keys = [self.entry_key(ledger_id, st[0], st[1]) for st in empty_streams]
-                probed = await self._http.state_bulk_get(
-                    self.store_name, probe_keys, metadata=meta, chunk_size=_SCAN_WAVE_SIZE
-                )
-                for st, pkey in zip(empty_streams, probe_keys, strict=True):
-                    if isinstance(probed.get(pkey), dict):
-                        st[2] = max(st[2], st[1] - _SCAN_WAVE_SIZE + 1)
-                        next_active.append(st)
+                next_active.extend(await self._probe_empty_streams(ledger_id, empty_streams, meta))
             if limit is not None and found_by_stream:
                 entries.extend(interleave_round_robin(found_by_stream, limit=limit - len(entries)))
                 if len(entries) >= limit:

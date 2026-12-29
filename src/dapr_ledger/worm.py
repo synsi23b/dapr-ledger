@@ -308,6 +308,44 @@ async def probe_stream_tail(
     )
 
 
+async def _fill_probe_span(
+    prober: _BoundedVersionProber, start: int, stop: int, missing: set[int]
+) -> None:
+    needed = sum(
+        1 for ver in range(start, stop) if ver not in prober.fetched and ver not in prober.absent
+    )
+    if needed > prober._probes_left:
+        raise StorageUnavailableError(prober._budget_message)
+    for ver in range(start, stop):
+        if await prober.probe(ver) is None:
+            missing.add(ver)
+
+
+async def _probe_version_candidates(
+    prober: _BoundedVersionProber,
+    versions: Iterable[int],
+    *,
+    start_ver: int | None,
+    end_ver: int,
+    missing: set[int] | None,
+) -> tuple[int | None, int]:
+    for ver in versions:
+        if not (isinstance(ver, int) and not isinstance(ver, bool) and ver >= 1):
+            continue
+        if start_ver is not None and start_ver <= ver <= end_ver:
+            continue
+        found = await prober.probe(ver)
+        if found is not None:
+            rec_start = (
+                found.start_version if isinstance(found, CheckpointRecord) else found.entry.version
+            )
+            start_ver = rec_start if start_ver is None else min(start_ver, rec_start)
+            end_ver = max(end_ver, found.entry.version)
+        elif missing is not None:
+            missing.add(ver)
+    return start_ver, end_ver
+
+
 async def probe_full_stream(
     fetch_one: Callable[[int], Awaitable[WormRecord | None]],
     *,
@@ -346,47 +384,25 @@ async def probe_full_stream(
     start_ver: int | None = None
     end_ver = 0
 
-    def _adopt(rec: WormRecord) -> None:
-        nonlocal start_ver, end_ver
+    for rec in initial_records:
+        prober.seed(rec)
         rec_start = rec.start_version if isinstance(rec, CheckpointRecord) else rec.entry.version
         start_ver = rec_start if start_ver is None else min(start_ver, rec_start)
         end_ver = max(end_ver, rec.entry.version)
 
-    for rec in initial_records:
-        prober.seed(rec)
-        _adopt(rec)
-
-    for req_ver in required_versions:
-        if isinstance(req_ver, int) and not isinstance(req_ver, bool) and req_ver >= 1:
-            if not (start_ver is not None and start_ver <= req_ver <= end_ver):
-                found = await prober.probe(req_ver)
-                if found is not None:
-                    _adopt(found)
-                else:
-                    missing.add(req_ver)
-
-    for cand in seed_versions:
-        if isinstance(cand, int) and not isinstance(cand, bool) and cand >= 1:
-            if not (start_ver is not None and start_ver <= cand <= end_ver):
-                found = await prober.probe(cand)
-                if found is not None:
-                    _adopt(found)
+    start_ver, end_ver = await _probe_version_candidates(
+        prober, required_versions, start_ver=start_ver, end_ver=end_ver, missing=missing
+    )
+    start_ver, end_ver = await _probe_version_candidates(
+        prober, seed_versions, start_ver=start_ver, end_ver=end_ver, missing=None
+    )
 
     if start_ver is None or not prober.fetched:
         return (), tuple(sorted(missing))
 
     end_ver = await prober.scan_upward(end_ver)
     # Fail fast before issuing gap probes if the remaining budget cannot cover the span.
-    span_needed = sum(
-        1
-        for ver in range(start_ver, end_ver + 1)
-        if ver not in prober.fetched and ver not in prober.absent
-    )
-    if span_needed > prober._probes_left:
-        raise StorageUnavailableError(prober._budget_message)
-    for ver in range(start_ver, end_ver + 1):
-        if await prober.probe(ver) is None:
-            missing.add(ver)
+    await _fill_probe_span(prober, start_ver, end_ver + 1, missing)
 
     if check_checkpoint_bounds:
         min_rec_start = min(
@@ -396,16 +412,7 @@ async def probe_full_stream(
         )
         if min_rec_start < start_ver:
             if await prober.probe(min_rec_start) is not None:
-                prefix_needed = sum(
-                    1
-                    for ver in range(min_rec_start, start_ver)
-                    if ver not in prober.fetched and ver not in prober.absent
-                )
-                if prefix_needed > prober._probes_left:
-                    raise StorageUnavailableError(prober._budget_message)
-                for ver in range(min_rec_start, start_ver):
-                    if await prober.probe(ver) is None:
-                        missing.add(ver)
+                await _fill_probe_span(prober, min_rec_start, start_ver, missing)
             else:
                 missing.add(min_rec_start)
 
@@ -654,73 +661,53 @@ def _records_equivalent(a: WormRecord, b: WormRecord) -> bool:
     return checkpoint_records_equivalent(a, b)  # type: ignore[arg-type]
 
 
-async def verify_stream_checkpoints(
+def _validate_verify_anchor(
+    anchor: tuple[int, str, str | None],
     records: Sequence[WormRecord],
     *,
     app_id: str,
     ledger_id: str,
     stream_key: str,
-    key_resolver: KeyResolver,
-    policy: AllowlistPolicy | None = None,
-    expected_app_id: str | None = None,
-    expected_ledger_id: str | None = None,
-    expected_stream_key: str | None = None,
-    allowed_key_ids: Collection[str] | None = None,
-    sources: Sequence[str] | None = None,
-    anchor: tuple[int, str, str | None] | None = None,
-) -> StreamVerificationResult:
-    """Verify all WORM checkpoints or direct events for a single stream."""
-    if sources is not None and len(sources) != len(records):
-        raise ValueError("sources length must match records length")
-    if anchor is not None:
-        a_ver, a_eh, a_cp = anchor
-        if isinstance(a_ver, bool) or not isinstance(a_ver, int) or a_ver < 1:
-            raise ValueError("anchor version must be an int >= 1")
-        if not isinstance(a_eh, str) or not a_eh:
-            raise ValueError("anchor entry_hash must be a non-empty string")
-        if not records:
-            return StreamVerificationResult(
-                report=WormStreamReport(
-                    app_id=app_id,
-                    ledger_id=ledger_id,
-                    stream_key=stream_key,
-                    valid=True,
-                    record_count=0,
-                    start_version=None,
-                    last_version=a_ver,
-                    last_entry_hash=a_eh,
-                    last_checkpoint_hash=a_cp,
-                    issues=[],
-                ),
-                records_by_version={},
-                reasons_by_version={},
-                all_reasons=[],
-            )
-
-    has_direct = any(isinstance(r, LedgerEntryAppendedEvent) for r in records)
-    has_cp = any(isinstance(r, CheckpointRecord) for r in records)
-    if has_direct and has_cp:
-        issue = WormRecordIssue(
-            source=sources[0] if sources else "stream",
-            app_id=app_id,
-            ledger_id=ledger_id,
-            stream_key=stream_key,
-            reasons=["mixed_worm_record_formats"],
-        )
+) -> StreamVerificationResult | None:
+    a_ver, a_eh, a_cp = anchor
+    if isinstance(a_ver, bool) or not isinstance(a_ver, int) or a_ver < 1:
+        raise ValueError("anchor version must be an int >= 1")
+    if not isinstance(a_eh, str) or not a_eh:
+        raise ValueError("anchor entry_hash must be a non-empty string")
+    if not records:
         return StreamVerificationResult(
             report=WormStreamReport(
                 app_id=app_id,
                 ledger_id=ledger_id,
                 stream_key=stream_key,
-                valid=False,
-                record_count=len(records),
-                issues=[issue],
+                valid=True,
+                record_count=0,
+                start_version=None,
+                last_version=a_ver,
+                last_entry_hash=a_eh,
+                last_checkpoint_hash=a_cp,
+                issues=[],
             ),
             records_by_version={},
             reasons_by_version={},
-            all_reasons=["mixed_worm_record_formats"],
+            all_reasons=[],
         )
+    return None
 
+
+def _dedupe_worm_records(
+    records: Sequence[WormRecord],
+    sources: Sequence[str] | None,
+    *,
+    app_id: str,
+    ledger_id: str,
+    stream_key: str,
+) -> tuple[
+    list[tuple[str, WormRecord]],
+    list[WormRecordIssue],
+    dict[int, list[str]],
+    list[str],
+]:
     items_sorted = sorted(
         (
             (idx, sources[idx] if sources is not None else f"record:{idx}", rec)
@@ -728,12 +715,9 @@ async def verify_stream_checkpoints(
         ),
         key=lambda triple: (triple[2].entry.version, triple[0]),
     )
-    allowed_set = frozenset(allowed_key_ids) if allowed_key_ids is not None else None
     issues: list[WormRecordIssue] = []
     reasons_by_version: dict[int, list[str]] = {}
     all_reasons: list[str] = []
-
-    seen_by_version: dict[int, CheckpointRecord] = {}
     seen_raw: dict[int, WormRecord] = {}
     unique_items: list[tuple[str, WormRecord]] = []
     for _, src, rec in items_sorted:
@@ -760,6 +744,278 @@ async def verify_stream_checkpoints(
             continue
         seen_raw[ver] = rec
         unique_items.append((src, rec))
+    return unique_items, issues, reasons_by_version, all_reasons
+
+
+def _verify_direct_record(
+    raw_rec: LedgerEntryAppendedEvent,
+    *,
+    idx: int,
+    anchor: tuple[int, str, str | None] | None,
+    stream_start_version: int | None,
+    prev_version: int | None,
+    prev_entry_hash: str | None,
+    prev_checkpoint_hash: str | None,
+    policy: AllowlistPolicy | None,
+    app_id: str,
+    ledger_id: str,
+    stream_key: str,
+    reasons: list[str],
+) -> tuple[CheckpointRecord, int | None]:
+    entry = raw_rec.entry
+    ver = entry.version
+    if raw_rec.event_version != 1:
+        reasons.append(f"unsupported_event_version:{raw_rec.event_version}")
+    is_reset = False
+    if idx == 0 and anchor is None:
+        stream_start_version = ver
+        if ver == 1 and entry.prev_hash is not None:
+            reasons.append("invalid_genesis_prev_hash")
+        elif ver > 1 and not entry.prev_hash:
+            reasons.append("invalid_non_genesis_prev_hash")
+        if policy is not None:
+            pinned = policy.expected_start_version(app_id, ledger_id, stream_key)
+            if pinned is not None and ver != pinned:
+                reasons.append(f"start_version_below_pin:expected_{pinned}_got_{ver}")
+    else:
+        if idx == 0:
+            stream_start_version = 1
+            if anchor is not None and anchor[2] is not None:
+                reasons.append("mixed_worm_record_formats")
+        expected_ver = (prev_version + 1) if prev_version is not None else ver
+        if ver != expected_ver:
+            reasons.append(f"version_gap:expected_{expected_ver}_got_{ver}")
+        if entry.prev_hash is None and entry.allow_chain_reset:
+            if policy is not None and not policy.allows_chain_reset(app_id, ledger_id):
+                reasons.append("chain_reset_not_allowed")
+            else:
+                is_reset = True
+        elif entry.prev_hash != prev_entry_hash:
+            reasons.append("prev_hash_mismatch")
+    rec = direct_event_to_checkpoint(
+        raw_rec,
+        start_version=stream_start_version or ver,
+        prev_checkpoint_hash=prev_checkpoint_hash,
+        chain_reset=is_reset,
+    )
+    return rec, stream_start_version
+
+
+def _verify_checkpoint_genesis(
+    rec: CheckpointRecord,
+    *,
+    policy: AllowlistPolicy | None,
+    app_id: str,
+    ledger_id: str,
+    stream_key: str,
+    reasons: list[str],
+) -> int:
+    entry = rec.entry
+    ver = entry.version
+    if rec.chain_reset:
+        reasons.append("invalid_genesis_chain_reset")
+    if ver != rec.start_version:
+        reasons.append(f"start_version_mismatch:expected_{rec.start_version}_got_{ver}")
+    if rec.prev_checkpoint_hash is not None:
+        reasons.append("invalid_genesis_prev_checkpoint_hash")
+    if ver == 1 and entry.prev_hash is not None:
+        reasons.append("invalid_genesis_prev_hash")
+    elif ver > 1 and not entry.prev_hash:
+        reasons.append("invalid_non_genesis_prev_hash")
+    if policy is not None:
+        pinned = policy.expected_start_version(app_id, ledger_id, stream_key)
+        if pinned is not None and rec.start_version != pinned:
+            reasons.append(f"start_version_below_pin:expected_{pinned}_got_{rec.start_version}")
+    return rec.start_version
+
+
+def _verify_checkpoint_link(
+    rec: CheckpointRecord,
+    *,
+    idx: int,
+    anchor: tuple[int, str, str | None] | None,
+    stream_start_version: int | None,
+    prev_version: int | None,
+    prev_entry_hash: str | None,
+    prev_checkpoint_hash: str | None,
+    reasons: list[str],
+) -> int | None:
+    entry = rec.entry
+    ver = entry.version
+    if idx == 0:
+        stream_start_version = rec.start_version
+        if anchor is not None and rec.start_version > anchor[0]:
+            reasons.append(f"start_version_changed:expected_{anchor[0]}_got_{rec.start_version}")
+    elif rec.start_version != stream_start_version:
+        reasons.append(
+            f"start_version_changed:expected_{stream_start_version}_got_{rec.start_version}"
+        )
+    expected_ver = (prev_version + 1) if prev_version is not None else ver
+    if ver != expected_ver:
+        reasons.append(f"version_gap:expected_{expected_ver}_got_{ver}")
+    if rec.chain_reset:
+        if entry.prev_hash is not None:
+            reasons.append("invalid_chain_reset_prev_hash")
+        if not entry.allow_chain_reset:
+            reasons.append("chain_reset_not_opted_in")
+    elif entry.prev_hash != prev_entry_hash:
+        reasons.append("prev_hash_mismatch")
+    if anchor is not None and idx == 0 and anchor[2] is None:
+        reasons.append("missing_anchor_checkpoint_hash")
+    elif rec.prev_checkpoint_hash != prev_checkpoint_hash:
+        reasons.append("prev_checkpoint_hash_mismatch")
+    return stream_start_version
+
+
+def _verify_checkpoint_record(
+    rec: CheckpointRecord,
+    *,
+    idx: int,
+    anchor: tuple[int, str, str | None] | None,
+    stream_start_version: int | None,
+    prev_version: int | None,
+    prev_entry_hash: str | None,
+    prev_checkpoint_hash: str | None,
+    policy: AllowlistPolicy | None,
+    app_id: str,
+    ledger_id: str,
+    stream_key: str,
+    reasons: list[str],
+) -> int | None:
+    if rec.format_version != 1:
+        reasons.append(f"unsupported_format_version:{rec.format_version}")
+    if idx == 0 and anchor is None:
+        stream_start_version = _verify_checkpoint_genesis(
+            rec,
+            policy=policy,
+            app_id=app_id,
+            ledger_id=ledger_id,
+            stream_key=stream_key,
+            reasons=reasons,
+        )
+    else:
+        stream_start_version = _verify_checkpoint_link(
+            rec,
+            idx=idx,
+            anchor=anchor,
+            stream_start_version=stream_start_version,
+            prev_version=prev_version,
+            prev_entry_hash=prev_entry_hash,
+            prev_checkpoint_hash=prev_checkpoint_hash,
+            reasons=reasons,
+        )
+    expected_cp_hash = safe_compute_checkpoint_hash(
+        entry_hash=rec.entry_hash,
+        prev_checkpoint_hash=rec.prev_checkpoint_hash,
+        start_version=rec.start_version,
+        key_id=rec.key_id,
+        algorithm=rec.algorithm,
+        signature=rec.signature,
+        chain_reset=rec.chain_reset,
+    )
+    if expected_cp_hash is None or rec.checkpoint_hash != expected_cp_hash:
+        reasons.append("checkpoint_hash_mismatch")
+    return stream_start_version
+
+
+async def _verify_record_metadata_and_sig(
+    rec: CheckpointRecord,
+    *,
+    has_direct: bool,
+    policy: AllowlistPolicy | None,
+    app_id: str,
+    ledger_id: str,
+    key_resolver: KeyResolver,
+    allowed_set: frozenset[str] | None,
+    reasons: list[str],
+) -> None:
+    entry = rec.entry
+    if not entry.actor.strip():
+        reasons.append("actor_missing_or_invalid")
+    if not entry.notes.strip():
+        reasons.append("notes_missing_or_invalid")
+    ts_checks = (
+        ((entry.timestamp, "timestamp"),)
+        if has_direct
+        else ((entry.timestamp, "timestamp"), (rec.accepted_at, "accepted_at"))
+    )
+    for ts_val, label in ts_checks:
+        try:
+            normalize_timestamp(ts_val)
+        except (TypeError, ValueError):
+            reasons.append(f"{label}_missing_or_invalid")
+
+    if policy is not None:
+        decision = policy.is_authorized(app_id, ledger_id, rec.key_id)
+        if not decision:
+            reasons.append(decision.detail or "unauthorized_producer")
+
+    check = await verify_entry(
+        entry,
+        entry_hash=rec.entry_hash,
+        key_id=rec.key_id,
+        algorithm=rec.algorithm,
+        signature=rec.signature,
+        key_resolver=key_resolver,
+        allowed_key_ids=allowed_set,
+    )
+    reasons.extend(check.tamper_reasons)
+
+
+async def verify_stream_checkpoints(
+    records: Sequence[WormRecord],
+    *,
+    app_id: str,
+    ledger_id: str,
+    stream_key: str,
+    key_resolver: KeyResolver,
+    policy: AllowlistPolicy | None = None,
+    expected_app_id: str | None = None,
+    expected_ledger_id: str | None = None,
+    expected_stream_key: str | None = None,
+    allowed_key_ids: Collection[str] | None = None,
+    sources: Sequence[str] | None = None,
+    anchor: tuple[int, str, str | None] | None = None,
+) -> StreamVerificationResult:
+    """Verify all WORM checkpoints or direct events for a single stream."""
+    if sources is not None and len(sources) != len(records):
+        raise ValueError("sources length must match records length")
+    if anchor is not None:
+        empty_anchored = _validate_verify_anchor(
+            anchor, records, app_id=app_id, ledger_id=ledger_id, stream_key=stream_key
+        )
+        if empty_anchored is not None:
+            return empty_anchored
+
+    has_direct = any(isinstance(r, LedgerEntryAppendedEvent) for r in records)
+    has_cp = any(isinstance(r, CheckpointRecord) for r in records)
+    if has_direct and has_cp:
+        issue = WormRecordIssue(
+            source=sources[0] if sources else "stream",
+            app_id=app_id,
+            ledger_id=ledger_id,
+            stream_key=stream_key,
+            reasons=["mixed_worm_record_formats"],
+        )
+        return StreamVerificationResult(
+            report=WormStreamReport(
+                app_id=app_id,
+                ledger_id=ledger_id,
+                stream_key=stream_key,
+                valid=False,
+                record_count=len(records),
+                issues=[issue],
+            ),
+            records_by_version={},
+            reasons_by_version={},
+            all_reasons=["mixed_worm_record_formats"],
+        )
+
+    allowed_set = frozenset(allowed_key_ids) if allowed_key_ids is not None else None
+    unique_items, issues, reasons_by_version, all_reasons = _dedupe_worm_records(
+        records, sources, app_id=app_id, ledger_id=ledger_id, stream_key=stream_key
+    )
+    seen_by_version: dict[int, CheckpointRecord] = {}
 
     eff_app = expected_app_id if expected_app_id is not None else app_id
     eff_ledger = expected_ledger_id if expected_ledger_id is not None else ledger_id
@@ -786,132 +1042,48 @@ async def verify_stream_checkpoints(
         ]
 
         if isinstance(raw_rec, LedgerEntryAppendedEvent):
-            if raw_rec.event_version != 1:
-                reasons.append(f"unsupported_event_version:{raw_rec.event_version}")
-            is_reset = False
-            if idx == 0 and anchor is None:
-                stream_start_version = ver
-                if ver == 1 and entry.prev_hash is not None:
-                    reasons.append("invalid_genesis_prev_hash")
-                elif ver > 1 and not entry.prev_hash:
-                    reasons.append("invalid_non_genesis_prev_hash")
-                if policy is not None:
-                    pinned = policy.expected_start_version(app_id, ledger_id, stream_key)
-                    if pinned is not None and ver != pinned:
-                        reasons.append(f"start_version_below_pin:expected_{pinned}_got_{ver}")
-            else:
-                if idx == 0:
-                    stream_start_version = 1
-                    if anchor is not None and anchor[2] is not None:
-                        reasons.append("mixed_worm_record_formats")
-                expected_ver = (prev_version + 1) if prev_version is not None else ver
-                if ver != expected_ver:
-                    reasons.append(f"version_gap:expected_{expected_ver}_got_{ver}")
-                if entry.prev_hash is None and entry.allow_chain_reset:
-                    if policy is not None and not policy.allows_chain_reset(app_id, ledger_id):
-                        reasons.append("chain_reset_not_allowed")
-                    else:
-                        is_reset = True
-                elif entry.prev_hash != prev_entry_hash:
-                    reasons.append("prev_hash_mismatch")
-            rec = direct_event_to_checkpoint(
+            rec, stream_start_version = _verify_direct_record(
                 raw_rec,
-                start_version=stream_start_version or ver,
+                idx=idx,
+                anchor=anchor,
+                stream_start_version=stream_start_version,
+                prev_version=prev_version,
+                prev_entry_hash=prev_entry_hash,
                 prev_checkpoint_hash=prev_checkpoint_hash,
-                chain_reset=is_reset,
+                policy=policy,
+                app_id=app_id,
+                ledger_id=ledger_id,
+                stream_key=stream_key,
+                reasons=reasons,
             )
         else:
             rec = raw_rec
-            if rec.format_version != 1:
-                reasons.append(f"unsupported_format_version:{rec.format_version}")
-            if idx == 0 and anchor is None:
-                stream_start_version = rec.start_version
-                if rec.chain_reset:
-                    reasons.append("invalid_genesis_chain_reset")
-                if ver != rec.start_version:
-                    reasons.append(f"start_version_mismatch:expected_{rec.start_version}_got_{ver}")
-                if rec.prev_checkpoint_hash is not None:
-                    reasons.append("invalid_genesis_prev_checkpoint_hash")
-                if ver == 1 and entry.prev_hash is not None:
-                    reasons.append("invalid_genesis_prev_hash")
-                elif ver > 1 and not entry.prev_hash:
-                    reasons.append("invalid_non_genesis_prev_hash")
-                if policy is not None:
-                    pinned = policy.expected_start_version(app_id, ledger_id, stream_key)
-                    if pinned is not None and rec.start_version != pinned:
-                        reasons.append(
-                            f"start_version_below_pin:expected_{pinned}_got_{rec.start_version}"
-                        )
-            else:
-                if idx == 0:
-                    stream_start_version = rec.start_version
-                    if anchor is not None and rec.start_version > anchor[0]:
-                        reasons.append(
-                            f"start_version_changed:expected_{anchor[0]}_got_{rec.start_version}"
-                        )
-                elif rec.start_version != stream_start_version:
-                    reasons.append(
-                        f"start_version_changed:expected_{stream_start_version}_got_{rec.start_version}"
-                    )
-                expected_ver = (prev_version + 1) if prev_version is not None else ver
-                if ver != expected_ver:
-                    reasons.append(f"version_gap:expected_{expected_ver}_got_{ver}")
-                if rec.chain_reset:
-                    if entry.prev_hash is not None:
-                        reasons.append("invalid_chain_reset_prev_hash")
-                    if not entry.allow_chain_reset:
-                        reasons.append("chain_reset_not_opted_in")
-                elif entry.prev_hash != prev_entry_hash:
-                    reasons.append("prev_hash_mismatch")
-                if anchor is not None and idx == 0 and anchor[2] is None:
-                    reasons.append("missing_anchor_checkpoint_hash")
-                elif rec.prev_checkpoint_hash != prev_checkpoint_hash:
-                    reasons.append("prev_checkpoint_hash_mismatch")
-
-            expected_cp_hash = safe_compute_checkpoint_hash(
-                entry_hash=rec.entry_hash,
-                prev_checkpoint_hash=rec.prev_checkpoint_hash,
-                start_version=rec.start_version,
-                key_id=rec.key_id,
-                algorithm=rec.algorithm,
-                signature=rec.signature,
-                chain_reset=rec.chain_reset,
+            stream_start_version = _verify_checkpoint_record(
+                rec,
+                idx=idx,
+                anchor=anchor,
+                stream_start_version=stream_start_version,
+                prev_version=prev_version,
+                prev_entry_hash=prev_entry_hash,
+                prev_checkpoint_hash=prev_checkpoint_hash,
+                policy=policy,
+                app_id=app_id,
+                ledger_id=ledger_id,
+                stream_key=stream_key,
+                reasons=reasons,
             )
-            if expected_cp_hash is None or rec.checkpoint_hash != expected_cp_hash:
-                reasons.append("checkpoint_hash_mismatch")
 
         seen_by_version[ver] = rec
-
-        if not entry.actor.strip():
-            reasons.append("actor_missing_or_invalid")
-        if not entry.notes.strip():
-            reasons.append("notes_missing_or_invalid")
-        ts_checks = (
-            ((entry.timestamp, "timestamp"),)
-            if has_direct
-            else ((entry.timestamp, "timestamp"), (rec.accepted_at, "accepted_at"))
-        )
-        for ts_val, label in ts_checks:
-            try:
-                normalize_timestamp(ts_val)
-            except (TypeError, ValueError):
-                reasons.append(f"{label}_missing_or_invalid")
-
-        if policy is not None:
-            decision = policy.is_authorized(app_id, ledger_id, rec.key_id)
-            if not decision:
-                reasons.append(decision.detail or "unauthorized_producer")
-
-        check = await verify_entry(
-            entry,
-            entry_hash=rec.entry_hash,
-            key_id=rec.key_id,
-            algorithm=rec.algorithm,
-            signature=rec.signature,
+        await _verify_record_metadata_and_sig(
+            rec,
+            has_direct=has_direct,
+            policy=policy,
+            app_id=app_id,
+            ledger_id=ledger_id,
             key_resolver=key_resolver,
-            allowed_key_ids=allowed_set,
+            allowed_set=allowed_set,
+            reasons=reasons,
         )
-        reasons.extend(check.tamper_reasons)
 
         if reasons:
             reasons_by_version.setdefault(ver, []).extend(reasons)

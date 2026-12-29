@@ -352,22 +352,16 @@ def evaluate_chain_reset_continuation(evidence: StreamEvidence) -> ChainResetCon
     )
 
 
-def build_forensic_report(evidence: StreamEvidence) -> ReconcileReport:
-    """Build an honest per-version forensic report (never hides pre-Chain-Reset tampering)."""
+def _diff_versions(
+    evidence: StreamEvidence,
+    worm_start: int | None,
+    prefix_hash: str | None,
+) -> tuple[list[VersionDiff], list[int], list[int], list[int]]:
     prod_by_ver = evidence.producer_docs
     worm_by_ver = evidence.worm_records_by_version
-    missing_worm = list(evidence.missing_worm_versions)
+    missing_worm = evidence.missing_worm_versions
     worm_reasons_by_ver = evidence.worm_reasons_by_version
     prod_reasons_by_ver = evidence.producer_reasons_by_version
-    worm_all_reasons = list(evidence.worm_tamper_reasons)
-    prod_all_reasons = list(evidence.producer_tamper_reasons)
-
-    worm_start = min(worm_by_ver) if worm_by_ver else None
-    prefix_hash = (
-        worm_by_ver[worm_start].entry.prev_hash
-        if worm_start is not None and worm_start > 1 and not worm_reasons_by_ver.get(worm_start)
-        else None
-    )
 
     diffs: list[VersionDiff] = []
     missing_in_prod: list[int] = []
@@ -423,6 +417,85 @@ def build_forensic_report(evidence: StreamEvidence) -> ReconcileReport:
                 detail=detail,
             )
         )
+    return diffs, missing_in_prod, missing_in_worm, forked
+
+
+def _classify_forensic_status(
+    evidence: StreamEvidence,
+    *,
+    diffs: Sequence[VersionDiff],
+    worm_start: int | None,
+    missing_in_prod: Sequence[int],
+    missing_in_worm: Sequence[int],
+    forked: Sequence[int],
+) -> tuple[StreamStatus, RecommendedAction, list[str]]:
+    prod_by_ver = evidence.producer_docs
+    worm_by_ver = evidence.worm_records_by_version
+    worm_all_reasons = evidence.worm_tamper_reasons
+    prod_all_reasons = evidence.producer_tamper_reasons
+    has_missing_prefix = (
+        worm_start is not None and worm_start > 1 and (worm_start - 1) not in prod_by_ver
+    )
+    problems: list[str] = []
+    if evidence.is_halted:
+        action: RecommendedAction = (
+            "manual_investigation"
+            if (worm_all_reasons or prod_all_reasons)
+            else "cutover_new_epoch"
+        )
+        problems.append(evidence.halted_reason or "stream_halted")
+        problems.extend(worm_all_reasons)
+        problems.extend(prod_all_reasons)
+        if forked:
+            problems.extend(f"fork_detected:v{v}" for v in forked)
+        if missing_in_prod:
+            problems.extend(f"rollback_detected:missing_v{v}" for v in missing_in_prod)
+        return "halted", action, problems
+    if worm_all_reasons or prod_all_reasons or evidence.producer_head_corrupted:
+        if evidence.producer_head_corrupted:
+            problems.append("corrupted_head")
+        problems.extend(worm_all_reasons)
+        problems.extend(prod_all_reasons)
+        return "tampered", "manual_investigation", problems
+    if forked:
+        problems.extend(f"fork_detected:v{v}" for v in forked)
+        return "fork_detected", "cutover_new_epoch", problems
+    if missing_in_prod:
+        action = (
+            "cutover_new_epoch" if (missing_in_worm or has_missing_prefix) else "restore_from_worm"
+        )
+        problems.append(
+            f"rollback_detected:producer_v{max(prod_by_ver, default=0)}"
+            f"_worm_v{max(worm_by_ver, default=0)}"
+        )
+        return "rollback_detected", action, problems
+    if missing_in_worm:
+        return "producer_ahead", "retry_unpublished", problems
+    if not diffs:
+        return "empty", "none", problems
+    return "in_sync", "none", problems
+
+
+def build_forensic_report(evidence: StreamEvidence) -> ReconcileReport:
+    """Build an honest per-version forensic report (never hides pre-Chain-Reset tampering)."""
+    prod_by_ver = evidence.producer_docs
+    worm_by_ver = evidence.worm_records_by_version
+    missing_worm = list(evidence.missing_worm_versions)
+    worm_all_reasons = list(evidence.worm_tamper_reasons)
+    prod_all_reasons = list(evidence.producer_tamper_reasons)
+
+    worm_start = min(worm_by_ver) if worm_by_ver else None
+    prefix_hash = (
+        worm_by_ver[worm_start].entry.prev_hash
+        if worm_start is not None
+        and worm_start > 1
+        and not evidence.worm_reasons_by_version.get(worm_start)
+        else None
+    )
+
+    diffs, missing_in_prod, missing_in_worm, forked = _diff_versions(
+        evidence, worm_start, prefix_hash
+    )
 
     common_prefix = 0
     first_div: int | None = None
@@ -432,55 +505,14 @@ def build_forensic_report(evidence: StreamEvidence) -> ReconcileReport:
         elif first_div is None:
             first_div = d.version
 
-    has_missing_prefix = (
-        worm_start is not None and worm_start > 1 and (worm_start - 1) not in prod_by_ver
+    stream_status, action, problems = _classify_forensic_status(
+        evidence,
+        diffs=diffs,
+        worm_start=worm_start,
+        missing_in_prod=missing_in_prod,
+        missing_in_worm=missing_in_worm,
+        forked=forked,
     )
-    problems: list[str] = []
-    stream_status: StreamStatus
-    action: RecommendedAction
-    if evidence.is_halted:
-        stream_status = "halted"
-        action = (
-            "manual_investigation"
-            if (worm_all_reasons or prod_all_reasons)
-            else ("cutover_new_epoch")
-        )
-        problems.append(evidence.halted_reason or "stream_halted")
-        problems.extend(worm_all_reasons)
-        problems.extend(prod_all_reasons)
-        if forked:
-            problems.extend(f"fork_detected:v{v}" for v in forked)
-        if missing_in_prod:
-            problems.extend(f"rollback_detected:missing_v{v}" for v in missing_in_prod)
-    elif worm_all_reasons or prod_all_reasons or evidence.producer_head_corrupted:
-        stream_status = "tampered"
-        action = "manual_investigation"
-        if evidence.producer_head_corrupted:
-            problems.append("corrupted_head")
-        problems.extend(worm_all_reasons)
-        problems.extend(prod_all_reasons)
-    elif forked:
-        stream_status = "fork_detected"
-        action = "cutover_new_epoch"
-        problems.extend(f"fork_detected:v{v}" for v in forked)
-    elif missing_in_prod:
-        stream_status = "rollback_detected"
-        action = (
-            "cutover_new_epoch" if (missing_in_worm or has_missing_prefix) else "restore_from_worm"
-        )
-        problems.append(
-            f"rollback_detected:producer_v{max(prod_by_ver, default=0)}"
-            f"_worm_v{max(worm_by_ver, default=0)}"
-        )
-    elif missing_in_worm:
-        stream_status = "producer_ahead"
-        action = "retry_unpublished"
-    elif not diffs:
-        stream_status = "empty"
-        action = "none"
-    else:
-        stream_status = "in_sync"
-        action = "none"
 
     halt = evidence.halt_incident
     cursor = evidence.cursor
@@ -600,6 +632,131 @@ def _watermark_target_for(evidence: StreamEvidence) -> WatermarkAnchor | None:
     )
 
 
+def _check_worm_issues(
+    evidence: StreamEvidence,
+    *,
+    intent: ReconcileIntent,
+    watermark: VerificationWatermark | None,
+) -> tuple[StreamStatus, Sequence[str]] | None:
+    if not (evidence.missing_worm_versions or evidence.worm_tamper_reasons):
+        return None
+    if (
+        intent == "verify"
+        and watermark is not None
+        and watermark.verified_version in evidence.producer_docs
+        and not evidence.producer_reasons_by_version.get(watermark.verified_version)
+        and evidence.producer_docs[watermark.verified_version].get("entry_hash")
+        != watermark.verified_entry_hash
+    ):
+        return "fork_detected", (f"fork_detected:v{watermark.verified_version}",)
+    if intent == "restore" and evidence.missing_worm_versions:
+        return "tampered", [f"missing_worm_checkpoint:v{v}" for v in evidence.missing_worm_versions]
+    reasons = list(evidence.worm_tamper_reasons)
+    if not reasons:
+        reasons = [f"missing_worm_checkpoint:v{v}" for v in evidence.missing_worm_versions]
+    return "tampered", reasons
+
+
+def _evaluate_restore_intent(
+    evidence: StreamEvidence,
+    report: ReconcileReport,
+    *,
+    prod_head: int | None,
+    worm_head: int,
+    ahead_versions: tuple[int, ...],
+    restore_rejections: tuple[str, ...],
+    fail: Any,
+    ok: Any,
+) -> StreamDecision:
+    if prod_head is not None and prod_head not in evidence.producer_docs:
+        return fail("tampered", (f"missing_version:v{prod_head}",))
+    if report.status in ("tampered", "fork_detected"):
+        return fail(report.status, report.problems)
+    if report.recommended_action == "cutover_new_epoch":
+        return fail("tampered", ("cutover_new_epoch_required",))
+    wm_target = _watermark_target_for(evidence)
+    if report.recommended_action == "restore_from_worm":
+        if restore_rejections:
+            return fail("tampered", restore_rejections)
+        return ok(
+            "rollback_detected",
+            restore_versions=tuple(report.missing_in_producer_versions),
+            already_present_versions=tuple(sorted(evidence.producer_docs)),
+            wm_target=wm_target,
+        )
+    if ahead_versions:
+        return ok("producer_ahead", wm_target=wm_target)
+    if worm_head == 0 and prod_head is None:
+        return ok("empty", wm_target=None)
+    return ok("in_sync", wm_target=wm_target)
+
+
+def _evaluate_verify_intent(
+    evidence: StreamEvidence,
+    report: ReconcileReport | None,
+    continuation: ChainResetContinuation,
+    *,
+    prod_head: int | None,
+    worm_head: int,
+    ahead_versions: tuple[int, ...],
+    pinned_start_version: int | None,
+    fail: Any,
+    ok: Any,
+) -> StreamDecision:
+    effective_floor = (
+        continuation.start_version
+        if (continuation.eligible and continuation.start_version is not None)
+        else 1
+    )
+
+    if not continuation.eligible:
+        if evidence.producer_tamper_reasons:
+            return fail("tampered", evidence.producer_tamper_reasons)
+        if report is not None and report.forked_versions:
+            return fail("fork_detected", [f"fork_detected:v{v}" for v in report.forked_versions])
+
+    if worm_head > 0 and (prod_head is None or prod_head < worm_head):
+        return fail(
+            "rollback_detected",
+            (f"rollback_detected:producer_v{prod_head or 0}_worm_v{worm_head}",),
+        )
+
+    if not continuation.eligible and report is not None and report.missing_in_producer_versions:
+        return fail(
+            "rollback_detected",
+            (f"rollback_detected:producer_v{prod_head or 0}_worm_v{worm_head}",),
+        )
+
+    if prod_head is not None and prod_head not in evidence.producer_docs:
+        return fail("tampered", (f"missing_version:v{prod_head}",))
+
+    for ver in sorted(evidence.worm_hashes):
+        if ver < effective_floor:
+            continue
+        if ver not in evidence.producer_docs:
+            return fail(
+                "rollback_detected",
+                (f"rollback_detected:producer_v{prod_head or 0}_worm_v{worm_head}",),
+            )
+        if evidence.producer_docs[ver].get("entry_hash") != evidence.worm_hashes[ver]:
+            return fail("fork_detected", (f"fork_detected:v{ver}",))
+
+    # 8. Pinned start version check when WORM is empty
+    if worm_head == 0 and pinned_start_version is not None and evidence.producer_docs:
+        first_ver = min(evidence.producer_docs)
+        if first_ver < pinned_start_version:
+            return fail(
+                "tampered", (f"start_version_below_pin:{first_ver}<{pinned_start_version}",)
+            )
+
+    wm_target = _watermark_target_for(evidence)
+    if worm_head == 0 and prod_head is None:
+        return ok("empty", wm_target=None)
+    if ahead_versions:
+        return ok("producer_ahead", wm_target=wm_target)
+    return ok("in_sync", wm_target=wm_target)
+
+
 def evaluate_stream(
     evidence: StreamEvidence,
     *,
@@ -685,25 +842,9 @@ def evaluate_stream(
 
     # 3. Missing WORM versions or WORM tamper (check DB-vs-watermark anchor fork first
     #    in incremental verify so a forged watermark reports fork_detected:vN cleanly).
-    if evidence.missing_worm_versions or evidence.worm_tamper_reasons:
-        if (
-            intent == "verify"
-            and watermark is not None
-            and watermark.verified_version in evidence.producer_docs
-            and not evidence.producer_reasons_by_version.get(watermark.verified_version)
-            and evidence.producer_docs[watermark.verified_version].get("entry_hash")
-            != watermark.verified_entry_hash
-        ):
-            return _fail("fork_detected", (f"fork_detected:v{watermark.verified_version}",))
-        if intent == "restore" and evidence.missing_worm_versions:
-            return _fail(
-                "tampered",
-                [f"missing_worm_checkpoint:v{v}" for v in evidence.missing_worm_versions],
-            )
-        reasons = list(evidence.worm_tamper_reasons)
-        if not reasons:
-            reasons = [f"missing_worm_checkpoint:v{v}" for v in evidence.missing_worm_versions]
-        return _fail("tampered", reasons)
+    worm_issue = _check_worm_issues(evidence, intent=intent, watermark=watermark)
+    if worm_issue is not None:
+        return _fail(*worm_issue)
 
     # 4. Verification Watermark check (enforced uniformly in verify and restore)
     if watermark is not None:
@@ -724,79 +865,26 @@ def evaluate_stream(
 
     # 6. Restore path: strictly fail-closed on pre-reset tampering, forks, extra versions
     if intent == "restore":
-        if prod_head is not None and prod_head not in evidence.producer_docs:
-            return _fail("tampered", (f"missing_version:v{prod_head}",))
-        rest_report = cast(ReconcileReport, report)
-        if rest_report.status in ("tampered", "fork_detected"):
-            return _fail(rest_report.status, rest_report.problems)
-        if rest_report.recommended_action == "cutover_new_epoch":
-            return _fail("tampered", ("cutover_new_epoch_required",))
-        wm_target = _watermark_target_for(evidence)
-        if rest_report.recommended_action == "restore_from_worm":
-            if restore_rejections:
-                return _fail("tampered", restore_rejections)
-            return _ok(
-                "rollback_detected",
-                restore_versions=tuple(rest_report.missing_in_producer_versions),
-                already_present_versions=tuple(sorted(evidence.producer_docs)),
-                wm_target=wm_target,
-            )
-        if ahead_versions:
-            return _ok("producer_ahead", wm_target=wm_target)
-        if worm_head == 0 and prod_head is None:
-            return _ok("empty", wm_target=None)
-        return _ok("in_sync", wm_target=wm_target)
+        return _evaluate_restore_intent(
+            evidence,
+            cast(ReconcileReport, report),
+            prod_head=prod_head,
+            worm_head=worm_head,
+            ahead_versions=ahead_versions,
+            restore_rejections=restore_rejections,
+            fail=_fail,
+            ok=_ok,
+        )
 
     # 7. Verify path: tamper, fork, and rollback (superseded iff continuation.eligible)
-    effective_floor = (
-        continuation.start_version
-        if (continuation.eligible and continuation.start_version is not None)
-        else 1
+    return _evaluate_verify_intent(
+        evidence,
+        report,
+        continuation,
+        prod_head=prod_head,
+        worm_head=worm_head,
+        ahead_versions=ahead_versions,
+        pinned_start_version=pinned_start_version,
+        fail=_fail,
+        ok=_ok,
     )
-
-    if not continuation.eligible:
-        if evidence.producer_tamper_reasons:
-            return _fail("tampered", evidence.producer_tamper_reasons)
-        if report is not None and report.forked_versions:
-            return _fail("fork_detected", [f"fork_detected:v{v}" for v in report.forked_versions])
-
-    if worm_head > 0 and (prod_head is None or prod_head < worm_head):
-        return _fail(
-            "rollback_detected",
-            (f"rollback_detected:producer_v{prod_head or 0}_worm_v{worm_head}",),
-        )
-
-    if not continuation.eligible and report is not None and report.missing_in_producer_versions:
-        return _fail(
-            "rollback_detected",
-            (f"rollback_detected:producer_v{prod_head or 0}_worm_v{worm_head}",),
-        )
-
-    if prod_head is not None and prod_head not in evidence.producer_docs:
-        return _fail("tampered", (f"missing_version:v{prod_head}",))
-
-    for ver in sorted(evidence.worm_hashes):
-        if ver < effective_floor:
-            continue
-        if ver not in evidence.producer_docs:
-            return _fail(
-                "rollback_detected",
-                (f"rollback_detected:producer_v{prod_head or 0}_worm_v{worm_head}",),
-            )
-        if evidence.producer_docs[ver].get("entry_hash") != evidence.worm_hashes[ver]:
-            return _fail("fork_detected", (f"fork_detected:v{ver}",))
-
-    # 8. Pinned start version check when WORM is empty
-    if worm_head == 0 and pinned_start_version is not None and evidence.producer_docs:
-        first_ver = min(evidence.producer_docs)
-        if first_ver < pinned_start_version:
-            return _fail(
-                "tampered", (f"start_version_below_pin:{first_ver}<{pinned_start_version}",)
-            )
-
-    wm_target = _watermark_target_for(evidence)
-    if worm_head == 0 and prod_head is None:
-        return _ok("empty", wm_target=None)
-    if ahead_versions:
-        return _ok("producer_ahead", wm_target=wm_target)
-    return _ok("in_sync", wm_target=wm_target)

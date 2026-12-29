@@ -150,6 +150,99 @@ class Outbox:
                     self._lease_cache.pop(k, None)
         return active, unleased
 
+    async def _publish_entry(
+        self,
+        ledger_id: str,
+        topic: str,
+        sem: asyncio.Semaphore,
+        sk: str,
+        ver: int,
+        raw_entry: StoredEntry,
+    ) -> tuple[str, int, bool]:
+        async with sem:
+            try:
+                event = stored_entry_to_event(
+                    raw_entry,
+                    default_app_id=self._app_id,
+                    default_ledger_id=ledger_id,
+                    default_module_version=self._ledger_module_version,
+                )
+                await self._publisher.publish(topic, event)
+                return sk, ver, True
+            except Exception as exc:
+                logger.warning("Outbox publish failed for %s v%s: %s", sk, ver, exc)
+                return sk, ver, False
+
+    def _group_batch_by_stream(
+        self,
+        docs: Sequence[StoredEntry],
+        excluded: set[str],
+        fail_stream: Any,
+    ) -> dict[str, list[tuple[int, StoredEntry]]]:
+        by_stream: dict[str, list[tuple[int, StoredEntry]]] = defaultdict(list)
+        for raw in docs:
+            meta = inspect_stored_entry(raw)
+            sk = meta.stream_key or ""
+            if sk in excluded:
+                continue
+            if meta.version is None:
+                fail_stream(sk)
+                logger.warning("Outbox publish failed for %s: invalid version", sk)
+                continue
+            by_stream[sk].append((meta.version, raw))
+        return by_stream
+
+    async def _drain_active_queues(
+        self,
+        ledger_id: str,
+        topic: str,
+        active_queues: dict[str, list[tuple[int, StoredEntry]]],
+        stream_batch_size: int,
+        sem: asyncio.Semaphore,
+        fail_stream: Any,
+    ) -> int:
+        pending_marks: dict[str, list[int]] = defaultdict(list)
+        batch_marked = 0
+
+        async def _flush_marks(sk: str, vers: list[int]) -> int:
+            try:
+                await self._storage.mark_published(ledger_id, sk, vers)
+                return len(vers)
+            except Exception as exc:
+                fail_stream(sk, drop_queue=True)
+                logger.warning("Failed marking published for %s %s: %s", sk, vers, exc)
+                return 0
+
+        while active_queues:
+            wave = [(sk, q.pop(0)) for sk, q in active_queues.items()]
+            wave_results = await asyncio.gather(
+                *(
+                    self._publish_entry(ledger_id, topic, sem, sk, ver, raw_entry)
+                    for sk, (ver, raw_entry) in wave
+                )
+            )
+            flush_tasks: list[Any] = []
+            for sk, ver, ok in wave_results:
+                if not ok:
+                    fail_stream(sk, drop_queue=True)
+                    if pending_marks[sk]:
+                        flush_tasks.append(_flush_marks(sk, pending_marks.pop(sk)))
+                    continue
+                pending_marks[sk].append(ver)
+                if len(pending_marks[sk]) >= stream_batch_size:
+                    flush_tasks.append(_flush_marks(sk, pending_marks.pop(sk)))
+                if sk in active_queues and not active_queues[sk]:
+                    active_queues.pop(sk)
+            if flush_tasks:
+                batch_marked += sum(await asyncio.gather(*flush_tasks))
+
+        remaining_flushes = [(sk, vers) for sk, vers in pending_marks.items() if vers]
+        if remaining_flushes:
+            batch_marked += sum(
+                await asyncio.gather(*(_flush_marks(sk, vers) for sk, vers in remaining_flushes))
+            )
+        return batch_marked
+
     async def drain(
         self,
         ledger_id: str,
@@ -172,22 +265,6 @@ class Outbox:
         had_failures = False
         excluded: set[str] = set()
         sem = asyncio.Semaphore(publish_concurrency)
-
-        async def _publish_one(sk: str, ver: int, raw_entry: StoredEntry) -> tuple[str, int, bool]:
-            async with sem:
-                try:
-                    event = stored_entry_to_event(
-                        raw_entry,
-                        default_app_id=self._app_id,
-                        default_ledger_id=ledger_id,
-                        default_module_version=self._ledger_module_version,
-                    )
-                    await self._publisher.publish(topic, event)
-                    return sk, ver, True
-                except Exception as exc:
-                    logger.warning("Outbox publish failed for %s v%s: %s", sk, ver, exc)
-                    return sk, ver, False
-
         active_queues: dict[str, list[tuple[int, StoredEntry]]] = {}
 
         def _fail_stream(sk: str, *, drop_queue: bool = False) -> None:
@@ -205,18 +282,7 @@ class Outbox:
             exclude_streams=excluded,
         ):
             prev_excluded = len(excluded)
-
-            by_stream: dict[str, list[tuple[int, StoredEntry]]] = defaultdict(list)
-            for raw in docs:
-                meta = inspect_stored_entry(raw)
-                sk = meta.stream_key or ""
-                if sk in excluded:
-                    continue
-                if meta.version is None:
-                    _fail_stream(sk)
-                    logger.warning("Outbox publish failed for %s: invalid version", sk)
-                    continue
-                by_stream[sk].append((meta.version, raw))
+            by_stream = self._group_batch_by_stream(docs, excluded, _fail_stream)
 
             if effective_ttl is not None and by_stream:
                 active_queues, newly_unleased = await self._acquire_leases(
@@ -228,46 +294,9 @@ class Outbox:
                     sk: sorted(items, key=lambda x: x[0]) for sk, items in by_stream.items()
                 }
 
-            pending_marks: dict[str, list[int]] = defaultdict(list)
-            batch_marked = 0
-
-            async def _flush_marks(sk: str, vers: list[int]) -> int:
-                try:
-                    await self._storage.mark_published(ledger_id, sk, vers)
-                    return len(vers)
-                except Exception as exc:
-                    _fail_stream(sk, drop_queue=True)
-                    logger.warning("Failed marking published for %s %s: %s", sk, vers, exc)
-                    return 0
-
-            while active_queues:
-                wave = [(sk, q.pop(0)) for sk, q in active_queues.items()]
-                wave_results = await asyncio.gather(
-                    *(_publish_one(sk, ver, raw_entry) for sk, (ver, raw_entry) in wave)
-                )
-                flush_tasks: list[Any] = []
-                for sk, ver, ok in wave_results:
-                    if not ok:
-                        _fail_stream(sk, drop_queue=True)
-                        if pending_marks[sk]:
-                            flush_tasks.append(_flush_marks(sk, pending_marks.pop(sk)))
-                        continue
-                    pending_marks[sk].append(ver)
-                    if len(pending_marks[sk]) >= stream_batch_size:
-                        flush_tasks.append(_flush_marks(sk, pending_marks.pop(sk)))
-                    if sk in active_queues and not active_queues[sk]:
-                        active_queues.pop(sk)
-                if flush_tasks:
-                    batch_marked += sum(await asyncio.gather(*flush_tasks))
-
-            remaining_flushes = [(sk, vers) for sk, vers in pending_marks.items() if vers]
-            if remaining_flushes:
-                batch_marked += sum(
-                    await asyncio.gather(
-                        *(_flush_marks(sk, vers) for sk, vers in remaining_flushes)
-                    )
-                )
-
+            batch_marked = await self._drain_active_queues(
+                ledger_id, topic, active_queues, stream_batch_size, sem, _fail_stream
+            )
             if batch_marked == 0 and len(excluded) == prev_excluded:
                 break
 

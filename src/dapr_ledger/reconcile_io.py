@@ -726,406 +726,442 @@ class ReconcileGateConfig:
     ) -> ReconcileGateConfig:
         env = os.environ if environ is None else environ
         args = build_arg_parser().parse_args(list(argv) if argv is not None else None)
+        return _build_reconcile_gate_config(cls, args, env)
 
-        app_id = resolve_app_id(
-            args.app_id,
-            environ=env,
-            missing_message="app_id is required (--app-id, DAPR_APP_ID, or APP_ID)",
-        )
 
-        raw_ledgers = (
-            tuple(args.ledger_ids)
-            if args.ledger_ids
-            else split_env_csv(env.get("LEDGER_IDS") or env.get("LEDGER_ID"))
+def _resolve_storage_spec(args: argparse.Namespace, env: Mapping[str, str]) -> StorageSpec:
+    postgres_dsn = (
+        args.postgres_dsn
+        or env.get("POSTGRES_DSN", "").strip()
+        or env.get("POSTGRES_URL", "").strip()
+        or env.get("DATABASE_URL", "").strip()
+        or ""
+    )
+    mongo_uri = (
+        args.mongo_uri or env.get("MONGO_URI", "").strip() or env.get("MONGO_URL", "").strip() or ""
+    )
+    backend_raw = args.storage_backend or env.get("LEDGER_STORAGE_BACKEND", "").strip().lower()
+    if not backend_raw:
+        if postgres_dsn:
+            backend_raw = "postgres"
+        elif mongo_uri:
+            backend_raw = "mongo"
+        else:
+            backend_raw = "dapr"
+    if backend_raw == "postgres":
+        return PostgresStorageSpec(
+            dsn=postgres_dsn,
+            schema=args.postgres_schema or env.get("POSTGRES_SCHEMA", "").strip() or "public",
+            table_prefix=(
+                args.postgres_table_prefix
+                or env.get("POSTGRES_TABLE_PREFIX", "").strip()
+                or "dapr_ledger"
+            ),
+            auto_create_tables=(
+                args.postgres_auto_create_tables
+                if args.postgres_auto_create_tables is not None
+                else parse_env_bool(env.get("POSTGRES_AUTO_CREATE_TABLES"), default=False)
+            ),
         )
-        if not raw_ledgers:
+    if backend_raw == "mongo":
+        return MongoStorageSpec(
+            uri=mongo_uri,
+            database=(
+                args.mongo_db
+                or env.get("MONGO_DB", "").strip()
+                or env.get("MONGO_DATABASE", "").strip()
+                or ""
+            ),
+            heads_collection=(
+                args.mongo_heads_collection
+                or env.get("MONGO_HEADS_COLLECTION", "").strip()
+                or "dapr_ledger_stream_heads"
+            ),
+            cursors_collection=(
+                args.mongo_cursors_collection
+                or env.get("MONGO_CURSORS_COLLECTION", "").strip()
+                or "dapr_ledger_pub_cursors"
+            ),
+            auto_create_indexes=(
+                args.mongo_auto_create_indexes
+                if args.mongo_auto_create_indexes is not None
+                else parse_env_bool(env.get("MONGO_AUTO_CREATE_INDEXES"), default=False)
+            ),
+        )
+    if backend_raw == "dapr":
+        return DaprStorageSpec(
+            statestore=(
+                args.statestore or env.get("DAPR_STATESTORE_NAME", "").strip() or "statestore"
+            )
+        )
+    raise ValueError(f"Unsupported storage backend: {backend_raw!r}")
+
+
+def _resolve_worm_spec(
+    args: argparse.Namespace,
+    env: Mapping[str, str],
+    *,
+    worm_jsonl: Path | None,
+    worm_statestore: str,
+    worm_key_prefix: str,
+    checkpoints_container: str,
+    incidents_container: str,
+) -> WormSourceSpec:
+    worm_raw = args.worm_source or env.get("WORM_SOURCE", "").strip().lower() or "receiver"
+    if worm_raw == "jsonl":
+        if worm_jsonl is None:
+            raise ValueError("WORM_SOURCE=jsonl requires --worm-jsonl or CHECKPOINT_WORM_FILE")
+        incidents_jsonl = args.incidents_jsonl or (
+            Path(raw) if (raw := env.get("CHECKPOINT_INCIDENTS_FILE", "").strip()) else None
+        )
+        return JsonlWormSpec(worm_jsonl=worm_jsonl, incidents_jsonl=incidents_jsonl)
+    if worm_raw == "azure":
+        return AzureBlobWormSpec(
+            checkpoints_container=checkpoints_container,
+            incidents_container=incidents_container,
+        )
+    if worm_raw == "dapr":
+        return DaprStateWormSpec(
+            worm_statestore=worm_statestore,
+            worm_key_prefix=worm_key_prefix,
+        )
+    if worm_raw == "receiver":
+        rx_cfg = ReceiverClientConfig.from_env(
+            env,
+            receiver_url=args.receiver_url,
+            bearer_token=args.receiver_bearer_token,
+            entra_scope=args.receiver_entra_scope,
+            actor=args.receiver_actor,
+            roles=args.receiver_roles,
+            timeout_seconds=args.http_timeout,
+            max_retries=args.http_retries,
+        )
+        return ReceiverWormSpec(client=rx_cfg)
+    raise ValueError(f"Unsupported WORM_SOURCE: {worm_raw!r}")
+
+
+def _resolve_watermark_spec(
+    args: argparse.Namespace, env: Mapping[str, str]
+) -> WatermarkSpec | None:
+    watermark_file = args.watermark_file or (
+        Path(raw) if (raw := env.get("RECONCILE_WATERMARK_FILE", "").strip()) else None
+    )
+    env_wm_container = env.get("WATERMARK_CONTAINER", "").strip()
+    env_wm_statestore = env.get("WATERMARK_STATESTORE_NAME", "").strip()
+    wm_raw = args.watermark_backend or env.get("RECONCILE_WATERMARK_BACKEND", "").strip().lower()
+    if not wm_raw:
+        if watermark_file is not None:
+            wm_raw = "file"
+        elif args.watermark_container is not None or env_wm_container:
+            wm_raw = "azure"
+        elif args.watermark_statestore is not None or env_wm_statestore:
+            wm_raw = "dapr"
+        else:
+            wm_raw = "none"
+    if wm_raw == "none":
+        return None
+    if wm_raw == "azure":
+        return AzureBlobWatermarkSpec(
+            container=(
+                args.watermark_container
+                if args.watermark_container is not None
+                else (env_wm_container or "reconcile-state")
+            )
+        )
+    if wm_raw == "file":
+        if watermark_file is None:
             raise ValueError(
-                "At least one ledger_id is required (--ledger-id, LEDGER_IDS, or LEDGER_ID)"
+                "watermark_backend=file requires --watermark-file or RECONCILE_WATERMARK_FILE"
             )
-        ledger_ids = tuple(
-            validate_identifier(lid, field_name="ledger_id", is_ledger_id=True)
-            for lid in raw_ledgers
-        )
-
-        raw_streams = (
-            tuple(args.streams) if args.streams else split_env_csv(env.get("RECONCILE_STREAMS"))
-        )
-        streams = tuple(validate_identifier(s, field_name="stream_key") for s in raw_streams)
-
-        if args.restore:
-            mode_raw = "restore"
-        elif args.mode is not None:
-            mode_raw = args.mode
+        return FileWatermarkSpec(path=watermark_file)
+    if wm_raw == "dapr":
+        if args.watermark_key_prefix is not None:
+            wm_prefix = args.watermark_key_prefix
+        elif "WATERMARK_KEY_PREFIX" in env:
+            wm_prefix = env["WATERMARK_KEY_PREFIX"].strip()
         else:
-            mode_raw = env.get("RECONCILE_MODE", "verify").strip().lower() or "verify"
-        if mode_raw not in ("verify", "restore"):
-            raise ValueError(f"Unsupported RECONCILE_MODE: {mode_raw!r} (expected verify/restore)")
-        mode = cast(Literal["verify", "restore"], mode_raw)
+            wm_prefix = DEFAULT_WATERMARK_KEY_PREFIX
+        return DaprWatermarkSpec(
+            statestore=args.watermark_statestore or env_wm_statestore or "statestore",
+            key_prefix=wm_prefix,
+        )
+    raise ValueError(f"Unsupported RECONCILE_WATERMARK_BACKEND: {wm_raw!r}")
 
-        dry_run = bool(args.dry_run or parse_env_bool(env.get("RECONCILE_DRY_RUN"), default=False))
-        replay_ahead = (
-            False
-            if args.no_replay_ahead
-            else parse_env_bool(env.get("RECONCILE_REPLAY_AHEAD"), default=True)
-        )
-        fail_on_ahead = (
-            args.fail_on_ahead
-            if args.fail_on_ahead is not None
-            else parse_env_bool(env.get("RECONCILE_FAIL_ON_AHEAD"), default=False)
-        )
-        raw_max_age = (
-            args.max_ahead_age
-            if args.max_ahead_age is not None
-            else (
-                float(val)
-                if (val := env.get("RECONCILE_MAX_AHEAD_AGE_SECONDS", "").strip())
-                else None
-            )
-        )
-        if raw_max_age is not None and (
-            isinstance(raw_max_age, bool) or not math.isfinite(raw_max_age) or raw_max_age < 0
-        ):
-            raise ValueError("max_ahead_age must be finite and >= 0")
-        full_verify = (
-            args.full_verify
-            if args.full_verify is not None
-            else parse_env_bool(env.get("RECONCILE_FULL_VERIFY"), default=False)
-        )
 
-        # --- Active StorageSpec ---
-        postgres_dsn = (
-            args.postgres_dsn
-            or env.get("POSTGRES_DSN", "").strip()
-            or env.get("POSTGRES_URL", "").strip()
-            or env.get("DATABASE_URL", "").strip()
-            or ""
-        )
-        mongo_uri = (
-            args.mongo_uri
-            or env.get("MONGO_URI", "").strip()
-            or env.get("MONGO_URL", "").strip()
-            or ""
-        )
-        backend_raw = args.storage_backend or env.get("LEDGER_STORAGE_BACKEND", "").strip().lower()
-        if not backend_raw:
-            if postgres_dsn:
-                backend_raw = "postgres"
-            elif mongo_uri:
-                backend_raw = "mongo"
-            else:
-                backend_raw = "dapr"
-        storage: StorageSpec
-        if backend_raw == "postgres":
-            storage = PostgresStorageSpec(
-                dsn=postgres_dsn,
-                schema=args.postgres_schema or env.get("POSTGRES_SCHEMA", "").strip() or "public",
-                table_prefix=(
-                    args.postgres_table_prefix
-                    or env.get("POSTGRES_TABLE_PREFIX", "").strip()
-                    or "dapr_ledger"
-                ),
-                auto_create_tables=(
-                    args.postgres_auto_create_tables
-                    if args.postgres_auto_create_tables is not None
-                    else parse_env_bool(env.get("POSTGRES_AUTO_CREATE_TABLES"), default=False)
-                ),
-            )
-        elif backend_raw == "mongo":
-            storage = MongoStorageSpec(
-                uri=mongo_uri,
-                database=(
-                    args.mongo_db
-                    or env.get("MONGO_DB", "").strip()
-                    or env.get("MONGO_DATABASE", "").strip()
-                    or ""
-                ),
-                heads_collection=(
-                    args.mongo_heads_collection
-                    or env.get("MONGO_HEADS_COLLECTION", "").strip()
-                    or "dapr_ledger_stream_heads"
-                ),
-                cursors_collection=(
-                    args.mongo_cursors_collection
-                    or env.get("MONGO_CURSORS_COLLECTION", "").strip()
-                    or "dapr_ledger_pub_cursors"
-                ),
-                auto_create_indexes=(
-                    args.mongo_auto_create_indexes
-                    if args.mongo_auto_create_indexes is not None
-                    else parse_env_bool(env.get("MONGO_AUTO_CREATE_INDEXES"), default=False)
-                ),
-            )
-        elif backend_raw == "dapr":
-            storage = DaprStorageSpec(
-                statestore=(
-                    args.statestore or env.get("DAPR_STATESTORE_NAME", "").strip() or "statestore"
-                )
-            )
+def _resolve_publisher_spec(
+    args: argparse.Namespace,
+    env: Mapping[str, str],
+    *,
+    worm: WormSourceSpec,
+    base_needs_dapr: bool,
+    worm_jsonl: Path | None,
+    worm_statestore: str,
+    worm_key_prefix: str,
+    checkpoints_container: str,
+) -> PublisherSpec | None:
+    pub_raw = (
+        args.publisher_backend
+        or env.get("RECONCILE_PUBLISHER_BACKEND", "").strip().lower()
+        or "auto"
+    )
+    if pub_raw == "auto":
+        if isinstance(worm, DaprStateWormSpec):
+            pub_raw = "dapr-state"
+        elif base_needs_dapr:
+            pub_raw = "pubsub"
         else:
-            raise ValueError(f"Unsupported storage backend: {backend_raw!r}")
+            pub_raw = "none"
+    if pub_raw == "none":
+        return None
+    if pub_raw == "pubsub":
+        return PubSubPublisherSpec(
+            pubsub=args.pubsub or env.get("DAPR_PUBSUB_NAME", "").strip() or "pubsub",
+            topic=args.topic or env.get("LEDGER_TOPIC", "").strip() or "ledger-entries",
+            ordering_metadata_key=(
+                args.ordering_metadata_key
+                or env.get("DAPR_ORDERING_METADATA_KEY", "").strip()
+                or None
+            ),
+        )
+    if pub_raw == "azure-blob":
+        return AzureBlobPublisherSpec(checkpoints_container=checkpoints_container)
+    if pub_raw == "dapr-state":
+        return DaprStatePublisherSpec(
+            worm_statestore=worm_statestore,
+            worm_key_prefix=worm_key_prefix,
+        )
+    if pub_raw == "file":
+        if worm_jsonl is None:
+            raise ValueError("publisher_backend=file requires --worm-jsonl or CHECKPOINT_WORM_FILE")
+        return FilePublisherSpec(worm_jsonl=worm_jsonl)
+    raise ValueError(f"Unsupported RECONCILE_PUBLISHER_BACKEND: {pub_raw!r}")
 
-        # --- Shared worm_jsonl / worm_statestore / worm_key_prefix / Azure containers ---
-        worm_jsonl = args.worm_jsonl or (
-            Path(raw) if (raw := env.get("CHECKPOINT_WORM_FILE", "").strip()) else None
+
+def _resolve_key_and_allowlist(
+    args: argparse.Namespace, env: Mapping[str, str]
+) -> tuple[KeyResolverSpec, AllowlistSource, tuple[str, ...] | None]:
+    if args.key_vault_allowed_hosts is not None:
+        if not args.key_vault_allowed_hosts.strip():
+            raise ValueError("--key-vault-allowed-hosts must not be blank")
+        kv_hosts = split_env_csv(args.key_vault_allowed_hosts)
+    else:
+        kv_hosts = split_env_csv(env.get("KEY_VAULT_ALLOWED_HOSTS"))
+    kv_names = split_env_csv(
+        args.key_vault_allowed_key_names or env.get("KEY_VAULT_ALLOWED_KEY_NAMES")
+    )
+    pub_key_path = args.public_key_path or (
+        Path(raw) if (raw := env.get("LOCAL_PUBLIC_KEY_PATH", "").strip()) else None
+    )
+    sig_key_path = args.signing_key_path or (
+        Path(raw) if (raw := env.get("SIGNING_KEY_PATH", "").strip()) else None
+    )
+    key_resolver = resolve_key_resolver_spec(
+        backend=args.key_resolver_backend,
+        environ=env,
+        public_key_path=pub_key_path,
+        signing_key_path=sig_key_path,
+        allowed_vault_hosts=kv_hosts,
+        allowed_key_names=kv_names,
+        auto_detect_azure=True,
+    )
+    if args.allowed_key_ids:
+        cleaned_kids = tuple(k.strip() for k in args.allowed_key_ids)
+        if any(not k for k in cleaned_kids):
+            raise ValueError("--allowed-key-id entries must not be blank")
+        allowed_kids: tuple[str, ...] | None = cleaned_kids
+    else:
+        allowed_kids = split_env_csv(env.get("ALLOWED_KEY_IDS")) or None
+    allowlist = AllowlistSource.from_env(env, allowlist_path=args.allowlist_path)
+    return key_resolver, allowlist, allowed_kids
+
+
+def _resolve_gate_mode(
+    args: argparse.Namespace, env: Mapping[str, str]
+) -> Literal["verify", "restore"]:
+    if args.restore:
+        mode_raw = "restore"
+    elif args.mode is not None:
+        mode_raw = args.mode
+    else:
+        mode_raw = env.get("RECONCILE_MODE", "verify").strip().lower() or "verify"
+    if mode_raw not in ("verify", "restore"):
+        raise ValueError(f"Unsupported RECONCILE_MODE: {mode_raw!r} (expected verify/restore)")
+    return cast(Literal["verify", "restore"], mode_raw)
+
+
+def _build_reconcile_gate_config(
+    cls: type[ReconcileGateConfig],
+    args: argparse.Namespace,
+    env: Mapping[str, str],
+) -> ReconcileGateConfig:
+    app_id = resolve_app_id(
+        args.app_id,
+        environ=env,
+        missing_message="app_id is required (--app-id, DAPR_APP_ID, or APP_ID)",
+    )
+    raw_ledgers = (
+        tuple(args.ledger_ids)
+        if args.ledger_ids
+        else split_env_csv(env.get("LEDGER_IDS") or env.get("LEDGER_ID"))
+    )
+    if not raw_ledgers:
+        raise ValueError(
+            "At least one ledger_id is required (--ledger-id, LEDGER_IDS, or LEDGER_ID)"
         )
-        worm_statestore = (
-            args.worm_statestore or env.get("WORM_STATESTORE_NAME", "").strip() or "worm-statestore"
+    ledger_ids = tuple(
+        validate_identifier(lid, field_name="ledger_id", is_ledger_id=True) for lid in raw_ledgers
+    )
+    raw_streams = (
+        tuple(args.streams) if args.streams else split_env_csv(env.get("RECONCILE_STREAMS"))
+    )
+    streams = tuple(validate_identifier(s, field_name="stream_key") for s in raw_streams)
+    mode = _resolve_gate_mode(args, env)
+
+    dry_run = bool(args.dry_run or parse_env_bool(env.get("RECONCILE_DRY_RUN"), default=False))
+    replay_ahead = (
+        False
+        if args.no_replay_ahead
+        else parse_env_bool(env.get("RECONCILE_REPLAY_AHEAD"), default=True)
+    )
+    fail_on_ahead = (
+        args.fail_on_ahead
+        if args.fail_on_ahead is not None
+        else parse_env_bool(env.get("RECONCILE_FAIL_ON_AHEAD"), default=False)
+    )
+    raw_max_age = (
+        args.max_ahead_age
+        if args.max_ahead_age is not None
+        else (
+            float(val) if (val := env.get("RECONCILE_MAX_AHEAD_AGE_SECONDS", "").strip()) else None
         )
-        if args.worm_key_prefix is not None:
-            worm_key_prefix = args.worm_key_prefix
-        elif "WORM_KEY_PREFIX" in env:
-            worm_key_prefix = env["WORM_KEY_PREFIX"].strip()
-        else:
-            worm_key_prefix = DEFAULT_WORM_KEY_PREFIX
-        checkpoints_container = (
-            args.checkpoints_container
-            or env.get("CHECKPOINTS_CONTAINER", "").strip()
-            or "checkpoints"
+    )
+    if raw_max_age is not None and (
+        isinstance(raw_max_age, bool) or not math.isfinite(raw_max_age) or raw_max_age < 0
+    ):
+        raise ValueError("max_ahead_age must be finite and >= 0")
+    full_verify = (
+        args.full_verify
+        if args.full_verify is not None
+        else parse_env_bool(env.get("RECONCILE_FULL_VERIFY"), default=False)
+    )
+
+    storage = _resolve_storage_spec(args, env)
+    worm_jsonl = args.worm_jsonl or (
+        Path(raw) if (raw := env.get("CHECKPOINT_WORM_FILE", "").strip()) else None
+    )
+    worm_statestore = (
+        args.worm_statestore or env.get("WORM_STATESTORE_NAME", "").strip() or "worm-statestore"
+    )
+    if args.worm_key_prefix is not None:
+        worm_key_prefix = args.worm_key_prefix
+    elif "WORM_KEY_PREFIX" in env:
+        worm_key_prefix = env["WORM_KEY_PREFIX"].strip()
+    else:
+        worm_key_prefix = DEFAULT_WORM_KEY_PREFIX
+    checkpoints_container = (
+        args.checkpoints_container or env.get("CHECKPOINTS_CONTAINER", "").strip() or "checkpoints"
+    )
+    incidents_container = (
+        args.incidents_container or env.get("INCIDENTS_CONTAINER", "").strip() or "incidents"
+    )
+
+    worm = _resolve_worm_spec(
+        args,
+        env,
+        worm_jsonl=worm_jsonl,
+        worm_statestore=worm_statestore,
+        worm_key_prefix=worm_key_prefix,
+        checkpoints_container=checkpoints_container,
+        incidents_container=incidents_container,
+    )
+    watermark = _resolve_watermark_spec(args, env)
+
+    shutdown_dapr = (
+        args.shutdown_dapr_sidecar
+        if args.shutdown_dapr_sidecar is not None
+        else parse_env_bool(env.get("DAPR_SHUTDOWN_ON_EXIT"), default=False)
+    )
+    dapr_env_present = bool(
+        args.dapr_url
+        or env.get("DAPR_HTTP_URL", "").strip()
+        or env.get("DAPR_HTTP_PORT", "").strip()
+        or shutdown_dapr
+    )
+    base_needs_dapr = (
+        storage.requires_dapr
+        or worm.requires_dapr
+        or (watermark is not None and watermark.requires_dapr)
+        or dapr_env_present
+    )
+    publisher = _resolve_publisher_spec(
+        args,
+        env,
+        worm=worm,
+        base_needs_dapr=base_needs_dapr,
+        worm_jsonl=worm_jsonl,
+        worm_statestore=worm_statestore,
+        worm_key_prefix=worm_key_prefix,
+        checkpoints_container=checkpoints_container,
+    )
+
+    needs_dapr = base_needs_dapr or (publisher is not None and publisher.requires_dapr)
+    dapr: DaprSidecarSpec | None = None
+    if needs_dapr:
+        wait_timeout = (
+            args.dapr_wait_timeout
+            if args.dapr_wait_timeout is not None
+            else float(env.get("DAPR_WAIT_TIMEOUT_SECONDS", "30.0").strip() or "30.0")
         )
-        incidents_container = (
-            args.incidents_container or env.get("INCIDENTS_CONTAINER", "").strip() or "incidents"
+        dapr = DaprSidecarSpec(
+            http_url=resolve_dapr_http_url(args.dapr_url, environ=env),
+            api_token=resolve_dapr_api_token(
+                args.dapr_api_token if args.dapr_api_token is not None else ENV_API_TOKEN,
+                environ=env,
+            ),
+            wait_timeout_seconds=wait_timeout,
+            shutdown_on_exit=shutdown_dapr,
         )
 
-        # --- Active WormSourceSpec ---
-        worm_raw = args.worm_source or env.get("WORM_SOURCE", "").strip().lower() or "receiver"
-        worm: WormSourceSpec
-        if worm_raw == "jsonl":
-            if worm_jsonl is None:
-                raise ValueError("WORM_SOURCE=jsonl requires --worm-jsonl or CHECKPOINT_WORM_FILE")
-            incidents_jsonl = args.incidents_jsonl or (
-                Path(raw) if (raw := env.get("CHECKPOINT_INCIDENTS_FILE", "").strip()) else None
-            )
-            worm = JsonlWormSpec(worm_jsonl=worm_jsonl, incidents_jsonl=incidents_jsonl)
-        elif worm_raw == "azure":
-            worm = AzureBlobWormSpec(
-                checkpoints_container=checkpoints_container,
-                incidents_container=incidents_container,
-            )
-        elif worm_raw == "dapr":
-            worm = DaprStateWormSpec(
-                worm_statestore=worm_statestore,
-                worm_key_prefix=worm_key_prefix,
-            )
-        elif worm_raw == "receiver":
-            rx_cfg = ReceiverClientConfig.from_env(
-                env,
-                receiver_url=args.receiver_url,
-                bearer_token=args.receiver_bearer_token,
-                entra_scope=args.receiver_entra_scope,
-                actor=args.receiver_actor,
-                roles=args.receiver_roles,
-                timeout_seconds=args.http_timeout,
-                max_retries=args.http_retries,
-            )
-            worm = ReceiverWormSpec(client=rx_cfg)
-        else:
-            raise ValueError(f"Unsupported WORM_SOURCE: {worm_raw!r}")
-
-        # --- Active WatermarkSpec ---
-        watermark_file = args.watermark_file or (
-            Path(raw) if (raw := env.get("RECONCILE_WATERMARK_FILE", "").strip()) else None
-        )
-        env_wm_container = env.get("WATERMARK_CONTAINER", "").strip()
-        env_wm_statestore = env.get("WATERMARK_STATESTORE_NAME", "").strip()
-        wm_raw = (
-            args.watermark_backend or env.get("RECONCILE_WATERMARK_BACKEND", "").strip().lower()
-        )
-        if not wm_raw:
-            if watermark_file is not None:
-                wm_raw = "file"
-            elif args.watermark_container is not None or env_wm_container:
-                wm_raw = "azure"
-            elif args.watermark_statestore is not None or env_wm_statestore:
-                wm_raw = "dapr"
-            else:
-                wm_raw = "none"
-        watermark: WatermarkSpec | None
-        if wm_raw == "none":
-            watermark = None
-        elif wm_raw == "azure":
-            watermark = AzureBlobWatermarkSpec(
-                container=(
-                    args.watermark_container
-                    if args.watermark_container is not None
-                    else (env_wm_container or "reconcile-state")
-                )
-            )
-        elif wm_raw == "file":
-            if watermark_file is None:
-                raise ValueError(
-                    "watermark_backend=file requires --watermark-file or RECONCILE_WATERMARK_FILE"
-                )
-            watermark = FileWatermarkSpec(path=watermark_file)
-        elif wm_raw == "dapr":
-            if args.watermark_key_prefix is not None:
-                wm_prefix = args.watermark_key_prefix
-            elif "WATERMARK_KEY_PREFIX" in env:
-                wm_prefix = env["WATERMARK_KEY_PREFIX"].strip()
-            else:
-                wm_prefix = DEFAULT_WATERMARK_KEY_PREFIX
-            watermark = DaprWatermarkSpec(
-                statestore=args.watermark_statestore or env_wm_statestore or "statestore",
-                key_prefix=wm_prefix,
-            )
-        else:
-            raise ValueError(f"Unsupported RECONCILE_WATERMARK_BACKEND: {wm_raw!r}")
-
-        # --- Shared Dapr sidecar presence (needed before resolving "auto" publisher) ---
-        shutdown_dapr = (
-            args.shutdown_dapr_sidecar
-            if args.shutdown_dapr_sidecar is not None
-            else parse_env_bool(env.get("DAPR_SHUTDOWN_ON_EXIT"), default=False)
-        )
-        dapr_env_present = bool(
-            args.dapr_url
-            or env.get("DAPR_HTTP_URL", "").strip()
-            or env.get("DAPR_HTTP_PORT", "").strip()
-            or shutdown_dapr
-        )
-        base_needs_dapr = (
-            storage.requires_dapr
-            or worm.requires_dapr
-            or (watermark is not None and watermark.requires_dapr)
-            or dapr_env_present
+    needs_azure = any(
+        spec.requires_azure for spec in (storage, publisher, worm, watermark) if spec is not None
+    )
+    azure: AzureBlobSpec | None = None
+    if needs_azure:
+        azure = AzureBlobSpec(
+            account_url=(
+                args.azure_account_url or env.get("AZURE_STORAGE_ACCOUNT_URL", "").strip() or None
+            ),
+            connection_string=(
+                args.azure_connection_string
+                or env.get("AZURE_STORAGE_CONNECTION_STRING", "").strip()
+                or None
+            ),
         )
 
-        # --- Active PublisherSpec ("auto" resolved eagerly here) ---
-        pub_raw = (
-            args.publisher_backend
-            or env.get("RECONCILE_PUBLISHER_BACKEND", "").strip().lower()
-            or "auto"
-        )
-        if pub_raw == "auto":
-            if isinstance(worm, DaprStateWormSpec):
-                pub_raw = "dapr-state"
-            elif base_needs_dapr:
-                pub_raw = "pubsub"
-            else:
-                pub_raw = "none"
-        publisher: PublisherSpec | None
-        if pub_raw == "none":
-            publisher = None
-        elif pub_raw == "pubsub":
-            publisher = PubSubPublisherSpec(
-                pubsub=args.pubsub or env.get("DAPR_PUBSUB_NAME", "").strip() or "pubsub",
-                topic=args.topic or env.get("LEDGER_TOPIC", "").strip() or "ledger-entries",
-                ordering_metadata_key=(
-                    args.ordering_metadata_key
-                    or env.get("DAPR_ORDERING_METADATA_KEY", "").strip()
-                    or None
-                ),
-            )
-        elif pub_raw == "azure-blob":
-            publisher = AzureBlobPublisherSpec(checkpoints_container=checkpoints_container)
-        elif pub_raw == "dapr-state":
-            publisher = DaprStatePublisherSpec(
-                worm_statestore=worm_statestore,
-                worm_key_prefix=worm_key_prefix,
-            )
-        elif pub_raw == "file":
-            if worm_jsonl is None:
-                raise ValueError(
-                    "publisher_backend=file requires --worm-jsonl or CHECKPOINT_WORM_FILE"
-                )
-            publisher = FilePublisherSpec(worm_jsonl=worm_jsonl)
-        else:
-            raise ValueError(f"Unsupported RECONCILE_PUBLISHER_BACKEND: {pub_raw!r}")
+    key_resolver, allowlist, allowed_kids = _resolve_key_and_allowlist(args, env)
+    json_output = bool(args.json or env.get("LOG_FORMAT", "").strip().lower() == "json")
 
-        # --- Shared DaprSidecarSpec & AzureBlobSpec ---
-        needs_dapr = base_needs_dapr or (publisher is not None and publisher.requires_dapr)
-        dapr: DaprSidecarSpec | None = None
-        if needs_dapr:
-            wait_timeout = (
-                args.dapr_wait_timeout
-                if args.dapr_wait_timeout is not None
-                else float(env.get("DAPR_WAIT_TIMEOUT_SECONDS", "30.0").strip() or "30.0")
-            )
-            dapr = DaprSidecarSpec(
-                http_url=resolve_dapr_http_url(args.dapr_url, environ=env),
-                api_token=resolve_dapr_api_token(
-                    args.dapr_api_token if args.dapr_api_token is not None else ENV_API_TOKEN,
-                    environ=env,
-                ),
-                wait_timeout_seconds=wait_timeout,
-                shutdown_on_exit=shutdown_dapr,
-            )
-
-        needs_azure = any(
-            spec.requires_azure
-            for spec in (storage, publisher, worm, watermark)
-            if spec is not None
-        )
-        azure: AzureBlobSpec | None = None
-        if needs_azure:
-            azure = AzureBlobSpec(
-                account_url=(
-                    args.azure_account_url
-                    or env.get("AZURE_STORAGE_ACCOUNT_URL", "").strip()
-                    or None
-                ),
-                connection_string=(
-                    args.azure_connection_string
-                    or env.get("AZURE_STORAGE_CONNECTION_STRING", "").strip()
-                    or None
-                ),
-            )
-
-        # --- KeyResolverSpec & AllowlistSource ---
-        if args.key_vault_allowed_hosts is not None:
-            if not args.key_vault_allowed_hosts.strip():
-                raise ValueError("--key-vault-allowed-hosts must not be blank")
-            kv_hosts = split_env_csv(args.key_vault_allowed_hosts)
-        else:
-            kv_hosts = split_env_csv(env.get("KEY_VAULT_ALLOWED_HOSTS"))
-        kv_names = split_env_csv(
-            args.key_vault_allowed_key_names or env.get("KEY_VAULT_ALLOWED_KEY_NAMES")
-        )
-        pub_key_path = args.public_key_path or (
-            Path(raw) if (raw := env.get("LOCAL_PUBLIC_KEY_PATH", "").strip()) else None
-        )
-        sig_key_path = args.signing_key_path or (
-            Path(raw) if (raw := env.get("SIGNING_KEY_PATH", "").strip()) else None
-        )
-        key_resolver = resolve_key_resolver_spec(
-            backend=args.key_resolver_backend,
-            environ=env,
-            public_key_path=pub_key_path,
-            signing_key_path=sig_key_path,
-            allowed_vault_hosts=kv_hosts,
-            allowed_key_names=kv_names,
-            auto_detect_azure=True,
-        )
-        if args.allowed_key_ids:
-            cleaned_kids = tuple(k.strip() for k in args.allowed_key_ids)
-            if any(not k for k in cleaned_kids):
-                raise ValueError("--allowed-key-id entries must not be blank")
-            allowed_kids: tuple[str, ...] | None = cleaned_kids
-        else:
-            allowed_kids = split_env_csv(env.get("ALLOWED_KEY_IDS")) or None
-        allowlist = AllowlistSource.from_env(env, allowlist_path=args.allowlist_path)
-        json_output = bool(args.json or env.get("LOG_FORMAT", "").strip().lower() == "json")
-
-        return cls(
-            app_id=app_id,
-            ledger_ids=ledger_ids,
-            storage=storage,
-            worm=worm,
-            key_resolver=key_resolver,
-            publisher=publisher,
-            watermark=watermark,
-            dapr=dapr,
-            azure=azure,
-            allowlist=allowlist,
-            allowed_key_ids=allowed_kids,
-            streams=streams,
-            mode=mode,
-            dry_run=dry_run,
-            replay_ahead=replay_ahead,
-            fail_on_ahead=fail_on_ahead,
-            max_ahead_age_seconds=raw_max_age,
-            full_verify=full_verify,
-            json_output=json_output,
-        )
+    return cls(
+        app_id=app_id,
+        ledger_ids=ledger_ids,
+        storage=storage,
+        worm=worm,
+        key_resolver=key_resolver,
+        publisher=publisher,
+        watermark=watermark,
+        dapr=dapr,
+        azure=azure,
+        allowlist=allowlist,
+        allowed_key_ids=allowed_kids,
+        streams=streams,
+        mode=mode,
+        dry_run=dry_run,
+        replay_ahead=replay_ahead,
+        fail_on_ahead=fail_on_ahead,
+        max_ahead_age_seconds=raw_max_age,
+        full_verify=full_verify,
+        json_output=json_output,
+    )
 
 
 @dataclass(frozen=True, slots=True)
