@@ -49,7 +49,34 @@ detect_container_runtime() {
   return 1
 }
 
+detect_native_platform() {
+  if [ -n "${CONTAINER_PLATFORM:-}" ]; then
+    printf '%s\n' "${CONTAINER_PLATFORM}"
+    return 0
+  fi
+  local arch
+  arch="$(uname -m)"
+  case "${arch}" in
+    x86_64|amd64)
+      printf 'linux/amd64\n'
+      ;;
+    arm64|aarch64)
+      printf 'linux/arm64\n'
+      ;;
+    *)
+      printf 'linux/%s\n' "${arch}"
+      ;;
+  esac
+}
+
+platform_arch() {
+  local platform="$1"
+  local rest="${platform#*/}"
+  printf '%s\n' "${rest%%/*}"
+}
+
 CONTAINER_RUNTIME="$(detect_container_runtime)"
+CONTAINER_PLATFORM="$(detect_native_platform)"
 TEST_IMAGE="${TEST_IMAGE:-dapr-ledger-test}"
 APP_IMAGE="${APP_IMAGE:-dapr-ledger-checkpoint}"
 TRIVY_IMAGE="${TRIVY_IMAGE:-ghcr.io/aquasecurity/trivy:0.77.0}"
@@ -69,10 +96,31 @@ Targets (default: all):
 EOF
 }
 
+build_native_image() {
+  local tag="$1"
+  shift
+  local target_arch
+  target_arch="$(platform_arch "${CONTAINER_PLATFORM}")"
+
+  "${CONTAINER_RUNTIME}" build --platform "${CONTAINER_PLATFORM}" -t "${tag}" "$@"
+
+  local built_arch=""
+  built_arch="$("${CONTAINER_RUNTIME}" image inspect "${tag}" --format '{{.Architecture}}' 2>/dev/null || true)"
+  if [ -n "${built_arch}" ] && [ "${built_arch}" != "${target_arch}" ]; then
+    echo "==> ${tag} resolved as ${built_arch} (expected ${target_arch}; stale cross-arch cache) — rebuilding with --pull=always --no-cache"
+    "${CONTAINER_RUNTIME}" build --platform "${CONTAINER_PLATFORM}" --pull=always --no-cache -t "${tag}" "$@"
+    built_arch="$("${CONTAINER_RUNTIME}" image inspect "${tag}" --format '{{.Architecture}}' 2>/dev/null || true)"
+    if [ -n "${built_arch}" ] && [ "${built_arch}" != "${target_arch}" ]; then
+      echo "ERROR: ${tag} built as ${built_arch}, expected ${target_arch} (${CONTAINER_PLATFORM})" >&2
+      return 1
+    fi
+  fi
+}
+
 ensure_test_image() {
   if [ "${TEST_IMAGE_BUILT}" -eq 0 ]; then
-    echo "==> Building ${TEST_IMAGE} (Dockerfile.test) via ${CONTAINER_RUNTIME}"
-    "${CONTAINER_RUNTIME}" build -f Dockerfile.test -t "${TEST_IMAGE}" .
+    echo "==> Building ${TEST_IMAGE} (Dockerfile.test, ${CONTAINER_PLATFORM}) via ${CONTAINER_RUNTIME}"
+    build_native_image "${TEST_IMAGE}" -f Dockerfile.test .
     TEST_IMAGE_BUILT=1
   fi
 }
@@ -97,8 +145,8 @@ run_audit() {
 }
 
 run_container() {
-  echo "==> Building hardened reference consumer image (${APP_IMAGE}) via ${CONTAINER_RUNTIME}"
-  "${CONTAINER_RUNTIME}" build -t "${APP_IMAGE}" .
+  echo "==> Building hardened reference consumer image (${APP_IMAGE}, ${CONTAINER_PLATFORM}) via ${CONTAINER_RUNTIME}"
+  build_native_image "${APP_IMAGE}" .
 
   echo "==> Verifying distroless container hardening invariants"
   if "${CONTAINER_RUNTIME}" run --rm --entrypoint /bin/sh "${APP_IMAGE}" -c 'exit 0' 2>/dev/null; then
@@ -215,7 +263,7 @@ print('Live hardened smoke test OK')
 }
 
 run_integration() {
-  CONTAINER_RUNTIME="${CONTAINER_RUNTIME}" "${REPO_ROOT}/scripts/integration_test.sh"
+  CONTAINER_RUNTIME="${CONTAINER_RUNTIME}" CONTAINER_PLATFORM="${CONTAINER_PLATFORM}" "${REPO_ROOT}/scripts/integration_test.sh"
 }
 
 if [ "$#" -eq 0 ]; then
