@@ -50,26 +50,26 @@ async def run_producer() -> None:
     await wait_for_dapr(dapr_http_url)
 
     storage = DaprStateLedgerStorage(store_name=statestore, dapr_http_url=dapr_http_url)
-    signer = LocalSigner(key_path)
-    dapr_ledger.configure(
-        app_id=app_id,
-        storage=storage,
-        signer=signer,
-        pubsub=pubsub,
-        topic=topic,
-        dapr_http_url=dapr_http_url,
-        attest_interval=interval * attest_every if attest_every > 0 else None,
-    )
-
-    stop_event = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
-            loop.add_signal_handler(sig, stop_event.set)
-        except NotImplementedError:
-            pass
-
     try:
+        signer = LocalSigner(key_path)
+        dapr_ledger.configure(
+            app_id=app_id,
+            storage=storage,
+            signer=signer,
+            pubsub=pubsub,
+            topic=topic,
+            dapr_http_url=dapr_http_url,
+            attest_interval=interval * attest_every if attest_every > 0 else None,
+        )
+
+        stop_event = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, stop_event.set)
+            except NotImplementedError:
+                pass
+
         ledger = dapr_ledger.get_ledger(ledger_id, stream_key="stream")
 
         seq = 0

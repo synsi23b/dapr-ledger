@@ -9,9 +9,9 @@ import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import TypeVar
+from typing import Any, Generic, TypeVar
 
-from pydantic import BaseModel, ValidationError
+from pydantic import ValidationError
 
 from dapr_ledger.errors import (
     BlobAlreadyExistsError,
@@ -26,12 +26,11 @@ from dapr_ledger.models import (
     StreamCursor,
 )
 from dapr_ledger.storage import (
+    LEDGER_POLICY_MARKERS,
+    BaseCheckpointStorage,
     cursor_blob_name,
+    halt_blob_name,
     halt_stream_id,
-    parse_cursor_payload,
-    parse_cursor_records,
-    parse_incident_records,
-    validate_incident_limit,
 )
 
 try:
@@ -41,7 +40,41 @@ except ImportError:  # pragma: no cover
 
 logger = logging.getLogger(__name__)
 
-_TModel = TypeVar("_TModel", bound=BaseModel)
+_TRecord = TypeVar("_TRecord")
+
+
+@contextmanager
+def file_lock(lock_path: Path) -> Iterator[None]:
+    """Acquire an exclusive advisory flock on a companion lock file."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    if fcntl is None:  # pragma: no cover
+        yield
+        return
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def atomic_write_bytes(path: Path, data: bytes, *, mode: int = 0o600) -> None:
+    """Atomically write bytes via fsynced temp file and os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
+    tfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    try:
+        try:
+            _write_all(tfd, data)
+        finally:
+            os.close(tfd)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _flock_ex(fd: int) -> None:
@@ -109,7 +142,108 @@ def _read_slice(path: Path, offset: int, length: int) -> bytes:
     return raw
 
 
-class FileCheckpointStorage:
+class IndexedJsonlLog(Generic[_TRecord]):
+    """Append-only JSONL log with incremental offset indexing, truncation checks, and flock."""
+
+    def __init__(
+        self,
+        path: Path,
+        *,
+        label: str,
+        parse: Callable[[bytes], _TRecord],
+        on_record: Callable[[_TRecord, int, int], None],
+        on_reset: Callable[[], None],
+        strict: bool = False,
+    ) -> None:
+        self.path = path
+        self._label = label
+        self._parse = parse
+        self._on_record = on_record
+        self._on_reset = on_reset
+        self._strict = strict
+        self._indexed_size = 0
+        self._inode: int | None = None
+
+    def ensure_exists(self) -> None:
+        """Ensure the log file exists on disk and sync its index."""
+        fd = _open_append_fd(self.path)
+        os.close(fd)
+        self.sync()
+
+    def sync(self) -> None:
+        """Incrementally index complete JSONL lines from `self.path`."""
+        if not self.path.exists():
+            if self._inode is not None:
+                raise StorageUnavailableError(f"{self._label} WORM log disappeared: {self.path}")
+            self._indexed_size = 0
+            self._on_reset()
+            return
+
+        st = self.path.stat()
+        if self._inode is not None and (
+            st.st_ino != self._inode or st.st_size < self._indexed_size
+        ):
+            raise StorageUnavailableError(
+                f"{self._label} WORM log was truncated or replaced: {self.path}"
+            )
+        self._inode = st.st_ino
+        if st.st_size == self._indexed_size:
+            return
+
+        pos = self._indexed_size
+        with self.path.open("rb") as f:
+            f.seek(pos)
+            while True:
+                line = f.readline()
+                if not line or not line.endswith(b"\n"):
+                    break
+                stripped = line.strip()
+                if stripped:
+                    lead = len(line) - len(line.lstrip())
+                    try:
+                        rec = self._parse(stripped)
+                    except (ValidationError, ValueError) as exc:
+                        if self._strict:
+                            raise StorageUnavailableError(
+                                f"Corrupted line at offset {pos} in {self.path}: {exc}"
+                            ) from exc
+                        logger.warning(
+                            "Skipping corrupted/torn line at offset %d in %s", pos, self.path
+                        )
+                    else:
+                        self._on_record(rec, pos + lead, len(stripped))
+                pos += len(line)
+        self._indexed_size = pos
+
+    def append(self, body: bytes, *, precheck: Callable[[], None] | None = None) -> tuple[int, int]:
+        """Append one JSONL record under flock after syncing and optional precheck."""
+        fd = _open_append_fd(self.path)
+        try:
+            _flock_ex(fd)
+            try:
+                self.sync()
+                if precheck is not None:
+                    precheck()
+                st = os.fstat(fd)
+                size = st.st_size
+                prefix = b"\n" if _needs_leading_newline(self.path, size) else b""
+                payload = prefix + body + b"\n"
+                _write_all(fd, payload)
+                new_st = os.fstat(fd)
+                self._indexed_size = size + len(payload)
+                self._inode = new_st.st_ino
+                return size + len(prefix), len(body)
+            finally:
+                _funlock(fd)
+        finally:
+            os.close(fd)
+
+    def read_slice(self, offset: int, length: int) -> bytes:
+        """Read an exact byte slice previously indexed from this log."""
+        return _read_slice(self.path, offset, length)
+
+
+class FileCheckpointStorage(BaseCheckpointStorage):
     """Local filesystem CheckpointStorage using append-only JSONL WORM logs and atomic cursors."""
 
     def __init__(
@@ -138,211 +272,106 @@ class FileCheckpointStorage:
         self._lock = threading.Lock()
 
         self._cp_offsets: dict[tuple[str, str, str, int], tuple[int, int]] = {}
-        self._cp_indexed_size: int = 0
-        self._cp_inode: int | None = None
-
         self._inc_offsets: dict[str, tuple[str, int, int]] = {}
         self._halt_offsets: dict[tuple[str, str, str], tuple[int, int]] = {}
-        self._inc_indexed_size: int = 0
-        self._inc_inode: int | None = None
+        self._policy_offsets: dict[tuple[str, str, LedgerPolicyMarker], tuple[int, int]] = {}
 
-        self._policy_markers: dict[tuple[str, str], set[LedgerPolicyMarker]] = {}
-        self._policy_indexed_size: int = 0
-        self._policy_inode: int | None = None
-
-    def _sync_log(
-        self,
-        path: Path,
-        indexed_size: int,
-        known_inode: int | None,
-        model_cls: type[_TModel],
-        on_record: Callable[[_TModel, int, int], None],
-        label: str,
-    ) -> tuple[int, int | None, bool]:
-        """Incrementally index complete JSONL lines from `path`."""
-        if not path.exists():
-            if known_inode is not None:
-                raise StorageUnavailableError(f"{label} WORM log disappeared: {path}")
-            return 0, None, True
-
-        st = path.stat()
-        if known_inode is not None and (st.st_ino != known_inode or st.st_size < indexed_size):
-            raise StorageUnavailableError(f"{label} WORM log was truncated or replaced: {path}")
-        inode = st.st_ino
-        if st.st_size == indexed_size:
-            return indexed_size, inode, False
-
-        pos = indexed_size
-        with path.open("rb") as f:
-            f.seek(indexed_size)
-            while True:
-                line = f.readline()
-                if not line or not line.endswith(b"\n"):
-                    break
-                stripped = line.strip()
-                if stripped:
-                    lead = len(line) - len(line.lstrip())
-                    try:
-                        rec = model_cls.model_validate_json(stripped)
-                    except ValidationError:
-                        logger.warning("Skipping corrupted/torn line at offset %d in %s", pos, path)
-                    else:
-                        on_record(rec, pos + lead, len(stripped))
-                pos += len(line)
-        return pos, inode, False
-
-    def _sync_checkpoints_locked(self) -> None:
-        def _on_cp(rec: CheckpointRecord, pos: int, length: int) -> None:
-            key = (
-                rec.entry.app_id,
-                rec.entry.ledger_id,
-                rec.entry.stream_key,
-                rec.entry.version,
-            )
-            self._cp_offsets.setdefault(key, (pos, length))
-
-        new_size, new_inode, reset = self._sync_log(
+        self._cp_log = IndexedJsonlLog(
             self.checkpoints_path,
-            self._cp_indexed_size,
-            self._cp_inode,
-            CheckpointRecord,
-            _on_cp,
-            "Checkpoint",
+            label="Checkpoint",
+            parse=CheckpointRecord.model_validate_json,
+            on_record=self._on_cp_record,
+            on_reset=self._cp_offsets.clear,
         )
-        if reset:
-            self._cp_offsets.clear()
-        self._cp_indexed_size = new_size
-        self._cp_inode = new_inode
-
-    def _sync_incidents_locked(self) -> None:
-        def _on_inc(rec: SecurityIncident, pos: int, length: int) -> None:
-            sort_key = f"{rec.detected_at}_{rec.incident_id}"
-            self._inc_offsets.setdefault(rec.incident_id, (sort_key, pos, length))
-            if sid := halt_stream_id(rec):
-                self._halt_offsets.setdefault(sid, (pos, length))
-
-        new_size, new_inode, reset = self._sync_log(
+        self._inc_log = IndexedJsonlLog(
             self.incidents_path,
-            self._inc_indexed_size,
-            self._inc_inode,
-            SecurityIncident,
-            _on_inc,
-            "Incident",
+            label="Incident",
+            parse=SecurityIncident.model_validate_json,
+            on_record=self._on_inc_record,
+            on_reset=self._reset_inc_offsets,
         )
-        if reset:
-            self._inc_offsets.clear()
-            self._halt_offsets.clear()
-        self._inc_indexed_size = new_size
-        self._inc_inode = new_inode
-
-    def _sync_policies_locked(self) -> None:
-        def _on_policy(rec: LedgerPolicyRecord, _pos: int, _length: int) -> None:
-            self._policy_markers.setdefault((rec.app_id, rec.ledger_id), set()).add(rec.marker)
-
-        new_size, new_inode, reset = self._sync_log(
+        self._policy_log = IndexedJsonlLog(
             self.policies_path,
-            self._policy_indexed_size,
-            self._policy_inode,
-            LedgerPolicyRecord,
-            _on_policy,
-            "Policy",
+            label="Policy",
+            parse=LedgerPolicyRecord.model_validate_json,
+            on_record=self._on_policy_record,
+            on_reset=self._policy_offsets.clear,
+            strict=True,
         )
-        if reset:
-            self._policy_markers.clear()
-        self._policy_indexed_size = new_size
-        self._policy_inode = new_inode
 
-    def _append_jsonl_locked(
-        self,
-        path: Path,
-        body: bytes,
-        *,
-        sync_fn: Callable[[], None],
-        precheck_fn: Callable[[], None] | None = None,
-    ) -> tuple[int, int, int, int]:
-        fd = _open_append_fd(path)
-        try:
-            _flock_ex(fd)
-            try:
-                sync_fn()
-                if precheck_fn is not None:
-                    precheck_fn()
-                st = os.fstat(fd)
-                size = st.st_size
-                prefix = b"\n" if _needs_leading_newline(path, size) else b""
-                payload = prefix + body + b"\n"
-                _write_all(fd, payload)
-                new_st = os.fstat(fd)
-                return size + len(prefix), len(body), size + len(payload), new_st.st_ino
-            finally:
-                _funlock(fd)
-        finally:
-            os.close(fd)
+    def _on_cp_record(self, rec: CheckpointRecord, pos: int, length: int) -> None:
+        key = (
+            rec.entry.app_id,
+            rec.entry.ledger_id,
+            rec.entry.stream_key,
+            rec.entry.version,
+        )
+        self._cp_offsets.setdefault(key, (pos, length))
+
+    def _on_inc_record(self, rec: SecurityIncident, pos: int, length: int) -> None:
+        sort_key = f"{rec.detected_at}_{rec.incident_id}"
+        self._inc_offsets.setdefault(rec.incident_id, (sort_key, pos, length))
+        if sid := halt_stream_id(rec):
+            self._halt_offsets.setdefault(sid, (pos, length))
+
+    def _reset_inc_offsets(self) -> None:
+        self._inc_offsets.clear()
+        self._halt_offsets.clear()
+
+    def _on_policy_record(self, rec: LedgerPolicyRecord, pos: int, length: int) -> None:
+        self._policy_offsets.setdefault((rec.app_id, rec.ledger_id, rec.marker), (pos, length))
 
     def _cursor_path(self, app_id: str, ledger_id: str, stream_key: str) -> Path:
         return self.root_dir / cursor_blob_name(app_id, ledger_id, stream_key)
 
-    @contextmanager
-    def _cursor_flock(self) -> Iterator[None]:
-        self.cursors_dir.mkdir(parents=True, exist_ok=True)
-        if fcntl is None:  # pragma: no cover
-            yield
-            return
-        lock_path = self.cursors_dir / ".cursors.lock"
-        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    def _cursor_storage_key(self, app_id: str, ledger_id: str, stream_key: str) -> Path:
+        return self._cursor_path(app_id, ledger_id, stream_key)
+
+    async def _run_io(self, action: str, fn: Callable[..., Any], *args: Any) -> Any:
         try:
-            _flock_ex(fd)
-            try:
-                yield
-            finally:
-                _funlock(fd)
-        finally:
-            os.close(fd)
+            return await asyncio.to_thread(fn, *args)
+        except (BlobAlreadyExistsError, PreconditionFailedError, StorageUnavailableError):
+            raise
+        except OSError as exc:
+            raise StorageUnavailableError(f"Failed {action}: {exc}") from exc
 
     def _ensure_containers_sync(self) -> None:
         with self._lock:
             self.cursors_dir.mkdir(parents=True, exist_ok=True)
-            for path in (self.checkpoints_path, self.incidents_path, self.policies_path):
-                fd = _open_append_fd(path)
-                os.close(fd)
-            self._sync_checkpoints_locked()
-            self._sync_incidents_locked()
-            self._sync_policies_locked()
+            self._cp_log.ensure_exists()
+            self._inc_log.ensure_exists()
+            self._policy_log.ensure_exists()
 
     async def ensure_containers(self) -> None:
-        try:
-            await asyncio.to_thread(self._ensure_containers_sync)
-        except OSError as exc:
-            raise StorageUnavailableError(f"Failed initializing file storage: {exc}") from exc
+        await self._run_io("initializing file storage", self._ensure_containers_sync)
 
     def _get_checkpoint_sync(
         self, app_id: str, ledger_id: str, stream_key: str, version: int
-    ) -> CheckpointRecord | None:
+    ) -> bytes | None:
         with self._lock:
-            self._sync_checkpoints_locked()
+            self._cp_log.sync()
             loc = self._cp_offsets.get((app_id, ledger_id, stream_key, version))
             if loc is None:
                 return None
-            raw = _read_slice(self.checkpoints_path, loc[0], loc[1])
-        return CheckpointRecord.model_validate_json(raw)
+            return self._cp_log.read_slice(loc[0], loc[1])
 
-    async def get_checkpoint(
+    async def _raw_get_checkpoint(
         self, app_id: str, ledger_id: str, stream_key: str, version: int
-    ) -> CheckpointRecord | None:
-        try:
-            return await asyncio.to_thread(
-                self._get_checkpoint_sync, app_id, ledger_id, stream_key, version
-            )
-        except StorageUnavailableError:
-            raise
-        except (OSError, ValidationError) as exc:
-            raise StorageUnavailableError(f"Failed reading checkpoint: {exc}") from exc
+    ) -> bytes | None:
+        return await self._run_io(
+            "reading checkpoint",
+            self._get_checkpoint_sync,
+            app_id,
+            ledger_id,
+            stream_key,
+            version,
+        )
 
     def _get_latest_checkpoint_sync(
         self, app_id: str, ledger_id: str, stream_key: str
-    ) -> CheckpointRecord | None:
+    ) -> tuple[int, bytes] | None:
         with self._lock:
-            self._sync_checkpoints_locked()
+            self._cp_log.sync()
             best_ver = max(
                 (
                     v
@@ -354,20 +383,18 @@ class FileCheckpointStorage:
             if best_ver < 1:
                 return None
             loc = self._cp_offsets[(app_id, ledger_id, stream_key, best_ver)]
-            raw = _read_slice(self.checkpoints_path, loc[0], loc[1])
-        return CheckpointRecord.model_validate_json(raw)
+            return best_ver, self._cp_log.read_slice(loc[0], loc[1])
 
-    async def get_latest_checkpoint(
+    async def _raw_get_latest_checkpoint(
         self, app_id: str, ledger_id: str, stream_key: str
-    ) -> CheckpointRecord | None:
-        try:
-            return await asyncio.to_thread(
-                self._get_latest_checkpoint_sync, app_id, ledger_id, stream_key
-            )
-        except StorageUnavailableError:
-            raise
-        except (OSError, ValidationError) as exc:
-            raise StorageUnavailableError(f"Failed reading latest checkpoint: {exc}") from exc
+    ) -> tuple[int, bytes] | None:
+        return await self._run_io(
+            "reading latest checkpoint",
+            self._get_latest_checkpoint_sync,
+            app_id,
+            ledger_id,
+            stream_key,
+        )
 
     def _put_checkpoint_if_absent_sync(self, record: CheckpointRecord) -> None:
         key = (
@@ -385,52 +412,35 @@ class FileCheckpointStorage:
                 )
 
         with self._lock:
-            offset, length, new_size, inode = self._append_jsonl_locked(
-                self.checkpoints_path,
-                body,
-                sync_fn=self._sync_checkpoints_locked,
-                precheck_fn=_check_absent,
-            )
+            offset, length = self._cp_log.append(body, precheck=_check_absent)
             self._cp_offsets[key] = (offset, length)
-            self._cp_indexed_size = new_size
-            self._cp_inode = inode
 
     async def put_checkpoint_if_absent(self, record: CheckpointRecord) -> None:
-        try:
-            await asyncio.to_thread(self._put_checkpoint_if_absent_sync, record)
-        except (BlobAlreadyExistsError, StorageUnavailableError):
-            raise
-        except OSError as exc:
-            raise StorageUnavailableError(f"Failed writing checkpoint: {exc}") from exc
+        await self._run_io("writing checkpoint", self._put_checkpoint_if_absent_sync, record)
 
     def _get_cursor_sync(
         self, app_id: str, ledger_id: str, stream_key: str
-    ) -> tuple[StreamCursor | None, str | None]:
+    ) -> tuple[bytes | None, str | None]:
         path = self._cursor_path(app_id, ledger_id, stream_key)
         with self._lock:
             try:
                 raw = path.read_bytes()
             except FileNotFoundError:
                 return None, None
-        etag = hashlib.sha256(raw).hexdigest()
-        cursor = parse_cursor_payload(
-            raw, app_id, ledger_id, stream_key, log=logger, label=path.name
-        )
-        return cursor, etag
+        return raw, hashlib.sha256(raw).hexdigest()
 
-    async def get_cursor(
+    async def _raw_get_cursor(
         self, app_id: str, ledger_id: str, stream_key: str
-    ) -> tuple[StreamCursor | None, str | None]:
-        try:
-            return await asyncio.to_thread(self._get_cursor_sync, app_id, ledger_id, stream_key)
-        except OSError as exc:
-            raise StorageUnavailableError(f"Failed reading cursor: {exc}") from exc
+    ) -> tuple[bytes | None, str | None]:
+        return await self._run_io(
+            "reading cursor", self._get_cursor_sync, app_id, ledger_id, stream_key
+        )
 
     def _put_cursor_sync(self, cursor: StreamCursor, etag: str | None) -> None:
         path = self._cursor_path(cursor.app_id, cursor.ledger_id, cursor.stream_key)
         data = cursor.model_dump_json().encode("utf-8")
         with self._lock:
-            with self._cursor_flock():
+            with file_lock(self.cursors_dir / ".cursors.lock"):
                 try:
                     existing_etag: str | None = hashlib.sha256(path.read_bytes()).hexdigest()
                 except FileNotFoundError:
@@ -440,29 +450,12 @@ class FileCheckpointStorage:
                         raise PreconditionFailedError(f"Cursor already exists: {path.name}")
                 elif existing_etag != etag:
                     raise PreconditionFailedError(f"Cursor ETag conflict for {path.name}")
-
-                path.parent.mkdir(parents=True, exist_ok=True)
-                tmp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
-                tfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                try:
-                    try:
-                        _write_all(tfd, data)
-                    finally:
-                        os.close(tfd)
-                    os.replace(tmp, path)
-                except Exception:
-                    tmp.unlink(missing_ok=True)
-                    raise
+                atomic_write_bytes(path, data)
 
     async def put_cursor(self, cursor: StreamCursor, etag: str | None) -> None:
-        try:
-            await asyncio.to_thread(self._put_cursor_sync, cursor, etag)
-        except PreconditionFailedError:
-            raise
-        except OSError as exc:
-            raise StorageUnavailableError(f"Failed writing cursor: {exc}") from exc
+        await self._run_io("writing cursor", self._put_cursor_sync, cursor, etag)
 
-    def _list_cursors_sync(self) -> list[StreamCursor]:
+    def _list_cursors_sync(self) -> list[tuple[Path, bytes]]:
         with self._lock:
             if not self.cursors_dir.exists():
                 return []
@@ -474,134 +467,106 @@ class FileCheckpointStorage:
                     items.append((p, p.read_bytes()))
                 except FileNotFoundError:
                     continue
-        return parse_cursor_records(items, expected_key=self._cursor_path, log=logger)
+        return items
 
-    async def list_cursors(self) -> list[StreamCursor]:
-        try:
-            return await asyncio.to_thread(self._list_cursors_sync)
-        except OSError as exc:
-            raise StorageUnavailableError(f"Failed listing cursors: {exc}") from exc
+    async def _raw_list_cursors(self) -> list[tuple[Path, bytes]]:
+        return await self._run_io("listing cursors", self._list_cursors_sync)
 
-    def _put_incident_sync(self, incident: SecurityIncident) -> None:
+    def _put_incident_sync(
+        self, incident: SecurityIncident, halt_stream: tuple[str, str, str] | None
+    ) -> None:
         body = incident.model_dump_json().encode("utf-8")
         sort_key = f"{incident.detected_at}_{incident.incident_id}"
         with self._lock:
-            offset, length, new_size, inode = self._append_jsonl_locked(
-                self.incidents_path,
-                body,
-                sync_fn=self._sync_incidents_locked,
-            )
+            offset, length = self._inc_log.append(body)
             self._inc_offsets.setdefault(incident.incident_id, (sort_key, offset, length))
-            if sid := halt_stream_id(incident):
-                self._halt_offsets.setdefault(sid, (offset, length))
-            self._inc_indexed_size = new_size
-            self._inc_inode = inode
+            if halt_stream is not None:
+                self._halt_offsets.setdefault(halt_stream, (offset, length))
 
-    async def put_incident(self, incident: SecurityIncident) -> None:
-        try:
-            await asyncio.to_thread(self._put_incident_sync, incident)
-        except StorageUnavailableError:
-            raise
-        except OSError as exc:
-            raise StorageUnavailableError(f"Failed writing incident: {exc}") from exc
+    async def _raw_put_incident(
+        self, incident: SecurityIncident, halt_stream: tuple[str, str, str] | None
+    ) -> None:
+        await self._run_io("writing incident", self._put_incident_sync, incident, halt_stream)
 
-    def _list_incidents_sync(self, limit: int) -> list[SecurityIncident]:
+    def _list_incidents_sync(self, limit: int) -> list[tuple[str, bytes]]:
         with self._lock:
-            self._sync_incidents_locked()
+            self._inc_log.sync()
             targets = sorted(
                 self._inc_offsets.values(),
                 key=lambda item: item[0],
                 reverse=True,
             )[:limit]
-            items = [
-                (sort_key, _read_slice(self.incidents_path, off, length))
+            return [
+                (sort_key, self._inc_log.read_slice(off, length))
                 for sort_key, off, length in targets
             ]
-        return parse_incident_records(items, log=logger)
 
-    async def list_incidents(self, limit: int = 100) -> list[SecurityIncident]:
-        if validate_incident_limit(limit) == 0:
-            return []
-        try:
-            return await asyncio.to_thread(self._list_incidents_sync, limit)
-        except StorageUnavailableError:
-            raise
-        except OSError as exc:
-            raise StorageUnavailableError(f"Failed listing incidents: {exc}") from exc
+    async def _raw_list_incidents(self, limit: int) -> list[tuple[str, bytes]]:
+        return await self._run_io("listing incidents", self._list_incidents_sync, limit)
 
-    def _get_halt_sync(
-        self, app_id: str, ledger_id: str, stream_key: str
-    ) -> SecurityIncident | None:
+    def _get_halt_sync(self, app_id: str, ledger_id: str, stream_key: str) -> bytes | None:
         with self._lock:
-            self._sync_incidents_locked()
+            self._inc_log.sync()
             loc = self._halt_offsets.get((app_id, ledger_id, stream_key))
             if loc is None:
                 return None
-            raw = _read_slice(self.incidents_path, loc[0], loc[1])
-        return SecurityIncident.model_validate_json(raw)
+            return self._inc_log.read_slice(loc[0], loc[1])
 
-    async def get_halt(
-        self, app_id: str, ledger_id: str, stream_key: str
-    ) -> SecurityIncident | None:
-        try:
-            return await asyncio.to_thread(self._get_halt_sync, app_id, ledger_id, stream_key)
-        except StorageUnavailableError:
-            raise
-        except (OSError, ValidationError) as exc:
-            raise StorageUnavailableError(f"Failed reading halt marker: {exc}") from exc
+    async def _raw_get_halt(self, app_id: str, ledger_id: str, stream_key: str) -> bytes | None:
+        return await self._run_io(
+            "reading halt marker", self._get_halt_sync, app_id, ledger_id, stream_key
+        )
 
-    def _list_halts_sync(self) -> list[SecurityIncident]:
+    def _list_halts_sync(self) -> list[tuple[str, bytes]]:
         with self._lock:
-            self._sync_incidents_locked()
-            items = [
-                (k, _read_slice(self.incidents_path, *self._halt_offsets[k]))
-                for k in sorted(self._halt_offsets)
+            self._inc_log.sync()
+            return [
+                (halt_blob_name(*k), self._inc_log.read_slice(*loc))
+                for k, loc in self._halt_offsets.items()
             ]
-        return parse_incident_records(items, label="halt", log=logger)
 
-    async def list_halts(self) -> list[SecurityIncident]:
-        try:
-            return await asyncio.to_thread(self._list_halts_sync)
-        except StorageUnavailableError:
-            raise
-        except OSError as exc:
-            raise StorageUnavailableError(f"Failed listing halt markers: {exc}") from exc
+    async def _raw_list_halts(self) -> list[tuple[str, bytes]]:
+        return await self._run_io("listing halt markers", self._list_halts_sync)
 
     def _put_ledger_policy_sync(self, record: LedgerPolicyRecord) -> None:
-        key = (record.app_id, record.ledger_id)
+        key = (record.app_id, record.ledger_id, record.marker)
+
+        def _precheck() -> None:
+            if key in self._policy_offsets:
+                raise BlobAlreadyExistsError("Policy marker already present")
+
         with self._lock:
-            self._sync_policies_locked()
-            if record.marker in self._policy_markers.get(key, ()):
+            try:
+                offset, length = self._policy_log.append(
+                    record.model_dump_json().encode("utf-8"), precheck=_precheck
+                )
+            except BlobAlreadyExistsError:
                 return
-            _, _, new_size, inode = self._append_jsonl_locked(
-                self.policies_path,
-                record.model_dump_json().encode("utf-8"),
-                sync_fn=self._sync_policies_locked,
-            )
-            self._policy_markers.setdefault(key, set()).add(record.marker)
-            self._policy_indexed_size = new_size
-            self._policy_inode = inode
+            self._policy_offsets.setdefault(key, (offset, length))
 
     async def put_ledger_policy_if_absent(self, record: LedgerPolicyRecord) -> None:
-        try:
-            await asyncio.to_thread(self._put_ledger_policy_sync, record)
-        except StorageUnavailableError:
-            raise
-        except OSError as exc:
-            raise StorageUnavailableError(f"Failed writing ledger policy: {exc}") from exc
+        await self._run_io("writing ledger policy", self._put_ledger_policy_sync, record)
 
-    def _get_ledger_policy_sync(self, app_id: str, ledger_id: str) -> frozenset[LedgerPolicyMarker]:
+    def _get_ledger_policy_sync(
+        self, app_id: str, ledger_id: str
+    ) -> dict[LedgerPolicyMarker, bytes | None]:
         with self._lock:
-            self._sync_policies_locked()
-            return frozenset(self._policy_markers.get((app_id, ledger_id), ()))
+            self._policy_log.sync()
+            return {
+                m: (
+                    self._policy_log.read_slice(*loc)
+                    if (loc := self._policy_offsets.get((app_id, ledger_id, m))) is not None
+                    else None
+                )
+                for m in LEDGER_POLICY_MARKERS
+            }
 
-    async def get_ledger_policy(self, app_id: str, ledger_id: str) -> frozenset[LedgerPolicyMarker]:
-        try:
-            return await asyncio.to_thread(self._get_ledger_policy_sync, app_id, ledger_id)
-        except StorageUnavailableError:
-            raise
-        except OSError as exc:
-            raise StorageUnavailableError(f"Failed reading ledger policy: {exc}") from exc
+    async def _raw_get_ledger_policy(
+        self, app_id: str, ledger_id: str
+    ) -> dict[LedgerPolicyMarker, bytes | None]:
+        return await self._run_io(
+            "reading ledger policy", self._get_ledger_policy_sync, app_id, ledger_id
+        )
 
     async def close(self) -> None:
         return None

@@ -553,7 +553,7 @@ def format_report(results: dict[str, Any]) -> str:
         br = section["bare"]
         diff = section["diff"]
         overhead = (
-            f"+{diff['overhead_ms']:.3f}ms ({diff['overhead_pct']:+.1f}%, {diff['ratio']:.2f}x)"
+            f"{diff['overhead_ms']:+.3f}ms ({diff['overhead_pct']:+.1f}%, {diff['ratio']:.2f}x)"
         )
         lines.append(
             f"{label:<18} {'dapr-ledger':<12} {dl['min_ms']:>10.3f} {dl['median_ms']:>10.3f} "

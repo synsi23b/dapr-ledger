@@ -969,7 +969,9 @@ class TestLedgerEdgeCasesAndFallbacks(unittest.IsolatedAsyncioTestCase):
         e2 = await ledger.append({"n": 2}, actor="a", notes="v2", stream_key="s1")
         v2_doc = dict(storage.docs["orders"][1])
 
-        async def _noop_write(version: int, prev_hash: str | None) -> StoredLedgerEntry:
+        async def _noop_write(
+            version: int, prev_hash: str | None, _token: object = None
+        ) -> StoredLedgerEntry:
             return StoredLedgerEntry.model_validate(
                 {**v2_doc, "version": version, "prev_hash": prev_hash}
             )

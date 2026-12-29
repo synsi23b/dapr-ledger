@@ -9,7 +9,7 @@ from typing import Any, Generic, Literal, TypeVar
 
 from pydantic import ValidationError
 
-from dapr_ledger._internal import normalize_timestamp
+from dapr_ledger._internal import normalize_allowed_key_ids, normalize_timestamp, validate_pos_int
 from dapr_ledger.errors import LedgerRollbackError, LedgerTamperedError
 from dapr_ledger.models import (
     LedgerEntry,
@@ -18,7 +18,7 @@ from dapr_ledger.models import (
     VerifiedLedgerEntry,
 )
 from dapr_ledger.schema import LedgerSchema, extract_schema_version
-from dapr_ledger.signing import KeyResolver
+from dapr_ledger.signing import KeyResolver, is_authorized_signer
 from dapr_ledger.storage import (
     LedgerStorage,
     StoredEntry,
@@ -101,15 +101,8 @@ class StreamVerifier(Generic[TPayload]):
         verified_heads: Mapping[str, StreamHeadRef] | None = None,
         max_read_attempts: int = 4,
     ) -> None:
-        if max_read_attempts < 1:
-            raise ValueError("max_read_attempts must be >= 1")
-        if allowed_key_ids is not None:
-            allowed_set = frozenset(allowed_key_ids)
-            if not allowed_set:
-                raise ValueError("allowed_key_ids cannot be empty when specified")
-            self._allowed_key_ids: frozenset[str] | None = allowed_set
-        else:
-            self._allowed_key_ids = None
+        validate_pos_int("max_read_attempts", max_read_attempts)
+        self._allowed_key_ids: frozenset[str] | None = normalize_allowed_key_ids(allowed_key_ids)
 
         self._storage = storage
         self._app_id = app_id
@@ -468,13 +461,13 @@ class StreamVerifier(Generic[TPayload]):
     async def commit_append(
         self,
         stream_key: str,
-        write: Callable[[int, str | None], Awaitable[StoredLedgerEntry]],
+        write: Callable[[int, str | None, Any], Awaitable[StoredLedgerEntry]],
         *,
         can_reset: bool = False,
         require_empty: bool = False,
     ) -> AppendCommit:
-        """Verify append continuity, invoke write(version, prev_hash), and advance HWMs."""
-        latest = await self._storage.get_latest(self._ledger_id, stream_key)
+        """Verify append continuity, invoke write(version, prev_hash, token), and advance HWMs."""
+        latest, token = await self._storage.read_latest_for_append(self._ledger_id, stream_key)
         if require_empty and latest is not None:
             raise ValueError(f"Target stream {stream_key!r} already exists")
         chain_reset = False
@@ -486,6 +479,7 @@ class StreamVerifier(Generic[TPayload]):
             if not can_reset:
                 raise
             chain_reset = True
+            token = None
             version = await self._resolve_reset_version(stream_key)
             prev_hash = None
             tail_verified = True
@@ -496,12 +490,22 @@ class StreamVerifier(Generic[TPayload]):
                 exc,
                 version,
             )
-        stored = await write(version, prev_hash)
+        if token is not None:
+            latest_head = extract_stored_head(latest)
+            expected_base = (
+                (1, None) if latest_head is None else (latest_head[0] + 1, latest_head[1])
+            )
+            if (version, prev_hash) != expected_base:
+                token = None
+        stored = await write(version, prev_hash, token)
         head = (stored.version, stored.entry_hash)
         self._remember_head(stream_key, head)
-        signer_ok = (
-            self._allowed_key_ids is None or stored.key_id in self._allowed_key_ids
-        ) and stored.algorithm == "ES256"
+        signer_ok = is_authorized_signer(
+            stored.key_id,
+            stored.algorithm,
+            self._key_resolver,
+            allowed_key_ids=self._allowed_key_ids,
+        )
         verified = (
             signer_ok
             and tail_verified
@@ -542,6 +546,33 @@ class StreamVerifier(Generic[TPayload]):
             raise LedgerRollbackError(stream_key, [f"fork:known_v{anchor_version}_hash_changed"])
         return self._collect_verified_entries(stream_key, verified_tail)
 
+    async def _resolve_snapshot_anchor(
+        self, stream_key: str, known_before: StreamHeadRef | None
+    ) -> tuple[StreamHeadRef | None, StreamHeadRef | None]:
+        snap = await self._storage.get_latest_snapshot(self._ledger_id, stream_key)
+        if snap is None:
+            return None, None
+        snap_check = await verify_stream_snapshot(
+            snap,
+            key_resolver=self._key_resolver,
+            expected_app_id=self._app_id,
+            expected_ledger_id=self._ledger_id,
+            expected_stream_key=stream_key,
+            allowed_key_ids=self._allowed_key_ids,
+        )
+        if not snap_check.is_valid:
+            raise LedgerTamperedError(
+                stream_key, [f"snapshot:{r}" for r in snap_check.tamper_reasons]
+            )
+        snap_anchor = (snap.snapshot.version, snap.snapshot.entry_hash)
+        if known_before is None:
+            self._remember_head(stream_key, snap_anchor)
+            return snap_anchor, snap_anchor
+        if snap_anchor[0] == known_before[0] and snap_anchor[1] != known_before[1]:
+            raise LedgerRollbackError(stream_key, [f"fork:known_v{known_before[0]}_hash_changed"])
+        anchor = known_before if snap_anchor[0] > known_before[0] else snap_anchor
+        return anchor, snap_anchor
+
     async def get_latest(self, stream_key: str) -> LedgerEntry[TPayload] | None:
         """Safe read: verifies from v1 once (or signed snapshot anchor), then incrementally."""
         self._schema()
@@ -550,33 +581,7 @@ class StreamVerifier(Generic[TPayload]):
             anchor = self._verified_heads.get(stream_key)
             snap_target: StreamHeadRef | None = None
             if anchor is None:
-                snap = await self._storage.get_latest_snapshot(self._ledger_id, stream_key)
-                if snap is not None:
-                    snap_check = await verify_stream_snapshot(
-                        snap,
-                        key_resolver=self._key_resolver,
-                        expected_app_id=self._app_id,
-                        expected_ledger_id=self._ledger_id,
-                        expected_stream_key=stream_key,
-                        allowed_key_ids=self._allowed_key_ids,
-                    )
-                    if not snap_check.is_valid:
-                        raise LedgerTamperedError(
-                            stream_key, [f"snapshot:{r}" for r in snap_check.tamper_reasons]
-                        )
-                    snap_anchor = (snap.snapshot.version, snap.snapshot.entry_hash)
-                    snap_target = snap_anchor
-                    if known_before is None:
-                        self._remember_head(stream_key, snap_anchor)
-                        anchor = snap_anchor
-                    elif snap_anchor[0] == known_before[0] and snap_anchor[1] != known_before[1]:
-                        raise LedgerRollbackError(
-                            stream_key, [f"fork:known_v{known_before[0]}_hash_changed"]
-                        )
-                    elif snap_anchor[0] > known_before[0]:
-                        anchor = known_before
-                    else:
-                        anchor = snap_anchor
+                anchor, snap_target = await self._resolve_snapshot_anchor(stream_key, known_before)
             entries: list[LedgerEntry[TPayload]] | None = None
             if anchor is not None:
                 anchor_ver, anchor_hash = anchor
@@ -642,6 +647,51 @@ class StreamVerifier(Generic[TPayload]):
                 return entries
         return []  # pragma: no cover
 
+    async def _verify_iter_prefix(
+        self, stream_key: str, known: StreamHeadRef, min_version: int
+    ) -> str:
+        tail_anchor = await self._storage.get_history(
+            self._ledger_id, stream_key, min_version=known[0]
+        )
+        if not tail_anchor:
+            raise LedgerRollbackError(stream_key, [f"rollback:known_v{known[0]}_got_empty"])
+        if _extract_head_or_tampered(stream_key, tail_anchor[0]) != known:
+            raise LedgerRollbackError(stream_key, [f"fork:known_v{known[0]}_hash_changed"])
+        prefix_docs = [
+            d
+            for d in tail_anchor
+            if (h := _extract_head_or_tampered(stream_key, d)) is not None and h[0] < min_version
+        ]
+        verified_pre = self._collect_verified_entries(
+            stream_key,
+            self._wrap_verified_docs(
+                await self._verify_docs(stream_key, prefix_docs, expected_start_version=known[0])
+            ),
+        )
+        return verified_pre[-1].entry_hash
+
+    @staticmethod
+    def _validate_iter_page(
+        stream_key: str,
+        entries: Sequence[LedgerEntry[TPayload]],
+        *,
+        expected_prev_hash: str | None,
+        seen_any: bool,
+        min_version: int,
+        known: StreamHeadRef | None,
+    ) -> None:
+        first = entries[0]
+        first_is_reset = first.allow_chain_reset and first.version > 1 and first.prev_hash is None
+        if not first_is_reset:
+            if expected_prev_hash is not None and first.prev_hash != expected_prev_hash:
+                raise LedgerTamperedError(stream_key, [f"v{first.version}:prev_hash_mismatch"])
+            if not seen_any and min_version > 1 and not first.prev_hash:
+                raise LedgerTamperedError(stream_key, [f"v{first.version}:prev_hash_mismatch"])
+        if known is not None:
+            for entry in entries:
+                if entry.version == known[0] and entry.entry_hash != known[1]:
+                    raise LedgerRollbackError(stream_key, [f"fork:known_v{known[0]}_hash_changed"])
+
     async def iter_history(
         self,
         stream_key: str,
@@ -650,38 +700,15 @@ class StreamVerifier(Generic[TPayload]):
         page_size: int = 500,
     ) -> AsyncIterator[LedgerEntry[TPayload]]:
         """Bounded paginated iterator verifying hashes, signatures, and cross-page links."""
-        if min_version < 1:
-            raise ValueError("min_version must be >= 1")
-        if page_size < 1:
-            raise ValueError("page_size must be >= 1")
+        validate_pos_int("min_version", min_version)
+        validate_pos_int("page_size", page_size)
         self._schema()
         cursor_ver = min_version
         expected_prev_hash: str | None = None
         seen_any = False
         known = self._known_heads.get(stream_key)
         if known is not None and min_version > known[0]:
-            tail_anchor = await self._storage.get_history(
-                self._ledger_id, stream_key, min_version=known[0]
-            )
-            if not tail_anchor:
-                raise LedgerRollbackError(stream_key, [f"rollback:known_v{known[0]}_got_empty"])
-            if _extract_head_or_tampered(stream_key, tail_anchor[0]) != known:
-                raise LedgerRollbackError(stream_key, [f"fork:known_v{known[0]}_hash_changed"])
-            prefix_docs = [
-                d
-                for d in tail_anchor
-                if (h := _extract_head_or_tampered(stream_key, d)) is not None
-                and h[0] < min_version
-            ]
-            verified_pre = self._collect_verified_entries(
-                stream_key,
-                self._wrap_verified_docs(
-                    await self._verify_docs(
-                        stream_key, prefix_docs, expected_start_version=known[0]
-                    )
-                ),
-            )
-            expected_prev_hash = verified_pre[-1].entry_hash
+            expected_prev_hash = await self._verify_iter_prefix(stream_key, known, min_version)
 
         while True:
             page_docs = await self._storage.get_history(
@@ -698,25 +725,14 @@ class StreamVerifier(Generic[TPayload]):
                     )
                 )
                 entries = self._collect_verified_entries(stream_key, verified)
-                first = entries[0]
-                first_is_reset = (
-                    first.allow_chain_reset and first.version > 1 and first.prev_hash is None
+                self._validate_iter_page(
+                    stream_key,
+                    entries,
+                    expected_prev_hash=expected_prev_hash,
+                    seen_any=seen_any,
+                    min_version=min_version,
+                    known=known,
                 )
-                if not first_is_reset:
-                    if expected_prev_hash is not None and first.prev_hash != expected_prev_hash:
-                        raise LedgerTamperedError(
-                            stream_key, [f"v{first.version}:prev_hash_mismatch"]
-                        )
-                    if not seen_any and min_version > 1 and not first.prev_hash:
-                        raise LedgerTamperedError(
-                            stream_key, [f"v{first.version}:prev_hash_mismatch"]
-                        )
-                if known is not None:
-                    for entry in entries:
-                        if entry.version == known[0] and entry.entry_hash != known[1]:
-                            raise LedgerRollbackError(
-                                stream_key, [f"fork:known_v{known[0]}_hash_changed"]
-                            )
                 for entry in entries:
                     yield entry
                 seen_any = True

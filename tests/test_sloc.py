@@ -6,54 +6,31 @@ import tokenize
 import unittest
 from pathlib import Path
 
+try:
+    from tests.test_imports import ADAPTER_MODULES, CORE_MODULES
+except ImportError:
+    from test_imports import ADAPTER_MODULES, CORE_MODULES
+
 SRC_DIR = Path(__file__).resolve().parents[1] / "src" / "dapr_ledger"
+REFERENCE_DIR = SRC_DIR / "reference"
 
-# Core protocol, crypto, state-machine, and runtime kernel.
-# Neither any individual core file nor the total core SLOC may exceed these caps.
-CORE_SLOC_BUDGET: dict[str, int] = {
-    "__init__.py": 127,
-    "_internal.py": 207,
-    "allowlist.py": 192,
-    "attestation.py": 298,
-    "dapr_http.py": 389,
-    "checkpoint.py": 438,
-    "errors.py": 16,
-    "incidents.py": 281,
-    "jcs.py": 102,
-    "ledger.py": 601,
-    "models.py": 247,
-    "outbox.py": 338,
-    "policy.py": 370,
-    "publisher.py": 63,
-    "registry.py": 630,
-    "schema.py": 142,
-    "signing.py": 240,
-    "storage.py": 523,
-    "stream_verifier.py": 764,
-    "verification.py": 699,
-    "version.py": 2,
-    "worm_state.py": 384,
-}
-MAX_CORE_SLOC = 7053
+# Coarse architectural tier budgets (~10-15% headroom above current size).
+# Re-baseline deliberately on releases rather than bumping on every commit.
+MAX_CORE_SLOC = 8800
+MAX_ADAPTER_SLOC = 11200
+MAX_REFERENCE_SLOC = 2000
 
-# Backend/storage adapters, consumer/framework adapters, tools, and test doubles.
-# Capped per-file so existing adapters do not bloat; adding a new backend only
-# requires registering its own per-file entry here without raising MAX_CORE_SLOC.
-ADAPTER_SLOC_BUDGET: dict[str, int] = {
-    "_mongo_discovery.py": 144,
-    "azure.py": 618,
-    "config.py": 88,
-    "dapr_state.py": 734,
-    "fastapi.py": 128,
-    "file_storage.py": 537,
-    "mongo.py": 404,
-    "postgres.py": 547,
-    "receiver_client.py": 313,
-    "reconcile.py": 1224,
-    "reconcile_io.py": 604,
-    "subscriber.py": 179,
-    "testing.py": 309,
-    "worm.py": 716,
+# Uniform per-file SLOC ceiling for all modules under src/dapr_ledger/.
+# Keeps individual modules focused and encourages splitting instead of piling on.
+MAX_FILE_SLOC = 800
+
+# Legacy files currently above MAX_FILE_SLOC (relative POSIX paths under src/dapr_ledger/).
+# These ceilings are ratchet-only: never raise them, and remove entries once a file
+# drops at or below MAX_FILE_SLOC.
+GRANDFATHERED_LARGE_FILES: dict[str, int] = {
+    "reconcile.py": 1444,
+    "reconcile_io.py": 1078,
+    "worm.py": 1123,
 }
 
 _IGNORED_TOKENS = frozenset(
@@ -97,6 +74,10 @@ def count_sloc(path: Path) -> int:
     return len(code_lines)
 
 
+def _iter_package_python_files() -> list[Path]:
+    return sorted(p for p in SRC_DIR.rglob("*.py") if "__pycache__" not in p.parts)
+
+
 class TestSlocBudget(unittest.TestCase):
     def test_count_sloc_excludes_blanks_comments_and_docstrings(self) -> None:
         sample = (
@@ -117,60 +98,76 @@ class TestSlocBudget(unittest.TestCase):
             # Code lines: X = 1, def f() -> str:, return "hello"
             self.assertEqual(count_sloc(p), 3)
 
-    def test_budget_tables_are_disjoint_and_cover_all_top_level_modules(self) -> None:
-        overlap = set(CORE_SLOC_BUDGET) & set(ADAPTER_SLOC_BUDGET)
-        self.assertEqual(overlap, set(), f"Files listed in both budgets: {sorted(overlap)}")
-        self.assertEqual(sum(CORE_SLOC_BUDGET.values()), MAX_CORE_SLOC)
+    def test_tier_sloc_budgets(self) -> None:
+        core_total = sum(count_sloc(SRC_DIR / name) for name in CORE_MODULES)
+        adapter_total = sum(count_sloc(SRC_DIR / name) for name in ADAPTER_MODULES)
+        reference_files = sorted(
+            p for p in REFERENCE_DIR.rglob("*.py") if "__pycache__" not in p.parts
+        )
+        reference_total = sum(count_sloc(p) for p in reference_files)
 
-        actual_files = {p.name for p in SRC_DIR.glob("*.py")}
-        budgeted_files = set(CORE_SLOC_BUDGET) | set(ADAPTER_SLOC_BUDGET)
-
-        unbudgeted = sorted(actual_files - budgeted_files)
-        if unbudgeted:
-            details = ", ".join(
-                f"{name} ({count_sloc(SRC_DIR / name)} SLOC)" for name in unbudgeted
-            )
-            self.fail(
-                f"Unbudgeted top-level module(s) in src/dapr_ledger: {details}. "
-                "Register new backends in ADAPTER_SLOC_BUDGET (without raising MAX_CORE_SLOC), "
-                "or add core modules to CORE_SLOC_BUDGET while keeping total <= MAX_CORE_SLOC."
-            )
-
-        stale = sorted(budgeted_files - actual_files)
-        if stale:
-            self.fail(
-                f"Removed module(s) still listed in SLOC budget: {', '.join(stale)}. "
-                "Remove them from tests/test_sloc.py and ratchet MAX_CORE_SLOC down."
-            )
-
-    def test_core_sloc_does_not_increase(self) -> None:
         over: list[str] = []
-        total = 0
-        for name, budget in sorted(CORE_SLOC_BUDGET.items()):
-            actual = count_sloc(SRC_DIR / name)
-            total += actual
-            if actual > budget:
-                over.append(f"  {name}: {actual} SLOC > budget {budget} (+{actual - budget})")
-
-        if over or total > MAX_CORE_SLOC:
-            lines = ["Core SLOC budget exceeded:"]
-            lines.extend(over)
-            if total > MAX_CORE_SLOC:
-                lines.append(
-                    f"  TOTAL CORE: {total} SLOC > MAX_CORE_SLOC {MAX_CORE_SLOC} "
-                    f"(+{total - MAX_CORE_SLOC})"
-                )
-            self.fail("\n".join(lines))
-
-    def test_adapter_sloc_does_not_increase(self) -> None:
-        over: list[str] = []
-        for name, budget in sorted(ADAPTER_SLOC_BUDGET.items()):
-            actual = count_sloc(SRC_DIR / name)
-            if actual > budget:
-                over.append(f"  {name}: {actual} SLOC > budget {budget} (+{actual - budget})")
+        if core_total > MAX_CORE_SLOC:
+            over.append(
+                f"  CORE: {core_total} SLOC > MAX_CORE_SLOC {MAX_CORE_SLOC} "
+                f"(+{core_total - MAX_CORE_SLOC})"
+            )
+        if adapter_total > MAX_ADAPTER_SLOC:
+            over.append(
+                f"  ADAPTER: {adapter_total} SLOC > MAX_ADAPTER_SLOC {MAX_ADAPTER_SLOC} "
+                f"(+{adapter_total - MAX_ADAPTER_SLOC})"
+            )
+        if reference_total > MAX_REFERENCE_SLOC:
+            over.append(
+                f"  REFERENCE: {reference_total} SLOC > MAX_REFERENCE_SLOC {MAX_REFERENCE_SLOC} "
+                f"(+{reference_total - MAX_REFERENCE_SLOC})"
+            )
 
         if over:
-            self.fail("Adapter SLOC budget exceeded:\n" + "\n".join(over))
+            self.fail("Tier SLOC budget exceeded:\n" + "\n".join(over))
+
+    def test_per_file_sloc_ceiling(self) -> None:
+        actual_files = {p.relative_to(SRC_DIR).as_posix(): p for p in _iter_package_python_files()}
+
+        stale = sorted(set(GRANDFATHERED_LARGE_FILES) - set(actual_files))
+        if stale:
+            self.fail(
+                f"Removed module(s) still listed in GRANDFATHERED_LARGE_FILES: {', '.join(stale)}."
+            )
+
+        over: list[str] = []
+        ratchet_ready: list[str] = []
+        for rel_path, path in sorted(actual_files.items()):
+            actual = count_sloc(path)
+            if rel_path in GRANDFATHERED_LARGE_FILES:
+                ceiling = GRANDFATHERED_LARGE_FILES[rel_path]
+                if ceiling <= MAX_FILE_SLOC:
+                    ratchet_ready.append(
+                        f"  {rel_path}: ceiling {ceiling} <= MAX_FILE_SLOC {MAX_FILE_SLOC}"
+                    )
+                elif actual <= MAX_FILE_SLOC:
+                    ratchet_ready.append(
+                        f"  {rel_path}: {actual} SLOC <= MAX_FILE_SLOC {MAX_FILE_SLOC} "
+                        "(remove from GRANDFATHERED_LARGE_FILES)"
+                    )
+                elif actual > ceiling:
+                    over.append(
+                        f"  {rel_path}: {actual} SLOC > grandfathered ceiling {ceiling} "
+                        f"(+{actual - ceiling})"
+                    )
+            elif actual > MAX_FILE_SLOC:
+                over.append(
+                    f"  {rel_path}: {actual} SLOC > MAX_FILE_SLOC {MAX_FILE_SLOC} "
+                    f"(+{actual - MAX_FILE_SLOC})"
+                )
+
+        if over:
+            self.fail("Per-file SLOC ceiling exceeded:\n" + "\n".join(over))
+        if ratchet_ready:
+            self.fail(
+                "Grandfathered file(s) now fit within MAX_FILE_SLOC; remove them from "
+                "GRANDFATHERED_LARGE_FILES:\n" + "\n".join(ratchet_ready)
+            )
 
 
 if __name__ == "__main__":

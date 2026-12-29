@@ -6,7 +6,7 @@ import uuid
 from collections.abc import Callable, Collection, Sequence
 from typing import Any
 
-from dapr_ledger._internal import KeyedAsyncLock
+from dapr_ledger._internal import KeyedAsyncLock, validate_pos_int
 from dapr_ledger.errors import (
     BlobAlreadyExistsError,
     PreconditionFailedError,
@@ -24,24 +24,21 @@ from dapr_ledger.models import (
 )
 from dapr_ledger.storage import (
     LEDGER_POLICY_MARKERS,
+    BaseCheckpointStorage,
+    LedgerStorage,
     PublishCursor,
     StoredEntry,
     checkpoint_blob_name,
     cursor_blob_name,
     deserialize_stored_entry,
     halt_blob_name,
-    halt_stream_id,
     incident_blob_name,
-    latest_checkpoint_blob,
+    interleave_round_robin,
     normalize_published_versions,
-    parse_cursor_payload,
-    parse_cursor_records,
-    parse_incident_records,
-    parse_ledger_policy_markers,
     policy_blob_name,
     resolve_unpublished_filter,
+    select_latest_checkpoint_blob,
     validate_append_continuity,
-    validate_incident_limit,
     validate_lease_request,
 )
 
@@ -78,7 +75,7 @@ class InMemoryEventPublisher:
         self.records.clear()
 
 
-class InMemoryLedgerStorage:
+class InMemoryLedgerStorage(LedgerStorage):
     """Transactional in-memory LedgerStorage adapter with Publish Cursors and Stream Leases."""
 
     def __init__(self, *, clock: Callable[[], float] = time.time) -> None:
@@ -185,24 +182,7 @@ class InMemoryLedgerStorage:
             ]
             if items:
                 per_stream.append(items)
-        if not per_stream:
-            return []
-        if limit is None:
-            return [entry for items in per_stream for entry in items]
-        results: list[StoredEntry] = []
-        round_idx = 0
-        while len(results) < limit:
-            added = False
-            for items in per_stream:
-                if round_idx < len(items):
-                    results.append(items[round_idx])
-                    added = True
-                    if len(results) >= limit:
-                        return results
-            if not added:
-                break
-            round_idx += 1
-        return results
+        return interleave_round_robin(per_stream, limit=limit)
 
     async def get_latest(self, ledger_id: str, stream_key: str) -> StoredEntry | None:
         stream_docs = [d for d in self.docs.get(ledger_id, []) if d.get("stream_key") == stream_key]
@@ -220,8 +200,7 @@ class InMemoryLedgerStorage:
         max_version: int | None = None,
         limit: int | None = None,
     ) -> list[StoredEntry]:
-        if limit is not None and limit < 1:
-            raise ValueError("limit must be >= 1")
+        validate_pos_int("limit", limit, allow_none=True)
         stream_docs = [d for d in self.docs.get(ledger_id, []) if d.get("stream_key") == stream_key]
         if min_version > 1 or max_version is not None:
             stream_docs = [
@@ -252,7 +231,7 @@ class InMemoryLedgerStorage:
         return sorted({str(d["stream_key"]) for d in self.docs.get(ledger_id, [])})
 
 
-class InMemoryCheckpointStorage:
+class InMemoryCheckpointStorage(BaseCheckpointStorage):
     """In-memory two-container CheckpointStorage fake for unit tests."""
 
     def __init__(self) -> None:
@@ -262,20 +241,19 @@ class InMemoryCheckpointStorage:
         self.halts: dict[str, str] = {}
         self.policies: dict[str, str] = {}
 
-    async def ensure_containers(self) -> None:
-        return None
-
-    async def get_checkpoint(
+    async def _raw_get_checkpoint(
         self, app_id: str, ledger_id: str, stream_key: str, version: int
-    ) -> CheckpointRecord | None:
-        raw = self.checkpoints.get(checkpoint_blob_name(app_id, ledger_id, stream_key, version))
-        return CheckpointRecord.model_validate_json(raw) if raw is not None else None
+    ) -> str | None:
+        return self.checkpoints.get(checkpoint_blob_name(app_id, ledger_id, stream_key, version))
 
-    async def get_latest_checkpoint(
+    async def _raw_get_latest_checkpoint(
         self, app_id: str, ledger_id: str, stream_key: str
-    ) -> CheckpointRecord | None:
-        best = latest_checkpoint_blob(self.checkpoints, app_id, ledger_id, stream_key)
-        return CheckpointRecord.model_validate_json(self.checkpoints[best]) if best else None
+    ) -> tuple[int, str] | None:
+        selected = select_latest_checkpoint_blob(self.checkpoints, app_id, ledger_id, stream_key)
+        if selected is None:
+            return None
+        best_ver, best_name = selected
+        return best_ver, self.checkpoints[best_name]
 
     async def put_checkpoint_if_absent(self, record: CheckpointRecord) -> None:
         name = checkpoint_blob_name(
@@ -288,16 +266,11 @@ class InMemoryCheckpointStorage:
             raise BlobAlreadyExistsError(f"Checkpoint already exists: {name}")
         self.checkpoints[name] = record.model_dump_json()
 
-    async def get_cursor(
+    async def _raw_get_cursor(
         self, app_id: str, ledger_id: str, stream_key: str
-    ) -> tuple[StreamCursor | None, str | None]:
-        name = cursor_blob_name(app_id, ledger_id, stream_key)
-        item = self.cursors.get(name)
-        if item is None:
-            return None, None
-        raw, etag = item
-        cursor = parse_cursor_payload(raw, app_id, ledger_id, stream_key, log=logger, label=name)
-        return cursor, etag
+    ) -> tuple[str | None, str | None]:
+        item = self.cursors.get(cursor_blob_name(app_id, ledger_id, stream_key))
+        return item if item is not None else (None, None)
 
     async def put_cursor(self, cursor: StreamCursor, etag: str | None) -> None:
         name = cursor_blob_name(cursor.app_id, cursor.ledger_id, cursor.stream_key)
@@ -311,8 +284,8 @@ class InMemoryCheckpointStorage:
         new_etag = f'"{uuid.uuid4().hex}"'
         self.cursors[name] = (cursor.model_dump_json(), new_etag)
 
-    async def list_cursors(self) -> list[StreamCursor]:
-        return parse_cursor_records(((k, raw) for k, (raw, _) in self.cursors.items()), log=logger)
+    async def _raw_list_cursors(self) -> list[tuple[str, str]]:
+        return [(k, raw) for k, (raw, _) in self.cursors.items()]
 
     async def put_ledger_policy_if_absent(self, record: LedgerPolicyRecord) -> None:
         self.policies.setdefault(
@@ -320,35 +293,28 @@ class InMemoryCheckpointStorage:
             record.model_dump_json(),
         )
 
-    async def get_ledger_policy(self, app_id: str, ledger_id: str) -> frozenset[LedgerPolicyMarker]:
-        return parse_ledger_policy_markers(
-            {
-                m: self.policies.get(policy_blob_name(app_id, ledger_id, m))
-                for m in LEDGER_POLICY_MARKERS
-            },
-            app_id,
-            ledger_id,
-        )
+    async def _raw_get_ledger_policy(
+        self, app_id: str, ledger_id: str
+    ) -> dict[LedgerPolicyMarker, str | None]:
+        return {
+            m: self.policies.get(policy_blob_name(app_id, ledger_id, m))
+            for m in LEDGER_POLICY_MARKERS
+        }
 
-    async def put_incident(self, incident: SecurityIncident) -> None:
+    async def _raw_put_incident(
+        self, incident: SecurityIncident, halt_stream: tuple[str, str, str] | None
+    ) -> None:
         raw = incident.model_dump_json()
         self.incidents[incident_blob_name(incident.detected_at, incident.incident_id)] = raw
-        if sid := halt_stream_id(incident):
-            self.halts.setdefault(halt_blob_name(*sid), raw)
+        if halt_stream is not None:
+            self.halts.setdefault(halt_blob_name(*halt_stream), raw)
 
-    async def get_halt(
-        self, app_id: str, ledger_id: str, stream_key: str
-    ) -> SecurityIncident | None:
-        raw = self.halts.get(halt_blob_name(app_id, ledger_id, stream_key))
-        return SecurityIncident.model_validate_json(raw) if raw is not None else None
+    async def _raw_get_halt(self, app_id: str, ledger_id: str, stream_key: str) -> str | None:
+        return self.halts.get(halt_blob_name(app_id, ledger_id, stream_key))
 
-    async def list_halts(self) -> list[SecurityIncident]:
-        return parse_incident_records(
-            ((k, self.halts[k]) for k in sorted(self.halts)), label="halt", log=logger
-        )
+    async def _raw_list_halts(self) -> list[tuple[str, str]]:
+        return list(self.halts.items())
 
-    async def list_incidents(self, limit: int = 100) -> list[SecurityIncident]:
-        if validate_incident_limit(limit) == 0:
-            return []
+    async def _raw_list_incidents(self, limit: int) -> list[tuple[str, str]]:
         keys = sorted(self.incidents, reverse=True)[:limit]
-        return parse_incident_records(((k, self.incidents[k]) for k in keys), log=logger)
+        return [(k, self.incidents[k]) for k in keys]

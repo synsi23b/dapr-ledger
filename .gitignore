@@ -126,3 +126,9 @@ dmypy.json
 # other files
 handoff.md
 .dapr-ledger-cli/
+
+# Terraform local state and secrets
+.terraform/
+*.tfstate
+*.tfstate.*
+terraform.tfvars

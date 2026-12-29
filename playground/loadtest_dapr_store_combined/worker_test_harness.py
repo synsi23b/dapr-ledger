@@ -84,6 +84,10 @@ class RateState:
         ev, self._wake = self._wake, asyncio.Event()
         ev.set()
 
+    def wake(self) -> None:
+        ev, self._wake = self._wake, asyncio.Event()
+        ev.set()
+
     def next_delay(self, rng: random.Random) -> float:
         if self.pacing == "constant":
             return 1.0 / self.producer_rps
@@ -234,20 +238,22 @@ class LocalDaprd:
                 await asyncio.to_thread(self.proc.wait, timeout=5.0)
             if self.proc.poll() is None:
                 self.proc.kill()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    await asyncio.to_thread(self.proc.wait, timeout=5.0)
 
 
 @contextlib.asynccontextmanager
 async def local_daprd_sidecar(app_id: str, http_port: int) -> AsyncIterator[None]:
     """Start a container-local ``daprd`` sidecar unless ``SKIP_LOCAL_DAPRD=1``."""
     daprd: LocalDaprd | None = None
-    if os.getenv("SKIP_LOCAL_DAPRD", "0") != "1":
-        daprd = LocalDaprd(
-            app_id=app_id,
-            components_path=os.getenv("DAPR_COMPONENTS_PATH", "/components"),
-            http_port=http_port,
-        )
-        await daprd.start()
     try:
+        if os.getenv("SKIP_LOCAL_DAPRD", "0") != "1":
+            daprd = LocalDaprd(
+                app_id=app_id,
+                components_path=os.getenv("DAPR_COMPONENTS_PATH", "/components"),
+                http_port=http_port,
+            )
+            await daprd.start()
         yield
     finally:
         if daprd is not None:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Literal
@@ -15,10 +16,15 @@ from dapr_ledger.models import (
     StreamCursor,
     StreamHead,
 )
-from dapr_ledger.policy import ReceiverChainResetSeal
+from dapr_ledger.receiver_policy import ReceiverChainResetSeal
 from dapr_ledger.storage import CheckpointStorage
 from dapr_ledger.verification import VerifiedHeadAttestation
-from dapr_ledger.worm_state import heal_worm_stream, resolve_authoritative_cursors
+from dapr_ledger.worm_state import (
+    ActiveStream,
+    EmptyStream,
+    HaltedStream,
+    WormStreamCoordinator,
+)
 
 MAX_INFLIGHT_ATTESTATION_CHUNKS = 64
 AttestationBatchKey = tuple[str, str, str, str, int]
@@ -58,15 +64,22 @@ class AttestationEvaluator:
         policy: AllowlistPolicy,
         policy_seal: ReceiverChainResetSeal,
         incidents: IncidentTracker,
+        worm: WormStreamCoordinator,
         stream_locks: KeyedAsyncLock[StreamId],
         clock_skew_seconds: float = 60.0,
     ) -> None:
-        if clock_skew_seconds < 0:
-            raise ValueError("attestation_clock_skew_seconds must be >= 0")
+        if (
+            isinstance(clock_skew_seconds, bool)
+            or not isinstance(clock_skew_seconds, (int, float))
+            or not math.isfinite(clock_skew_seconds)
+            or clock_skew_seconds < 0
+        ):
+            raise ValueError("attestation_clock_skew_seconds must be finite and >= 0")
         self._storage = storage
         self._policy = policy
         self._policy_seal = policy_seal
         self._incidents = incidents
+        self._worm = worm
         self._stream_locks = stream_locks
         self.clock_skew = timedelta(seconds=clock_skew_seconds)
         self._chunks: dict[AttestationBatchKey, dict[int, set[str]]] = {}
@@ -132,26 +145,50 @@ class AttestationEvaluator:
             stream_keys={h.stream_key for h in data.heads},
         )
         if complete_keys is not None:
-            cursors = await resolve_authoritative_cursors(self._storage)
+            cursors = await self._worm.list_cursors(app_id=data.app_id, ledger_id=data.ledger_id)
             for cur in cursors:
-                if (
-                    cur.app_id == data.app_id
-                    and cur.ledger_id == data.ledger_id
-                    and cur.status == "active"
-                    and cur.stream_key not in complete_keys
-                ):
+                if cur.status == "active" and cur.stream_key not in complete_keys:
                     async with self._stream_locks.acquire(
                         (data.app_id, data.ledger_id, cur.stream_key)
                     ):
                         _tally(
                             await self.check_missing_stream(
-                                raw_event, event, cur.stream_key, attested_at=attested_at_dt
+                                raw_event,
+                                event,
+                                cur.stream_key,
+                                attested_at=attested_at_dt,
+                                cursor_hint=cur,
                             )
                         )
             if batch_key is not None:
                 self._chunks.pop(batch_key, None)
 
         return AttestationOutcome(counts=counts, incidents=tuple(incidents))
+
+    async def _record_violation(
+        self,
+        *,
+        reason: str,
+        raw_event: dict[str, Any],
+        event: HeadAttestationEvent,
+        entry: LedgerEntryData,
+        halt: bool,
+    ) -> SecurityIncident:
+        if halt:
+            return await self._worm.halt_stream(
+                reason=reason,
+                raw_event=raw_event,
+                entry=entry,
+                key_id=event.key_id,
+                event_id=event.event_id,
+            )
+        return await self._incidents.record_incident(
+            reason=reason,
+            raw_event=raw_event,
+            entry=entry,
+            key_id=event.key_id,
+            event_id=event.event_id,
+        )
 
     async def check_head(
         self,
@@ -163,23 +200,13 @@ class AttestationEvaluator:
     ) -> str | SecurityIncident:
         data = event.attestation
         stream_id = (data.app_id, data.ledger_id, head.stream_key)
-        pinned = self._policy.expected_start_version(data.app_id, data.ledger_id, head.stream_key)
-        probes = [1, head.version]
-        if pinned is not None and pinned > 1:
-            probes.append(pinned)
-
-        state = await heal_worm_stream(
-            self._storage,
-            data.app_id,
-            data.ledger_id,
-            head.stream_key,
-            probe_versions=probes,
-            fast_forward=True,
-        )
-        self._incidents.observe_worm_state(stream_id, state)
-        if state.status == "halted":
+        state = await self._worm.heal(*stream_id, hint=head.version)
+        if isinstance(state, HaltedStream):
             return "skipped"
-        if state.status == "empty" or state.cursor is None:
+        if isinstance(state, EmptyStream):
+            pinned = self._policy.expected_start_version(
+                data.app_id, data.ledger_id, head.stream_key
+            )
             if pinned is not None and head.version < pinned:
                 return "skipped"
             expected_v = pinned if pinned is not None else 0
@@ -230,13 +257,12 @@ class AttestationEvaluator:
             return "skipped"
         if checkpoint.entry_hash != head.entry_hash:
             can_reset = await self._policy_seal.allows_chain_reset(data.app_id, data.ledger_id)
-            return await self._incidents.record_incident(
+            return await self._record_violation(
                 reason=f"fork_detected:attested_v{head.version}_hash_differs",
                 raw_event=raw_event,
+                event=event,
                 entry=checkpoint.entry,
-                key_id=event.key_id,
-                event_id=event.event_id,
-                halt_stream=not can_reset,
+                halt=not can_reset,
             )
         if head.version == cursor.last_version:
             self._incidents.clear_gap(stream_id)
@@ -286,13 +312,12 @@ class AttestationEvaluator:
         can_reset = await self._policy_seal.allows_chain_reset(
             event.attestation.app_id, event.attestation.ledger_id
         )
-        return await self._incidents.record_incident(
+        return await self._record_violation(
             reason=reason,
             raw_event=raw_event,
+            event=event,
             entry=ref_entry,
-            key_id=event.key_id,
-            event_id=event.event_id,
-            halt_stream=not can_reset,
+            halt=not can_reset,
         )
 
     async def check_missing_stream(
@@ -302,14 +327,12 @@ class AttestationEvaluator:
         stream_key: str,
         *,
         attested_at: datetime,
+        cursor_hint: StreamCursor | None = None,
     ) -> str | SecurityIncident:
         data = event.attestation
         stream_id = (data.app_id, data.ledger_id, stream_key)
-        state = await heal_worm_stream(
-            self._storage, data.app_id, data.ledger_id, stream_key, fast_forward=True
-        )
-        self._incidents.observe_worm_state(stream_id, state)
-        if state.status != "active" or state.cursor is None:
+        state = await self._worm.heal(*stream_id, hint=cursor_hint)
+        if not isinstance(state, ActiveStream):
             return "skipped"
         cursor = state.cursor
         first_cp = await self._storage.get_checkpoint(

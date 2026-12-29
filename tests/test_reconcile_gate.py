@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from _fake_azure import FakeBlobServiceClient as _FakeBlobServiceClient  # noqa: E402
+from _fake_dapr import FakeDaprSidecar as _FakeDaprSidecar  # noqa: E402
 
 from dapr_ledger import (  # noqa: E402
     AllowlistPolicy,
@@ -36,6 +37,11 @@ from dapr_ledger.models import AllowlistConfig, AppAllowlistEntry  # noqa: E402
 from dapr_ledger.receiver_client import CheckpointReceiverClient  # noqa: E402
 from dapr_ledger.reconcile import async_main, main  # noqa: E402
 from dapr_ledger.reconcile_io import (  # noqa: E402
+    DaprSidecarSpec,
+    GateResources,
+    GateTransports,
+    MongoStorageSpec,
+    PostgresStorageSpec,
     ReconcileGateConfig,
     open_gate_resources,
 )
@@ -46,7 +52,7 @@ from dapr_ledger.testing import (  # noqa: E402
     InMemoryLedgerStorage,
 )
 from dapr_ledger.verification import compute_checkpoint_hash  # noqa: E402
-from dapr_ledger.worm import OfflineWormReader  # noqa: E402
+from dapr_ledger.worm_readers import AzureBlobWormReader, FileWormReader  # noqa: E402
 
 
 class _ConcurrentConflictStorage(InMemoryLedgerStorage):
@@ -227,14 +233,13 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         assert cp1 is not None and cp3 is not None
         path = self.root / "sparse.jsonl"
         path.write_text(f"{cp1.model_dump_json()}\n{cp3.model_dump_json()}\n", encoding="utf-8")
-        reader = OfflineWormReader.from_jsonl(path)
+        reader = FileWormReader(path)
         target = InMemoryLedgerStorage()
         reconciler = Reconciler(
             app_id="app1", producer_storage=target, worm_reader=reader, key_resolver=self.resolver
         )
-        with patch.object(reader, "get_checkpoint", side_effect=AssertionError("point read")):
-            inspection = await reconciler.inspect("orders", "s1")
-            report = await reconciler.run_gate(["orders"], mode="restore")
+        inspection = await reconciler.inspect("orders", "s1")
+        report = await reconciler.restore(["orders"])
         self.assertIn("v3:version_gap:expected_2_got_3", inspection.report.worm_tamper_reasons)
         outcome = report.ledgers[0].streams[0]
         self.assertEqual(outcome.status, "tampered")
@@ -253,7 +258,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 worm_reader=reader,
                 key_resolver=self.resolver,
             )
-            with patch("dapr_ledger.reconcile._MAX_WORM_CHECKPOINT_PROBES", 1):
+            with patch("dapr_ledger.worm.MAX_WORM_PROBES", 1):
                 with self.assertRaisesRegex(StorageUnavailableError, "checkpoint probe limit"):
                     await reconciler.inspect("orders", "s1")
         self.assertEqual(
@@ -375,7 +380,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 key_resolver=self.resolver,
                 publisher=replay_pub,
                 policy=self.policy,
-            ).run_gate(["orders", "payments"], mode="verify")
+            ).verify(["orders", "payments"])
             self.assertTrue(report.ok)
             self.assertEqual(len(replay_pub.events), 2)
             # Flush replayed events to receiver and confirm WORM catches up cleanly
@@ -390,7 +395,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 worm_reader=worm_reader,
                 key_resolver=self.resolver,
                 publisher=replay_pub,
-            ).run_gate(["orders", "payments"], mode="verify")
+            ).verify(["orders", "payments"])
             self.assertTrue(report_synced.ok)
             self.assertEqual(report_synced.ledgers[0].streams[0].status, "in_sync")
 
@@ -403,7 +408,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 producer_storage=self.prod_storage,
                 worm_reader=worm_reader,
                 key_resolver=self.resolver,
-            ).run_gate(["orders"], mode="verify")
+            ).verify(["orders"])
             self.assertFalse(fail_report.ok)
             self.assertEqual(fail_report.ledgers[0].streams[0].status, "rollback_detected")
 
@@ -413,7 +418,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 worm_reader=worm_reader,
                 key_resolver=self.resolver,
                 publisher=replay_pub,
-            ).run_gate(["orders"], mode="restore")
+            ).restore(["orders"])
             self.assertTrue(restore_report.ok)
             self.assertEqual(restore_report.ledgers[0].streams[0].status, "restored")
             self.assertEqual(restore_report.ledgers[0].streams[0].restored_versions, [1, 2, 3])
@@ -447,7 +452,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 producer_storage=self.prod_storage,
                 worm_reader=worm_reader,
                 key_resolver=self.resolver,
-            ).run_gate(["orders"], mode="verify", stream_keys=["a2"])
+            ).verify(["orders"], stream_keys=["a2"])
             self.assertFalse(halted_verify.ok)
             self.assertEqual(halted_verify.ledgers[0].streams[0].status, "halted")
 
@@ -456,20 +461,20 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 producer_storage=self.prod_storage,
                 worm_reader=worm_reader,
                 key_resolver=self.resolver,
-            ).run_gate(["orders"], mode="restore", stream_keys=["a2"])
+            ).restore(["orders"], stream_keys=["a2"])
             self.assertFalse(halted_restore.ok)
             self.assertEqual(halted_restore.ledgers[0].streams[0].status, "halted")
         finally:
             await worm_reader.close()
 
     async def test_replay_ahead_and_verify_edge_cases(self) -> None:
-        # run_gate without a WormLedgerReader raises ValueError
-        with self.assertRaisesRegex(ValueError, "WormLedgerReader"):
+        # verify/restore without a WormReader supporting stream discovery raises ValueError
+        with self.assertRaisesRegex(ValueError, "stream discovery"):
             await Reconciler(
                 app_id="app1",
                 producer_storage=self.prod_storage,
                 key_resolver=self.resolver,
-            ).run_gate(["orders"])
+            ).verify(["orders"])
 
         # Empty ledger stream in verify mode
         transport, _ = self._make_receiver_transport()
@@ -480,7 +485,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 producer_storage=self.prod_storage,
                 worm_reader=worm_reader,
                 key_resolver=self.resolver,
-            ).run_gate(["orders"], stream_keys=["missing"])
+            ).verify(["orders"], stream_keys=["missing"])
             self.assertTrue(empty_rep.ok)
             self.assertEqual(empty_rep.ledgers[0].streams[0].status, "empty")
         finally:
@@ -580,13 +585,13 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             cp1.model_dump_json() + "\n" + cp2.model_dump_json() + "\n",
             encoding="utf-8",
         )
-        jsonl_reader = OfflineWormReader.from_jsonl(cp_file)
+        jsonl_reader = FileWormReader(cp_file)
         rep_jsonl = await Reconciler(
             app_id="app1",
             producer_storage=self.prod_storage,
             worm_reader=jsonl_reader,
             key_resolver=self.resolver,
-        ).run_gate(["orders"], mode="restore")
+        ).restore(["orders"])
         self.assertTrue(rep_jsonl.ok)
         self.assertEqual(rep_jsonl.ledgers[0].streams[0].restored_versions, [1, 2])
         await jsonl_reader.close()
@@ -602,13 +607,13 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 "incidents": {},
             }
         )
-        az_reader = OfflineWormReader.from_azure_blob(blob_service_client=fake_blobs)
+        az_reader = AzureBlobWormReader(blob_service_client=fake_blobs)
         rep_az = await Reconciler(
             app_id="app1",
             producer_storage=self.prod_storage,
             worm_reader=az_reader,
             key_resolver=self.resolver,
-        ).run_gate(["orders"], mode="restore")
+        ).restore(["orders"])
         self.assertTrue(rep_az.ok)
         self.assertEqual(rep_az.ledgers[0].streams[0].restored_versions, [1, 2])
         await az_reader.close()
@@ -619,9 +624,9 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 "incidents": {},
             }
         )
-        bad_az = OfflineWormReader.from_azure_blob(blob_service_client=bad_blobs)
+        bad_az = AzureBlobWormReader(blob_service_client=bad_blobs)
         with self.assertRaises(LedgerTamperedError):
-            await bad_az.list_stream_cursors("app1", "orders")
+            await bad_az.load_stream("app1", "orders", "dl")
         await bad_az.close()
 
     async def test_dapr_sidecar_wait_and_shutdown(self) -> None:
@@ -678,17 +683,15 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 "LOCAL_PUBLIC_KEY_PATH": str(self.pub_dir),
             },
         )
-        self.assertEqual(pg_cfg.storage_backend, "postgres")
-        self.assertFalse(pg_cfg.has_dapr_sidecar)
-        self.assertFalse(pg_cfg.postgres_auto_create_tables)
-        async with open_gate_resources(pg_cfg) as (storage, publisher, worm_reader, _, _):
-            self.assertEqual(type(storage).__name__, "PostgresLedgerStorage")
-            self.assertIsNone(publisher)
-            self.assertIsInstance(worm_reader, CheckpointReceiverClient)
+        self.assertIsInstance(pg_cfg.storage, PostgresStorageSpec)
+        self.assertIsNone(pg_cfg.dapr)
+        self.assertFalse(pg_cfg.storage.auto_create_tables)
+        async with open_gate_resources(pg_cfg) as res:
+            self.assertEqual(type(res.storage).__name__, "PostgresLedgerStorage")
+            self.assertIsNone(res.publisher)
+            self.assertIsInstance(res.worm_reader, CheckpointReceiverClient)
 
-        # Fake pymongo for mongo config test without requiring pymongo wheel
-        fake_pymongo = types.ModuleType("pymongo")
-
+        # Fake mongo client factory for mongo config test without requiring pymongo wheel
         class _FakeClient:
             def __init__(self, uri: str) -> None:
                 self.uri = uri
@@ -699,7 +702,6 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             async def close(self) -> None:
                 return None
 
-        fake_pymongo.AsyncMongoClient = _FakeClient  # type: ignore[attr-defined]
         mongo_cfg = ReconcileGateConfig.from_env_and_args(
             [],
             environ={
@@ -710,12 +712,13 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 "SIGNING_KEY_PATH": str(self.root / "key.pem"),
             },
         )
-        self.assertEqual(mongo_cfg.storage_backend, "mongo")
-        self.assertFalse(mongo_cfg.mongo_auto_create_indexes)
-        with patch.dict(sys.modules, {"pymongo": fake_pymongo}):
-            async with open_gate_resources(mongo_cfg) as (m_storage, m_pub, _, _, _):
-                self.assertEqual(type(m_storage).__name__, "MongoLedgerStorage")
-                self.assertIsNone(m_pub)
+        self.assertIsInstance(mongo_cfg.storage, MongoStorageSpec)
+        self.assertFalse(mongo_cfg.storage.auto_create_indexes)
+        async with open_gate_resources(
+            mongo_cfg, transports=GateTransports(mongo_client_factory=_FakeClient)
+        ) as res:
+            self.assertEqual(type(res.storage).__name__, "MongoLedgerStorage")
+            self.assertIsNone(res.publisher)
 
         # 2. End-to-end async_main & main() exit codes (0, 2, 1) with JSONL WORM + InMemory storage
         await self.orders.append({"v": 1}, actor="a", notes="v1", stream_key="cli1")
@@ -727,63 +730,72 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
 
         @contextlib.asynccontextmanager
         async def _fake_open(_cfg: ReconcileGateConfig):
-            reader = OfflineWormReader.from_jsonl(cp_file)
-            yield self.prod_storage, self.pub, reader, self.resolver, self.policy
-
-        with patch("dapr_ledger.reconcile.open_gate_resources", _fake_open):
-            code_ok, payload_ok = await async_main(
-                [
-                    "--app-id",
-                    "app1",
-                    "--ledger-id",
-                    "orders",
-                    "--worm-source",
-                    "jsonl",
-                    "--worm-jsonl",
-                    str(cp_file),
-                    "--public-key-path",
-                    str(self.pub_dir),
-                    "--json",
-                ]
+            reader = FileWormReader(cp_file)
+            yield GateResources(
+                storage=self.prod_storage,
+                publisher=self.pub,
+                worm_reader=reader,
+                key_resolver=self.resolver,
+                policy=self.policy,
+                watermark_store=None,
             )
-            self.assertEqual(code_ok, 0)
-            self.assertTrue(payload_ok["ok"])
 
-            # Wipe DB -> verify exits 2, restore exits 0
-            self.prod_storage.docs["orders"] = []
-            code_fail, _ = await async_main(
-                [
-                    "--app-id",
-                    "app1",
-                    "--ledger-id",
-                    "orders",
-                    "--worm-source",
-                    "jsonl",
-                    "--worm-jsonl",
-                    str(cp_file),
-                    "--public-key-path",
-                    str(self.pub_dir),
-                ]
-            )
-            self.assertEqual(code_fail, 2)
+        code_ok, payload_ok = await async_main(
+            [
+                "--app-id",
+                "app1",
+                "--ledger-id",
+                "orders",
+                "--worm-source",
+                "jsonl",
+                "--worm-jsonl",
+                str(cp_file),
+                "--public-key-path",
+                str(self.pub_dir),
+                "--json",
+            ],
+            open_resources=_fake_open,
+        )
+        self.assertEqual(code_ok, 0)
+        self.assertTrue(payload_ok["ok"])
 
-            code_res, res_payload = await async_main(
-                [
-                    "--app-id",
-                    "app1",
-                    "--ledger-id",
-                    "orders",
-                    "--restore",
-                    "--worm-source",
-                    "jsonl",
-                    "--worm-jsonl",
-                    str(cp_file),
-                    "--public-key-path",
-                    str(self.pub_dir),
-                ]
-            )
-            self.assertEqual(code_res, 0)
-            self.assertEqual(res_payload["ledgers"][0]["streams"][0]["restored_versions"], [1])
+        # Wipe DB -> verify exits 2, restore exits 0
+        self.prod_storage.docs["orders"] = []
+        code_fail, _ = await async_main(
+            [
+                "--app-id",
+                "app1",
+                "--ledger-id",
+                "orders",
+                "--worm-source",
+                "jsonl",
+                "--worm-jsonl",
+                str(cp_file),
+                "--public-key-path",
+                str(self.pub_dir),
+            ],
+            open_resources=_fake_open,
+        )
+        self.assertEqual(code_fail, 2)
+
+        code_res, res_payload = await async_main(
+            [
+                "--app-id",
+                "app1",
+                "--ledger-id",
+                "orders",
+                "--restore",
+                "--worm-source",
+                "jsonl",
+                "--worm-jsonl",
+                str(cp_file),
+                "--public-key-path",
+                str(self.pub_dir),
+            ],
+            open_resources=_fake_open,
+        )
+        self.assertEqual(code_res, 0)
+        self.assertEqual(res_payload["ledgers"][0]["streams"][0]["restored_versions"], [1])
 
         # Config error -> main() returns 1
         stderr_buf = io.StringIO()
@@ -794,25 +806,24 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             rc = await asyncio.to_thread(main, ["--json"])
         self.assertEqual(rc, 1)
         out_buf = io.StringIO()
-        with (
-            patch("dapr_ledger.reconcile.open_gate_resources", _fake_open),
-            contextlib.redirect_stdout(out_buf),
-        ):
+        with contextlib.redirect_stdout(out_buf):
             rc_ok = await asyncio.to_thread(
-                main,
-                [
-                    "--app-id",
-                    "app1",
-                    "--ledger-id",
-                    "orders",
-                    "--worm-source",
-                    "jsonl",
-                    "--worm-jsonl",
-                    str(cp_file),
-                    "--public-key-path",
-                    str(self.pub_dir),
-                    "--json",
-                ],
+                lambda: main(
+                    [
+                        "--app-id",
+                        "app1",
+                        "--ledger-id",
+                        "orders",
+                        "--worm-source",
+                        "jsonl",
+                        "--worm-jsonl",
+                        str(cp_file),
+                        "--public-key-path",
+                        str(self.pub_dir),
+                        "--json",
+                    ],
+                    open_resources=_fake_open,
+                )
             )
         self.assertEqual(rc_ok, 0)
         self.assertTrue(json.loads(out_buf.getvalue())["ok"])
@@ -888,7 +899,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 producer_storage=self.prod_storage,
                 worm_reader=reader,
                 key_resolver=self.resolver,
-            ).run_gate(["orders"], stream_keys=["br1"])
+            ).verify(["orders"], stream_keys=["br1"])
             self.assertFalse(rep_fork.ok)
             self.assertEqual(rep_fork.ledgers[0].streams[0].status, "fork_detected")
 
@@ -899,7 +910,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 producer_storage=self.prod_storage,
                 worm_reader=reader,
                 key_resolver=self.resolver,
-            ).run_gate(["orders"], stream_keys=["br1"])
+            ).verify(["orders"], stream_keys=["br1"])
             self.assertFalse(rep_corrupt.ok)
             self.assertEqual(rep_corrupt.ledgers[0].streams[0].status, "tampered")
         finally:
@@ -909,13 +920,13 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         self.prod_storage.docs["orders"] = orig_docs
         cp_gap_file = self.root / "gap.jsonl"
         cp_gap_file.write_text(cp2.model_dump_json() + "\n", encoding="utf-8")
-        gap_reader = OfflineWormReader.from_jsonl(cp_gap_file)
+        gap_reader = FileWormReader(cp_gap_file)
         rep_gap = await Reconciler(
             app_id="app1",
             producer_storage=self.prod_storage,
             worm_reader=gap_reader,
             key_resolver=self.resolver,
-        ).run_gate(["orders"], mode="restore", stream_keys=["br1"])
+        ).restore(["orders"], stream_keys=["br1"])
         self.assertFalse(rep_gap.ok)
         self.assertEqual(rep_gap.ledgers[0].streams[0].status, "tampered")
 
@@ -936,15 +947,13 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             await r_bad_json.get_cursor("app1", "orders", "br1")
         await r_bad_json.close()
 
-        # 5. JsonlWormReader & AzureBlobWormReader: incidents, missing/corrupt files
+        # 5. FileWormReader & AzureBlobWormReader: incidents, missing/corrupt files
         with self.assertRaises(FileNotFoundError):
-            await OfflineWormReader.from_jsonl(self.root / "nope.jsonl").list_stream_cursors(
-                "app1", "orders"
-            )
+            await FileWormReader(self.root / "nope.jsonl").discover_streams("app1", "orders")
         bad_jsonl = self.root / "bad.jsonl"
         bad_jsonl.write_text("{bad\n", encoding="utf-8")
         with self.assertRaises(LedgerTamperedError):
-            await OfflineWormReader.from_jsonl(bad_jsonl).list_stream_cursors("app1", "orders")
+            await FileWormReader(bad_jsonl).discover_streams("app1", "orders")
 
         inc_file = self.root / "incidents.jsonl"
         halt_inc = SecurityIncident(
@@ -961,12 +970,13 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         inc_file.write_text(halt_inc.model_dump_json() + "\n", encoding="utf-8")
         cp_ok_file = self.root / "checkpoints.jsonl"
         cp_ok_file.write_text(cp1.model_dump_json() + "\n", encoding="utf-8")
-        jr = OfflineWormReader.from_jsonl(cp_ok_file, incidents_path=inc_file)
-        self.assertIsNotNone(await jr.get_latest_checkpoint("app1", "orders", "br1"))
+        jr = FileWormReader(cp_ok_file, incidents_path=inc_file)
+        jr_loaded = await jr.load_stream("app1", "orders", "br1")
+        self.assertEqual(len(jr_loaded.records), 1)
+        self.assertIsNone(jr_loaded.cursor)
         self.assertIsNotNone(await jr.get_halt("app1", "orders", "br1"))
-        self.assertIsNotNone((await jr.get_cursor("app1", "orders", "br1"))[0])
 
-        az_halt = OfflineWormReader.from_azure_blob(
+        az_halt = AzureBlobWormReader(
             blob_service_client=_FakeBlobServiceClient(
                 {
                     "checkpoints": {
@@ -980,9 +990,10 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 }
             )
         )
-        self.assertIsNotNone(await az_halt.get_latest_checkpoint("app1", "orders", "br1"))
+        az_loaded = await az_halt.load_stream("app1", "orders", "br1")
+        self.assertEqual(len(az_loaded.records), 1)
+        self.assertIsNone(az_loaded.cursor)
         self.assertIsNotNone(await az_halt.get_halt("app1", "orders", "br1"))
-        self.assertIsNotNone((await az_halt.get_cursor("app1", "orders", "br1"))[0])
 
         # 6. Dapr sidecar wait timeout <= 0 and shutdown transport error
         async with DaprHttpClient(dapr_http_url="http://127.0.0.1:3500") as http_zero:
@@ -1024,20 +1035,24 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 ),
             },
         )
-        with (
-            patch("dapr_ledger.dapr_http.DaprHttpClient.wait_for_healthz", return_value=None),
-            patch("dapr_ledger.dapr_http.DaprHttpClient.shutdown", return_value=True) as mock_sd,
-            patch("dapr_ledger.azure.AzureKeyVaultKeyResolver", return_value=self.resolver),
-        ):
-            async with open_gate_resources(dapr_cfg) as (st, pub, wr, _, pol):
-                self.assertEqual(type(st).__name__, "DaprStateLedgerStorage")
-                self.assertIsNotNone(pub)
-                assert pub is not None
-                self.assertIs(st._http, pub._http)
-                self.assertIsNone(pub.close_nowait())
-                self.assertIsInstance(wr, OfflineWormReader)
-                self.assertIsNotNone(pol)
-            mock_sd.assert_awaited_once()
+        self.assertIsInstance(dapr_cfg.dapr, DaprSidecarSpec)
+        sidecar = _FakeDaprSidecar("statestore")
+        async with open_gate_resources(
+            dapr_cfg,
+            transports=GateTransports(
+                dapr=sidecar.transport(),
+                blob_service_client=_FakeBlobServiceClient(),
+                key_vault_client_factory=lambda _url: types.SimpleNamespace(),
+            ),
+        ) as res:
+            self.assertEqual(type(res.storage).__name__, "DaprStateLedgerStorage")
+            self.assertIsNotNone(res.publisher)
+            assert res.publisher is not None
+            self.assertIs(res.storage._http, res.publisher._http)
+            self.assertIsNone(res.publisher.close_nowait())
+            self.assertIsInstance(res.worm_reader, AzureBlobWormReader)
+            self.assertIsNotNone(res.policy)
+        self.assertEqual(sidecar.shutdown_count, 1)
 
         # Text output main() on success, exit 2 (tampered), exit 1 (error), and --help (SystemExit)
         ok_dir = self.root / "ok_worm"
@@ -1047,36 +1062,38 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
 
         @contextlib.asynccontextmanager
         async def _fake_open_text(_cfg: ReconcileGateConfig):
-            yield (
-                self.prod_storage,
-                self.pub,
-                OfflineWormReader.from_jsonl(cp_clean_file),
-                self.resolver,
-                None,
+            yield GateResources(
+                storage=self.prod_storage,
+                publisher=self.pub,
+                worm_reader=FileWormReader(cp_clean_file),
+                key_resolver=self.resolver,
+                policy=None,
+                watermark_store=None,
             )
 
         self.prod_storage.docs["orders"] = [orig_docs[0]]
         out_txt = io.StringIO()
         err_txt = io.StringIO()
         with (
-            patch("dapr_ledger.reconcile.open_gate_resources", _fake_open_text),
             contextlib.redirect_stdout(out_txt),
             contextlib.redirect_stderr(err_txt),
         ):
             rc_txt = await asyncio.to_thread(
-                main,
-                [
-                    "--app-id",
-                    "app1",
-                    "--ledger-id",
-                    "orders",
-                    "--worm-source",
-                    "jsonl",
-                    "--worm-jsonl",
-                    str(cp_clean_file),
-                    "--public-key-path",
-                    str(self.pub_dir),
-                ],
+                lambda: main(
+                    [
+                        "--app-id",
+                        "app1",
+                        "--ledger-id",
+                        "orders",
+                        "--worm-source",
+                        "jsonl",
+                        "--worm-jsonl",
+                        str(cp_clean_file),
+                        "--public-key-path",
+                        str(self.pub_dir),
+                    ],
+                    open_resources=_fake_open_text,
+                )
             )
             self.assertEqual(rc_txt, 0)
             self.assertIn("status=in_sync", out_txt.getvalue())
@@ -1110,7 +1127,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 producer_storage=self.prod_storage,
                 worm_reader=r_ok,
                 key_resolver=self.resolver,
-            ).run_gate(["orders"], stream_keys=["t1"])
+            ).verify(["orders"], stream_keys=["t1"])
             self.assertFalse(rep_t.ok)
             self.assertEqual(rep_t.ledgers[0].streams[0].status, "tampered")
 
@@ -1120,7 +1137,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 producer_storage=self.prod_storage,
                 worm_reader=r_ok,
                 key_resolver=self.resolver,
-            ).run_gate(["orders"], mode="restore", stream_keys=["t1"])
+            ).restore(["orders"], stream_keys=["t1"])
             self.assertFalse(rep_res_t.ok)
             self.assertEqual(rep_res_t.ledgers[0].streams[0].status, "tampered")
 
@@ -1132,7 +1149,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 worm_reader=r_ok,
                 key_resolver=self.resolver,
                 publisher=self.pub,
-            ).run_gate(["orders"], mode="restore", stream_keys=["t1"])
+            ).restore(["orders"], stream_keys=["t1"])
             self.assertTrue(rep_res_ahead.ok)
             self.assertEqual(rep_res_ahead.ledgers[0].streams[0].status, "producer_ahead")
             self.assertEqual(rep_res_ahead.ledgers[0].streams[0].replayed_versions, [2])
@@ -1158,14 +1175,12 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             "--public-key-path",
             str(self.pub_dir),
         ]
-        with patch("dapr_ledger.reconcile.open_gate_resources", _raise_tamper):
-            c2, p2 = await async_main(base_args)
-            self.assertEqual(c2, 2)
-            self.assertEqual(p2["error"], "LedgerTamperedError")
-        with patch("dapr_ledger.reconcile.open_gate_resources", _raise_unavail):
-            c1, p1 = await async_main(base_args)
-            self.assertEqual(c1, 1)
-            self.assertEqual(p1["error"], "StorageUnavailableError")
+        c2, p2 = await async_main(base_args, open_resources=_raise_tamper)
+        self.assertEqual(c2, 2)
+        self.assertEqual(p2["error"], "LedgerTamperedError")
+        c1, p1 = await async_main(base_args, open_resources=_raise_unavail)
+        self.assertEqual(c1, 1)
+        self.assertEqual(p1["error"], "StorageUnavailableError")
 
         # 4. ReceiverHttpWormReader lazy DefaultAzureCredential instantiation
         fake_az_id = types.ModuleType("azure.identity.aio")
@@ -1183,17 +1198,17 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             await r_lazy.close()
             self.assertTrue(fake_cred.closed)
 
-        # 5. JsonlWormReader corrupted incidents.jsonl & AzureBlobWormReader corrupted halt blob
+        # 5. FileWormReader corrupted incidents.jsonl & AzureBlobWormReader corrupted halt blob
         cp_valid = self.root / "cp_valid.jsonl"
         cp_valid.write_text("", encoding="utf-8")
         bad_inc = self.root / "bad_incidents.jsonl"
         bad_inc.write_text("{corrupt\n", encoding="utf-8")
         with self.assertRaises(LedgerTamperedError):
-            await OfflineWormReader.from_jsonl(
-                cp_valid, incidents_path=bad_inc
-            ).list_stream_cursors("app1", "orders")
+            await FileWormReader(cp_valid, incidents_path=bad_inc).discover_streams(
+                "app1", "orders"
+            )
 
-        bad_halt_blobs = OfflineWormReader.from_azure_blob(
+        bad_halt_blobs = AzureBlobWormReader(
             blob_service_client=_FakeBlobServiceClient(
                 {
                     "checkpoints": {},
@@ -1202,9 +1217,9 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             )
         )
         with self.assertRaises(LedgerTamperedError):
-            await bad_halt_blobs.list_stream_cursors("app1", "orders")
+            await bad_halt_blobs.discover_streams("app1", "orders")
 
-        # 6. open_gate_resources missing config errors
+        # 6. Eager missing-config validation in ReconcileGateConfig.from_env_and_args
         for env_case in (
             {
                 "DAPR_APP_ID": "app1",
@@ -1241,16 +1256,14 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 "POSTGRES_DSN": "postgresql://u@h/d",
             },
         ):
-            cfg_bad = ReconcileGateConfig.from_env_and_args([], environ=env_case)
             with self.assertRaises(ValueError):
-                async with open_gate_resources(cfg_bad):
-                    pass
+                ReconcileGateConfig.from_env_and_args([], environ=env_case)
 
     async def test_reconcile_gate_final_coverage_edges(self) -> None:
         from dapr_ledger.models import SecurityIncident
-        from dapr_ledger.worm_state import synthesize_cursor
+        from dapr_ledger.worm_state import EmptyStream, HaltedStream, WormStreamView
 
-        # 1. synthesize_cursor with empty records + halt incident & empty records + None
+        # 1. WormStreamView.from_records with empty records + halt incident & empty records + None
         halt_only = SecurityIncident(
             incident_id="h-only",
             detected_at="2026-12-17T00:00:00Z",
@@ -1262,12 +1275,14 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             halted=True,
             raw_event={},
         )
-        self.assertIsNone(synthesize_cursor(app_id="app1", ledger_id="orders", stream_key="hs"))
-        cur_halt = synthesize_cursor(
-            app_id="app1", ledger_id="orders", stream_key="hs", halt=halt_only
+        self.assertIsInstance(
+            WormStreamView.from_records("app1", "orders", "hs"),
+            EmptyStream,
         )
-        self.assertIsNotNone(cur_halt)
-        self.assertEqual(cur_halt.status, "halted")  # type: ignore[union-attr]
+        halted_state = WormStreamView.from_records("app1", "orders", "hs", halt=halt_only)
+        self.assertIsInstance(halted_state, HaltedStream)
+        assert isinstance(halted_state, HaltedStream)
+        self.assertEqual(halted_state.cursor.status, "halted")
 
         # 2. JsonlWormReader blank lines, get_checkpoint, and _ensure_loaded cache hit
         await self.orders.append({"v": 1}, actor="a", notes="v1", stream_key="jl")
@@ -1278,13 +1293,13 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         cp_blanks.write_text("\n" + cp1.model_dump_json() + "\n\n", encoding="utf-8")
         inc_blanks = self.root / "blanks_inc.jsonl"
         inc_blanks.write_text("\n" + halt_only.model_dump_json() + "\n", encoding="utf-8")
-        jr = OfflineWormReader.from_jsonl(cp_blanks, incidents_path=inc_blanks)
-        self.assertIsNotNone(await jr.get_checkpoint("app1", "orders", "jl", 1))
-        self.assertIsNone(await jr.get_checkpoint("app1", "orders", "jl", 99))
-        self.assertEqual(len(await jr.list_stream_cursors("app1", "orders")), 2)
+        jr = FileWormReader(cp_blanks, incidents_path=inc_blanks)
+        jr_jl = await jr.load_stream("app1", "orders", "jl")
+        self.assertEqual(len(jr_jl.records), 1)
+        self.assertEqual(len((await jr.discover_streams("app1", "orders")).stream_keys), 2)
 
-        # 3. AzureBlobWormReader get_checkpoint & corrupted checkpoint blob
-        az_ok = OfflineWormReader.from_azure_blob(
+        # 3. AzureBlobWormReader load_stream & corrupted checkpoint blob
+        az_ok = AzureBlobWormReader(
             blob_service_client=_FakeBlobServiceClient(
                 {
                     "checkpoints": {
@@ -1296,8 +1311,8 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 }
             )
         )
-        self.assertIsNotNone(await az_ok.get_checkpoint("app1", "orders", "jl", 1))
-        az_bad_cp = OfflineWormReader.from_azure_blob(
+        self.assertEqual(len((await az_ok.load_stream("app1", "orders", "jl")).records), 1)
+        az_bad_cp = AzureBlobWormReader(
             blob_service_client=_FakeBlobServiceClient(
                 {
                     "checkpoints": {checkpoint_blob_name("app1", "orders", "jl", 1): b"{bad"},
@@ -1306,7 +1321,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             )
         )
         with self.assertRaises(LedgerTamperedError):
-            await az_bad_cp.get_checkpoint("app1", "orders", "jl", 1)
+            await az_bad_cp.load_stream("app1", "orders", "jl")
 
         # 4. ReceiverHttpWormReader injected client, 404 cursor, halted cursor + /incidents 404
         halted_cur = halt_only.model_dump(mode="json")
@@ -1420,9 +1435,9 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         rep_cut = await Reconciler(
             app_id="app1",
             producer_storage=self.prod_storage,
-            worm_reader=OfflineWormReader.from_jsonl(cut_file),
+            worm_reader=FileWormReader(cut_file),
             key_resolver=self.resolver,
-        ).run_gate(["orders"], mode="restore", stream_keys=["cut"])
+        ).restore(["orders"], stream_keys=["cut"])
         self.assertFalse(rep_cut.ok)
         self.assertIn("cutover_new_epoch_required", rep_cut.ledgers[0].streams[0].reasons)
 
@@ -1443,9 +1458,9 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         rep_pfork = await Reconciler(
             app_id="app1",
             producer_storage=fork_p_store,
-            worm_reader=OfflineWormReader.from_jsonl(cut_file),
+            worm_reader=FileWormReader(cut_file),
             key_resolver=self.resolver,
-        ).run_gate(["orders"], mode="restore", stream_keys=["cut"])
+        ).restore(["orders"], stream_keys=["cut"])
         self.assertFalse(rep_pfork.ok)
         self.assertEqual(rep_pfork.ledgers[0].streams[0].status, "fork_detected")
         self.assertIn("fork_detected:v1", rep_pfork.ledgers[0].streams[0].reasons)
@@ -1473,9 +1488,9 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         rep_dry = await Reconciler(
             app_id="app1",
             producer_storage=clean_store,
-            worm_reader=OfflineWormReader.from_jsonl(ok_worm),
+            worm_reader=FileWormReader(ok_worm),
             key_resolver=self.resolver,
-        ).run_gate(["orders"], mode="restore", dry_run=True, stream_keys=["sync1"])
+        ).restore(["orders"], dry_run=True, stream_keys=["sync1"])
         self.assertTrue(rep_dry.ok)
         self.assertEqual(rep_dry.ledgers[0].streams[0].status, "in_sync")
 
@@ -1499,9 +1514,9 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         ).replay_ahead(dry_run=True)
         self.assertEqual(ahead_dry, [1])
 
-        # 9. JsonlWormReader missing latest + ReceiverHttpWormReader 503 exhaustion
-        j_empty = OfflineWormReader.from_jsonl(ok_worm)
-        self.assertIsNone(await j_empty.get_latest_checkpoint("app1", "orders", "absent"))
+        # 9. FileWormReader missing stream + ReceiverHttpWormReader 503 exhaustion
+        j_empty = FileWormReader(ok_worm)
+        self.assertEqual((await j_empty.load_stream("app1", "orders", "absent")).records, ())
 
         async def always_503(_request: httpx2.Request) -> httpx2.Response:
             return httpx2.Response(503)
@@ -1521,10 +1536,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         await rx503.close()
         await c503.aclose()
 
-        # 10. open_gate_resources: worm_source=jsonl and worm_source=receiver missing URL
-        async def _noop_wait(*_args: Any, **_kwargs: Any) -> None:
-            return None
-
+        # 10. open_gate_resources: worm_source=jsonl and cross-spec __post_init__ invariants
         cfg_jsonl = ReconcileGateConfig.from_env_and_args(
             [],
             environ={
@@ -1536,18 +1548,14 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 "LOCAL_PUBLIC_KEY_PATH": str(self.pub_dir),
             },
         )
-        with patch("dapr_ledger.dapr_http.DaprHttpClient.wait_for_healthz", _noop_wait):
-            async with open_gate_resources(cfg_jsonl) as (_st, _pub, worm_reader, _kr, _pol):
-                self.assertIsInstance(worm_reader, OfflineWormReader)
+        sidecar_jsonl = _FakeDaprSidecar("statestore")
+        async with open_gate_resources(
+            cfg_jsonl, transports=GateTransports(dapr=sidecar_jsonl.transport())
+        ) as res:
+            self.assertIsInstance(res.worm_reader, FileWormReader)
 
-            cfg_no_url = dataclasses.replace(
-                cfg_jsonl,
-                worm_source="receiver",
-                receiver_url=None,
-            )
-            with self.assertRaises(ValueError):
-                async with open_gate_resources(cfg_no_url):
-                    pass
+        with self.assertRaisesRegex(ValueError, "requires ReconcileGateConfig.dapr"):
+            dataclasses.replace(cfg_jsonl, dapr=None)
 
         # 11. CheckpointReceiverClient operator methods, validations, and O(log N) fast-forward
         with self.assertRaises(ValueError):
@@ -1701,7 +1709,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             producer_storage=pc_store,
             worm_reader=pc_cp,
             key_resolver=self.resolver,
-        ).run_gate(["orders"], mode="verify", replay_ahead=False)
+        ).verify(["orders"], replay_ahead=False)
         self.assertTrue(rep_cached.ok)
         self.assertEqual(pc_store.policy_reads, 1)
 
@@ -1742,7 +1750,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             producer_storage=deep_store,
             worm_reader=deep_cp,
             key_resolver=self.resolver,
-        ).run_gate(["orders"], mode="verify", stream_keys=["deep"], replay_ahead=False)
+        ).verify(["orders"], stream_keys=["deep"], replay_ahead=False)
         self.assertTrue(deep_rep.ok)
         self.assertEqual(deep_rep.ledgers[0].streams[0].worm_head_version, 64)
         self.assertLess(probes, 20)
@@ -1782,7 +1790,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             producer_storage=alt_store,
             worm_reader=af_cp,
             key_resolver=self.resolver,
-        ).run_gate(["orders"], mode="verify", stream_keys=["af"], replay_ahead=False)
+        ).verify(["orders"], stream_keys=["af"], replay_ahead=False)
         self.assertFalse(af_rep.ok)
         self.assertEqual(af_rep.ledgers[0].streams[0].status, "fork_detected")
         self.assertIn("fork_detected:v1", af_rep.ledgers[0].streams[0].reasons)
@@ -1810,7 +1818,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             producer_storage=empty_hist_store,
             worm_reader=af_cp,
             key_resolver=self.resolver,
-        ).run_gate(["orders"], mode="verify", stream_keys=["eh"], replay_ahead=False)
+        ).verify(["orders"], stream_keys=["eh"], replay_ahead=False)
         self.assertFalse(eh_rep.ok)
         self.assertEqual(eh_rep.ledgers[0].streams[0].status, "tampered")
         self.assertEqual(eh_rep.ledgers[0].streams[0].reasons, ["missing_version:v1"])
@@ -1852,7 +1860,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             worm_reader=rn_cp,
             key_resolver=self.resolver,
             policy=opt_in_policy,
-        ).run_gate(["orders"], mode="verify", stream_keys=["rn"], replay_ahead=False)
+        ).verify(["orders"], stream_keys=["rn"], replay_ahead=False)
         self.assertTrue(rn_rep.ok)
         self.assertEqual(rn_rep.ledgers[0].streams[0].status, "producer_ahead")
 
@@ -1890,7 +1898,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             worm_reader=skip_cp,
             key_resolver=self.resolver,
             policy=deny_policy,
-        ).run_gate(["orders"], mode="verify", stream_keys=["sk"], replay_ahead=False)
+        ).verify(["orders"], stream_keys=["sk"], replay_ahead=False)
         self.assertFalse(skip_rep.ok)
         self.assertEqual(skip_rep.ledgers[0].streams[0].status, "tampered")
 
@@ -1918,7 +1926,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             worm_reader=_LedgerCpReader(),
             key_resolver=self.resolver,
             policy=pin_pol,
-        ).run_gate(["orders"], mode="verify", stream_keys=["pin0"], replay_ahead=False)
+        ).verify(["orders"], stream_keys=["pin0"], replay_ahead=False)
         self.assertFalse(pin_rep.ok)
         self.assertIn("start_version_below_pin:1<5", pin_rep.ledgers[0].streams[0].reasons)
 
@@ -1935,7 +1943,7 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
             worm_reader=_LedgerCpReader(),
             key_resolver=self.resolver,
             policy=pin_ok_pol,
-        ).run_gate(["orders"], mode="verify", stream_keys=["pin0"], replay_ahead=False)
+        ).verify(["orders"], stream_keys=["pin0"], replay_ahead=False)
         self.assertTrue(pin_ok_rep.ok)
 
 

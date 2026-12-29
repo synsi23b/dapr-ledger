@@ -1,0 +1,11 @@
+prefix   = "dldw"
+location = "westeurope"
+
+# 1-day WORM retention policy for testing.
+# "Unlocked" enforces WORM on blobs (blocks overwrite/delete) while allowing policy removal.
+# "Locked" is irreversible — even terraform destroy must wait until the 1-day retention expires.
+worm_immutability_days  = 1
+worm_immutability_state = "Unlocked"
+
+# Optional: allow your workstation IP to inspect blobs directly in Azure Portal / CLI
+allowed_client_ips = []

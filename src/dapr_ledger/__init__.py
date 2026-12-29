@@ -30,7 +30,7 @@ from dapr_ledger.reconcile import (
     Reconciler,
     ReconcileReport,
     RestoreResult,
-    StreamReconciliation,
+    StreamInspection,
     VersionDiff,
 )
 from dapr_ledger.registry import (
@@ -52,7 +52,7 @@ from dapr_ledger.schema import (
     SchemaSpec,
     UnregisteredSchemaVersionError,
 )
-from dapr_ledger.signing import LocalPemKeyResolver, LocalSigner
+from dapr_ledger.signing import LocalPemKeyResolver, LocalSigner, NoopKeyResolver, NoopSigner
 from dapr_ledger.subscriber import DeliveryResult, DroppedEvent, DropReason, LedgerSubscriber
 from dapr_ledger.version import __version__
 from dapr_ledger.worm import (
@@ -62,7 +62,13 @@ from dapr_ledger.worm import (
     WormVerificationReport,
     verify_checkpoint_chain,
     verify_stream_checkpoints,
+)
+from dapr_ledger.worm_readers import (
+    AzureBlobWormReader,
+    DaprStateWormReader,
+    FileWormReader,
     verify_worm_azure_blob,
+    verify_worm_dapr_state,
     verify_worm_jsonl,
 )
 
@@ -71,6 +77,7 @@ __all__ = [
     "AllowlistDecision",
     "AllowlistDenialReason",
     "AllowlistPolicy",
+    "AzureBlobWormReader",
     "BackgroundWorker",
     "BackgroundWorkerStats",
     "CheckpointReceiver",
@@ -78,11 +85,13 @@ __all__ = [
     "DaprEventPublisher",
     "DaprStateCheckpointStorage",
     "DaprStateLedgerStorage",
+    "DaprStateWormReader",
     "DeliveryResult",
     "DropReason",
     "DroppedEvent",
     "EpochCutoverResult",
     "FileCheckpointStorage",
+    "FileWormReader",
     "Ledger",
     "LedgerEntry",
     "LedgerEntryAppendedEvent",
@@ -97,6 +106,8 @@ __all__ = [
     "LocalPemKeyResolver",
     "LocalSigner",
     "MAX_SCHEMA_VERSION",
+    "NoopKeyResolver",
+    "NoopSigner",
     "NullPublisher",
     "Outbox",
     "ProcessResult",
@@ -104,7 +115,7 @@ __all__ = [
     "Reconciler",
     "RestoreResult",
     "SchemaSpec",
-    "StreamReconciliation",
+    "StreamInspection",
     "StreamSnapshot",
     "StreamSnapshotData",
     "StreamVerificationResult",
@@ -125,5 +136,6 @@ __all__ = [
     "verify_checkpoint_chain",
     "verify_stream_checkpoints",
     "verify_worm_azure_blob",
+    "verify_worm_dapr_state",
     "verify_worm_jsonl",
 ]

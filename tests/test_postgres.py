@@ -53,8 +53,10 @@ class _FakeTx:
 class _FakeConn:
     def __init__(self, pool: _FakePool) -> None:
         self._pool = pool
+        self.autocommit = pool.autocommit
 
     def transaction(self) -> _FakeTx:
+        self._pool.tx_calls += 1
         return _FakeTx()
 
     async def execute(self, query: Any, params: tuple[Any, ...] = ()) -> _FakeCursor:
@@ -85,6 +87,30 @@ class _FakeConn:
             if self._pool.inject_unique_violation_next:
                 self._pool.inject_unique_violation_next = False
                 raise UniqueViolation("duplicate key")
+            if sql_text.startswith("WITH claimed AS ("):
+                if "DO UPDATE" in sql_text:
+                    c_lid, c_sk, c_ver, c_hash = params[:4]
+                    entry_params = params[4:]
+                    cur_head = self._pool.heads.get((c_lid, c_sk))
+                    if cur_head is not None and cur_head[0] >= c_ver:
+                        return _FakeCursor([])
+                    claimed_head = (c_ver, c_hash)
+                elif "DO NOTHING" in sql_text:
+                    c_lid, c_sk, c_ver, c_hash = params[:4]
+                    entry_params = params[4:]
+                    if (c_lid, c_sk) in self._pool.heads:
+                        return _FakeCursor([])
+                    claimed_head = (c_ver, c_hash)
+                else:
+                    c_ver, c_hash, c_lid, c_sk, exp_ver, exp_hash = params[:6]
+                    entry_params = params[6:]
+                    cur_head = self._pool.heads.get((c_lid, c_sk))
+                    if cur_head != (exp_ver, exp_hash):
+                        return _FakeCursor([])
+                    claimed_head = (c_ver, c_hash)
+            else:
+                entry_params = params
+                claimed_head = None
             (
                 ledger_id,
                 stream_key,
@@ -102,7 +128,7 @@ class _FakeConn:
                 key_id,
                 alg,
                 sig,
-            ) = params
+            ) = entry_params
             for existing in self._pool.entries:
                 if (
                     existing["ledger_id"] == ledger_id
@@ -110,6 +136,8 @@ class _FakeConn:
                     and existing["version"] == version
                 ):
                     raise UniqueViolation("duplicate key")
+            if claimed_head is not None:
+                self._pool.heads[(ledger_id, stream_key)] = claimed_head
             self._pool.entries.append(
                 {
                     "ledger_id": ledger_id,
@@ -130,7 +158,7 @@ class _FakeConn:
                     "signature": sig,
                 }
             )
-            return _FakeCursor([])
+            return _FakeCursor([(version,)] if claimed_head is not None else [])
 
         if "INSERT INTO" in sql_text and "_stream_heads" in sql_text:
             ledger_id, stream_key, head_version, head_hash = params
@@ -341,7 +369,8 @@ class _FakeConnCtx:
 
 
 class _FakePool:
-    def __init__(self) -> None:
+    def __init__(self, *, autocommit: bool = True) -> None:
+        self.autocommit = autocommit
         self.entries: list[dict[str, Any]] = []
         self.heads: dict[tuple[str, str], tuple[int, str]] = {}
         self.cursors: dict[tuple[str, str], dict[str, Any]] = {}
@@ -349,6 +378,7 @@ class _FakePool:
         self.statements: list[tuple[str, tuple[Any, ...]]] = []
         self.advisory_locks: list[str] = []
         self.ddl_calls = 0
+        self.tx_calls = 0
         self.inject_unique_violation_next = False
         self.closed = False
 
@@ -418,16 +448,23 @@ class TestPostgresLedgerStorage(unittest.IsolatedAsyncioTestCase):
             e1 = await ledger.append(
                 {"amount": 10}, actor="alice", notes="init", stream_key="ord-1"
             )
+            stmt_before_v2 = len(pool.statements)
+            tx_before_v2 = pool.tx_calls
             e2 = await ledger.append(
                 {"amount": 20}, actor="alice", notes="second", stream_key="ord-1"
             )
+            v2_stmts = pool.statements[stmt_before_v2:]
+            self.assertEqual(len(v2_stmts), 2)
+            self.assertTrue(v2_stmts[0][0].startswith("SELECT "))
+            self.assertTrue(v2_stmts[1][0].startswith("WITH claimed AS ("))
+            self.assertEqual(pool.tx_calls, tx_before_v2)
             self.assertEqual((e1.version, e2.version), (1, 2))
             # Outbox-only: entries remain unpublished until flush/worker runs
             self.assertEqual(len(await storage.list_unpublished("orders")), 2)
             self.assertTrue(await ledger.flush())
             self.assertEqual(await storage.list_unpublished("orders"), [])
             self.assertEqual(pool.ddl_calls, 1)
-            self.assertEqual(len(pool.advisory_locks), 2)
+            self.assertEqual(pool.advisory_locks, [])
 
             # Audit tables never receive UPDATE or DELETE statements
             for sql_text, _ in pool.statements:
@@ -548,10 +585,16 @@ class TestPostgresLedgerStorage(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ConcurrentWriteError):
                 await storage.append_entry("orders", next_rec)
 
-            # Corrupted head row raises LedgerTamperedError
+            # Corrupted head row raises LedgerTamperedError on append
             pool.entries[1]["entry_hash"] = ""
             with self.assertRaises(LedgerTamperedError):
-                await storage.append_entry("orders", next_rec)
+                await ledger.append({"amount": 30}, actor="alice", notes="bad", stream_key="ord-1")
+
+            # Injected non-autocommit pool wraps single-statement writes in conn.transaction()
+            tx_pool = _FakePool(autocommit=False)
+            tx_storage = PostgresLedgerStorage(pool=tx_pool, auto_create_tables=False)
+            await tx_storage.append_entry("orders", stale_rec)
+            self.assertEqual(tx_pool.tx_calls, 1)
 
             await storage.close()
             self.assertFalse(pool.closed)
@@ -740,8 +783,16 @@ class TestPostgresLedgerStorage(unittest.IsolatedAsyncioTestCase):
         events: list[str] = []
 
         class _FakeAsyncPool:
-            def __init__(self, conninfo: str, *, min_size: int, max_size: int, open: bool) -> None:
-                events.append(f"init:{conninfo}:{min_size}:{max_size}:{open}")
+            def __init__(
+                self,
+                conninfo: str,
+                *,
+                min_size: int,
+                max_size: int,
+                kwargs: dict[str, Any] | None = None,
+                open: bool,
+            ) -> None:
+                events.append(f"init:{conninfo}:{min_size}:{max_size}:{kwargs}:{open}")
 
             async def open(self, wait: bool = True) -> None:
                 events.append(f"open:{wait}")
@@ -776,7 +827,12 @@ class TestPostgresLedgerStorage(unittest.IsolatedAsyncioTestCase):
             finally:
                 await st.__aexit__(None, None, None)
         self.assertEqual(
-            events, ["init:postgresql://user:pass@localhost/db:1:10:False", "open:True", "close"]
+            events,
+            [
+                "init:postgresql://user:pass@localhost/db:1:10:{'autocommit': True}:False",
+                "open:True",
+                "close",
+            ],
         )
 
         pool = _FakePool()
@@ -809,7 +865,7 @@ class TestPostgresLedgerStorage(unittest.IsolatedAsyncioTestCase):
             class _ErrConn(_FakeConn):
                 async def execute(self, query: Any, params: tuple[Any, ...] = ()) -> _FakeCursor:
                     sql_text = query.as_string(None) if hasattr(query, "as_string") else str(query)
-                    if sql_text.startswith("INSERT INTO") and "entries" in sql_text:
+                    if "INSERT INTO" in sql_text and "entries" in sql_text:
                         raise RuntimeError("pg network drop")
                     return await super().execute(query, params)
 
@@ -839,6 +895,67 @@ class TestPostgresLedgerStorage(unittest.IsolatedAsyncioTestCase):
                 )
                 with self.assertRaisesRegex(RuntimeError, "pg network drop"):
                     await storage.append_entry("orders", rec2)
+
+    async def test_append_continuity_and_chain_reset_races(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pool = _FakePool()
+            storage = PostgresLedgerStorage(pool=pool, auto_create_tables=False)
+            signer = LocalSigner(Path(tmp) / "k.pem")
+            ledger = Ledger(
+                app_id="pg-app",
+                ledger_id="orders",
+                stream_key="stream_key",
+                storage=storage,
+                signer=signer,
+                publisher=NullPublisher(),
+                on_tamper="continue",
+            )
+            e1 = await ledger.append({"seq": 1}, actor="a", notes="v1", stream_key="s1")
+            rec_base = await storage.get_latest("orders", "s1")
+            assert isinstance(rec_base, StoredLedgerEntry)
+
+            # Non-genesis v2 on empty stream and genesis v1 with prev_hash rejected
+            v2_empty = rec_base.model_copy(
+                update={"stream_key": "empty", "version": 2, "prev_hash": e1.entry_hash}
+            )
+            with self.assertRaises(ConcurrentWriteError):
+                await storage.append_entry("orders", v2_empty)
+            bad_gen = rec_base.model_copy(
+                update={"stream_key": "empty", "version": 1, "prev_hash": "x" * 64}
+            )
+            with self.assertRaises(ConcurrentWriteError):
+                await storage.append_entry("orders", bad_gen)
+
+            # Duplicate genesis v1 rejected
+            with self.assertRaises(ConcurrentWriteError):
+                await storage.append_entry("orders", rec_base)
+
+            # Permitted forward chain reset at v3 after v1
+            reset_v3 = rec_base.model_copy(
+                update={
+                    "version": 3,
+                    "prev_hash": None,
+                    "allow_chain_reset": True,
+                    "entry_hash": "3" * 64,
+                }
+            )
+            await storage.append_entry("orders", reset_v3)
+
+            # Delayed v2 prepared against v1 is rejected and not inserted
+            delayed_v2 = rec_base.model_copy(
+                update={"version": 2, "prev_hash": e1.entry_hash, "entry_hash": "2" * 64}
+            )
+            with self.assertRaises(ConcurrentWriteError):
+                await storage.append_entry("orders", delayed_v2)
+            self.assertEqual(
+                [r["version"] for r in pool.entries if r["stream_key"] == "s1"],
+                [1, 3],
+            )
+
+            # Stale chain reset at v2 when head is v3 is rejected
+            stale_reset = reset_v3.model_copy(update={"version": 2, "entry_hash": "9" * 64})
+            with self.assertRaises(ConcurrentWriteError):
+                await storage.append_entry("orders", stale_reset)
 
 
 if __name__ == "__main__":

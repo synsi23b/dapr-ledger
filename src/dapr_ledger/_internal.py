@@ -6,12 +6,12 @@ import math
 import os
 import threading
 import time
-from collections.abc import AsyncIterator, Callable, Hashable, Mapping
+from collections.abc import AsyncIterator, Callable, Hashable, Iterable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Generic, TypeVar, cast
+from typing import Any, Generic, Literal, TypeVar, cast
 
 from dapr_ledger.models import validate_identifier
 
@@ -56,6 +56,48 @@ class KeyedAsyncLock(Generic[K]):
             entry.users -= 1
             if entry.users == 0 and self._entries.get(key) is entry:
                 self._entries.pop(key, None)
+
+
+def validate_pos_int(name: str, value: Any, *, allow_none: bool = False) -> int | None:
+    """Validate an integer >= 1 (rejecting bool), optionally allowing None."""
+    if allow_none and value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        suffix = " or None" if allow_none else ""
+        raise ValueError(f"{name} must be >= 1{suffix}")
+    return value
+
+
+def validate_pos_float(name: str, value: Any, *, allow_none: bool = False) -> float | None:
+    """Validate a finite positive float/int (rejecting bool), optionally allowing None."""
+    if allow_none and value is None:
+        return None
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value <= 0
+    ):
+        suffix = " (or None)" if allow_none else ""
+        raise ValueError(f"{name} must be finite and > 0{suffix}")
+    return float(value)
+
+
+def normalize_allowed_key_ids(allowed_key_ids: Iterable[str] | None) -> frozenset[str] | None:
+    """Normalize optional allowed_key_ids to a non-empty frozenset or None."""
+    if allowed_key_ids is None:
+        return None
+    allowed_set = frozenset(allowed_key_ids)
+    if not allowed_set:
+        raise ValueError("allowed_key_ids cannot be empty when specified")
+    return allowed_set
+
+
+def validate_on_tamper(on_tamper: str) -> Literal["halt", "continue"]:
+    """Validate on_tamper policy mode ('halt' or 'continue')."""
+    if on_tamper not in ("halt", "continue"):
+        raise ValueError("on_tamper must be 'halt' or 'continue'")
+    return cast(Literal["halt", "continue"], on_tamper)
 
 
 def stat_fingerprint(path: Path) -> tuple[int, int, int] | None:

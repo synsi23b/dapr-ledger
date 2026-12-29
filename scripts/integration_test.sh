@@ -29,7 +29,55 @@ detect_container_runtime() {
   return 1
 }
 
+detect_native_platform() {
+  if [ -n "${CONTAINER_PLATFORM:-}" ]; then
+    printf '%s\n' "${CONTAINER_PLATFORM}"
+    return 0
+  fi
+  local arch
+  arch="$(uname -m)"
+  case "${arch}" in
+    x86_64|amd64)
+      printf 'linux/amd64\n'
+      ;;
+    arm64|aarch64)
+      printf 'linux/arm64\n'
+      ;;
+    *)
+      printf 'linux/%s\n' "${arch}"
+      ;;
+  esac
+}
+
+platform_arch() {
+  local platform="$1"
+  local rest="${platform#*/}"
+  printf '%s\n' "${rest%%/*}"
+}
+
+build_native_image() {
+  local tag="$1"
+  shift
+  local target_arch
+  target_arch="$(platform_arch "${CONTAINER_PLATFORM}")"
+
+  "${CONTAINER_RUNTIME}" build --platform "${CONTAINER_PLATFORM}" -t "${tag}" "$@"
+
+  local built_arch=""
+  built_arch="$("${CONTAINER_RUNTIME}" image inspect "${tag}" --format '{{.Architecture}}' 2>/dev/null || true)"
+  if [ -n "${built_arch}" ] && [ "${built_arch}" != "${target_arch}" ]; then
+    echo "==> ${tag} resolved as ${built_arch} (expected ${target_arch}; stale cross-arch cache) — rebuilding with --pull=always --no-cache"
+    "${CONTAINER_RUNTIME}" build --platform "${CONTAINER_PLATFORM}" --pull=always --no-cache -t "${tag}" "$@"
+    built_arch="$("${CONTAINER_RUNTIME}" image inspect "${tag}" --format '{{.Architecture}}' 2>/dev/null || true)"
+    if [ -n "${built_arch}" ] && [ "${built_arch}" != "${target_arch}" ]; then
+      echo "ERROR: ${tag} built as ${built_arch}, expected ${target_arch} (${CONTAINER_PLATFORM})" >&2
+      return 1
+    fi
+  fi
+}
+
 CONTAINER_RUNTIME="$(detect_container_runtime)"
+CONTAINER_PLATFORM="$(detect_native_platform)"
 TEST_IMAGE="${TEST_IMAGE:-dapr-ledger-test}"
 COMPOSE_PROJECT="dapr-ledger-it-$$"
 COMPOSE_FILE="${REPO_ROOT}/playground/basic/docker-compose.yml"
@@ -191,7 +239,7 @@ PHASE1_ACTIVE=0
 
 echo "==> [Phase 2/2] Starting live PostgreSQL, MongoDB, and daprd (${CONTAINER_RUNTIME})"
 PHASE2_ACTIVE=1
-"${CONTAINER_RUNTIME}" build -f Dockerfile.test -t "${TEST_IMAGE}" .
+build_native_image "${TEST_IMAGE}" -f Dockerfile.test .
 
 mkdir -p "${CACHE_DIR}/components"
 cat > "${CACHE_DIR}/components/statestore-pg.yaml" <<'EOF'

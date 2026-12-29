@@ -17,6 +17,7 @@ from typing import Any
 
 from dapr_ledger import (
     AllowlistPolicy,
+    AzureBlobWormReader,
     DaprStateLedgerStorage,
     LedgerRuntime,
     LedgerTamperedError,
@@ -26,7 +27,6 @@ from dapr_ledger import (
 )
 from dapr_ledger.azure import AzureBlobCheckpointStorage, AzureKeyVaultKeyResolver
 from dapr_ledger.models import SecurityIncident, StoredLedgerEntry
-from dapr_ledger.worm import OfflineWormReader
 
 
 class _ReadOnlySigner:
@@ -215,7 +215,9 @@ class GapChecker:
                 for s in await self.storage.list_stream_keys(self.ledger_id)
                 if s.startswith(self.args.prefix)
             ]
-            unpublished = len(await self.storage.list_unpublished(self.ledger_id))
+            unpublished = len(
+                await self.storage.list_unpublished(self.ledger_id, stream_keys=db_streams)
+            )
             lagging_streams = 0
             for stream in db_streams:
                 latest = await self.storage.get_latest(self.ledger_id, stream)
@@ -224,7 +226,7 @@ class GapChecker:
                     if isinstance(latest, StoredLedgerEntry)
                     else (latest.get("version") if isinstance(latest, dict) else None)
                 )
-                if not isinstance(db_ver, int):
+                if isinstance(db_ver, bool) or not isinstance(db_ver, int):
                     continue
                 cursor, _ = await self.blob_storage.get_cursor(self.app_id, self.ledger_id, stream)
                 worm_ver = cursor.last_version if cursor is not None else 0
@@ -245,7 +247,11 @@ class GapChecker:
             for s in await self.storage.list_stream_keys(self.ledger_id)
             if s.startswith(self.args.prefix)
         )
-        unpublished = len(await self.storage.list_unpublished(self.ledger_id))
+        unpublished = len(
+            await self.storage.list_unpublished(self.ledger_id, stream_keys=db_streams)
+        )
+        if not db_streams:
+            global_problems.append(f"no DB streams found matching prefix {self.args.prefix!r}")
 
         worm = await verify_worm_azure_blob(
             connection_string=self.args.azure_connection_string,
@@ -286,19 +292,25 @@ class GapChecker:
         incident_counts = dict(Counter(i.reason.split(":", 1)[0] for i in all_incidents))
         if halted:
             global_problems.append(f"halted stream(s): {', '.join(halted)}")
+        if incident_counts:
+            summary_inc = ", ".join(f"{k}={v}" for k, v in sorted(incident_counts.items()))
+            global_problems.append(f"security incident(s) recorded: {summary_inc}")
 
-        reader = OfflineWormReader.from_azure_blob(
-            connection_string=self.args.azure_connection_string,
-            checkpoints_container=self.args.checkpoints_container,
-            incidents_container=self.args.incidents_container,
-        )
         per_producer = {
             p["stream"]: p for p in (self.summary or {}).get("per_producer", []) if "stream" in p
         }
-        results = [
-            await self._check_stream(s, worm_by_stream.get(s), reader, per_producer.get(s))
-            for s in db_streams
-        ]
+        async with AzureBlobWormReader(
+            connection_string=self.args.azure_connection_string,
+            checkpoints_container=self.args.checkpoints_container,
+            incidents_container=self.args.incidents_container,
+        ) as reader:
+            results = [
+                await self._check_stream(s, worm_by_stream.get(s), reader, per_producer.get(s))
+                for s in db_streams
+            ]
+        for name, p in sorted(per_producer.items()):
+            if p.get("errors"):
+                global_problems.append(f"producer stream {name} reported errors: {p['errors']}")
         for name in sorted(set(per_producer) - set(db_streams)):
             if per_producer[name].get("appended"):
                 global_problems.append(
@@ -325,7 +337,7 @@ class GapChecker:
         self,
         stream: str,
         worm_stream: Any,
-        reader: OfflineWormReader,
+        reader: AzureBlobWormReader,
         produced: dict[str, Any] | None,
     ) -> StreamResult:
         res = StreamResult(stream=stream)
@@ -387,24 +399,19 @@ class GapChecker:
         except LedgerTamperedError as exc:
             res.problems.append(f"WORM log unreadable: {exc}")
         if result is not None:
-            res.worm_missing = list(result.missing_worm_versions)
+            rec = result.report
+            res.worm_missing = list(rec.missing_worm_versions)
             if res.worm_missing:
                 res.problems.append(f"WORM version gap: missing v{short(res.worm_missing)}")
-            rec = result.report
-            res.classification = rec.classification
+            res.classification = rec.status
             res.cursor_status = rec.cursor_status
             res.missing_in_worm = list(rec.missing_in_worm_versions)
             res.missing_in_db = list(rec.missing_in_producer_versions)
             res.forked = list(rec.forked_versions)
-            worm_head = rec.worm_head_version or 0
-            if rec.classification == "producer_ahead" and all(
-                v > worm_head for v in res.missing_in_worm
-            ):
+            if rec.is_lagging:
                 res.lagging = True
-            elif rec.classification not in ("in_sync", "empty"):
-                res.problems.append(
-                    f"DB vs WORM: {rec.classification} (action: {rec.recommended_action})"
-                )
+            elif not rec.ok:
+                res.problems.append(f"DB vs WORM: {rec.status} (action: {rec.recommended_action})")
             if res.missing_in_db:
                 res.problems.append(f"in WORM but missing in DB: v{short(res.missing_in_db)}")
             if res.forked:

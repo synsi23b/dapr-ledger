@@ -130,7 +130,7 @@ class TestReconcileAndHaltRecovery(unittest.IsolatedAsyncioTestCase):
         empty_report = (
             await self._reconciler().inspect("orders", "s1", worm_checkpoints=[])
         ).report
-        self.assertEqual(empty_report.classification, "empty")
+        self.assertEqual(empty_report.status, "empty")
         self.assertEqual(empty_report.recommended_action, "none")
 
         with self.assertRaisesRegex(ValueError, "worm_reader or explicit worm_checkpoints"):
@@ -146,14 +146,14 @@ class TestReconcileAndHaltRecovery(unittest.IsolatedAsyncioTestCase):
         reconciler = self._reconciler(reader=self.cp_storage)
         ahead_rec = await reconciler.inspect("orders", "s1")
         ahead = ahead_rec.report
-        self.assertEqual(ahead.classification, "producer_ahead")
+        self.assertEqual(ahead.status, "producer_ahead")
         self.assertEqual(ahead.recommended_action, "retry_unpublished")
         self.assertEqual(ahead.common_prefix_version, 2)
         self.assertEqual(ahead.missing_in_worm_versions, [3])
 
         await self._flush_to_receiver(start_idx=2)
         synced = (await reconciler.inspect("orders", "s1")).report
-        self.assertEqual(synced.classification, "in_sync")
+        self.assertEqual(synced.status, "in_sync")
         self.assertEqual(synced.common_prefix_version, 3)
 
     async def test_rollback_partial_and_full_wipe_restore_from_worm(self) -> None:
@@ -173,7 +173,7 @@ class TestReconcileAndHaltRecovery(unittest.IsolatedAsyncioTestCase):
         )
         rb_rec = await reconciler.inspect("orders", "rb")
         report = rb_rec.report
-        self.assertEqual(report.classification, "rollback_detected")
+        self.assertEqual(report.status, "rollback_detected")
         self.assertEqual(report.recommended_action, "restore_from_worm")
         self.assertEqual(report.common_prefix_version, 1)
         self.assertEqual(report.missing_in_producer_versions, [2, 3])
@@ -253,7 +253,7 @@ class TestReconcileAndHaltRecovery(unittest.IsolatedAsyncioTestCase):
         crypto_after_inspect = counting_resolver.calls
 
         report = fk_rec.report
-        self.assertEqual(report.classification, "fork_detected")
+        self.assertEqual(report.status, "halted")
         self.assertEqual(report.recommended_action, "cutover_new_epoch")
         self.assertEqual(report.forked_versions, [2])
         self.assertEqual(report.common_prefix_version, 1)
@@ -356,7 +356,7 @@ class TestReconcileAndHaltRecovery(unittest.IsolatedAsyncioTestCase):
         reconciler = self._reconciler(reader=self.cp_storage)
         tm_rec = await reconciler.inspect("orders", "tm")
         report = tm_rec.report
-        self.assertEqual(report.classification, "tampered")
+        self.assertEqual(report.status, "tampered")
         self.assertEqual(report.recommended_action, "manual_investigation")
         self.assertTrue(report.producer_tamper_reasons)
 
@@ -418,7 +418,7 @@ class TestReconcileAndHaltRecovery(unittest.IsolatedAsyncioTestCase):
                 "orders", "ed", worm_checkpoints=[bad_cp1, bad_cp2]
             )
         ).report
-        self.assertEqual(rep_bad_worm.classification, "tampered")
+        self.assertEqual(rep_bad_worm.status, "tampered")
         joined = "\n".join(rep_bad_worm.worm_tamper_reasons)
         for reason in (
             "context_mismatch:ledger_id",
@@ -462,7 +462,7 @@ class TestReconcileAndHaltRecovery(unittest.IsolatedAsyncioTestCase):
         rep_dup_prod = (
             await self._reconciler(storage=dup_store).inspect("orders", "ed", worm_checkpoints=worm)
         ).report
-        self.assertEqual(rep_dup_prod.classification, "tampered")
+        self.assertEqual(rep_dup_prod.status, "tampered")
         prod_joined = "\n".join(rep_dup_prod.producer_tamper_reasons)
         self.assertIn("invalid_version", prod_joined)
         self.assertIn("duplicate_version:v1", prod_joined)
@@ -492,7 +492,7 @@ class TestReconcileAndHaltRecovery(unittest.IsolatedAsyncioTestCase):
         await gap_cp.put_checkpoint_if_absent(worm3[1].model_copy(update={"start_version": 2}))
         await gap_cp.put_checkpoint_if_absent(worm3[2].model_copy(update={"start_version": 1}))
         gap_loaded = await self._reconciler(reader=gap_cp).inspect("orders", "ed")
-        self.assertEqual(gap_loaded.missing_worm_versions, (1,))
+        self.assertEqual(gap_loaded.report.missing_worm_versions, [1])
         self.assertIn("missing_worm_checkpoint:v1", gap_loaded.report.worm_tamper_reasons)
 
         # Backfill min_rec_start < start_ver with a gap in the backfilled range (v3 missing)
@@ -520,7 +520,7 @@ class TestReconcileAndHaltRecovery(unittest.IsolatedAsyncioTestCase):
         )
         bf_loaded = await self._reconciler(reader=bf_reader).inspect("orders", "ed")
         self.assertEqual([r.entry.version for r in bf_loaded.worm_records], [2, 4, 5])
-        self.assertEqual(bf_loaded.missing_worm_versions, (3,))
+        self.assertEqual(bf_loaded.report.missing_worm_versions, [3])
 
         # Reader without get_latest_checkpoint (like HTTP reader): empty & populated with cursor
         class _NoLatestReader(InMemoryCheckpointStorage):
@@ -530,7 +530,7 @@ class TestReconcileAndHaltRecovery(unittest.IsolatedAsyncioTestCase):
         no_latest = _NoLatestReader()
         empty_loaded = await self._reconciler(reader=no_latest).inspect("orders", "empty-stream")
         self.assertEqual(empty_loaded.worm_records, ())
-        self.assertEqual(empty_loaded.missing_worm_versions, ())
+        self.assertEqual(empty_loaded.report.missing_worm_versions, [])
 
         await no_latest.put_checkpoint_if_absent(worm3[0])
         cur_base, _ = await self.cp_storage.get_cursor("app1", "orders", "ed")
@@ -783,7 +783,60 @@ class TestReconcileAndHaltRecovery(unittest.IsolatedAsyncioTestCase):
         )
         # Remove v1 -> min_rec_start=1 < start_ver=2 and _probe(1) is None
         mm_rec = await self._reconciler(reader=mm).inspect("orders", "ra")
-        self.assertIn(1, mm_rec.missing_worm_versions)
+        self.assertIn(1, mm_rec.report.missing_worm_versions)
+
+    async def test_stream_inspection_helpers_and_unauthorized_producer_policy(self) -> None:
+        await self.ledger.append({"stream_key": "ih", "v": 1}, actor="a", notes="v1")
+        await self.ledger.flush(stream_keys=["ih"])
+        for ev in self.pub.events:
+            if ev.entry.stream_key == "ih":
+                await self.receiver.handle_event(ev.model_dump(mode="json"))
+
+        insp = await self._reconciler(reader=self.cp_storage).inspect("orders", "ih")
+        self.assertTrue(insp.ok)
+        self.assertEqual(insp.status, "in_sync")
+        self.assertEqual(insp.problems, [])
+        self.assertIn(1, insp.producer_docs)
+        self.assertIsNotNone(insp.worm_record(1))
+        self.assertIsNone(insp.worm_record(999))
+        self.assertIsNone(insp.require_intact_worm())
+
+        # require_intact_worm fails closed on missing WORM versions
+        miss_store = InMemoryCheckpointStorage()
+        cp1 = await self.cp_storage.get_checkpoint("app1", "orders", "ih", 1)
+        assert cp1 is not None
+        await miss_store.put_checkpoint_if_absent(
+            cp1.model_copy(update={"entry": cp1.entry.model_copy(update={"version": 2})})
+        )
+        miss_insp = await self._reconciler(reader=miss_store).inspect("orders", "ih")
+        with self.assertRaisesRegex(LedgerTamperedError, "missing_worm_checkpoint:v1"):
+            miss_insp.require_intact_worm()
+
+        # require_intact_worm fails closed on WORM tamper reasons
+        bad_cp = cp1.model_copy(update={"checkpoint_hash": "bad-hash"})
+        bad_insp = await self._reconciler().inspect("orders", "ih", worm_checkpoints=[bad_cp])
+        with self.assertRaisesRegex(LedgerTamperedError, "checkpoint_hash_mismatch"):
+            bad_insp.require_intact_worm()
+
+        # Reconciler with AllowlistPolicy rejecting producer key_id
+        deny_policy = AllowlistPolicy(
+            AllowlistConfig(
+                apps={"app1": AppAllowlistEntry(ledgers=["orders"], key_ids=["other-key"])}
+            )
+        )
+        unauth_rec = Reconciler(
+            app_id="app1",
+            producer_storage=self.prod_storage,
+            worm_reader=self.cp_storage,
+            key_resolver=self.resolver,
+            policy=deny_policy,
+        )
+        unauth_insp = await unauth_rec.inspect("orders", "ih")
+        self.assertFalse(unauth_insp.ok)
+        self.assertEqual(unauth_insp.status, "tampered")
+        self.assertTrue(
+            any("not allowed" in p or "unauthorized" in p for p in unauth_insp.problems)
+        )
 
 
 if __name__ == "__main__":

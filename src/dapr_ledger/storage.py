@@ -2,16 +2,24 @@ from __future__ import annotations
 
 import json
 import logging
-import math
-from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from abc import ABC, abstractmethod
+from collections.abc import (
+    AsyncIterator,
+    Collection,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Protocol, TypeVar
+from itertools import zip_longest
+from typing import Any, Protocol, TypeVar, cast
 from urllib.parse import quote
 
 from pydantic import BaseModel, ValidationError
 
-from dapr_ledger._internal import normalize_timestamp
+from dapr_ledger._internal import normalize_timestamp, validate_pos_float, validate_pos_int
 from dapr_ledger.errors import ConcurrentWriteError, LedgerTamperedError, StorageUnavailableError
 from dapr_ledger.models import (
     CheckpointRecord,
@@ -26,7 +34,6 @@ from dapr_ledger.models import (
 )
 
 StoredEntry = StoredLedgerEntry | dict[str, Any]
-_logger = logging.getLogger(__name__)
 _TModel = TypeVar("_TModel", bound=BaseModel)
 LEDGER_POLICY_MARKERS: tuple[LedgerPolicyMarker, ...] = ("opt_in", "sealed")
 
@@ -162,7 +169,21 @@ def deserialize_stored_entry(raw: Mapping[str, Any]) -> StoredEntry:
             continue
         canon = _COMPACT_TO_CANON.get(key, key)
         if canon in data:
-            return {"version": data.get("version"), "corrupted_duplicate_alias": True}
+            sk = (
+                data["stream_key"]
+                if "stream_key" in data
+                else (raw["stream_key"] if "stream_key" in raw else raw.get("sk"))
+            )
+            ver = (
+                data["version"]
+                if "version" in data
+                else (raw["version"] if "version" in raw else raw.get("v"))
+            )
+            return {
+                "stream_key": sk,
+                "version": ver,
+                "corrupted_duplicate_alias": True,
+            }
         data[canon] = val
     if "prev_hash" not in data and "entry_hash" in data:
         data["prev_hash"] = None
@@ -240,19 +261,33 @@ def deserialize_stream_snapshot(
     return snap
 
 
-class LedgerStorage(Protocol):
+class LedgerStorage(ABC):
     """Persistence seam for Ledger Streams."""
 
+    @abstractmethod
     async def ensure_indexes(self, ledger_id: str) -> None: ...
 
+    @abstractmethod
     async def append_entry(
         self, ledger_id: str, record: StoredLedgerEntry
     ) -> StoredLedgerEntry: ...
 
+    async def read_latest_for_append(
+        self, ledger_id: str, stream_key: str
+    ) -> tuple[StoredEntry | None, Any]:
+        return await self.get_latest(ledger_id, stream_key), None
+
+    async def commit_append_entry(
+        self, ledger_id: str, record: StoredLedgerEntry, token: Any = None
+    ) -> StoredLedgerEntry:
+        return await self.append_entry(ledger_id, record)
+
+    @abstractmethod
     async def mark_published(
         self, ledger_id: str, stream_key: str, versions: int | Sequence[int]
     ) -> None: ...
 
+    @abstractmethod
     async def list_unpublished(
         self,
         ledger_id: str,
@@ -262,17 +297,34 @@ class LedgerStorage(Protocol):
         exclude_streams: Collection[str] | None = None,
     ) -> list[StoredEntry]: ...
 
-    async def try_acquire_stream_lease(
+    async def iter_unpublished_batches(
         self,
         ledger_id: str,
-        stream_key: str,
-        owner: str,
         *,
-        ttl_seconds: float = 15.0,
+        limit: int | None,
+        stream_keys: Sequence[str] | None = None,
+        exclude_streams: Collection[str] = (),
+    ) -> AsyncIterator[list[StoredEntry]]:
+        """Yield unpublished Entry batches until exhausted; observes live exclude_streams."""
+        while True:
+            docs = await self.list_unpublished(
+                ledger_id, limit=limit, stream_keys=stream_keys, exclude_streams=exclude_streams
+            )
+            if not docs:
+                return
+            yield docs
+            if limit is None or len(docs) < limit:
+                return
+
+    @abstractmethod
+    async def try_acquire_stream_lease(
+        self, ledger_id: str, stream_key: str, owner: str, *, ttl_seconds: float = 15.0
     ) -> bool: ...
 
+    @abstractmethod
     async def get_latest(self, ledger_id: str, stream_key: str) -> StoredEntry | None: ...
 
+    @abstractmethod
     async def get_history(
         self,
         ledger_id: str,
@@ -283,12 +335,15 @@ class LedgerStorage(Protocol):
         limit: int | None = None,
     ) -> list[StoredEntry]: ...
 
+    @abstractmethod
     async def put_snapshot(self, ledger_id: str, snapshot: StreamSnapshot) -> None: ...
 
+    @abstractmethod
     async def get_latest_snapshot(
         self, ledger_id: str, stream_key: str
     ) -> StreamSnapshot | None: ...
 
+    @abstractmethod
     async def list_stream_keys(self, ledger_id: str) -> list[str]: ...
 
 
@@ -310,12 +365,6 @@ class WormStreamReader(Protocol):
     async def get_halt(
         self, app_id: str, ledger_id: str, stream_key: str
     ) -> SecurityIncident | None: ...
-
-
-class WormLedgerReader(WormStreamReader, Protocol):
-    """Extended WORM Stream reader capable of listing Stream Cursors for an entire Ledger."""
-
-    async def list_stream_cursors(self, app_id: str, ledger_id: str) -> list[StreamCursor]: ...
 
 
 class CheckpointStorage(WormStreamReader, Protocol):
@@ -388,13 +437,13 @@ def policy_blob_name(app_id: str, ledger_id: str, marker: str) -> str:
     return stream_blob_prefix(app_id, ledger_id, marker, namespace="policies", leaf=True)
 
 
-def latest_checkpoint_blob(
+def select_latest_checkpoint_blob(
     names: Iterable[str],
     app_id: str,
     ledger_id: str,
     stream_key: str,
-) -> str | None:
-    """Return the blob name with the highest Checkpoint version (>= 1) for one Stream."""
+) -> tuple[int, str] | None:
+    """Return (version, blob_name) for the highest Checkpoint version (>= 1) of one Stream."""
     prefix = stream_blob_prefix(app_id, ledger_id, stream_key)
     best_ver, best_name = 0, ""
     for name in names:
@@ -407,7 +456,7 @@ def latest_checkpoint_blob(
                 and (ver := int(stem)) > best_ver
             ):
                 best_ver, best_name = ver, name
-    return best_name or None
+    return (best_ver, best_name) if best_name else None
 
 
 def validate_incident_limit(limit: int) -> int:
@@ -432,95 +481,209 @@ def _validate_storage_model(model_cls: type[_TModel], raw: Any) -> _TModel:
     )
 
 
-def parse_cursor_payload(
-    raw: Any,
-    app_id: str,
-    ledger_id: str,
-    stream_key: str,
-    *,
-    log: logging.Logger | None = None,
-    label: str | None = None,
-) -> StreamCursor | None:
-    """Validate cursor payload and identity; log and return None on corruption or mismatch."""
-    active_log = log or _logger
-    lbl = label if label is not None else f"{app_id}/{ledger_id}/{stream_key}"
-    try:
-        cursor = _validate_storage_model(StreamCursor, raw)
-    except ValidationError as exc:
-        active_log.warning("Ignoring corrupted cursor %s: %s", lbl, exc)
-        return None
-    if (cursor.app_id, cursor.ledger_id, cursor.stream_key) != (app_id, ledger_id, stream_key):
-        active_log.warning("Ignoring mismatched cursor %s", lbl)
-        return None
-    return cursor
+class BaseCheckpointStorage(ABC):
+    """Template base class enforcing CheckpointStorage invariants across all adapters."""
 
+    def _storage_logger(self) -> logging.Logger:
+        return logging.getLogger(type(self).__module__)
 
-def _iter_storage_models(
-    items: Iterable[tuple[Any, Any]],
-    model_cls: type[_TModel],
-    label: str,
-    log: logging.Logger | None,
-) -> Iterator[tuple[Any, _TModel]]:
-    active_log = log or _logger
-    for key, raw in items:
-        if raw is None:
-            continue
+    def _cursor_storage_key(self, app_id: str, ledger_id: str, stream_key: str) -> Any:
+        return cursor_blob_name(app_id, ledger_id, stream_key)
+
+    def _halt_storage_key(self, app_id: str, ledger_id: str, stream_key: str) -> Any:
+        return halt_blob_name(app_id, ledger_id, stream_key)
+
+    def _decode_strict(self, model_cls: type[_TModel], raw: Any, label: str) -> _TModel:
         try:
-            yield key, _validate_storage_model(model_cls, raw)
-        except ValidationError as exc:
-            active_log.warning("Skipping corrupted %s %s: %s", label, key, exc)
+            return _validate_storage_model(model_cls, raw)
+        except (ValidationError, ValueError, TypeError, RecursionError) as exc:
+            raise StorageUnavailableError(f"Corrupted {label}: {exc}") from exc
 
+    def _iter_models(
+        self,
+        items: Iterable[tuple[Any, Any]],
+        model_cls: type[_TModel],
+        label: str,
+    ) -> Iterator[tuple[Any, _TModel]]:
+        active_log = self._storage_logger()
+        for key, raw in items:
+            if raw is None:
+                continue
+            try:
+                yield key, _validate_storage_model(model_cls, raw)
+            except (ValidationError, ValueError, TypeError, RecursionError) as exc:
+                active_log.warning("Skipping corrupted %s %s: %s", label, key, exc)
 
-def parse_cursor_records(
-    items: Iterable[tuple[Any, Any]],
-    *,
-    expected_key: Callable[[str, str, str], Any] = cursor_blob_name,
-    log: logging.Logger | None = None,
-) -> list[StreamCursor]:
-    """Parse, key-verify, warn-and-skip, and canonically sort Stream Cursor entries."""
-    active_log = log or _logger
-    out: list[StreamCursor] = []
-    for key, cur in _iter_storage_models(items, StreamCursor, "cursor", active_log):
-        if expected_key(cur.app_id, cur.ledger_id, cur.stream_key) != key:
-            active_log.warning("Ignoring mismatched cursor %s", key)
-            continue
-        out.append(cur)
-    out.sort(key=lambda c: (c.app_id, c.ledger_id, c.stream_key))
-    return out
+    async def ensure_containers(self) -> None:
+        return None
 
+    @abstractmethod
+    async def put_checkpoint_if_absent(self, record: CheckpointRecord) -> None: ...
 
-def parse_incident_records(
-    items: Iterable[tuple[Any, Any]],
-    *,
-    label: str = "incident",
-    log: logging.Logger | None = None,
-) -> list[SecurityIncident]:
-    """Parse Security Incident or Halt Marker records, preserving input order."""
-    return [inc for _, inc in _iter_storage_models(items, SecurityIncident, label, log)]
+    @abstractmethod
+    async def put_cursor(self, cursor: StreamCursor, etag: str | None) -> None: ...
 
+    @abstractmethod
+    async def put_ledger_policy_if_absent(self, record: LedgerPolicyRecord) -> None: ...
 
-def parse_ledger_policy_markers(
-    raw_by_marker: Mapping[LedgerPolicyMarker, Any],
-    app_id: str,
-    ledger_id: str,
-) -> frozenset[LedgerPolicyMarker]:
-    """Validate Chain Reset Seal / opt-in records and enforce (app_id, ledger_id, marker)."""
-    unknown = set(raw_by_marker) - set(LEDGER_POLICY_MARKERS)
-    if unknown:
-        raise ValueError(f"Unknown ledger policy marker(s): {sorted(unknown)}")
-    markers: set[LedgerPolicyMarker] = set()
-    for marker in LEDGER_POLICY_MARKERS:
-        raw = raw_by_marker.get(marker)
+    @abstractmethod
+    async def _raw_get_checkpoint(
+        self, app_id: str, ledger_id: str, stream_key: str, version: int
+    ) -> Any: ...
+
+    @abstractmethod
+    async def _raw_get_latest_checkpoint(
+        self, app_id: str, ledger_id: str, stream_key: str
+    ) -> tuple[int, Any] | None: ...
+
+    @abstractmethod
+    async def _raw_get_cursor(
+        self, app_id: str, ledger_id: str, stream_key: str
+    ) -> tuple[Any, str | None]: ...
+
+    @abstractmethod
+    async def _raw_list_cursors(self) -> Iterable[tuple[Any, Any]]: ...
+
+    @abstractmethod
+    async def _raw_put_incident(
+        self, incident: SecurityIncident, halt_stream: tuple[str, str, str] | None
+    ) -> None: ...
+
+    @abstractmethod
+    async def _raw_list_incidents(self, limit: int) -> Iterable[tuple[Any, Any]]: ...
+
+    @abstractmethod
+    async def _raw_get_halt(self, app_id: str, ledger_id: str, stream_key: str) -> Any: ...
+
+    @abstractmethod
+    async def _raw_list_halts(self) -> Iterable[tuple[Any, Any]]: ...
+
+    @abstractmethod
+    async def _raw_get_ledger_policy(
+        self, app_id: str, ledger_id: str
+    ) -> Mapping[LedgerPolicyMarker, Any]: ...
+
+    async def get_checkpoint(
+        self, app_id: str, ledger_id: str, stream_key: str, version: int
+    ) -> CheckpointRecord | None:
+        raw = await self._raw_get_checkpoint(app_id, ledger_id, stream_key, version)
         if raw is None:
-            continue
+            return None
+        record = self._decode_strict(CheckpointRecord, raw, "checkpoint")
+        e = record.entry
+        if (e.app_id, e.ledger_id, e.stream_key, e.version) != (
+            app_id,
+            ledger_id,
+            stream_key,
+            version,
+        ):
+            raise StorageUnavailableError("Checkpoint record identity does not match request")
+        return record
+
+    async def get_latest_checkpoint(
+        self, app_id: str, ledger_id: str, stream_key: str
+    ) -> CheckpointRecord | None:
+        found = await self._raw_get_latest_checkpoint(app_id, ledger_id, stream_key)
+        if found is None:
+            return None
+        expected_version, raw = found
+        record = self._decode_strict(CheckpointRecord, raw, "checkpoint")
+        e = record.entry
+        if (e.app_id, e.ledger_id, e.stream_key, e.version) != (
+            app_id,
+            ledger_id,
+            stream_key,
+            expected_version,
+        ):
+            raise StorageUnavailableError("Checkpoint record identity does not match request")
+        return record
+
+    async def get_cursor(
+        self, app_id: str, ledger_id: str, stream_key: str
+    ) -> tuple[StreamCursor | None, str | None]:
+        raw, etag = await self._raw_get_cursor(app_id, ledger_id, stream_key)
+        if raw is None:
+            return None, None
+        active_log = self._storage_logger()
+        lbl = f"{app_id}/{ledger_id}/{stream_key}"
         try:
-            rec = _validate_storage_model(LedgerPolicyRecord, raw)
-        except ValidationError as exc:
-            raise StorageUnavailableError(f"Corrupted ledger policy record: {exc}") from exc
-        if (rec.app_id, rec.ledger_id, rec.marker) != (app_id, ledger_id, marker):
-            raise StorageUnavailableError("Mismatched ledger policy record")
-        markers.add(rec.marker)
-    return frozenset(markers)
+            cursor = _validate_storage_model(StreamCursor, raw)
+        except (ValidationError, ValueError, TypeError, RecursionError) as exc:
+            active_log.warning("Ignoring corrupted cursor %s: %s", lbl, exc)
+            return None, etag
+        if (cursor.app_id, cursor.ledger_id, cursor.stream_key) != (
+            app_id,
+            ledger_id,
+            stream_key,
+        ):
+            active_log.warning("Ignoring mismatched cursor %s", lbl)
+            return None, etag
+        return cursor, etag
+
+    async def list_cursors(self) -> list[StreamCursor]:
+        active_log = self._storage_logger()
+        out: list[StreamCursor] = []
+        for key, cur in self._iter_models(await self._raw_list_cursors(), StreamCursor, "cursor"):
+            if self._cursor_storage_key(cur.app_id, cur.ledger_id, cur.stream_key) != key:
+                active_log.warning("Ignoring mismatched cursor %s", key)
+                continue
+            out.append(cur)
+        out.sort(key=lambda c: (c.app_id, c.ledger_id, c.stream_key))
+        return out
+
+    async def put_incident(self, incident: SecurityIncident) -> None:
+        await self._raw_put_incident(incident, halt_stream_id(incident))
+
+    async def list_incidents(self, limit: int = 100) -> list[SecurityIncident]:
+        if validate_incident_limit(limit) == 0:
+            return []
+        out = [
+            inc
+            for _, inc in self._iter_models(
+                await self._raw_list_incidents(limit), SecurityIncident, "incident"
+            )
+        ]
+        out.sort(key=lambda i: (i.detected_at, i.incident_id), reverse=True)
+        return out[:limit]
+
+    async def get_halt(
+        self, app_id: str, ledger_id: str, stream_key: str
+    ) -> SecurityIncident | None:
+        raw = await self._raw_get_halt(app_id, ledger_id, stream_key)
+        if raw is None:
+            return None
+        inc = self._decode_strict(SecurityIncident, raw, "halt record")
+        if halt_stream_id(inc) != (app_id, ledger_id, stream_key):
+            raise StorageUnavailableError("Halt record identity does not match request")
+        return inc
+
+    async def list_halts(self) -> list[SecurityIncident]:
+        active_log = self._storage_logger()
+        out: list[SecurityIncident] = []
+        for key, inc in self._iter_models(await self._raw_list_halts(), SecurityIncident, "halt"):
+            sid = halt_stream_id(inc)
+            if sid is None or self._halt_storage_key(*sid) != key:
+                active_log.warning("Ignoring mismatched halt %s", key)
+                continue
+            out.append(inc)
+        out.sort(key=lambda i: (i.app_id or "", i.ledger_id or "", i.stream_key or ""))
+        return out
+
+    async def get_ledger_policy(self, app_id: str, ledger_id: str) -> frozenset[LedgerPolicyMarker]:
+        raw_by_marker = await self._raw_get_ledger_policy(app_id, ledger_id)
+        unknown = set(raw_by_marker) - set(LEDGER_POLICY_MARKERS)
+        if unknown:
+            raise ValueError(f"Unknown ledger policy marker(s): {sorted(unknown)}")
+        markers: set[LedgerPolicyMarker] = set()
+        for marker in LEDGER_POLICY_MARKERS:
+            raw = raw_by_marker.get(marker)
+            if raw is None:
+                continue
+            rec = self._decode_strict(LedgerPolicyRecord, raw, "ledger policy record")
+            if (rec.app_id, rec.ledger_id, rec.marker) != (app_id, ledger_id, marker):
+                raise StorageUnavailableError("Mismatched ledger policy record")
+            markers.add(rec.marker)
+        return frozenset(markers)
 
 
 def _is_strict_int(val: Any) -> bool:
@@ -599,8 +762,7 @@ def resolve_unpublished_filter(
     exclude_streams: Collection[str] | None,
 ) -> tuple[list[str] | None, frozenset[str]]:
     """Validate limit >= 1 and normalize (stream_keys, exclude_streams)."""
-    if limit is not None and (isinstance(limit, bool) or limit < 1):
-        raise ValueError("limit must be >= 1")
+    validate_pos_int("limit", limit, allow_none=True)
     excluded = frozenset(exclude_streams) if exclude_streams else frozenset()
     if stream_keys is not None:
         return sorted({s for s in stream_keys if s not in excluded}), excluded
@@ -609,45 +771,30 @@ def resolve_unpublished_filter(
 
 def validate_lease_request(owner: str, ttl_seconds: float) -> None:
     """Validate Stream Lease owner and finite positive TTL."""
-    if (
-        isinstance(ttl_seconds, bool)
-        or not isinstance(ttl_seconds, (int, float))
-        or not math.isfinite(ttl_seconds)
-        or ttl_seconds <= 0
-    ):
-        raise ValueError("ttl_seconds must be finite and > 0")
+    validate_pos_float("ttl_seconds", ttl_seconds)
     if not isinstance(owner, str) or not owner.strip():
         raise ValueError("owner is required")
 
 
-def select_unpublished_versions(
-    behind: Sequence[tuple[str, int, PublishCursor]],
+_TItem = TypeVar("_TItem")
+_ROUND_ROBIN_SENTINEL = object()
+
+
+def interleave_round_robin(
+    groups: Sequence[Sequence[_TItem]],
     *,
-    limit: int | None,
-) -> list[tuple[str, int]]:
-    """Select unpublished (stream_key, version) pairs, round-robin when limit is set."""
-    pairs: list[tuple[str, int]] = []
+    limit: int | None = None,
+) -> list[_TItem]:
+    """Flatten groups stream-by-stream when limit is None, or round-robin up to limit."""
     if limit is None:
-        for sk, head_ver, cur in behind:
-            pairs.extend(
-                (sk, v)
-                for v in range(cur.published_through + 1, head_ver + 1)
-                if v not in cur.extra
-            )
-        return pairs
-    active = [[sk, cur.published_through + 1, head_ver, cur.extra] for sk, head_ver, cur in behind]
-    while active and len(pairs) < limit:
-        next_active: list[list[Any]] = []
-        for state in active:
-            sk, cur_v, head_ver, extra = state
-            while cur_v <= head_ver and cur_v in extra:
-                cur_v += 1
-            if cur_v <= head_ver:
-                pairs.append((sk, cur_v))
-                state[1] = cur_v + 1
-                if state[1] <= head_ver:
-                    next_active.append(state)
-                if len(pairs) >= limit:
-                    break
-        active = next_active
-    return pairs
+        return [item for group in groups for item in group]
+    if limit < 1:
+        return []
+    out: list[_TItem] = []
+    for wave in zip_longest(*groups, fillvalue=_ROUND_ROBIN_SENTINEL):
+        for item in wave:
+            if item is not _ROUND_ROBIN_SENTINEL:
+                out.append(cast(_TItem, item))
+                if len(out) >= limit:
+                    return out
+    return out

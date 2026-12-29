@@ -5,11 +5,31 @@ import math
 from typing import Any
 
 try:
-    from pymongo.errors import DuplicateKeyError
+    from pymongo.errors import ClientBulkWriteException, DuplicateKeyError
 except ImportError:  # pragma: no cover
 
     class DuplicateKeyError(Exception):  # type: ignore[no-redef]
         """Fallback DuplicateKeyError when pymongo extra is not installed."""
+
+    class ClientBulkWriteException(Exception):  # type: ignore[no-redef]
+        """Fallback ClientBulkWriteException when pymongo extra is not installed."""
+
+        def __init__(self, results: dict[str, Any], verbose: bool = False) -> None:
+            super().__init__("batch op errors occurred")
+            self.details = results
+            self.verbose = verbose
+
+        @property
+        def error(self) -> Any:
+            return self.details.get("error")
+
+        @property
+        def write_concern_errors(self) -> list[Any]:
+            return self.details.get("writeConcernErrors", [])
+
+        @property
+        def write_errors(self) -> list[dict[str, Any]]:
+            return self.details.get("writeErrors", [])
 
 
 class UpdateResult:
@@ -55,6 +75,7 @@ class FakeAsyncCollection:
         self.inject_duplicate_on_next_update = False
         self.read_preferences_used: list[Any] = []
         self.find_filters: list[dict[str, Any]] = []
+        self.find_one_calls = 0
         self.limits_seen: list[int] = []
 
     def with_options(self, *, read_preference: Any = None) -> FakeAsyncCollection:
@@ -76,12 +97,14 @@ class FakeAsyncCollection:
                     return False
                 if op == "$nin" and doc_val in value:
                     return False
-                if op in ("$gt", "$gte", "$lte"):
+                if op in ("$gt", "$gte", "$lt", "$lte"):
                     if not isinstance(doc_val, type(value)) or isinstance(doc_val, bool):
                         return False
                     if op == "$gt" and doc_val <= value:
                         return False
                     if op == "$gte" and doc_val < value:
+                        return False
+                    if op == "$lt" and doc_val >= value:
                         return False
                     if op == "$lte" and doc_val > value:
                         return False
@@ -128,6 +151,7 @@ class FakeAsyncCollection:
         projection: dict[str, int] | None = None,
         sort: list[tuple[str, int]] | None = None,
     ) -> dict[str, Any] | None:
+        self.find_one_calls += 1
         matches = [d for d in self.docs if self._matches(d, filt)]
         if not matches:
             return None
@@ -212,11 +236,28 @@ class FakeAsyncCollection:
                 return UpdateResult(1)
         if not upsert:
             return UpdateResult(0)
-        new_doc = {k: copy.deepcopy(v) for k, v in filt.items() if k != "$or"}
+        new_doc = {
+            k: copy.deepcopy(v)
+            for k, v in filt.items()
+            if k != "$or" and not (isinstance(v, dict) and any(sk.startswith("$") for sk in v))
+        }
         for k, v in (update.get("$set") or {}).items():
             self._set_field(new_doc, k, v)
         for k, v in (update.get("$max") or {}).items():
             new_doc[k] = copy.deepcopy(v)
+        for keys, unique in self.indexes:
+            if not unique:
+                continue
+            key_tuple = tuple(self._get_field(new_doc, k) for k, _ in keys)
+            if any(
+                tuple(self._get_field(existing, k) for k, _ in keys) == key_tuple
+                for existing in self.docs
+            ):
+                raise DuplicateKeyError("E11000 duplicate key error")
+        if not self.indexes:
+            doc_key = self._unique_key(new_doc)
+            if any(self._unique_key(existing) == doc_key for existing in self.docs):
+                raise DuplicateKeyError("E11000 duplicate key error")
         new_doc["_id"] = f"oid-{len(self.docs) + 1}"
         self.docs.append(new_doc)
         return UpdateResult(0)
@@ -234,11 +275,48 @@ class FakeAsyncCollection:
         return list({d[field] for d in self.docs if field in d})
 
 
+class FakeAsyncClient:
+    """In-memory async Mongo client supporting MongoDB 8.0 ordered cross-collection bulk_write."""
+
+    def __init__(self, db: Any) -> None:
+        self._db = db
+        self.bulk_write_calls = 0
+        self.inject_bulk_error_next: Exception | None = None
+
+    async def bulk_write(self, models: list[Any], *, ordered: bool = True) -> dict[str, Any]:
+        self.bulk_write_calls += 1
+        if self.inject_bulk_error_next is not None:
+            exc = self.inject_bulk_error_next
+            self.inject_bulk_error_next = None
+            raise exc
+        for idx, op in enumerate(models):
+            ns = str(getattr(op, "_namespace", ""))
+            db_name, _, col_name = ns.partition(".")
+            if db_name != self._db.name or not col_name:
+                raise ValueError(f"Invalid bulk_write namespace: {ns!r}")
+            col = self._db[col_name]
+            try:
+                if hasattr(op, "_filter"):
+                    await col.update_one(op._filter, op._doc, upsert=bool(op._upsert))
+                else:
+                    await col.insert_one(op._doc)
+            except DuplicateKeyError as exc:
+                details = {
+                    "error": None,
+                    "writeErrors": [{"idx": idx, "code": 11000, "errmsg": str(exc)}],
+                    "writeConcernErrors": [],
+                }
+                raise ClientBulkWriteException(details, False) from exc
+        return {"ok": 1, "ordered": ordered}
+
+
 class FakeAsyncDatabase:
     """In-memory mapping of collection name to FakeAsyncCollection."""
 
-    def __init__(self) -> None:
+    def __init__(self, name: str = "test_db") -> None:
+        self.name = name
         self.collections: dict[str, FakeAsyncCollection] = {}
+        self.client = FakeAsyncClient(self)
 
     def __getitem__(self, name: str) -> FakeAsyncCollection:
         return self.collections.setdefault(name, FakeAsyncCollection())

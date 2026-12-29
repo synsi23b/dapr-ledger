@@ -5,24 +5,22 @@ import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import cast
 
 from dapr_ledger.allowlist import AllowlistPolicy
 from dapr_ledger.config import (
-    build_allowlist_policy,
-    build_key_resolver,
     parse_env_bool,
     parse_reload_interval,
     resolve_dapr_api_token,
     resolve_dapr_http_url,
     resolve_key_resolver_backend,
+    resolve_key_resolver_spec,
     split_env_csv,
 )
 from dapr_ledger.dapr_http import validate_path_segment
 from dapr_ledger.dapr_state import DaprStateCheckpointStorage
 from dapr_ledger.file_storage import FileCheckpointStorage
-from dapr_ledger.reference.auth import Authenticator
-from dapr_ledger.signing import KeyResolver
+from dapr_ledger.reference.auth import AuthConfig, Authenticator
+from dapr_ledger.signing import KeyResolver, NoopKeyResolver
 from dapr_ledger.storage import CheckpointStorage
 from dapr_ledger.testing import InMemoryCheckpointStorage
 
@@ -56,6 +54,15 @@ def insecure_settings(
         problems.append("no KEY_VAULT_ALLOWED_HOSTS (required when KEY_RESOLVER_BACKEND=azure)")
     if key_resolver is not None and getattr(key_resolver, "allowed_vault_hosts", "ok") is None:
         problems.append("unsafe Key Vault resolver (allowed_vault_hosts unset)")
+    if (key_resolver is None and key_resolver_backend == "none") or isinstance(
+        key_resolver, NoopKeyResolver
+    ):
+        problems.append(
+            "unsigned mode (KEY_RESOLVER_BACKEND=none / NoopKeyResolver) "
+            "is unsafe for Pub/Sub receiver"
+        )
+    if policy is not None and any(e.allow_unsigned for e in policy.config.apps.values()):
+        problems.append("allowlist sets allow_unsigned=true (unsafe for Pub/Sub receiver)")
     if policy is not None and policy.config.allow_all_local and not policy.config.apps:
         problems.append("allow_all_local policy accepts any producer")
     return problems
@@ -74,6 +81,7 @@ class ReferenceConfig:
     checkpoint_dir: Path = Path("/data/checkpoint-store")
     checkpoint_worm_file: Path | None = None
     checkpoint_incidents_file: Path | None = None
+    checkpoint_policies_file: Path | None = None
     dapr_statestore_name: str = "statestore"
     dapr_http_url: str | None = None
     dapr_api_token: str | None = None
@@ -86,7 +94,9 @@ class ReferenceConfig:
     startup_retry_delay_seconds: float = 1.0
     host: str = _DEFAULT_HOST
     port: int = 8000
-    auth_mode: str = "local"
+    auth: AuthConfig = field(default_factory=AuthConfig)
+    allowlist_json: str | None = None
+    allowlist_path: Path | None = None
     read_role: str | None = None
     allowed_vault_hosts: tuple[str, ...] = ()
     allowed_key_names: tuple[str, ...] = ()
@@ -98,23 +108,23 @@ class ReferenceConfig:
     dashboard_enabled: bool = False
     log_format: str = "text"
     insecure_dev: bool = False
-    _environ: dict[str, str] = field(default_factory=dict, repr=False)
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> ReferenceConfig:
-        env = dict(os.environ if environ is None else environ)
+        env = os.environ if environ is None else environ
 
         conn_str = env.get("AZURE_STORAGE_CONNECTION_STRING", "").strip() or None
         account_url = env.get("AZURE_STORAGE_ACCOUNT_URL", "").strip() or None
         checkpoint_dir_raw = env.get("CHECKPOINT_DIR", "").strip()
         worm_file_raw = env.get("CHECKPOINT_WORM_FILE", "").strip()
         incidents_file_raw = env.get("CHECKPOINT_INCIDENTS_FILE", "").strip()
+        policies_file_raw = env.get("CHECKPOINT_POLICIES_FILE", "").strip()
         statestore = env.get("DAPR_STATESTORE_NAME", "").strip()
         storage_backend = env.get("CHECKPOINT_STORAGE_BACKEND", "").strip().lower()
         if not storage_backend:
             if conn_str or account_url:
                 storage_backend = "azure"
-            elif checkpoint_dir_raw or worm_file_raw:
+            elif checkpoint_dir_raw or worm_file_raw or incidents_file_raw or policies_file_raw:
                 storage_backend = "file"
             elif statestore:
                 storage_backend = "dapr"
@@ -173,6 +183,10 @@ class ReferenceConfig:
         if log_format not in ("text", "json"):
             raise ValueError(f"Unsupported LOG_FORMAT: {log_format!r} (expected 'text' or 'json')")
 
+        allowlist_json = env.get("ALLOWLIST_JSON", "").strip() or None
+        allowlist_path_raw = env.get("ALLOWLIST_PATH", "").strip()
+        auth = AuthConfig.from_env(env)
+
         return cls(
             storage_backend=storage_backend,
             azure_connection_string=conn_str,
@@ -185,6 +199,7 @@ class ReferenceConfig:
             checkpoint_dir=Path(checkpoint_dir_raw or "/data/checkpoint-store"),
             checkpoint_worm_file=Path(worm_file_raw) if worm_file_raw else None,
             checkpoint_incidents_file=Path(incidents_file_raw) if incidents_file_raw else None,
+            checkpoint_policies_file=Path(policies_file_raw) if policies_file_raw else None,
             dapr_statestore_name=validate_path_segment(statestore or "statestore", "statestore"),
             dapr_http_url=dapr_http_url,
             dapr_api_token=resolve_dapr_api_token(environ=env),
@@ -206,7 +221,9 @@ class ReferenceConfig:
             startup_retry_delay_seconds=retry_delay,
             host=env.get("HOST", _DEFAULT_HOST).strip() or _DEFAULT_HOST,
             port=port,
-            auth_mode=env.get("AUTH_MODE", "local").strip().lower() or "local",
+            auth=auth,
+            allowlist_json=allowlist_json,
+            allowlist_path=Path(allowlist_path_raw) if allowlist_path_raw else None,
             read_role=env.get("READ_ROLE", "").strip() or None,
             allowed_vault_hosts=split_env_csv(env.get("KEY_VAULT_ALLOWED_HOSTS")),
             allowed_key_names=split_env_csv(env.get("KEY_VAULT_ALLOWED_KEY_NAMES")),
@@ -218,7 +235,6 @@ class ReferenceConfig:
             dashboard_enabled=parse_env_bool(env.get("DASHBOARD_ENABLED"), default=False),
             log_format=log_format,
             insecure_dev=parse_env_bool(env.get(INSECURE_DEV_ENV), default=False),
-            _environ=env,
         )
 
     def build_storage(self) -> CheckpointStorage:
@@ -237,6 +253,7 @@ class ReferenceConfig:
                 self.checkpoint_dir,
                 checkpoints_path=self.checkpoint_worm_file,
                 incidents_path=self.checkpoint_incidents_file,
+                policies_path=self.checkpoint_policies_file,
             )
         if self.storage_backend == "dapr":
             return DaprStateCheckpointStorage(
@@ -247,24 +264,23 @@ class ReferenceConfig:
         return InMemoryCheckpointStorage()
 
     def build_key_resolver(self) -> KeyResolver:
-        return build_key_resolver(
+        return resolve_key_resolver_spec(
             backend=self.key_resolver_backend,
             public_key_path=self.local_public_key_path,
             allowed_vault_hosts=self.allowed_vault_hosts,
             allowed_key_names=self.allowed_key_names,
             reload_interval_seconds=self.local_public_key_reload_interval_seconds,
             allow_unsafe_azure=self.insecure_dev,
-        )
+        ).build()
 
     def build_policy(self) -> AllowlistPolicy:
-        return cast(
-            AllowlistPolicy,
-            build_allowlist_policy(
-                self._environ,
-                insecure_dev=self.insecure_dev,
-                reload_interval_seconds=self.allowlist_reload_interval_seconds,
-            ),
+        return AllowlistPolicy.from_source(
+            allowlist_json=self.allowlist_json,
+            allowlist_path=self.allowlist_path,
+            strict=not self.insecure_dev,
+            forbid_unsigned=not self.insecure_dev,
+            reload_interval_seconds=self.allowlist_reload_interval_seconds,
         )
 
     def build_authenticator(self) -> Authenticator:
-        return Authenticator.from_env(self._environ)
+        return self.auth.build()

@@ -72,7 +72,8 @@ RUN rm -rf \
         /python/cpython-*/lib/python*/lib-dynload/_remote_debugging*.so \
         /python/cpython-*/lib/python*/site-packages/pip* \
     && find /app/.venv/bin -maxdepth 1 -mindepth 1 \
-        ! -name 'python' ! -name 'python3' ! -name 'python3.*' ! -name 'dapr-ledger-checkpoint' \
+        ! -name 'python' ! -name 'python3' ! -name 'python3.*' \
+        ! -name 'dapr-ledger-checkpoint' ! -name 'dapr-ledger-reconcile' \
         -delete \
     && chmod -R a+rX,go-w /python /app/.venv
 
@@ -98,6 +99,6 @@ EXPOSE 8000
 USER 65532:65532
 
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
-    CMD ["/app/.venv/bin/python", "-c", "import os, urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"PORT\", \"8000\")}/health', timeout=2)"]
+    CMD ["/app/.venv/bin/python", "-c", "import os, urllib.request; urllib.request.build_opener(urllib.request.ProxyHandler({})).open(f'http://127.0.0.1:{os.environ.get(\"PORT\", \"8000\")}/health', timeout=2)"]
 
 ENTRYPOINT ["/app/.venv/bin/dapr-ledger-checkpoint"]

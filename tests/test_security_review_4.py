@@ -278,7 +278,7 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
                 allowed_key_ids=[s_good.key_id],
                 policy=policy,
             ).inspect("orders", "rogue")
-            self.assertEqual(rogue_rec.report.classification, "tampered")
+            self.assertEqual(rogue_rec.report.status, "tampered")
             with self.assertRaises(LedgerTamperedError):
                 wrong_app_rec = await Reconciler(
                     app_id="app2",
@@ -324,7 +324,7 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
                 policy=policy,
             )
             mid_loaded = await mid_reconciler.inspect("orders", "mid")
-            self.assertEqual(mid_loaded.report.classification, "in_sync")
+            self.assertEqual(mid_loaded.report.status, "in_sync")
             self.assertEqual(mid_loaded.report.missing_in_worm_versions, [])
 
             # Roll back v4 from producer -> restore succeeds keeping v1..v3 prefix
@@ -845,7 +845,8 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
             _ = policy.config
             self.assertEqual(spy.enters, 1)
             policy.config = cfg_b
-            self.assertEqual(spy.enters, 2)
+            # getter (1) + setter validate/set (1) + FailClosedReloader.set re-entry (1)
+            self.assertEqual(spy.enters, 3)
             self.assertEqual(policy.config, cfg_b)
 
     async def test_f8_runtime_reconfigure_stops_worker_and_closes_owned_publisher(self) -> None:

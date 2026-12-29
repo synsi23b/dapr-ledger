@@ -8,16 +8,17 @@ from collections.abc import Callable, Collection, Sequence
 from types import TracebackType
 from typing import Any, Self
 
+from dapr_ledger._internal import validate_pos_int
 from dapr_ledger.errors import ConcurrentWriteError
 from dapr_ledger.models import StoredLedgerEntry, StreamSnapshot, validate_identifier
 from dapr_ledger.storage import (
+    LedgerStorage,
     PublishCursor,
     StoredEntry,
     deserialize_stored_entry,
     deserialize_stream_snapshot,
     normalize_published_versions,
     resolve_unpublished_filter,
-    validate_append_continuity,
     validate_lease_request,
 )
 
@@ -74,7 +75,90 @@ def _row_to_stored_entry(row: tuple[Any, ...]) -> StoredEntry:
     return deserialize_stored_entry(data)
 
 
-class PostgresLedgerStorage:
+def _build_append_cte(
+    sql: Any,
+    entries_tbl: Any,
+    heads_tbl: Any,
+    ledger_id: str,
+    stream_key: str,
+    record: StoredLedgerEntry,
+) -> tuple[Any, tuple[Any, ...]]:
+    is_reset = record.allow_chain_reset and record.prev_hash is None and record.version > 1
+    is_genesis = not is_reset and record.version == 1 and record.prev_hash is None
+    if not is_reset and not is_genesis and (record.version < 2 or not record.prev_hash):
+        raise ConcurrentWriteError(f"Concurrent update detected for stream {stream_key!r}; retry.")
+    if is_reset:
+        claim_cte = sql.SQL(
+            "WITH claimed AS ("
+            "INSERT INTO {heads} (ledger_id, stream_key, head_version, head_hash) "
+            "VALUES (%s, %s, %s, %s) "
+            "ON CONFLICT (ledger_id, stream_key) DO UPDATE "
+            "SET head_version = EXCLUDED.head_version, "
+            "head_hash = EXCLUDED.head_hash, "
+            "updated_at = NOW() "
+            "WHERE {heads}.head_version < EXCLUDED.head_version "
+            "RETURNING ledger_id)"
+        ).format(heads=heads_tbl)
+        claim_params: tuple[Any, ...] = (ledger_id, stream_key, record.version, record.entry_hash)
+    elif is_genesis:
+        claim_cte = sql.SQL(
+            "WITH claimed AS ("
+            "INSERT INTO {heads} (ledger_id, stream_key, head_version, head_hash) "
+            "VALUES (%s, %s, %s, %s) "
+            "ON CONFLICT (ledger_id, stream_key) DO NOTHING "
+            "RETURNING ledger_id)"
+        ).format(heads=heads_tbl)
+        claim_params = (ledger_id, stream_key, record.version, record.entry_hash)
+    else:
+        claim_cte = sql.SQL(
+            "WITH claimed AS ("
+            "UPDATE {heads} "
+            "SET head_version = %s, head_hash = %s, updated_at = NOW() "
+            "WHERE ledger_id = %s AND stream_key = %s "
+            "AND head_version = %s AND head_hash = %s "
+            "RETURNING ledger_id)"
+        ).format(heads=heads_tbl)
+        claim_params = (
+            record.version,
+            record.entry_hash,
+            ledger_id,
+            stream_key,
+            record.version - 1,
+            record.prev_hash,
+        )
+    stmt = claim_cte + sql.SQL(
+        ", inserted AS ("
+        "INSERT INTO {entries} ("
+        "ledger_id, stream_key, version, schema_version, allow_chain_reset, "
+        "app_id, ledger_module_version, "
+        "actor, notes, timestamp, prev_hash, payload, entry_hash, key_id, algorithm, signature"
+        ") SELECT %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s "
+        "FROM claimed "
+        "RETURNING version"
+        ") SELECT version FROM inserted"
+    ).format(entries=entries_tbl)
+    entry_params = (
+        ledger_id,
+        stream_key,
+        record.version,
+        record.schema_version,
+        record.allow_chain_reset,
+        record.app_id,
+        record.ledger_module_version,
+        record.actor,
+        record.notes,
+        record.timestamp,
+        record.prev_hash,
+        json.dumps(record.payload),
+        record.entry_hash,
+        record.key_id,
+        record.algorithm,
+        record.signature,
+    )
+    return stmt, (*claim_params, *entry_params)
+
+
+class PostgresLedgerStorage(LedgerStorage):
     """Transactional PostgreSQL LedgerStorage with immutable entries and two-head cursors.
 
     Persists immutable entries in `{schema}.{table_prefix}_entries` and snapshots in
@@ -218,12 +302,27 @@ class PostgresLedgerStorage:
                     conninfo=self._conninfo,
                     min_size=self._min_size,
                     max_size=self._max_size,
+                    kwargs={"autocommit": True},
                     open=False,
                 )
             if not self._pool_opened:
-                await self._pool.open(wait=True)
+                try:
+                    await self._pool.open(wait=True)
+                except BaseException:
+                    if self._owns_pool:
+                        pool = self._pool
+                        self._pool = None
+                        await pool.close()
+                    raise
                 self._pool_opened = True
             return self._pool
+
+    @staticmethod
+    async def _execute_write(conn: Any, stmt: Any, params: tuple[Any, ...]) -> Any:
+        if getattr(conn, "autocommit", False):
+            return await conn.execute(stmt, params)
+        async with conn.transaction():
+            return await conn.execute(stmt, params)
 
     async def close(self) -> None:
         """Close the internally owned connection pool, leaving any injected pool open."""
@@ -270,71 +369,25 @@ class PostgresLedgerStorage:
 
         entries_tbl = self._tbl(sql, self.entries_table)
         heads_tbl = self._tbl(sql, self.heads_table)
-        select_head = sql.SQL(
-            "SELECT version, entry_hash FROM {tbl} "
-            "WHERE ledger_id = %s AND stream_key = %s "
-            "ORDER BY version DESC LIMIT 1"
-        ).format(tbl=entries_tbl)
-        insert_entry = sql.SQL(
-            "INSERT INTO {tbl} ("
-            "ledger_id, stream_key, version, schema_version, allow_chain_reset, "
-            "app_id, ledger_module_version, "
-            "actor, notes, timestamp, prev_hash, payload, entry_hash, key_id, algorithm, signature"
-            ") VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s)"
-        ).format(tbl=entries_tbl)
-        upsert_head = sql.SQL(
-            "INSERT INTO {heads} (ledger_id, stream_key, head_version, head_hash) "
-            "VALUES (%s, %s, %s, %s) "
-            "ON CONFLICT (ledger_id, stream_key) DO UPDATE "
-            "SET head_version = GREATEST({heads}.head_version, EXCLUDED.head_version), "
-            "head_hash = CASE WHEN EXCLUDED.head_version >= {heads}.head_version "
-            "THEN EXCLUDED.head_hash ELSE {heads}.head_hash END, "
-            "updated_at = NOW()"
-        ).format(heads=heads_tbl)
+        append_cte, params = _build_append_cte(
+            sql, entries_tbl, heads_tbl, ledger_id, stream_key, record
+        )
 
         pool = await self._get_pool()
         async with pool.connection() as conn:
-            async with conn.transaction():
-                await conn.execute(
-                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
-                    (f"{self.schema}/{self.table_prefix}/{ledger_id}/{stream_key}",),
-                )
-                cur = await conn.execute(select_head, (ledger_id, stream_key))
-                latest = await cur.fetchone()
-                current_head = None if latest is None else (latest[0], latest[1])
-                validate_append_continuity(stream_key, record, current_head)
-
-                try:
-                    await conn.execute(
-                        insert_entry,
-                        (
-                            ledger_id,
-                            stream_key,
-                            record.version,
-                            record.schema_version,
-                            record.allow_chain_reset,
-                            record.app_id,
-                            record.ledger_module_version,
-                            record.actor,
-                            record.notes,
-                            record.timestamp,
-                            record.prev_hash,
-                            json.dumps(record.payload),
-                            record.entry_hash,
-                            record.key_id,
-                            record.algorithm,
-                            record.signature,
-                        ),
-                    )
-                except Exception as exc:
-                    if isinstance(exc, UniqueViolation) or type(exc).__name__ == "UniqueViolation":
-                        raise ConcurrentWriteError(
-                            f"Concurrent update detected for stream {stream_key!r}; retry."
-                        ) from exc
-                    raise
-                await conn.execute(
-                    upsert_head, (ledger_id, stream_key, record.version, record.entry_hash)
-                )
+            try:
+                cur = await self._execute_write(conn, append_cte, params)
+                claimed = await cur.fetchone()
+            except Exception as exc:
+                if isinstance(exc, UniqueViolation) or type(exc).__name__ == "UniqueViolation":
+                    raise ConcurrentWriteError(
+                        f"Concurrent update detected for stream {stream_key!r}; retry."
+                    ) from exc
+                raise
+        if claimed is None:
+            raise ConcurrentWriteError(
+                f"Concurrent update detected for stream {stream_key!r}; retry."
+            )
         return record
 
     async def mark_published(
@@ -405,11 +458,10 @@ class PostgresLedgerStorage:
         ).format(cur=cursors_tbl)
         pool = await self._get_pool()
         async with pool.connection() as conn:
-            async with conn.transaction():
-                cur = await conn.execute(
-                    stmt, (ledger_id, stream_key, owner, now + ttl_seconds, now)
-                )
-                row = await cur.fetchone()
+            cur = await self._execute_write(
+                conn, stmt, (ledger_id, stream_key, owner, now + ttl_seconds, now)
+            )
+            row = await cur.fetchone()
         return row is not None
 
     def _select_entries(self, sql: Any) -> Any:
@@ -510,8 +562,7 @@ class PostgresLedgerStorage:
     ) -> list[StoredEntry]:
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
         stream_key = validate_identifier(stream_key, field_name="stream_key")
-        if limit is not None and limit < 1:
-            raise ValueError("limit must be >= 1")
+        validate_pos_int("limit", limit, allow_none=True)
         if max_version is not None and max_version < min_version:
             return []
         sql, _, _ = _require_psycopg()
@@ -549,11 +600,11 @@ class PostgresLedgerStorage:
         ).format(snaps=self._tbl(sql, self.snapshots_table))
         pool = await self._get_pool()
         async with pool.connection() as conn:
-            async with conn.transaction():
-                await conn.execute(
-                    stmt,
-                    (ledger_id, stream_key, snapshot.snapshot.version, snapshot.model_dump_json()),
-                )
+            await self._execute_write(
+                conn,
+                stmt,
+                (ledger_id, stream_key, snapshot.snapshot.version, snapshot.model_dump_json()),
+            )
 
     async def get_latest_snapshot(self, ledger_id: str, stream_key: str) -> StreamSnapshot | None:
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)

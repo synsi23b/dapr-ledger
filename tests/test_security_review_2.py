@@ -337,9 +337,9 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
                 nonlocal closed_cred
                 closed_cred = True
 
-        az._credential = _FakeCred()
+        az._blobs._credential = _FakeCred()
         await az.close()
-        self.assertTrue(svc.closed and closed_cred)
+        self.assertTrue(not svc.closed and closed_cred)
 
     async def test_f4_attestation_detects_rollback_below_start_version(self) -> None:
         led = Ledger(
@@ -578,13 +578,9 @@ class TestSecurityReview2(unittest.IsolatedAsyncioTestCase):
                     return _make_cp(version)
                 return None
 
-        from dapr_ledger.worm_state import heal_worm_stream
-
         sparse = _SparseLargeStorage(25_000)
         rcv_large = self._receiver(sparse)
-        state = await heal_worm_stream(
-            rcv_large._storage, APP, LEDGER, STREAM, probe_versions=[1, 25_005]
-        )
+        state = await rcv_large._worm.heal(APP, LEDGER, STREAM, for_version=25_005)
         self.assertEqual(state.status, "active")
         assert state.cursor is not None
         self.assertEqual(state.cursor.last_version, 25_000)

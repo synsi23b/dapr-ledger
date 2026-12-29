@@ -23,7 +23,7 @@ from dapr_ledger import (  # noqa: E402
     LocalPemKeyResolver,
     LocalSigner,
     Reconciler,
-    StreamReconciliation,
+    StreamInspection,
     verify_worm_azure_blob,
     verify_worm_jsonl,
 )
@@ -47,7 +47,7 @@ from dapr_ledger.testing import (  # noqa: E402
     InMemoryLedgerStorage,
 )
 from dapr_ledger.verification import compute_checkpoint_hash, verify_chain  # noqa: E402
-from dapr_ledger.worm import OfflineWormReader  # noqa: E402
+from dapr_ledger.worm_readers import FileWormReader  # noqa: E402
 
 
 class _MutableStorage(InMemoryLedgerStorage):
@@ -504,9 +504,9 @@ class TestLedgerScopedOneWayChainReset(unittest.IsolatedAsyncioTestCase):
         gate_rep = await Reconciler(
             app_id="app1",
             producer_storage=clean_db,
-            worm_reader=OfflineWormReader.from_jsonl(worm_path),
+            worm_reader=FileWormReader(worm_path),
             key_resolver=self.resolver,
-        ).run_gate(["orders"], mode="restore")
+        ).restore(["orders"])
         self.assertTrue(gate_rep.ok)
         # Restored DB includes v8 (allow_chain_reset=False), so on_tamper='continue' is rejected
         # while on_tamper='halt' reads the full history cleanly.
@@ -734,7 +734,7 @@ class TestLedgerScopedOneWayChainReset(unittest.IsolatedAsyncioTestCase):
 
         # Keep unused imports referenced for explicit API coverage
         self.assertIsNotNone(Reconciler)
-        self.assertIsNotNone(StreamReconciliation)
+        self.assertIsNotNone(StreamInspection)
         self.assertIsNotNone(LedgerRollbackError)
         self.assertIsNotNone(CheckpointRecord)
 
@@ -1213,7 +1213,7 @@ class TestLedgerScopedOneWayChainReset(unittest.IsolatedAsyncioTestCase):
             algorithm="ES256",
             signature=e1_s,
         )
-        with self.assertLogs("dapr_ledger.policy", level="ERROR"):
+        with self.assertLogs("dapr_ledger.receiver_policy", level="ERROR"):
             await rx2.handle_event(ev_opt.model_dump(mode="json"))
         e1_w2_data = e1_data.model_copy(update={"stream_key": "w2"})
         e1_w2_d = canonical_entry_digest(e1_w2_data)
@@ -1285,7 +1285,7 @@ class TestLedgerScopedOneWayChainReset(unittest.IsolatedAsyncioTestCase):
             algorithm="ES256",
             signature=eb_s,
         )
-        with self.assertLogs("dapr_ledger.policy", level="ERROR"):
+        with self.assertLogs("dapr_ledger.receiver_policy", level="ERROR"):
             await rx2.handle_event(ev_bill.model_dump(mode="json"))
 
         # 6. Reconcile ahead reset + tampered policy snapshot in reconcile
@@ -1343,7 +1343,7 @@ class TestLedgerScopedOneWayChainReset(unittest.IsolatedAsyncioTestCase):
             key_resolver=self.resolver,
             policy=self.policy,
         ).inspect("orders", "r1", worm_checkpoints=[cp1_r])
-        self.assertEqual(ahead_rec.report.classification, "tampered")
+        self.assertEqual(ahead_rec.report.status, "tampered")
         self.assertIn("v1:entry_hash_mismatch", ahead_rec.report.producer_tamper_reasons)
         replayed = await ahead_rec.replay_ahead()
         self.assertEqual(replayed, [2])
@@ -1360,7 +1360,7 @@ class TestLedgerScopedOneWayChainReset(unittest.IsolatedAsyncioTestCase):
                 key_resolver=self.resolver,
             ).inspect("orders", "r1", worm_checkpoints=[cp1_r])
         ).report
-        self.assertEqual(tamp_rep.classification, "tampered")
+        self.assertEqual(tamp_rep.status, "tampered")
         self.assertTrue(any(r.startswith("policy:") for r in tamp_rep.producer_tamper_reasons))
 
         empty_jsonl = self.root / "empty.jsonl"
@@ -1368,9 +1368,9 @@ class TestLedgerScopedOneWayChainReset(unittest.IsolatedAsyncioTestCase):
         gate_tamp = await Reconciler(
             app_id="app1",
             producer_storage=rec_prod,
-            worm_reader=OfflineWormReader.from_jsonl(empty_jsonl),
+            worm_reader=FileWormReader(empty_jsonl),
             key_resolver=self.resolver,
-        ).run_gate(["orders"], mode="verify", replay_ahead=False)
+        ).verify(["orders"], replay_ahead=False)
         self.assertFalse(gate_tamp.ok)
         self.assertEqual(gate_tamp.ledgers[0].streams[0].status, "tampered")
 
@@ -1431,26 +1431,27 @@ class TestLedgerScopedOneWayChainReset(unittest.IsolatedAsyncioTestCase):
         gate_bad = await Reconciler(
             app_id="app1",
             producer_storage=norm_prod,
-            worm_reader=OfflineWormReader.from_jsonl(fcp_gate.checkpoints_path),
+            worm_reader=FileWormReader(fcp_gate.checkpoints_path),
             key_resolver=self.resolver,
             policy=self.policy,
-        ).run_gate(["orders"], mode="verify", replay_ahead=False)
+        ).verify(["orders"], replay_ahead=False)
         self.assertFalse(gate_bad.ok)
         self.assertEqual(gate_bad.ledgers[0].streams[0].status, "tampered")
 
     async def test_policy_module_multi_replica_receiver_opt_in_race(self) -> None:
         from dapr_ledger.models import LedgerEntryData, LedgerPolicyRecord
-        from dapr_ledger.policy import ReceiverChainResetSeal, _step_policy
+        from dapr_ledger.policy import step_chain_reset_policy
+        from dapr_ledger.receiver_policy import ReceiverChainResetSeal
 
         # Pure monotonic transition helper edges
-        self.assertEqual(_step_policy("opt_in", want_reset=True), (True, None, None))
-        self.assertEqual(_step_policy("sealed", want_reset=False), (False, None, None))
+        self.assertEqual(step_chain_reset_policy("opt_in", want_reset=True), (True, None, None))
+        self.assertEqual(step_chain_reset_policy("sealed", want_reset=False), (False, None, None))
         self.assertEqual(
-            _step_policy("unset", want_reset=True, eligible=False, seal_on_strict=False),
+            step_chain_reset_policy("unset", want_reset=True, eligible=False, seal_on_strict=False),
             (False, None, "ineligible"),
         )
         self.assertEqual(
-            _step_policy("unset", want_reset=False, seal_on_strict=True),
+            step_chain_reset_policy("unset", want_reset=False, seal_on_strict=True),
             (False, "sealed", None),
         )
 

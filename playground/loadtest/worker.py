@@ -80,6 +80,10 @@ class RateState:
         ev, self._wake = self._wake, asyncio.Event()
         ev.set()
 
+    def wake(self) -> None:
+        ev, self._wake = self._wake, asyncio.Event()
+        ev.set()
+
     def next_delay(self, rng: random.Random) -> float:
         if self.pacing == "constant":
             return 1.0 / self.producer_rps
@@ -193,6 +197,8 @@ class LocalDaprd:
                 await asyncio.to_thread(self.proc.wait, timeout=5.0)
             if self.proc.poll() is None:
                 self.proc.kill()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    await asyncio.to_thread(self.proc.wait, timeout=5.0)
 
 
 class Worker:
@@ -410,31 +416,34 @@ class Worker:
                 loop.add_signal_handler(sig, self._stop_signal.set)
 
         daprd: LocalDaprd | None = None
-        if os.getenv("SKIP_LOCAL_DAPRD", "0") != "1":
-            daprd = LocalDaprd(
-                app_id=self.app_id,
-                components_path=os.getenv("DAPR_COMPONENTS_PATH", "/components"),
-                http_port=self.dapr_port,
-            )
-            await daprd.start()
-
-        mongo_client: AsyncMongoClient[dict[str, Any]] = AsyncMongoClient(self.mongo_uri)
-        storage = MongoLedgerStorage(mongo_client[self.mongo_db], auto_create_indexes=True)
-        signer = AzureKeyVaultSigner(vault_url=self.vault_url, key_name=self.vault_key_name)
-        runtime = LedgerRuntime.create(
-            app_id=self.app_id,
-            storage=storage,
-            signer=signer,
-            pubsub=self.pubsub,
-            topic=self.topic,
-            dapr_http_url=f"http://127.0.0.1:{self.dapr_port}",
-            outbox_interval=self.outbox_interval if self.outbox_interval > 0 else None,
-            attest_interval=self.attest_interval if self.attest_interval > 0 else None,
-            background_worker=self.outbox_interval > 0 or self.attest_interval > 0,
-        )
-        ledger = runtime.get_ledger(self.ledger_id, stream_key="stream")
-
+        mongo_client: AsyncMongoClient[dict[str, Any]] | None = None
+        signer: AzureKeyVaultSigner | None = None
+        runtime: LedgerRuntime | None = None
         try:
+            if os.getenv("SKIP_LOCAL_DAPRD", "0") != "1":
+                daprd = LocalDaprd(
+                    app_id=self.app_id,
+                    components_path=os.getenv("DAPR_COMPONENTS_PATH", "/components"),
+                    http_port=self.dapr_port,
+                )
+                await daprd.start()
+
+            mongo_client = AsyncMongoClient(self.mongo_uri)
+            storage = MongoLedgerStorage(mongo_client[self.mongo_db], auto_create_indexes=True)
+            signer = AzureKeyVaultSigner(vault_url=self.vault_url, key_name=self.vault_key_name)
+            runtime = LedgerRuntime.create(
+                app_id=self.app_id,
+                storage=storage,
+                signer=signer,
+                pubsub=self.pubsub,
+                topic=self.topic,
+                dapr_http_url=f"http://127.0.0.1:{self.dapr_port}",
+                outbox_interval=self.outbox_interval if self.outbox_interval > 0 else None,
+                attest_interval=self.attest_interval if self.attest_interval > 0 else None,
+                background_worker=self.outbox_interval > 0 or self.attest_interval > 0,
+            )
+            ledger = runtime.get_ledger(self.ledger_id, stream_key="stream")
+
             async with httpx2.AsyncClient(timeout=10.0) as client:
                 reg = await self._register(client)
                 self.run_id = reg["run_id"]
@@ -467,9 +476,14 @@ class Worker:
                     asyncio.create_task(self._producer_loop(storage, ledger, p), name=p.stream)
                     for p in self.producers
                 ]
-                await asyncio.gather(*prod_tasks, return_exceptions=True)
-                poller.cancel()
-                reporter.cancel()
+                try:
+                    await asyncio.gather(*prod_tasks, return_exceptions=True)
+                finally:
+                    for task in prod_tasks:
+                        task.cancel()
+                    poller.cancel()
+                    reporter.cancel()
+                    await asyncio.gather(*prod_tasks, poller, reporter, return_exceptions=True)
                 drain = await self._drain_outbox(storage, ledger)
                 await self._send_report(client, final=True, drain=drain)
                 logger.info(
@@ -481,12 +495,15 @@ class Worker:
                 )
             return 0
         finally:
-            with contextlib.suppress(Exception):
-                await runtime.close()
-            with contextlib.suppress(Exception):
-                await signer.close()
-            with contextlib.suppress(Exception):
-                await mongo_client.close()
+            if runtime is not None:
+                with contextlib.suppress(Exception):
+                    await runtime.close()
+            if signer is not None:
+                with contextlib.suppress(Exception):
+                    await signer.close()
+            if mongo_client is not None:
+                with contextlib.suppress(Exception):
+                    await mongo_client.close()
             if daprd is not None:
                 await daprd.stop()
 

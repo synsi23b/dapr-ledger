@@ -36,7 +36,7 @@
   <text x="476" y="206" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Signatures prove which app wrote, not price math.</text>
   <rect x="466" y="228" width="376" height="54" rx="8" fill="#ffffff" stroke="#f59e0b" stroke-width="1.5"/>
   <text x="476" y="251" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#92400e">3. Pre-Delivery Wipe</text>
-  <text x="476" y="268" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Deleting DB + outbox before send leaves no WORM copy.</text>
+  <text x="476" y="268" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Deleting a new DB row before send leaves no WORM copy.</text>
   <rect x="466" y="290" width="376" height="54" rx="8" fill="#ffffff" stroke="#f59e0b" stroke-width="1.5"/>
   <text x="476" y="313" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#92400e">4. Damaged Stream Halt</text>
   <text x="476" y="330" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">A failed stream stops writes until repaired.</text>

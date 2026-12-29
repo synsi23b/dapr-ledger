@@ -6,11 +6,11 @@ import logging
 import sys
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from dapr_ledger._internal import _cap_str, utc_now_iso
+from dapr_ledger._internal import _cap_str, utc_now_iso, validate_pos_float
 from dapr_ledger.jcs import MAX_SAFE_INT
 from dapr_ledger.models import (
     LedgerEntryAppendedEvent,
@@ -21,7 +21,6 @@ from dapr_ledger.models import (
 )
 from dapr_ledger.storage import CheckpointStorage
 from dapr_ledger.version import __version__
-from dapr_ledger.worm_state import WormStreamState, persist_halted_cursor
 
 StreamId = tuple[str, str, str]
 MAX_UNTRUSTED_RAW_BYTES = 4096
@@ -99,8 +98,7 @@ class IncidentTracker:
         clock: Callable[[], float] = time.monotonic,
         meter: Any = None,
     ) -> None:
-        if gap_timeout_seconds is not None and gap_timeout_seconds <= 0:
-            raise ValueError("gap_timeout_seconds must be > 0 or None")
+        validate_pos_float("gap_timeout_seconds", gap_timeout_seconds, allow_none=True)
         self._storage = storage
         self._gap_timeout_seconds = gap_timeout_seconds
         self._clock = clock
@@ -139,12 +137,11 @@ class IncidentTracker:
         except Exception:
             return
 
-    async def record_incident(
+    async def _persist_incident(
         self,
         *,
         reason: str,
         raw_event: dict[str, Any],
-        event: LedgerEntryAppendedEvent | None = None,
         entry: LedgerEntryData | None = None,
         app_id: str | None = None,
         ledger_id: str | None = None,
@@ -152,22 +149,17 @@ class IncidentTracker:
         version: int | None = None,
         key_id: str | None = None,
         event_id: str | None = None,
-        halt_stream: bool = True,
+        halted: bool,
     ) -> SecurityIncident:
-        """Record an incident. Only callers holding a validly signed event may halt a stream;
-        non-halting incidents store a size-capped summary of the (untrusted) raw event."""
-        if event is not None:
-            entry, key_id, event_id = event.entry, event.key_id, event.event_id
         now = utc_now_iso()
         safe_reason = _cap_str(reason, 490) or "unknown"
-        halted = bool(halt_stream and entry is not None)
         incident = SecurityIncident(
             incident_id=uuid.uuid4().hex,
             detected_at=now,
             reason=safe_reason,
-            app_id=entry.app_id if entry is not None else app_id,
-            ledger_id=entry.ledger_id if entry is not None else ledger_id,
-            stream_key=entry.stream_key if entry is not None else stream_key,
+            app_id=entry.app_id if entry is not None else _cap_str(app_id, 128),
+            ledger_id=entry.ledger_id if entry is not None else _cap_str(ledger_id, 128),
+            stream_key=entry.stream_key if entry is not None else _cap_str(stream_key, 128),
             version=entry.version if entry is not None else version,
             halted=halted,
             key_id=_cap_str(key_id),
@@ -199,17 +191,65 @@ class IncidentTracker:
                 "event_id": incident.event_id,
             },
         )
+        return incident
 
-        if halt_stream and entry is not None:
-            await persist_halted_cursor(
-                self._storage,
-                entry.app_id,
-                entry.ledger_id,
-                entry.stream_key,
-                start_version=entry.version,
-                reason=safe_reason,
-                halted_at=now,
-            )
+    async def record_incident(
+        self,
+        *,
+        reason: str,
+        raw_event: dict[str, Any],
+        event: LedgerEntryAppendedEvent | None = None,
+        entry: LedgerEntryData | None = None,
+        app_id: str | None = None,
+        ledger_id: str | None = None,
+        stream_key: str | None = None,
+        version: int | None = None,
+        key_id: str | None = None,
+        event_id: str | None = None,
+    ) -> SecurityIncident:
+        """Record a non-halting Security Incident with a size-capped raw event summary."""
+        if event is not None:
+            entry, key_id, event_id = event.entry, event.key_id, event.event_id
+        return await self._persist_incident(
+            reason=reason,
+            raw_event=raw_event,
+            entry=entry,
+            app_id=app_id,
+            ledger_id=ledger_id,
+            stream_key=stream_key,
+            version=version,
+            key_id=key_id,
+            event_id=event_id,
+            halted=False,
+        )
+
+    async def record_halt_incident(
+        self,
+        *,
+        reason: str,
+        raw_event: dict[str, Any],
+        entry: LedgerEntryData,
+        key_id: str | None = None,
+        event_id: str | None = None,
+        on_halted: Callable[[SecurityIncident], Awaitable[Any]],
+    ) -> SecurityIncident:
+        """Persist a Halt Marker, run the required on_halted hook, and clear gap state.
+
+        Only callers holding a validly signed Entry may halt a Stream. Callers should
+        invoke this via WormStreamCoordinator.halt_stream so the halted Stream Cursor
+        is always persisted immediately after the immutable Halt Marker.
+        """
+        incident = await self._persist_incident(
+            reason=reason,
+            raw_event=raw_event,
+            entry=entry,
+            key_id=key_id,
+            event_id=event_id,
+            halted=True,
+        )
+        try:
+            await on_halted(incident)
+        finally:
             self._gap_states.pop((entry.app_id, entry.ledger_id, entry.stream_key), None)
         return incident
 
@@ -246,7 +286,6 @@ class IncidentTracker:
             version=version,
             key_id=key_id,
             event_id=event_id,
-            halt_stream=False,
         )
         state.incident_recorded = True
         self._gap_timeouts += 1
@@ -273,23 +312,13 @@ class IncidentTracker:
             event_id=event.event_id,
         )
 
-    def observe_worm_state(self, stream_id: StreamId, state: WormStreamState) -> None:
-        if state.cursor_advanced or state.status == "halted":
-            self._gap_states.pop(stream_id, None)
-
     def clear_gap(self, stream_id: StreamId) -> None:
         self._gap_states.pop(stream_id, None)
 
-    def record_checkpoint_written(self, stream_id: StreamId, *, accepted_at: str) -> None:
-        self._gap_states.pop(stream_id, None)
+    def record_checkpoint_written(self, *, accepted_at: str) -> None:
         self._checkpoints_written += 1
         self.emit_counter("dapr_ledger.checkpoints_written")
         self._last_accepted_at = accepted_at
-
-    def record_checkpoint_recovered(self, stream_id: StreamId) -> None:
-        self._gap_states.pop(stream_id, None)
-        self._duplicates_accepted += 1
-        self.emit_counter("dapr_ledger.duplicates_accepted")
 
     def record_duplicate_accepted(self) -> None:
         self._duplicates_accepted += 1

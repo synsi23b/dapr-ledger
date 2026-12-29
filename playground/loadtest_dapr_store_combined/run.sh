@@ -11,6 +11,10 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 COMPOSE_FILE="${SCRIPT_DIR}/docker-compose.yml"
 CONTROL_PORT="${LOADTEST_CONTROL_PORT:-8093}"
+if ! [[ "${CONTROL_PORT}" =~ ^[0-9]+$ ]] || [ "${CONTROL_PORT}" -lt 1 ] || [ "${CONTROL_PORT}" -gt 65535 ]; then
+  echo "ERROR: LOADTEST_CONTROL_PORT must be an integer between 1 and 65535 (got '${CONTROL_PORT}')" >&2
+  exit 2
+fi
 
 CHAOS_DELAY=20
 OUTAGE_SECONDS=20
@@ -103,7 +107,7 @@ fetch_health() {
   if command -v curl >/dev/null 2>&1; then
     curl -fsS --max-time 2 "${url}" 2>/dev/null || true
   else
-    python3 -c "import urllib.request; print(urllib.request.urlopen('${url}', timeout=2).read().decode())" 2>/dev/null || true
+    python3 -c 'import sys, urllib.request; print(urllib.request.urlopen(sys.argv[1], timeout=2).read().decode())' "${url}" 2>/dev/null || true
   fi
 }
 
@@ -184,12 +188,23 @@ cleanup
 LOG_PID=""
 
 EXIT_CODE=0
+COORD_CID="$(compose ps -a -q coordinator 2>/dev/null || true)"
+if [ -n "${COORD_CID}" ]; then
+  COORD_EXIT="$("${RUNTIME}" inspect -f '{{.State.ExitCode}}' "${COORD_CID}" 2>/dev/null || echo 1)"
+  if [ "${COORD_EXIT}" != "0" ]; then
+    echo "ERROR: Coordinator exited with code ${COORD_EXIT}." >&2
+    EXIT_CODE="${COORD_EXIT}"
+  fi
+fi
 if [ "${DO_CHECK}" -eq 1 ]; then
   echo "==> Running gap checker..."
   set +e
   compose run --rm check
-  EXIT_CODE=$?
+  CHECK_EXIT=$?
   set -e
+  if [ "${EXIT_CODE}" -eq 0 ]; then
+    EXIT_CODE="${CHECK_EXIT}"
+  fi
 fi
 
 if [ "${DO_DOWN}" -eq 1 ]; then

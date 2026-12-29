@@ -24,6 +24,7 @@ if [ "${vw_rc}" -eq 0 ]; then
   fm_compose "${COMPOSE_FILE}" run --rm \
     -e WORM_SOURCE=jsonl \
     -e CHECKPOINT_WORM_FILE=/data/checkpoint-store/gen1/checkpoints.jsonl \
+    -e CHECKPOINT_INCIDENTS_FILE=/data/checkpoint-store/gen1/incidents.jsonl \
     -e RECONCILE_MODE=restore \
     reconcile-gate
   fm_compose "${COMPOSE_FILE}" start producer

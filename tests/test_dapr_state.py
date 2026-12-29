@@ -24,9 +24,9 @@ from dapr_ledger import (  # noqa: E402
     LocalPemKeyResolver,
     LocalSigner,
 )
+from dapr_ledger.dapr_http import DaprHttpClient  # noqa: E402
 from dapr_ledger.dapr_state import (  # noqa: E402
     _parse_head_version,
-    _update_index_list,
 )
 from dapr_ledger.errors import (  # noqa: E402
     BlobAlreadyExistsError,
@@ -70,9 +70,16 @@ class TestDaprStateBackends(unittest.IsolatedAsyncioTestCase):
                 v1 = await ledger.append(
                     {"total": 10.0}, actor="svc", notes="created", stream_key="ord-1"
                 )
+                req_before_v2 = len(store.requests)
                 v2 = await ledger.append(
                     {"total": 25.5}, actor="svc", notes="updated", stream_key="ord-1"
                 )
+                v2_reqs = [(m, u) for m, u, _, _ in store.requests[req_before_v2:]]
+                self.assertEqual(len(v2_reqs), 3)
+                self.assertEqual([m for m, _ in v2_reqs], ["GET", "GET", "POST"])
+                self.assertIn("%3Ahead%3A", v2_reqs[0][1])
+                self.assertIn("%3Aentry%3A", v2_reqs[1][1])
+                self.assertTrue(v2_reqs[2][1].endswith("/transaction"))
                 self.assertEqual((v1.version, v2.version), (1, 2))
                 self.assertTrue(await ledger.flush())
                 self.assertEqual(await storage.list_unpublished("orders"), [])
@@ -174,6 +181,37 @@ class TestDaprStateBackends(unittest.IsolatedAsyncioTestCase):
                 assert unverified is not None
                 self.assertEqual(unverified.version, 2)
 
+                # Stale prefetched token is invalidated if another writer advances before catch-up
+                await ledger.append(
+                    {"total": 1.0}, actor="svc", notes="r-v1", stream_key="ord-race"
+                )
+                peer = Ledger(
+                    app_id="orders-svc",
+                    ledger_id="orders",
+                    stream_key="stream_key",
+                    storage=storage,
+                    signer=signer,
+                    publisher=pub,
+                )
+                await peer.append({"total": 2.0}, actor="svc", notes="r-v2", stream_key="ord-race")
+                orig_get_history = storage.get_history
+                raced_once = False
+
+                async def _advance_before_history(*args, **kwargs):
+                    nonlocal raced_once
+                    if not raced_once:
+                        raced_once = True
+                        await peer.append(
+                            {"total": 3.0}, actor="svc", notes="r-v3", stream_key="ord-race"
+                        )
+                    return await orig_get_history(*args, **kwargs)
+
+                with patch.object(storage, "get_history", side_effect=_advance_before_history):
+                    v4 = await ledger.append(
+                        {"total": 4.0}, actor="svc", notes="r-v4", stream_key="ord-race"
+                    )
+                self.assertEqual(v4.version, 4)
+
     async def test_dapr_state_checkpoint_storage_with_receiver(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             pub_path = Path(tmp) / "k.pub.pem"
@@ -266,15 +304,6 @@ class TestDaprStateEdgeCases(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(ValueError, "limit must be >= 1"):
                 await storage.get_history("orders", "s1", limit=0)
 
-            # _update_index_list exhausts 5 PreconditionFailedError retries and re-raises
-            with patch.object(
-                storage._http,
-                "state_save",
-                side_effect=PreconditionFailedError("always conflict"),
-            ):
-                with self.assertRaises(PreconditionFailedError):
-                    await _update_index_list(storage._http, "statestore", "idx", lambda x: [*x, 1])
-
             rec1 = StoredLedgerEntry(
                 app_id="app",
                 ledger_id="orders",
@@ -346,7 +375,7 @@ class TestDaprStateEdgeCases(unittest.IsolatedAsyncioTestCase):
                 "state_save",
                 side_effect=PreconditionFailedError("etag conflict"),
             ):
-                with self.assertRaises(PreconditionFailedError):
+                with self.assertRaises(ConcurrentWriteError):
                     await storage.mark_published("orders", "s1", 1)
 
             # Delete entry while keeping head -> get_latest returns missing_head_entry
@@ -359,6 +388,24 @@ class TestDaprStateEdgeCases(unittest.IsolatedAsyncioTestCase):
                 await storage.get_history("orders", "s1"),
                 [{"version": None, "missing_head_version": 1}],
             )
+
+            self.assertEqual(
+                await storage.get_history("orders", "s1", limit=1),
+                [{"version": None, "missing_head_version": 1}],
+            )
+            # When v1 exists and head points to missing v2, limit=1 returns v1 cleanly
+            sidecar.items[ekey1] = (rec1.model_dump(mode="json"), "e1")
+            sidecar.items[hkey] = ({"version": 2, "entry_hash": rec1.entry_hash}, "h2")
+            self.assertEqual(
+                len(await storage.get_history("orders", "s1", limit=1)),
+                1,
+            )
+            self.assertEqual(
+                await storage.get_history("orders", "s1", min_version=2, limit=1),
+                [{"version": None, "missing_head_version": 2}],
+            )
+            del sidecar.items[ekey1]
+            sidecar.items[hkey] = ({"version": 1, "entry_hash": rec1.entry_hash}, "h1")
 
             # Snapshot early return when existing >= new, 5-retry exhaustion, and corrupted snapshot
             snap1 = StreamSnapshot(
@@ -504,6 +551,13 @@ class TestDaprStateEdgeCases(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(StorageUnavailableError, "Corrupted halt record"):
                 await cp_storage.get_halt("app", "orders", "s1")
 
+            akey = cp_storage._cp_anchor_key("app", "orders", "s1")
+            orig_anchor = sidecar.items[akey]
+            sidecar.items[akey] = ("bad-anchor", 99)
+            with self.assertRaisesRegex(StorageUnavailableError, "Corrupted checkpoint anchor"):
+                await cp_storage.get_latest_checkpoint("app", "orders", "s1")
+            sidecar.items[akey] = orig_anchor
+
             # Non-dict incident payload in index is skipped cleanly by parse_incident_records
             sidecar.items["bad-inc-key"] = ("not-a-dict", 1)
             idx_key = cp_storage._incidents_index_key()
@@ -632,6 +686,19 @@ class TestDaprStateEdgeCases(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(
                         await st_b.try_acquire_stream_lease("rr", "c", "w2", ttl_seconds=5.0)
                     )
+
+            # DaprStateCheckpointStorage supports shared http= injection and leaves it open
+            shared_http = DaprHttpClient(
+                dapr_http_url="http://dapr:3500", transport=sidecar.transport()
+            )
+            async with DaprStateCheckpointStorage("statestore", http=shared_http) as cp_shared:
+                self.assertIs(cp_shared._http, shared_http)
+                self.assertIsNone(await cp_shared.get_halt("app", "orders", "s1"))
+                client = shared_http.get_client()
+            self.assertFalse(client.is_closed)
+            self.assertIs(shared_http.get_client(), client)
+            await shared_http.state_get("statestore", "still-open")
+            await shared_http.close()
 
 
 if __name__ == "__main__":

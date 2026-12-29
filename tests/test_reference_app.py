@@ -519,6 +519,45 @@ class TestReferenceFastApiApp(unittest.TestCase):
             self.assertIsInstance(st_no_token, DaprStateCheckpointStorage)
             self.assertIsNone(st_no_token._http.api_token)
 
+        # Shared ReceiverClientConfig covers defaults, env, and overrides
+        from dapr_ledger.config import ReceiverClientConfig
+
+        rx_default = ReceiverClientConfig.from_env({}, default_actor="ledger-cli")
+        self.assertEqual(rx_default.receiver_url, "http://localhost:8000")
+        self.assertEqual(rx_default.actor, "ledger-cli")
+        self.assertIsNone(rx_default.bearer_token)
+        self.assertIsNone(rx_default.entra_scope)
+        self.assertIsNone(rx_default.roles)
+
+        rx_env = ReceiverClientConfig.from_env(
+            {
+                "RECEIVER_URL": "https://rx.example.com/",
+                "RECEIVER_BEARER_TOKEN": " tok ",
+                "RECEIVER_ENTRA_SCOPE": " api://rx/.default ",
+                "RECEIVER_ACTOR": " svc-actor ",
+                "RECEIVER_ROLES": " Reader ",
+            }
+        )
+        self.assertEqual(rx_env.receiver_url, "https://rx.example.com")
+        self.assertEqual(rx_env.bearer_token, "tok")
+        self.assertEqual(rx_env.entra_scope, "api://rx/.default")
+        self.assertEqual(rx_env.actor, "svc-actor")
+        self.assertEqual(rx_env.roles, "Reader")
+
+        rx_ov = ReceiverClientConfig.from_env(
+            {"RECEIVER_BEARER_TOKEN": "env-tok", "RECEIVER_ACTOR": "env-actor"},
+            receiver_url="http://127.0.0.1:9000/",
+            bearer_token="  ",
+            entra_scope="scope-ov",
+            actor="actor-ov",
+            roles="role-ov",
+        )
+        self.assertEqual(rx_ov.receiver_url, "http://127.0.0.1:9000")
+        self.assertIsNone(rx_ov.bearer_token)
+        self.assertEqual(rx_ov.entra_scope, "scope-ov")
+        self.assertEqual(rx_ov.actor, "actor-ov")
+        self.assertEqual(rx_ov.roles, "role-ov")
+
         # File storage auto-detection via CHECKPOINT_DIR / CHECKPOINT_WORM_FILE and prod startup
         with tempfile.TemporaryDirectory() as tmp:
             cp_dir = Path(tmp) / "cp-state"
@@ -1650,8 +1689,8 @@ class TestReferenceFastApiApp(unittest.TestCase):
             OVERFLOW_LABEL,
             UNKNOWN_LABEL,
             LiveStatsCollector,
+            ObservedBytesHandler,
             classify_result,
-            extract_delivery_context,
         )
 
         with self.assertRaisesRegex(ValueError, "rolling_window_size"):
@@ -1678,112 +1717,117 @@ class TestReferenceFastApiApp(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unsupported delivery outcome"):
             stats.record(5.0, outcome="bogus")  # type: ignore[arg-type]
 
-        # classify_result mapping
+        # classify_result mapping (structured outcome + generic BytesResult fallbacks)
         self.assertEqual(
-            classify_result(SimpleNamespace(action="SUCCESS", detail="checkpoint_created")),
+            classify_result(SimpleNamespace(action="SUCCESS", outcome="written")),
             "written",
         )
         self.assertEqual(
-            classify_result(SimpleNamespace(action="SUCCESS", detail="duplicate_accepted")),
+            classify_result(SimpleNamespace(action="SUCCESS", outcome="duplicate")),
             "duplicate",
         )
         self.assertEqual(
-            classify_result(
-                SimpleNamespace(action="SUCCESS", detail="recovered_existing_checkpoint")
-            ),
-            "duplicate",
-        )
-        self.assertIsNone(
-            classify_result(SimpleNamespace(action="SUCCESS", detail="attestation_checked:ok"))
-        )
-        self.assertIsNone(classify_result(SimpleNamespace(action="SUCCESS", detail=None)))
-        self.assertEqual(
-            classify_result(SimpleNamespace(action="DROP", detail="bad")),
+            classify_result(SimpleNamespace(action="DROP", outcome="dropped")),
             "dropped",
         )
         self.assertEqual(
-            classify_result(SimpleNamespace(action="RETRY", detail="gap")),
+            classify_result(SimpleNamespace(action="RETRY", outcome="retried")),
             "retried",
         )
-        self.assertIsNone(classify_result(SimpleNamespace(action="OTHER", detail="x")))
+        self.assertIsNone(classify_result(SimpleNamespace(action="SUCCESS", outcome="attestation")))
+        self.assertIsNone(classify_result(SimpleNamespace(action="SUCCESS", detail="other")))
+        self.assertEqual(classify_result(SimpleNamespace(action="DROP")), "dropped")
+        self.assertEqual(classify_result(SimpleNamespace(action="RETRY")), "retried")
+        self.assertIsNone(classify_result(SimpleNamespace(action="OTHER")))
 
-        # extract_delivery_context branches
-        self.assertEqual(
-            extract_delivery_context(b"{bad", SimpleNamespace(incident=None)),
-            (None, None, None),
+        # ObservedBytesHandler reads structured ProcessResult without re-parsing JSON
+        class _FakeHandler:
+            async def handle_bytes(self, _raw: bytes) -> SimpleNamespace:
+                return SimpleNamespace(
+                    action="SUCCESS",
+                    outcome="written",
+                    app_id="app-1",
+                    ledger_id="ldg-1",
+                    source="svc-a",
+                    incident=None,
+                )
+
+        obs_stats = LiveStatsCollector(
+            monotonic_clock=lambda: mono[0],
+            wall_clock=lambda: wall[0],
         )
-        self.assertEqual(
-            extract_delivery_context(b"[]", SimpleNamespace(incident=None)),
-            (None, None, None),
-        )
-        self.assertEqual(
-            extract_delivery_context(
-                json.dumps({"source": "  ", "data": "not-dict"}).encode(),
-                SimpleNamespace(incident=None),
+        obs = ObservedBytesHandler(_FakeHandler(), obs_stats)
+        with patch("json.loads", side_effect=AssertionError("must not re-parse raw JSON")):
+            asyncio.run(obs.handle_bytes(b"not-json"))
+        obs_snap = obs_stats.snapshot()
+        self.assertEqual(obs_snap.deliveries.writes.total_since_start, 1)
+        self.assertEqual(obs_snap.ledgers[0].app_id, "app-1")
+        self.assertEqual(obs_snap.ledgers[0].ledger_id, "ldg-1")
+        self.assertEqual(obs_snap.ledgers[0].sources[0].source, "svc-a")
+        obs_stats.record(1.0, outcome="written", app_id="  ", ledger_id="  ", source="  ")
+        self.assertEqual(obs_stats.snapshot().deliveries.writes.total_since_start, 2)
+
+        # Fallback to incident app_id/ledger_id when result fields are absent
+        class _IncidentOnlyHandler:
+            async def handle_bytes(self, _raw: bytes) -> SimpleNamespace:
+                return SimpleNamespace(
+                    action="DROP",
+                    incident=SimpleNamespace(app_id="inc-app", ledger_id="inc-ldg"),
+                )
+
+        inc_obs = ObservedBytesHandler(_IncidentOnlyHandler(), obs_stats)
+        asyncio.run(inc_obs.handle_bytes(b"{bad"))
+        self.assertEqual(obs_stats.snapshot().deliveries.dropped.total_since_start, 1)
+
+        # _rejected_stream_ids covers HeadAttestationEvent, Entry, raw dict, and blank ids
+        from dapr_ledger.checkpoint import _clean_id, _rejected_stream_ids
+        from dapr_ledger.models import HeadAttestationData, HeadAttestationEvent
+        from dapr_ledger.verification import RejectedEvent
+
+        self.assertIsNone(_clean_id("   "))
+        self.assertIsNone(_clean_id(123))
+        self.assertEqual(_clean_id(" app "), "app")
+        att_ev = HeadAttestationEvent(
+            event_id="e1",
+            attestation=HeadAttestationData(
+                app_id="att-app",
+                ledger_id="att-ldg",
+                ledger_module_version="0.4.0",
+                attested_at="2026-12-22T01:00:00Z",
+                heads=[],
             ),
-            (None, None, None),
+            attestation_hash="h",
+            key_id="k",
+            algorithm="ES256",
+            signature="s",
         )
         self.assertEqual(
-            extract_delivery_context(
-                json.dumps({"source": "svc-a", "data": {"entry": "not-dict"}}).encode(),
-                SimpleNamespace(incident=None),
-            ),
-            ("svc-a", None, None),
+            _rejected_stream_ids(RejectedEvent(reason="r", detail="d", raw_event={}, event=att_ev)),
+            ("att-app", "att-ldg"),
         )
         self.assertEqual(
-            extract_delivery_context(
-                json.dumps(
-                    {
-                        "source": "svc-a",
-                        "data": {"entry": {"app_id": "app-1", "ledger_id": "ldg-1"}},
-                    }
-                ).encode(),
-                SimpleNamespace(incident=None),
+            _rejected_stream_ids(
+                RejectedEvent(
+                    reason="r",
+                    detail="d",
+                    raw_event={"entry": {"app_id": "raw-app", "ledger_id": "raw-ldg"}},
+                )
             ),
-            ("svc-a", "app-1", "ldg-1"),
+            ("raw-app", "raw-ldg"),
         )
         self.assertEqual(
-            extract_delivery_context(
-                json.dumps(
-                    {
-                        "source": "att-svc",
-                        "data": {"attestation": {"app_id": "app-2", "ledger_id": "ldg-2"}},
-                    }
-                ).encode(),
-                SimpleNamespace(incident=None),
+            _rejected_stream_ids(
+                RejectedEvent(
+                    reason="r",
+                    detail="d",
+                    raw_event={"attestation": {"app_id": "ra", "ledger_id": "rl"}},
+                )
             ),
-            ("att-svc", "app-2", "ldg-2"),
+            ("ra", "rl"),
         )
         self.assertEqual(
-            extract_delivery_context(
-                json.dumps({"source": "inc-svc", "data": {}}).encode(),
-                SimpleNamespace(incident=SimpleNamespace(app_id="inc-app", ledger_id="inc-ldg")),
-            ),
-            ("inc-svc", "inc-app", "inc-ldg"),
-        )
-        self.assertEqual(
-            extract_delivery_context(
-                json.dumps(
-                    {
-                        "source": "partial-svc",
-                        "data": {"entry": {"app_id": "ev-app", "ledger_id": "ev-ldg"}},
-                    }
-                ).encode(),
-                SimpleNamespace(incident=SimpleNamespace(app_id="inc-app", ledger_id=None)),
-            ),
-            ("partial-svc", "inc-app", "ev-ldg"),
-        )
-        self.assertEqual(
-            extract_delivery_context(
-                json.dumps(
-                    {
-                        "source": "partial-svc",
-                        "data": {"entry": {"app_id": "ev-app", "ledger_id": "ev-ldg"}},
-                    }
-                ).encode(),
-                SimpleNamespace(incident=SimpleNamespace(app_id=None, ledger_id="inc-ldg")),
-            ),
-            ("partial-svc", "ev-app", "inc-ldg"),
+            _rejected_stream_ids(RejectedEvent(reason="r", detail="d", raw_event={})),
+            (None, None),
         )
 
         # Cold start snapshot uses defaults (5m, 12 points)
@@ -1839,7 +1883,7 @@ class TestReferenceFastApiApp(unittest.TestCase):
         )
         self.assertTrue(
             stats.observe_result(
-                SimpleNamespace(action="SUCCESS", detail="duplicate_accepted"),
+                SimpleNamespace(action="SUCCESS", detail="duplicate_accepted", outcome="duplicate"),
                 77.0,
                 app_id="app-a",
                 ledger_id="l1",
@@ -1848,7 +1892,9 @@ class TestReferenceFastApiApp(unittest.TestCase):
         )
         self.assertTrue(
             stats.observe_result(
-                SimpleNamespace(action="SUCCESS", detail="recovered_existing_checkpoint"),
+                SimpleNamespace(
+                    action="SUCCESS", detail="recovered_existing_checkpoint", outcome="duplicate"
+                ),
                 66.0,
                 app_id="app-a",
                 ledger_id="l1",
@@ -1879,7 +1925,7 @@ class TestReferenceFastApiApp(unittest.TestCase):
         # Two writes in the same second/minute: increasing then decreasing latency
         self.assertTrue(
             stats.observe_result(
-                SimpleNamespace(action="SUCCESS", detail="checkpoint_created"),
+                SimpleNamespace(action="SUCCESS", detail="checkpoint_created", outcome="written"),
                 12.0,
                 app_id="app-a",
                 ledger_id="l1",
@@ -1888,7 +1934,7 @@ class TestReferenceFastApiApp(unittest.TestCase):
         )
         self.assertTrue(
             stats.observe_result(
-                SimpleNamespace(action="SUCCESS", detail="checkpoint_created"),
+                SimpleNamespace(action="SUCCESS", detail="checkpoint_created", outcome="written"),
                 4.0,
                 app_id=None,
                 ledger_id=None,
@@ -2014,7 +2060,7 @@ class TestReferenceFastApiApp(unittest.TestCase):
         self.assertEqual(snap_wrap.checkpoints.last_24h, 5)
 
     def test_live_metrics_endpoint_passive_router_collection_and_auth(self) -> None:
-        from dapr_ledger.reference.stats import LiveStatsCollector
+        from dapr_ledger.reference.stats import LiveStatsCollector, ObservedBytesHandler
 
         with tempfile.TemporaryDirectory() as tmp:
             pub_path = Path(tmp) / "local.pub.pem"
@@ -2234,8 +2280,96 @@ class TestReferenceFastApiApp(unittest.TestCase):
                 self.assertEqual(by_src["replay-worker"]["duplicates"], 1)
                 self.assertEqual(by_src["recovery-worker"]["duplicates"], 1)
 
-                # Core receiver stays unwrapped on app.state
+                # Core receiver stays unwrapped on app.state and observed_handler is reused
                 self.assertIsInstance(app.state.receiver, CheckpointReceiver)
+                self.assertIsInstance(app.state.observed_handler, ObservedBytesHandler)
+
+    def test_f6_env_loaded_allow_unsigned_blocked_in_production_and_warned_in_dev(self) -> None:
+        from dapr_ledger.reference.auth import AuthConfig
+
+        with tempfile.TemporaryDirectory() as td:
+            pub_path = Path(td) / "k.pub.pem"
+            LocalSigner(Path(td) / "k.pem", public_key_export_path=pub_path)
+            allowlist_json = json.dumps(
+                {"apps": {"app1": {"ledgers": ["orders"], "allow_unsigned": True}}}
+            )
+            prod_cfg = ReferenceConfig.from_env(
+                {
+                    "CHECKPOINT_STORAGE_BACKEND": "file",
+                    "CHECKPOINT_DIR": str(Path(td) / "cp"),
+                    "AUTH_MODE": "easyauth",
+                    "APP_API_TOKEN": "prod-tok",
+                    "LOCAL_PUBLIC_KEY_PATH": str(pub_path),
+                    "ALLOWLIST_JSON": allowlist_json,
+                }
+            )
+            self.assertFalse(hasattr(prod_cfg, "_environ"))
+            with self.assertRaisesRegex(ValueError, "allow_unsigned=true"):
+                create_app(config=prod_cfg)
+
+            dev_cfg = ReferenceConfig.from_env(
+                {
+                    "DAPR_LEDGER_INSECURE_DEV": "1",
+                    "CHECKPOINT_STORAGE_BACKEND": "memory",
+                    "AUTH_MODE": "local",
+                    "DEV_JWT_SECRET": "x" * 32,
+                    "APP_API_TOKEN": "dev-tok",
+                    "LOCAL_PUBLIC_KEY_PATH": str(pub_path),
+                    "ALLOWLIST_JSON": allowlist_json,
+                }
+            )
+            with self.assertLogs("dapr_ledger.reference.app", level="WARNING") as logs:
+                dev_app = create_app(config=dev_cfg)
+            self.assertTrue(any("allow_unsigned=true" in m for m in logs.output))
+            with self.assertNoLogs("dapr_ledger.reference.app", level="WARNING"):
+                with TestClient(dev_app) as client:
+                    self.assertEqual(client.get("/health").status_code, 200)
+
+            # Direct construction without from_env() builds both Authenticator and AllowlistPolicy
+            direct_cfg = ReferenceConfig(
+                storage_backend="file",
+                checkpoint_dir=Path(td) / "cp",
+                auth=AuthConfig(mode="easyauth"),
+                app_api_token="prod-tok",
+                allowlist_json=json.dumps(
+                    {"apps": {"app1": {"ledgers": ["orders"], "key_ids": ["k1"]}}}
+                ),
+            )
+            self.assertEqual(direct_cfg.build_authenticator().mode, "easyauth")
+            self.assertTrue(direct_cfg.build_policy().is_authorized("app1", "orders", "k1"))
+
+            # Valid prod storage/auth/resolver with missing allowlist fails eagerly in create_app()
+            missing_allow_cfg = ReferenceConfig(
+                storage_backend="file",
+                checkpoint_dir=Path(td) / "cp",
+                auth=AuthConfig(mode="easyauth"),
+                app_api_token="prod-tok",
+                local_public_key_path=pub_path,
+            )
+            with self.assertRaisesRegex(ValueError, "ALLOWLIST_JSON or ALLOWLIST_PATH"):
+                create_app(config=missing_allow_cfg)
+
+            # Production ReferenceConfig.build_policy() rejects hot-reload to unsafe allowlists
+            allow_path = Path(td) / "allow.json"
+            valid_json = json.dumps({"apps": {"app1": {"ledgers": ["orders"], "key_ids": ["k1"]}}})
+            allow_path.write_text(valid_json, encoding="utf-8")
+            hot_prod_cfg = ReferenceConfig(
+                storage_backend="file",
+                checkpoint_dir=Path(td) / "cp",
+                auth=AuthConfig(mode="easyauth"),
+                app_api_token="prod-tok",
+                allowlist_path=allow_path,
+                allowlist_reload_interval_seconds=0.0,
+            )
+            hot_pol = hot_prod_cfg.build_policy()
+            allow_path.write_text(allowlist_json, encoding="utf-8")
+            self.assertFalse(hot_pol.reload(force=True))
+            allow_path.write_text(json.dumps({"allow_all_local": True}), encoding="utf-8")
+            self.assertFalse(hot_pol.reload(force=True))
+
+            # AllowlistPolicy.from_source() works directly without touching os.environ
+            src_pol = AllowlistPolicy.from_source(allowlist_json=valid_json)
+            self.assertTrue(src_pol.is_authorized("app1", "orders", "k1"))
 
 
 if __name__ == "__main__":

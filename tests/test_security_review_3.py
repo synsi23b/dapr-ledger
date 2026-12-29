@@ -198,7 +198,7 @@ class TestSecurityReview3(unittest.IsolatedAsyncioTestCase):
                 elif isinstance(st, DaprStateCheckpointStorage):
                     zero_sidecar.items.pop(st._cursor_key(APP, LEDGER, STREAM), None)
                 else:
-                    st._service.containers["receiver-state"].pop(
+                    st._blobs.service.containers["receiver-state"].pop(
                         f"cursors/{APP}/{LEDGER}/{STREAM}.json"
                     )
                 rcv_z2 = self._receiver(st)
@@ -496,7 +496,7 @@ class TestSecurityReview3(unittest.IsolatedAsyncioTestCase):
             allowed_key_ids=[self.signer.key_id],
         )
 
-        async def _store_rogue(version: int, prev_hash: str | None):
+        async def _store_rogue(version: int, prev_hash: str | None, _token: object = None):
             from dapr_ledger.models import StoredLedgerEntry
 
             rec = StoredLedgerEntry.model_validate(

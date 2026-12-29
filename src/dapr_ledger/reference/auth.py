@@ -8,7 +8,7 @@ import re
 import threading
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import jwt
@@ -37,6 +37,63 @@ class AuthenticationError(Exception):
 class AuthenticatedActor:
     actor: str
     roles: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class AuthConfig:
+    """Typed authentication settings for building an Authenticator without raw env dicts."""
+
+    mode: str = "local"
+    trust_easy_auth: bool = False
+    entra_tenant_id: str | None = None
+    entra_client_id: str | None = None
+    entra_issuer: str | None = None
+    dev_jwt_secret: str | None = field(default=None, repr=False)
+    dev_jwt_audience: str = _DEFAULT_DEV_AUDIENCE
+    dev_jwt_issuer: str = _DEFAULT_DEV_ISSUER
+
+    @classmethod
+    def from_env(cls, environ: Mapping[str, str] | None = None) -> AuthConfig:
+        env = os.environ if environ is None else environ
+        return cls(
+            mode=env.get("AUTH_MODE", "local").strip().lower() or "local",
+            trust_easy_auth=parse_env_bool(env.get("TRUST_EASY_AUTH"), default=False),
+            entra_tenant_id=env.get("ENTRA_TENANT_ID", "").strip() or None,
+            entra_client_id=env.get("ENTRA_CLIENT_ID", "").strip() or None,
+            entra_issuer=env.get("ENTRA_ISSUER", "").strip() or None,
+            dev_jwt_secret=env.get("DEV_JWT_SECRET", "").strip() or None,
+            dev_jwt_audience=env.get("DEV_JWT_AUDIENCE", "").strip() or _DEFAULT_DEV_AUDIENCE,
+            dev_jwt_issuer=env.get("DEV_JWT_ISSUER", "").strip() or _DEFAULT_DEV_ISSUER,
+        )
+
+    def build(self) -> Authenticator:
+        mode = self.mode.strip().lower()
+        if mode == "entra":
+            tenant_id = (self.entra_tenant_id or "").strip()
+            if not tenant_id:
+                raise ValueError("ENTRA_TENANT_ID is required when AUTH_MODE=entra")
+            audience = (self.entra_client_id or "").strip()
+            if not audience:
+                raise ValueError("ENTRA_CLIENT_ID is required when AUTH_MODE=entra")
+            default_iss = f"https://login.microsoftonline.com/{tenant_id}/v2.0"
+            return Authenticator(
+                mode="entra",
+                tenant_id=tenant_id,
+                audience=audience,
+                issuer=(self.entra_issuer or "").strip() or default_iss,
+                trust_easy_auth=self.trust_easy_auth,
+            )
+        if mode == "easyauth":
+            return Authenticator(mode="easyauth", trust_easy_auth=True)
+        if mode == "insecure-headers":
+            return Authenticator(mode="insecure-headers")
+        return Authenticator(
+            mode=mode,
+            dev_secret=(self.dev_jwt_secret or "").strip() or None,
+            audience=(self.dev_jwt_audience or "").strip() or _DEFAULT_DEV_AUDIENCE,
+            issuer=(self.dev_jwt_issuer or "").strip() or _DEFAULT_DEV_ISSUER,
+            trust_easy_auth=self.trust_easy_auth,
+        )
 
 
 class _CooldownJWKClient(jwt.PyJWKClient):
@@ -151,35 +208,7 @@ class Authenticator:
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> Authenticator:
-        env = os.environ if environ is None else environ
-        mode = env.get("AUTH_MODE", "local").strip().lower()
-        trust_easy_auth = parse_env_bool(env.get("TRUST_EASY_AUTH"), default=False)
-        if mode == "entra":
-            tenant_id = env.get("ENTRA_TENANT_ID", "").strip()
-            if not tenant_id:
-                raise ValueError("ENTRA_TENANT_ID is required when AUTH_MODE=entra")
-            audience = env.get("ENTRA_CLIENT_ID", "").strip()
-            if not audience:
-                raise ValueError("ENTRA_CLIENT_ID is required when AUTH_MODE=entra")
-            default_iss = f"https://login.microsoftonline.com/{tenant_id}/v2.0"
-            return cls(
-                mode="entra",
-                tenant_id=tenant_id,
-                audience=audience,
-                issuer=env.get("ENTRA_ISSUER", "").strip() or default_iss,
-                trust_easy_auth=trust_easy_auth,
-            )
-        if mode == "easyauth":
-            return cls(mode="easyauth", trust_easy_auth=True)
-        if mode == "insecure-headers":
-            return cls(mode="insecure-headers")
-        return cls(
-            mode=mode,
-            dev_secret=env.get("DEV_JWT_SECRET", "").strip() or None,
-            audience=env.get("DEV_JWT_AUDIENCE", "").strip() or _DEFAULT_DEV_AUDIENCE,
-            issuer=env.get("DEV_JWT_ISSUER", "").strip() or _DEFAULT_DEV_ISSUER,
-            trust_easy_auth=trust_easy_auth,
-        )
+        return AuthConfig.from_env(environ).build()
 
     def authenticate(self, token: str) -> AuthenticatedActor:
         try:
@@ -224,8 +253,8 @@ class Authenticator:
             ) from exc
 
         actor: str | None = None
-        for field in ("preferred_username", "upn", "email", "name", "sub"):
-            val = claims.get(field)
+        for claim_name in ("preferred_username", "upn", "email", "name", "sub"):
+            val = claims.get(claim_name)
             if isinstance(val, str) and val.strip():
                 actor = val.strip()
                 break

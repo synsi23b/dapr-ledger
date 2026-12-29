@@ -5,7 +5,7 @@ import hashlib
 import json
 import logging
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
 from typing import Any, Literal, cast
@@ -15,11 +15,13 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, utils
 from pydantic import ValidationError
 
-from dapr_ledger._internal import _cap_str, normalize_timestamp, parse_utc_timestamp
+from dapr_ledger._internal import _cap_str, normalize_timestamp, parse_utc_timestamp, utc_now_iso
 from dapr_ledger.allowlist import AllowlistDenialReason, AllowlistPolicy
 from dapr_ledger.errors import KeyNotFoundError
 from dapr_ledger.jcs import canonicalize
 from dapr_ledger.models import (
+    UNSIGNED_ALGORITHM,
+    UNSIGNED_KEY_ID,
     CheckpointRecord,
     HeadAttestationData,
     HeadAttestationEvent,
@@ -35,8 +37,9 @@ from dapr_ledger.schema import (
     UnregisteredSchemaVersionError,
     extract_schema_version,
 )
-from dapr_ledger.signing import KeyResolver
+from dapr_ledger.signing import KeyResolver, Signer, is_supported_algorithm
 from dapr_ledger.storage import stored_entry_to_dict
+from dapr_ledger.version import __version__
 
 logger = logging.getLogger(__name__)
 
@@ -216,6 +219,37 @@ def canonical_snapshot_digest(data: StreamSnapshotData) -> bytes:
     return hashlib.sha256(canonicalize(data.model_dump(mode="json", exclude_none=True))).digest()
 
 
+async def sign_stream_snapshot(
+    signer: Signer,
+    *,
+    app_id: str,
+    ledger_id: str,
+    stream_key: str,
+    version: int,
+    entry_hash: str,
+    ledger_module_version: str = __version__,
+) -> StreamSnapshot:
+    """Build and sign a StreamSnapshot using the canonical JCS snapshot digest."""
+    data = StreamSnapshotData(
+        app_id=app_id,
+        ledger_id=ledger_id,
+        ledger_module_version=ledger_module_version,
+        stream_key=stream_key,
+        version=version,
+        entry_hash=entry_hash,
+        created_at=utc_now_iso(),
+    )
+    digest = canonical_snapshot_digest(data)
+    sig_bytes = await signer.sign(digest)
+    return StreamSnapshot(
+        snapshot=data,
+        snapshot_hash=digest.hex(),
+        key_id=signer.key_id,
+        algorithm=signer.algorithm,
+        signature=base64.b64encode(sig_bytes).decode("ascii"),
+    )
+
+
 async def verify_stream_snapshot(
     snapshot: StreamSnapshot,
     *,
@@ -279,12 +313,16 @@ async def _verify_digest(
     allowed_key_ids: Collection[str] | None = None,
 ) -> EntryVerificationResult:
     computed_hash = digest.hex()
-    if algorithm != "ES256":
+    if not is_supported_algorithm(algorithm, key_resolver):
         return EntryVerificationResult(computed_hash, digest, ["unsupported_algorithm"])
     if claimed_hash != computed_hash:
         return EntryVerificationResult(computed_hash, digest, [hash_mismatch_reason])
     if allowed_key_ids is not None and key_id not in allowed_key_ids:
         return EntryVerificationResult(computed_hash, digest, ["unauthorized_key_id"])
+    if algorithm == UNSIGNED_ALGORITHM:
+        reason = "unknown_signing_key" if key_id != UNSIGNED_KEY_ID else ""
+        reason = reason or ("signature_invalid" if signature else "")
+        return EntryVerificationResult(computed_hash, digest, [reason] if reason else [])
     try:
         pub_key = await key_resolver.get_public_key(key_id)
     except KeyNotFoundError:
@@ -535,6 +573,7 @@ class VerifiedEntry:
 
     event: LedgerEntryAppendedEvent
     raw_event: dict[str, Any]
+    source: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -545,6 +584,7 @@ class VerifiedHeadAttestation:
     raw_event: dict[str, Any]
     attested_at_iso: str
     attested_at: datetime
+    source: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -553,6 +593,7 @@ class IgnoredEvent:
 
     detail: Literal["ignored_ledger", "ignored_head_attestation"]
     raw_event: dict[str, Any]
+    source: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -565,6 +606,7 @@ class RejectedEvent:
     event: LedgerEntryAppendedEvent | HeadAttestationEvent | None = None
     event_id: str | None = None
     key_id: str | None = None
+    source: str | None = None
 
 
 IncomingResult = VerifiedEntry | VerifiedHeadAttestation | IgnoredEvent | RejectedEvent
@@ -650,7 +692,7 @@ async def verify_incoming_entry(
     entry = event.entry
     if ledger_ids is not None and entry.ledger_id not in ledger_ids:
         return IgnoredEvent(detail="ignored_ledger", raw_event=raw_event)
-    if event.event_version != 1 or event.algorithm != "ES256":
+    if event.event_version != 1 or not is_supported_algorithm(event.algorithm, key_resolver):
         return _reject(
             DropReason.UNSUPPORTED_VERSION_OR_ALGORITHM,
             "unsupported_event_version_or_algorithm",
@@ -713,7 +755,7 @@ async def verify_incoming_attestation(
     data = event.attestation
     if ledger_ids is not None and data.ledger_id not in ledger_ids:
         return IgnoredEvent(detail="ignored_ledger", raw_event=raw_event)
-    if event.event_version != 1 or event.algorithm != "ES256":
+    if event.event_version != 1 or not is_supported_algorithm(event.algorithm, key_resolver):
         return _reject(
             DropReason.UNSUPPORTED_VERSION_OR_ALGORITHM,
             "attestation_rejected:unsupported_attestation_version_or_algorithm",
@@ -799,13 +841,26 @@ async def verify_incoming(
                 {"raw": raw_bytes[:4096].decode("utf-8", errors="replace")},
             )
 
+    raw_source = body.get("source") if isinstance(body, dict) else None
+    source = raw_source.strip() or None if isinstance(raw_source, str) else None
     raw_event = body.get("data", body) if isinstance(body, dict) else body
+    result: IncomingResult
     if not isinstance(raw_event, dict):
-        return _reject(DropReason.INVALID_EVENT_PAYLOAD, "invalid_event_payload", {"raw": body})
-    if raw_event.get("event_type") == "head_attestation":
+        result = _reject(DropReason.INVALID_EVENT_PAYLOAD, "invalid_event_payload", {"raw": body})
+    elif raw_event.get("event_type") == "head_attestation":
         if not accept_attestations:
-            return IgnoredEvent(detail="ignored_head_attestation", raw_event=raw_event)
-        return await verify_incoming_attestation(
+            result = IgnoredEvent(detail="ignored_head_attestation", raw_event=raw_event)
+        else:
+            result = await verify_incoming_attestation(
+                raw_event,
+                key_resolver=key_resolver,
+                policy=policy,
+                ledger_ids=ledger_ids,
+                expected_app_ids=expected_app_ids,
+                allowed_key_ids=allowed_key_ids,
+            )
+    else:
+        result = await verify_incoming_entry(
             raw_event,
             key_resolver=key_resolver,
             policy=policy,
@@ -813,11 +868,4 @@ async def verify_incoming(
             expected_app_ids=expected_app_ids,
             allowed_key_ids=allowed_key_ids,
         )
-    return await verify_incoming_entry(
-        raw_event,
-        key_resolver=key_resolver,
-        policy=policy,
-        ledger_ids=ledger_ids,
-        expected_app_ids=expected_app_ids,
-        allowed_key_ids=allowed_key_ids,
-    )
+    return replace(result, source=source) if source is not None else result

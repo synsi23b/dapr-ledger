@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import math
 import threading
 import time
@@ -52,44 +51,17 @@ def _cap_label(value: Any) -> str | None:
 
 def classify_result(result: Any) -> DeliveryOutcome | None:
     """Classify a handler result into a delivery outcome, or None if not tracked."""
-    action = getattr(result, "action", None)
-    detail = str(getattr(result, "detail", "") or "")
-    if action == "SUCCESS":
-        if detail == "checkpoint_created":
-            return "written"
-        if detail in ("duplicate_accepted", "recovered_existing_checkpoint"):
-            return "duplicate"
+    outcome = getattr(result, "outcome", None)
+    if outcome in _VALID_OUTCOMES:
+        return outcome
+    if outcome is not None:
         return None
+    action = getattr(result, "action", None)
     if action == "DROP":
         return "dropped"
     if action == "RETRY":
         return "retried"
     return None
-
-
-def extract_delivery_context(raw: bytes, result: Any) -> tuple[str | None, str | None, str | None]:
-    """Best-effort extract (source, app_id, ledger_id) from raw payload and handler result."""
-    incident = getattr(result, "incident", None)
-    app_id = _cap_label(getattr(incident, "app_id", None))
-    ledger_id = _cap_label(getattr(incident, "ledger_id", None))
-    source: str | None = None
-    try:
-        body = json.loads(raw)
-    except (ValueError, RecursionError, UnicodeDecodeError):
-        body = None
-    if isinstance(body, dict):
-        source = _cap_label(body.get("source"))
-        if app_id is None or ledger_id is None:
-            data = body.get("data", body)
-            if isinstance(data, dict):
-                entry = data.get("entry")
-                inner = entry if isinstance(entry, dict) else data.get("attestation")
-                if isinstance(inner, dict):
-                    if app_id is None:
-                        app_id = _cap_label(inner.get("app_id"))
-                    if ledger_id is None:
-                        ledger_id = _cap_label(inner.get("ledger_id"))
-    return source, app_id, ledger_id
 
 
 class CheckpointWindowCounts(BaseModel):
@@ -292,6 +264,60 @@ class LiveStatsCollector:
         """Return the current monotonic clock reading in seconds."""
         return self._monotonic()
 
+    @staticmethod
+    def _bump_second_bucket(
+        buckets: list[_SecondBucket], sec_idx: int, outcome: DeliveryOutcome
+    ) -> None:
+        slot = buckets[sec_idx % _SECONDS_5M]
+        if slot.idx != sec_idx:
+            slot.idx = sec_idx
+            slot.writes = 0
+            slot.duplicates = 0
+            slot.dropped = 0
+            slot.retried = 0
+        _bump_outcome(slot, outcome)
+
+    def _record_ledger_outcome(
+        self,
+        ledger_key: tuple[str, str],
+        norm_source: str,
+        outcome: DeliveryOutcome,
+        ms: float,
+        sec_idx: int,
+        wall_iso: str,
+    ) -> None:
+        if ledger_key not in self._ledgers and len(self._ledgers) >= self._max_ledgers:
+            ledger_key = (OVERFLOW_LABEL, OVERFLOW_LABEL)
+        ledger = self._ledgers.get(ledger_key)
+        if ledger is None:
+            ledger = _LedgerState(
+                second_buckets=[_SecondBucket() for _ in range(_SECONDS_5M)],
+                rolling_latencies=deque(maxlen=self._rolling_window_size),
+            )
+            self._ledgers[ledger_key] = ledger
+
+        _bump_outcome(ledger, outcome)
+        ledger.last_outcome = outcome
+        ledger.last_event_at = wall_iso
+        self._bump_second_bucket(ledger.second_buckets, sec_idx, outcome)
+
+        if outcome == "written":
+            ledger.rolling_latencies.append(ms)
+            ledger.last_ms = ms
+            ledger.last_write_at = wall_iso
+            if ledger.worst_ms is None or ms > ledger.worst_ms:
+                ledger.worst_ms = ms
+
+        src_key = norm_source
+        if src_key not in ledger.sources and len(ledger.sources) >= self._max_sources_per_ledger:
+            src_key = OVERFLOW_LABEL
+        src_state = ledger.sources.get(src_key)
+        if src_state is None:
+            src_state = _SourceState()
+            ledger.sources[src_key] = src_state
+        _bump_outcome(src_state, outcome)
+        src_state.last_seen_at = wall_iso
+
     def record(
         self,
         duration_ms: float,
@@ -319,15 +345,7 @@ class LiveStatsCollector:
             _bump_outcome(self, outcome)
             self._last_outcome = outcome
             self._last_event_at = wall_iso
-
-            sec_slot = self._second_buckets[sec_idx % _SECONDS_5M]
-            if sec_slot.idx != sec_idx:
-                sec_slot.idx = sec_idx
-                sec_slot.writes = 0
-                sec_slot.duplicates = 0
-                sec_slot.dropped = 0
-                sec_slot.retried = 0
-            _bump_outcome(sec_slot, outcome)
+            self._bump_second_bucket(self._second_buckets, sec_idx, outcome)
 
             min_slot = self._minute_buckets[min_idx % _MINUTES_24H]
             if min_slot.idx != min_idx:
@@ -350,49 +368,9 @@ class LiveStatsCollector:
                     self._worst_ms = ms
                     self._worst_at = wall_iso
 
-            ledger_key = (norm_app, norm_ledger)
-            if ledger_key not in self._ledgers and len(self._ledgers) >= self._max_ledgers:
-                ledger_key = (OVERFLOW_LABEL, OVERFLOW_LABEL)
-            ledger = self._ledgers.get(ledger_key)
-            if ledger is None:
-                ledger = _LedgerState(
-                    second_buckets=[_SecondBucket() for _ in range(_SECONDS_5M)],
-                    rolling_latencies=deque(maxlen=self._rolling_window_size),
-                )
-                self._ledgers[ledger_key] = ledger
-
-            _bump_outcome(ledger, outcome)
-            ledger.last_outcome = outcome
-            ledger.last_event_at = wall_iso
-
-            l_slot = ledger.second_buckets[sec_idx % _SECONDS_5M]
-            if l_slot.idx != sec_idx:
-                l_slot.idx = sec_idx
-                l_slot.writes = 0
-                l_slot.duplicates = 0
-                l_slot.dropped = 0
-                l_slot.retried = 0
-            _bump_outcome(l_slot, outcome)
-
-            if outcome == "written":
-                ledger.rolling_latencies.append(ms)
-                ledger.last_ms = ms
-                ledger.last_write_at = wall_iso
-                if ledger.worst_ms is None or ms > ledger.worst_ms:
-                    ledger.worst_ms = ms
-
-            src_key = norm_source
-            if (
-                src_key not in ledger.sources
-                and len(ledger.sources) >= self._max_sources_per_ledger
-            ):
-                src_key = OVERFLOW_LABEL
-            src_state = ledger.sources.get(src_key)
-            if src_state is None:
-                src_state = _SourceState()
-                ledger.sources[src_key] = src_state
-            _bump_outcome(src_state, outcome)
-            src_state.last_seen_at = wall_iso
+            self._record_ledger_outcome(
+                (norm_app, norm_ledger), norm_source, outcome, ms, sec_idx, wall_iso
+            )
 
     def observe_result(
         self,
@@ -416,6 +394,152 @@ class LiveStatsCollector:
         )
         return True
 
+    @staticmethod
+    def _sum_second_windows(
+        buckets: list[_SecondBucket], now_sec: int
+    ) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int]]:
+        w_1m = d_1m = x_1m = r_1m = 0
+        w_5m = d_5m = x_5m = r_5m = 0
+        for slot in buckets:
+            if slot.idx is not None and now_sec - _SECONDS_5M < slot.idx <= now_sec:
+                w_5m += slot.writes
+                d_5m += slot.duplicates
+                x_5m += slot.dropped
+                r_5m += slot.retried
+                if slot.idx > now_sec - _SECONDS_1M:
+                    w_1m += slot.writes
+                    d_1m += slot.duplicates
+                    x_1m += slot.dropped
+                    r_1m += slot.retried
+        return (w_1m, d_1m, x_1m, r_1m), (w_5m, d_5m, x_5m, r_5m)
+
+    def _aggregate_minute_history(
+        self, now_min: int, step: int, max_points: int
+    ) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int], list[LatencyAveragePoint]]:
+        w_1h = d_1h = x_1h = r_1h = 0
+        w_24h = d_24h = x_24h = r_24h = 0
+        grouped: dict[int, list[float]] = {}
+        for minute_slot in self._minute_buckets:
+            if minute_slot.idx is None or not (now_min - _MINUTES_24H < minute_slot.idx <= now_min):
+                continue
+            for wall_minute, slot in minute_slot.history.items():
+                w_24h += slot.writes
+                d_24h += slot.duplicates
+                x_24h += slot.dropped
+                r_24h += slot.retried
+                if minute_slot.idx > now_min - _MINUTES_1H:
+                    w_1h += slot.writes
+                    d_1h += slot.duplicates
+                    x_1h += slot.dropped
+                    r_1h += slot.retried
+                bucket_start = (wall_minute // step) * step
+                agg = grouped.get(bucket_start)
+                if agg is None:
+                    grouped[bucket_start] = [
+                        slot.writes,
+                        slot.duplicates,
+                        slot.dropped,
+                        slot.retried,
+                        slot.latency_sum_ms,
+                        slot.max_latency_ms,
+                    ]
+                else:
+                    agg[0] += slot.writes
+                    agg[1] += slot.duplicates
+                    agg[2] += slot.dropped
+                    agg[3] += slot.retried
+                    agg[4] += slot.latency_sum_ms
+                    if slot.max_latency_ms > agg[5]:
+                        agg[5] = slot.max_latency_ms
+
+        avg_history: list[LatencyAveragePoint] = []
+        for bucket_min, agg in sorted(grouped.items())[-max_points:]:
+            bw, bd, bx, br = int(agg[0]), int(agg[1]), int(agg[2]), int(agg[3])
+            bpkg = bw + bd + bx + br
+            avg_history.append(
+                LatencyAveragePoint(
+                    timestamp=_format_epoch_minute_iso(bucket_min),
+                    avg_ms=round(agg[4] / bw, 3) if bw > 0 else None,
+                    max_ms=round(agg[5], 3) if bw > 0 else None,
+                    count=bw,
+                    writes=bw,
+                    duplicates=bd,
+                    dropped=bx,
+                    retried=br,
+                    packages=bpkg,
+                    packages_per_min=round(bpkg / step, 3),
+                    writes_per_min=round(bw / step, 3),
+                    duplicates_per_min=round(bd / step, 3),
+                    dropped_per_min=round(bx / step, 3),
+                )
+            )
+        return (w_1h, d_1h, x_1h, r_1h), (w_24h, d_24h, x_24h, r_24h), avg_history
+
+    def _build_ledger_stats(self, now_sec: int) -> list[LedgerLiveStats]:
+        ledgers_out: list[LedgerLiveStats] = []
+        for (l_app, l_id), l_state in self._ledgers.items():
+            (lw1, ld1, lx1, lr1), (lw5, ld5, lx5, lr5) = self._sum_second_windows(
+                l_state.second_buckets, now_sec
+            )
+            l_samples = len(l_state.rolling_latencies)
+            l_avg = round(sum(l_state.rolling_latencies) / l_samples, 3) if l_samples > 0 else None
+            sources_out = [
+                SourceActivity(
+                    source=src_name,
+                    packages=st.writes + st.duplicates + st.dropped + st.retried,
+                    writes=st.writes,
+                    duplicates=st.duplicates,
+                    dropped=st.dropped,
+                    retried=st.retried,
+                    last_seen_at=st.last_seen_at,
+                )
+                for src_name, st in l_state.sources.items()
+            ]
+            sources_out.sort(key=lambda s: (-s.packages, s.source))
+            ledgers_out.append(
+                LedgerLiveStats(
+                    app_id=l_app,
+                    ledger_id=l_id,
+                    packages_per_min=lw1 + ld1 + lx1 + lr1,
+                    writes_per_min=lw1,
+                    duplicates_per_min=ld1,
+                    dropped_per_min=lx1,
+                    retried_per_min=lr1,
+                    packages_5m=lw5 + ld5 + lx5 + lr5,
+                    writes_5m=lw5,
+                    duplicates_5m=ld5,
+                    dropped_5m=lx5,
+                    total_packages=(
+                        l_state.writes + l_state.duplicates + l_state.dropped + l_state.retried
+                    ),
+                    total_writes=l_state.writes,
+                    total_duplicates=l_state.duplicates,
+                    total_dropped=l_state.dropped,
+                    total_retried=l_state.retried,
+                    write_avg_ms=l_avg,
+                    write_last_ms=(
+                        round(l_state.last_ms, 3) if l_state.last_ms is not None else None
+                    ),
+                    write_worst_ms=(
+                        round(l_state.worst_ms, 3) if l_state.worst_ms is not None else None
+                    ),
+                    last_outcome=l_state.last_outcome,
+                    last_write_happened=l_state.last_outcome == "written",
+                    last_event_at=l_state.last_event_at,
+                    last_write_at=l_state.last_write_at,
+                    sources=sources_out,
+                )
+            )
+        ledgers_out.sort(
+            key=lambda item: (
+                -item.packages_per_min,
+                -item.total_packages,
+                item.app_id,
+                item.ledger_id,
+            )
+        )
+        return ledgers_out
+
     def snapshot(
         self,
         *,
@@ -437,82 +561,12 @@ class LiveStatsCollector:
         uptime_seconds = max(0.0, mono_now - self._started_mono)
 
         with self._lock:
-            w_1m = d_1m = x_1m = r_1m = 0
-            w_5m = d_5m = x_5m = r_5m = 0
-            for slot in self._second_buckets:
-                if slot.idx is not None and now_sec - _SECONDS_5M < slot.idx <= now_sec:
-                    w_5m += slot.writes
-                    d_5m += slot.duplicates
-                    x_5m += slot.dropped
-                    r_5m += slot.retried
-                    if slot.idx > now_sec - _SECONDS_1M:
-                        w_1m += slot.writes
-                        d_1m += slot.duplicates
-                        x_1m += slot.dropped
-                        r_1m += slot.retried
-
-            w_1h = d_1h = x_1h = r_1h = 0
-            w_24h = d_24h = x_24h = r_24h = 0
-            grouped: dict[int, list[float]] = {}
-            for minute_slot in self._minute_buckets:
-                if minute_slot.idx is None or not (
-                    now_min - _MINUTES_24H < minute_slot.idx <= now_min
-                ):
-                    continue
-                for wall_minute, slot in minute_slot.history.items():
-                    w_24h += slot.writes
-                    d_24h += slot.duplicates
-                    x_24h += slot.dropped
-                    r_24h += slot.retried
-                    if minute_slot.idx > now_min - _MINUTES_1H:
-                        w_1h += slot.writes
-                        d_1h += slot.duplicates
-                        x_1h += slot.dropped
-                        r_1h += slot.retried
-                    bucket_start = (wall_minute // step) * step
-                    agg = grouped.get(bucket_start)
-                    if agg is None:
-                        grouped[bucket_start] = [
-                            slot.writes,
-                            slot.duplicates,
-                            slot.dropped,
-                            slot.retried,
-                            slot.latency_sum_ms,
-                            slot.max_latency_ms,
-                        ]
-                    else:
-                        agg[0] += slot.writes
-                        agg[1] += slot.duplicates
-                        agg[2] += slot.dropped
-                        agg[3] += slot.retried
-                        agg[4] += slot.latency_sum_ms
-                        if slot.max_latency_ms > agg[5]:
-                            agg[5] = slot.max_latency_ms
-
-            avg_history: list[LatencyAveragePoint] = []
-            for bucket_min, agg in sorted(grouped.items())[-max_points:]:
-                bw = int(agg[0])
-                bd = int(agg[1])
-                bx = int(agg[2])
-                br = int(agg[3])
-                bpkg = bw + bd + bx + br
-                avg_history.append(
-                    LatencyAveragePoint(
-                        timestamp=_format_epoch_minute_iso(bucket_min),
-                        avg_ms=round(agg[4] / bw, 3) if bw > 0 else None,
-                        max_ms=round(agg[5], 3) if bw > 0 else None,
-                        count=bw,
-                        writes=bw,
-                        duplicates=bd,
-                        dropped=bx,
-                        retried=br,
-                        packages=bpkg,
-                        packages_per_min=round(bpkg / step, 3),
-                        writes_per_min=round(bw / step, 3),
-                        duplicates_per_min=round(bd / step, 3),
-                        dropped_per_min=round(bx / step, 3),
-                    )
-                )
+            (w_1m, d_1m, x_1m, r_1m), (w_5m, d_5m, x_5m, r_5m) = self._sum_second_windows(
+                self._second_buckets, now_sec
+            )
+            (w_1h, d_1h, x_1h, r_1h), (w_24h, d_24h, x_24h, r_24h), avg_history = (
+                self._aggregate_minute_history(now_min, step, max_points)
+            )
 
             writes_win = CheckpointWindowCounts(
                 total_since_start=self.writes,
@@ -558,81 +612,7 @@ class LiveStatsCollector:
             )
             last_ms = round(self._last_ms, 3) if self._last_ms is not None else None
             worst_ms = round(self._worst_ms, 3) if self._worst_ms is not None else None
-
-            ledgers_out: list[LedgerLiveStats] = []
-            for (l_app, l_id), l_state in self._ledgers.items():
-                lw1 = ld1 = lx1 = lr1 = 0
-                lw5 = ld5 = lx5 = lr5 = 0
-                for l_slot in l_state.second_buckets:
-                    if l_slot.idx is not None and now_sec - _SECONDS_5M < l_slot.idx <= now_sec:
-                        lw5 += l_slot.writes
-                        ld5 += l_slot.duplicates
-                        lx5 += l_slot.dropped
-                        lr5 += l_slot.retried
-                        if l_slot.idx > now_sec - _SECONDS_1M:
-                            lw1 += l_slot.writes
-                            ld1 += l_slot.duplicates
-                            lx1 += l_slot.dropped
-                            lr1 += l_slot.retried
-                l_samples = len(l_state.rolling_latencies)
-                l_avg = (
-                    round(sum(l_state.rolling_latencies) / l_samples, 3) if l_samples > 0 else None
-                )
-                sources_out = [
-                    SourceActivity(
-                        source=src_name,
-                        packages=st.writes + st.duplicates + st.dropped + st.retried,
-                        writes=st.writes,
-                        duplicates=st.duplicates,
-                        dropped=st.dropped,
-                        retried=st.retried,
-                        last_seen_at=st.last_seen_at,
-                    )
-                    for src_name, st in l_state.sources.items()
-                ]
-                sources_out.sort(key=lambda s: (-s.packages, s.source))
-                ledgers_out.append(
-                    LedgerLiveStats(
-                        app_id=l_app,
-                        ledger_id=l_id,
-                        packages_per_min=lw1 + ld1 + lx1 + lr1,
-                        writes_per_min=lw1,
-                        duplicates_per_min=ld1,
-                        dropped_per_min=lx1,
-                        retried_per_min=lr1,
-                        packages_5m=lw5 + ld5 + lx5 + lr5,
-                        writes_5m=lw5,
-                        duplicates_5m=ld5,
-                        dropped_5m=lx5,
-                        total_packages=(
-                            l_state.writes + l_state.duplicates + l_state.dropped + l_state.retried
-                        ),
-                        total_writes=l_state.writes,
-                        total_duplicates=l_state.duplicates,
-                        total_dropped=l_state.dropped,
-                        total_retried=l_state.retried,
-                        write_avg_ms=l_avg,
-                        write_last_ms=(
-                            round(l_state.last_ms, 3) if l_state.last_ms is not None else None
-                        ),
-                        write_worst_ms=(
-                            round(l_state.worst_ms, 3) if l_state.worst_ms is not None else None
-                        ),
-                        last_outcome=l_state.last_outcome,
-                        last_write_happened=l_state.last_outcome == "written",
-                        last_event_at=l_state.last_event_at,
-                        last_write_at=l_state.last_write_at,
-                        sources=sources_out,
-                    )
-                )
-            ledgers_out.sort(
-                key=lambda item: (
-                    -item.packages_per_min,
-                    -item.total_packages,
-                    item.app_id,
-                    item.ledger_id,
-                )
-            )
+            ledgers_out = self._build_ledger_stats(now_sec)
 
             return LiveStatsSnapshot(
                 started_at=self._started_at,
@@ -677,7 +657,14 @@ class ObservedBytesHandler:
         started = self._stats.monotonic_now()
         result = await self._inner.handle_bytes(raw)
         elapsed_ms = max(0.0, (self._stats.monotonic_now() - started) * 1000.0)
-        source, app_id, ledger_id = extract_delivery_context(raw, result)
+        incident = getattr(result, "incident", None)
+        source = _cap_label(getattr(result, "source", None))
+        app_id = _cap_label(getattr(result, "app_id", None)) or _cap_label(
+            getattr(incident, "app_id", None)
+        )
+        ledger_id = _cap_label(getattr(result, "ledger_id", None)) or _cap_label(
+            getattr(incident, "ledger_id", None)
+        )
         self._stats.observe_result(
             result,
             elapsed_ms,

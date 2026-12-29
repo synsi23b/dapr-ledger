@@ -24,7 +24,7 @@
   <text x="48" y="251" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">INSERT only</text>
   <rect x="168" y="196" width="118" height="82" rx="8" fill="#ffffff" stroke="#3b82f6" stroke-width="1.5"/>
   <text x="178" y="219" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#1e40af">Local Outbox</text>
-  <text x="178" y="236" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Send queue</text>
+  <text x="178" y="236" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Publish cursor</text>
   <text x="178" y="251" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#1e293b">Retries if busy</text>
   <rect x="336" y="100" width="174" height="166" rx="10" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.5"/>
   <text x="348" y="122" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#334155">Dapr Pub/Sub Bus</text>

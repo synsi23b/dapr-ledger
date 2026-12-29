@@ -225,12 +225,12 @@ class TestSecurityReview6(unittest.IsolatedAsyncioTestCase):
             self.assertIn(required, ci_text)
 
         bump_text = (root / "scripts" / "bump_version.sh").read_text(encoding="utf-8")
-        self.assertIn("(^|[^0-9.])${OLD_REGEX}([^0-9.]|$)", bump_text)
+        self.assertIn("(^|[^0-9.])${OLD_REGEX}([^0-9A-Za-z.-]|$)", bump_text)
         # Verify the sed command in bump_version.sh does not corrupt 10.3.0 or 0.3.01
         sample = 'version = "0.3.0"\nother = "10.3.0"\nextra = "0.3.01"\n'
         sed_bin = shutil.which("sed") or "sed"
         out = subprocess.check_output(  # noqa: S603
-            [sed_bin, "-E", r"s/(^|[^0-9.])0\.3\.0([^0-9.]|$)/\10.4.0\2/g"],
+            [sed_bin, "-E", r"s/(^|[^0-9.])0\.3\.0([^0-9A-Za-z.-]|$)/\10.4.0\2/g"],
             input=sample,
             text=True,
         )
@@ -238,7 +238,7 @@ class TestSecurityReview6(unittest.IsolatedAsyncioTestCase):
         self.assertIn('other = "10.3.0"', out)
         self.assertIn('extra = "0.3.01"', out)
         # Ensure bump_version.sh actually uses -E with that boundary pattern
-        self.assertIn('sed -E "s/(^|[^0-9.])${OLD_REGEX}([^0-9.]|$)/', bump_text)
+        self.assertIn('sed -E "s/(^|[^0-9.])${OLD_REGEX}([^0-9A-Za-z.-]|$)/', bump_text)
 
 
 if __name__ == "__main__":

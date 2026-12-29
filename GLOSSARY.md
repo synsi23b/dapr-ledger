@@ -13,7 +13,7 @@ One ordered, append-only sequence of **Entries** identified by a stream key insi
 _Avoid_: Log, chain, sequence.
 
 **Entry**:
-A single versioned, signed record appended to a **Stream**, cryptographically linked to the previous **Entry**.
+A single versioned, signed (or unsigned hash-chained in Mode B with `NoopSigner`) record appended to a **Stream**, cryptographically linked to the previous **Entry**.
 _Avoid_: Row, event, message.
 
 **Compensating Entry**:
@@ -29,7 +29,7 @@ The ordered sequence of **Checkpoints** for one **Stream**, where each **Checkpo
 _Avoid_: Audit trail, WORM log.
 
 **WORM Stream**:
-The authoritative set of **Checkpoints** persisted in write-once-read-many storage for a single **Stream**.
+The authoritative set of **Checkpoints** (Mode A) or direct `LedgerEntryAppendedEvent` records (Mode B) persisted in write-once-read-many storage for a single **Stream**.
 _Avoid_: Backup, archive.
 
 **Stream Cursor**:
@@ -37,7 +37,7 @@ A mutable pointer tracking the latest accepted **Checkpoint** version and status
 _Avoid_: Pointer, offset, bookmark.
 
 **Publish Cursor**:
-A mutable producer-side watermark tracking which **Entries** of a **Stream** have been published to Pub/Sub.
+A mutable producer-side watermark tracking which **Entries** of a **Stream** were published to Pub/Sub or Direct-to-WORM storage.
 _Avoid_: Stream Cursor, pub cursor, outbox offset, published flag.
 
 **Stream Lease**:
@@ -87,3 +87,11 @@ _Avoid_: Heartbeat, state dump, sync message.
 **Schema Version**:
 An unsigned integer (`0..65535`, signed inside each **Entry** hash) identifying which Pydantic payload model version produced the **Entry** so historical and evolved **Entries** deserialize cleanly.
 _Avoid_: Format version, module version, migration ID.
+
+**Direct-to-WORM**:
+A deployment mode where producer outboxes write signed (or optional unsigned hash-chained) **Entries** straight to write-once storage without a message broker or `CheckpointReceiver`.
+_Avoid_: Serverless mode, brokerless mode, direct blob mode.
+
+**Verification Watermark**:
+A mutable, monotonically advancing per-**Stream** record of the newest **Entry** version and hash inspected by a scheduled cron verifier.
+_Avoid_: Stream Cursor, Publish Cursor, checkpoint offset, bookmark.

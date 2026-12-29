@@ -13,14 +13,18 @@ from unittest.mock import patch
 
 try:
     from pymongo import ReadPreference
-    from pymongo.errors import DuplicateKeyError
+    from pymongo.errors import ClientBulkWriteException, DuplicateKeyError
 except ImportError:  # pragma: no cover
+    ClientBulkWriteException = None  # type: ignore[assignment,misc]
     DuplicateKeyError = None  # type: ignore[assignment,misc]
     ReadPreference = None  # type: ignore[assignment,misc]
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from _fake_mongo import (  # noqa: E402
+    FakeAsyncClient as _FakeAsyncClient,
+)
 from _fake_mongo import (  # noqa: E402
     FakeAsyncCollection as _FakeAsyncCollection,
 )
@@ -36,6 +40,7 @@ from _fake_mongo import (  # noqa: E402
 
 from dapr_ledger import (  # noqa: E402
     ConcurrentWriteError,
+    Ledger,
     LedgerRuntime,
     LedgerTamperedError,
     LocalSigner,
@@ -98,7 +103,9 @@ class _RestrictedDatabase:
         cursors_collection: str,
     ) -> None:
         self._inner = inner
+        self.name = inner.name
         self._mutable = {heads_collection, cursors_collection}
+        self.client = _FakeAsyncClient(self)
 
     def __getitem__(self, name: str) -> _RestrictedCollection:
         return _RestrictedCollection(self._inner[name], allow_update=(name in self._mutable))
@@ -162,37 +169,65 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(heads.find_filters, [])
             self.assertEqual(cursors.find_filters, [])
 
-            # DuplicateKeyError on heads upsert retries cleanly once
-            heads.inject_duplicate_on_next_update = True
+            # Warm append executes exactly 2 RTTs: 1 find_one (get_latest) + 1 client.bulk_write
+            col.find_one_calls = 0
+            db.client.bulk_write_calls = 0
             v3 = await ledger.append(
-                {"total": 30}, actor="bob", notes="head-race", stream_key="ord-1"
+                {"total": 30}, actor="bob", notes="two-rtt", stream_key="ord-1"
             )
             self.assertEqual(v3.version, 3)
+            self.assertEqual((col.find_one_calls, db.client.bulk_write_calls), (1, 1))
 
-            # DuplicateKeyError on col.insert_one -> ConcurrentWriteError
+            # DuplicateKeyError on heads upsert (idx 0) retries bulk_write cleanly once
+            heads.inject_duplicate_on_next_update = True
+            v4 = await ledger.append(
+                {"total": 35}, actor="bob", notes="head-race", stream_key="ord-1"
+            )
+            self.assertEqual(v4.version, 4)
+
+            # DuplicateKeyError on col insert (idx 1) -> ConcurrentWriteError
             col.inject_duplicate_on_next_insert = True
             with self.assertRaises(ConcurrentWriteError):
                 await ledger.append({"total": 40}, actor="bob", notes="race", stream_key="ord-1")
+            # The failed idx=1 leaves a phantom v5 head in MongoDB 8; reset before error tests
+            await heads.update_one(
+                {"ledger_id": "orders", "stream_key": "ord-1"},
+                {"$set": {"head_version": 4, "head_hash": col.docs[3]["eh"]}},
+            )
 
-            # Stale version passed directly -> ConcurrentWriteError
+            # Non-11000 ClientBulkWriteException and repeated idx=0 E11000 propagate unmodified
+            for err_doc in (
+                {"idx": 1, "code": 13, "errmsg": "Unauthorized"},
+                {"idx": 0, "code": 11000, "errmsg": "persistent heads duplicate"},
+            ):
+                if err_doc["idx"] == 0:
+                    heads.inject_duplicate_on_next_update = True
+                db.client.inject_bulk_error_next = ClientBulkWriteException(
+                    {"error": None, "writeErrors": [err_doc], "writeConcernErrors": []},
+                    False,
+                )
+                with self.assertRaises(ClientBulkWriteException):
+                    await ledger.append({"total": 45}, actor="bob", notes="err", stream_key="ord-1")
+
+            # Stale version passed directly -> ConcurrentWriteError via unique (sk, v) index
             assert isinstance(raw_latest, StoredLedgerEntry)
             with self.assertRaises(ConcurrentWriteError):
                 await storage.append_entry("orders", raw_latest)
 
-            # Corrupt v1 caught in full get_history(); corrupt head v3 caught in warm get_latest()
+            # Corrupt v1 caught in full get_history(); corrupt head v4 caught in warm get_latest()
             col.docs[0]["p"] = "corrupted-non-dict"
             with self.assertRaises(LedgerTamperedError) as ctx:
                 await ledger.get_history("ord-1")
             self.assertIn("v1:schema_violation", ctx.exception.reasons)
 
-            col.docs[2]["p"] = "corrupted-non-dict"
+            col.docs[3]["p"] = "corrupted-non-dict"
             with self.assertRaises(LedgerTamperedError) as ctx2:
                 await ledger.get_latest("ord-1")
-            self.assertIn("v3:schema_violation", ctx2.exception.reasons)
+            self.assertIn("v4:schema_violation", ctx2.exception.reasons)
 
-            col.docs[2]["eh"] = ""
+            col.docs[3]["eh"] = ""
             with self.assertRaises(LedgerTamperedError):
-                await storage.append_entry("orders", raw_latest)
+                await ledger.append({"total": 50}, actor="bob", notes="bad", stream_key="ord-1")
 
     async def test_duplicate_alias_blocks_later_versions_during_flush(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -663,16 +698,114 @@ class TestCompactEntryStorageCodec(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(compact_v2["ph"], "a" * 64)
         self.assertEqual(deserialize_stored_entry({**compact_v2, "_id": "oid-1"}), v2)
 
-        # Colliding compact + verbose alias fails closed and is rejected by verify_chain
+        # Colliding compact + verbose alias preserves identity and is rejected by verify_chain
         collided = {**compact_v2, "schema_version": 99}
         decoded_bad = deserialize_stored_entry(collided)
         self.assertIsInstance(decoded_bad, dict)
         self.assertTrue(decoded_bad["corrupted_duplicate_alias"])  # type: ignore[index]
+        self.assertEqual(decoded_bad["stream_key"], "ord-1")  # type: ignore[index]
+        self.assertEqual(decoded_bad["version"], 2)  # type: ignore[index]
+        # Identity keys appearing after the colliding alias are also preserved
+        collided_late = {"sv": 1, "schema_version": 2, "sk": "late-sk", "v": 7}
+        decoded_late = deserialize_stored_entry(collided_late)
+        self.assertEqual(
+            decoded_late,
+            {"stream_key": "late-sk", "version": 7, "corrupted_duplicate_alias": True},
+        )
         with tempfile.TemporaryDirectory() as tmp:
             signer = LocalSigner(Path(tmp) / "k.pem")
             resolver = LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
             checked = await verify_chain([decoded_bad], key_resolver=resolver)
             self.assertEqual(checked[0].status, "tampered")
+
+    async def test_append_continuity_chain_reset_and_head_healing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = _FakeAsyncDatabase()
+            storage = MongoLedgerStorage(db)
+            signer = LocalSigner(Path(tmp) / "k.pem")
+            ledger = Ledger(
+                app_id="orders-svc",
+                ledger_id="orders",
+                stream_key="stream_key",
+                storage=storage,
+                signer=signer,
+                publisher=NullPublisher(),
+                on_tamper="continue",
+            )
+            e1 = await ledger.append({"seq": 1}, actor="a", notes="v1", stream_key="s1")
+            rec_base = await storage.get_latest("orders", "s1")
+            assert isinstance(rec_base, StoredLedgerEntry)
+
+            # Non-genesis v2 on empty stream and genesis v1 with non-None prev_hash rejected
+            v2_empty = rec_base.model_copy(
+                update={"stream_key": "empty", "version": 2, "prev_hash": e1.entry_hash}
+            )
+            with self.assertRaises(ConcurrentWriteError):
+                await storage.append_entry("orders", v2_empty)
+            bad_gen = rec_base.model_copy(
+                update={"stream_key": "empty", "version": 1, "prev_hash": "x" * 64}
+            )
+            with self.assertRaises(ConcurrentWriteError):
+                await storage.append_entry("orders", bad_gen)
+
+            # Permitted forward chain reset at v3 after v1
+            reset_v3 = rec_base.model_copy(
+                update={
+                    "version": 3,
+                    "prev_hash": None,
+                    "allow_chain_reset": True,
+                    "entry_hash": "3" * 64,
+                }
+            )
+            await storage.append_entry("orders", reset_v3)
+
+            # Delayed v2 prepared against v1 is rejected (direct and commit_append_entry)
+            delayed_v2 = rec_base.model_copy(
+                update={"version": 2, "prev_hash": e1.entry_hash, "entry_hash": "2" * 64}
+            )
+            with self.assertRaises(ConcurrentWriteError):
+                await storage.append_entry("orders", delayed_v2)
+            with self.assertRaises(ConcurrentWriteError):
+                await storage.commit_append_entry("orders", delayed_v2, token=True)
+            self.assertEqual(
+                [d["v"] for d in db["orders"].docs if d["sk"] == "s1"],
+                [1, 3],
+            )
+
+            # Stale chain reset at v2 when head is v3 is rejected
+            stale_reset = reset_v3.model_copy(update={"version": 2, "entry_hash": "9" * 64})
+            with self.assertRaises(ConcurrentWriteError):
+                await storage.append_entry("orders", stale_reset)
+
+            # Legacy head missing head_hash heals cleanly on idx=0 conflict without deadlock
+            heads = db["dapr_ledger_stream_heads"]
+            await heads.update_one(
+                {"ledger_id": "orders", "stream_key": "s1"},
+                {"$set": {"head_version": 3, "head_hash": None}},
+            )
+            v4 = rec_base.model_copy(
+                update={"version": 4, "prev_hash": reset_v3.entry_hash, "entry_hash": "4" * 64}
+            )
+            await storage.commit_append_entry("orders", v4, token=True)
+            hdoc = await heads.find_one({"ledger_id": "orders", "stream_key": "s1"})
+            assert hdoc is not None
+            self.assertEqual((hdoc["head_version"], hdoc["head_hash"]), (4, "4" * 64))
+
+            # Phantom head at v9 on empty stream heals back to v0 on genesis retry
+            await heads.update_one(
+                {"ledger_id": "orders", "stream_key": "ghost"},
+                {"$set": {"head_version": 9, "head_hash": "g" * 64, "updated_at": 1.0}},
+                upsert=True,
+            )
+            ghost_v1 = rec_base.model_copy(
+                update={"stream_key": "ghost", "version": 1, "prev_hash": None}
+            )
+            await storage.append_entry("orders", ghost_v1)
+            ghost_h = await heads.find_one({"ledger_id": "orders", "stream_key": "ghost"})
+            assert ghost_h is not None
+            self.assertEqual(
+                (ghost_h["head_version"], ghost_h["head_hash"]), (1, ghost_v1.entry_hash)
+            )
 
 
 if __name__ == "__main__":
