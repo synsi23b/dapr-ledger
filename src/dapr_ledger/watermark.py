@@ -382,7 +382,7 @@ class FileWatermarkStore(_BaseWatermarkStore):
         if type(fv) is not int or fv != 1:
             raise LedgerTamperedError(label_stream, ["corrupted_watermark"])
         wms = data.get("watermarks")
-        if not isinstance(wms, dict):
+        if not isinstance(wms, dict) or None in wms.values():
             raise LedgerTamperedError(label_stream, ["corrupted_watermark"])
         return wms
 

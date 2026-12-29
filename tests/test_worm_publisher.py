@@ -602,11 +602,14 @@ class TestDualFormatVerification(unittest.IsolatedAsyncioTestCase):
             on_tamper="continue",
         )
         await ledger.append({"seq": 1}, actor="a", notes="v1", stream_key="s1")
-        store.docs["orders"].clear()
-        await ledger.append({"seq": 2}, actor="a", notes="v2", stream_key="s1")
         await ledger.flush()
-        # Craft a direct event with v2 prev_hash=None & allow_chain_reset=True
-        e2 = pub.events[0]
+        store.docs["orders"][0]["payload"] = {"seq": 999}
+        await ledger.append({"seq": 2}, actor="a", notes="reset", stream_key="s1")
+        await ledger.flush()
+        reset_ev1, reset_ev2 = pub.events
+        self.assertEqual(reset_ev2.entry.version, 2)
+        self.assertIsNone(reset_ev2.entry.prev_hash)
+        self.assertTrue(reset_ev2.entry.allow_chain_reset)
         reset_policy = AllowlistPolicy(
             AllowlistConfig(
                 apps={
@@ -623,24 +626,6 @@ class TestDualFormatVerification(unittest.IsolatedAsyncioTestCase):
                 apps={"app1": AppAllowlistEntry(ledgers=["orders"], key_ids=[self.signer.key_id])}
             )
         )
-        # Re-sign v2 with prev_hash=None directly via Ledger(on_tamper="continue")
-        store2 = InMemoryLedgerStorage()
-        pub2 = InMemoryEventPublisher()
-        l2 = Ledger(
-            app_id="app1",
-            ledger_id="orders",
-            stream_key="stream_key",
-            storage=store2,
-            signer=self.signer,
-            publisher=pub2,
-            on_tamper="continue",
-        )
-        await l2.append({"seq": 1}, actor="a", notes="v1", stream_key="s1")
-        # Trigger chain reset by inserting v2 with prev_hash=None via tamper+continue
-        await l2.append({"seq": 2}, actor="a", notes="v2", stream_key="s1")
-        await l2.flush()
-        r_ev1, r_ev2 = pub2.events
-        self.assertIsNotNone(r_ev2.entry.prev_hash)
         # Bad event_version, pin mismatch, genesis prev_hash, version gap, prev_hash mismatch
         bad_ver_ev = ev1.model_copy(update={"event_version": 2})
         bad_pin_policy = AllowlistPolicy(
@@ -653,7 +638,7 @@ class TestDualFormatVerification(unittest.IsolatedAsyncioTestCase):
             update={"entry": ev1.entry.model_copy(update={"prev_hash": "x" * 64})}
         )
         rep_bad = await verify_stream_checkpoints(
-            [bad_ver_ev, bad_genesis, e2],
+            [bad_ver_ev, bad_genesis, reset_ev1],
             app_id="app1",
             ledger_id="orders",
             stream_key="s1",
@@ -689,22 +674,17 @@ class TestDualFormatVerification(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("invalid_non_genesis_prev_hash" in r for r in rep_ng.all_reasons))
 
         # Direct chain reset allowed vs disallowed
-        reset_ev2 = ev2.model_copy(
-            update={
-                "entry": ev2.entry.model_copy(update={"prev_hash": None, "allow_chain_reset": True})
-            }
-        )
         rep_allow = await verify_stream_checkpoints(
-            [ev1, reset_ev2],
+            [reset_ev1, reset_ev2],
             app_id="app1",
             ledger_id="orders",
             stream_key="s1",
             key_resolver=self.resolver,
             policy=reset_policy,
         )
-        self.assertFalse(any("chain_reset_not_allowed" in r for r in rep_allow.all_reasons))
+        self.assertTrue(rep_allow.report.valid, rep_allow.all_reasons)
         rep_deny = await verify_stream_checkpoints(
-            [ev1, reset_ev2],
+            [reset_ev1, reset_ev2],
             app_id="app1",
             ledger_id="orders",
             stream_key="s1",
@@ -712,6 +692,18 @@ class TestDualFormatVerification(unittest.IsolatedAsyncioTestCase):
             policy=no_reset_policy,
         )
         self.assertTrue(any("chain_reset_not_allowed" in r for r in rep_deny.all_reasons))
+        no_reset_policy.config.apps["app1"].historical_reset_hashes = frozenset(
+            {reset_ev2.entry_hash}
+        )
+        sealed = await verify_stream_checkpoints(
+            [reset_ev1, reset_ev2],
+            app_id="app1",
+            ledger_id="orders",
+            stream_key="s1",
+            key_resolver=self.resolver,
+            policy=no_reset_policy,
+        )
+        self.assertTrue(sealed.report.valid, sealed.all_reasons)
 
         # Direct prev_hash_mismatch & version_gap
         rep_mismatch = await verify_stream_checkpoints(

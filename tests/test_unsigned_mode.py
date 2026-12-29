@@ -380,6 +380,21 @@ class TestUnsignedPrimitives(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "unsigned mode"):
             create_app(config=cfg_prod)
 
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "policy.json"
+            path.write_text('{"apps":{"orders":{}}}')
+            policy = AllowlistPolicy.from_source(allowlist_path=path, reload_interval_seconds=0)
+            create_app(
+                config=ReferenceConfig(
+                    storage_backend="file", auth=AuthConfig(mode="entra"), app_api_token="test"
+                ),
+                policy=policy,
+            )
+            path.write_text('{"apps":{"orders":{"allow_unsigned":true}}}')
+            self.assertFalse(policy.active_config().apps["orders"].allow_unsigned)
+            path.write_text('{"apps":{"orders":{"ledgers":["sales"]}}}')
+            self.assertEqual(policy.active_config().apps["orders"].ledgers, ["sales"])
+
         cfg_dev = ReferenceConfig(
             storage_backend="memory",
             auth=AuthConfig(mode="local"),

@@ -201,6 +201,14 @@ class TestWatermarkStores(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(LedgerTamperedError):
                 await FileWatermarkStore(path).get_watermark("app1", "orders", "s1")
 
+            path.write_text(
+                json.dumps({"format_version": 1, "watermarks": {"app1:orders:s1": None}})
+            )
+            with self.assertRaises(LedgerTamperedError):
+                await FileWatermarkStore(path).get_watermark("app1", "orders", "s1")
+            with self.assertRaises(LedgerTamperedError):
+                await FileWatermarkStore(path).put_watermark(_wm())
+
             path.write_text(json.dumps({"format_version": 99, "watermarks": {}}), encoding="utf-8")
             with self.assertRaises(LedgerTamperedError):
                 await FileWatermarkStore(path).list_watermarks("app1", "orders")
@@ -790,6 +798,12 @@ class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
             res_rb2 = await rec_rb2.verify(["orders"])
             self.assertFalse(res_rb2.ok)
             self.assertEqual(res_rb2.ledgers[0].streams[0].status, "rollback_detected")
+            key = ("app1", "orders", "s1", 4)
+            original = pub.events[key]
+            pub.events[key] = original.model_copy(update={"signature": "invalid"})
+            tampered = await rec_rb2.verify(["orders"])
+            self.assertEqual(tampered.ledgers[0].streams[0].status, "tampered")
+            pub.events[key] = original
 
             # C) DB fork at watermark version (idle)
             wm_fork = InMemoryWatermarkStore()
@@ -1673,7 +1687,7 @@ class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
                         "app1": AppAllowlistEntry(
                             ledgers=["orders"],
                             key_ids=[signer.key_id],
-                            allow_chain_reset_ledgers=["orders"],
+                            chain_reset_ledgers=["orders"],
                         )
                     }
                 )
@@ -1707,9 +1721,12 @@ class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
             assert wm2 is not None
             self.assertEqual(wm2.verified_version, 2)
 
-            # Tamper v1 in producer DB, append opted-in Chain Reset at v3, flush to Direct-to-WORM.
-            store.docs["orders"][0]["payload"] = {"stream_key": "s1", "seq": 999}
-            await ledger.append({"stream_key": "s1", "seq": 3}, actor="alice", notes="reset")
+            # Tamper v2 in producer DB, append opted-in Chain Reset at v3, flush to Direct-to-WORM.
+            store.docs["orders"][1]["payload"] = {"stream_key": "s1", "seq": 999}
+            reset = await ledger.append(
+                {"stream_key": "s1", "seq": 3}, actor="alice", notes="reset"
+            )
+            self.assertIsNone(reset.prev_hash)
             await ledger.flush()
 
             after = await rec.verify(["orders"])

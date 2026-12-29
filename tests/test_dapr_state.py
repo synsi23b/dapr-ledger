@@ -389,6 +389,11 @@ class TestDaprStateEdgeCases(unittest.IsolatedAsyncioTestCase):
                 [{"version": None, "missing_head_version": 1}],
             )
 
+            self.assertEqual(
+                await storage.get_history("orders", "s1", limit=1),
+                [{"version": None, "missing_head_version": 1}],
+            )
+
             # Snapshot early return when existing >= new, 5-retry exhaustion, and corrupted snapshot
             snap1 = StreamSnapshot(
                 snapshot=StreamSnapshotData(
@@ -676,6 +681,9 @@ class TestDaprStateEdgeCases(unittest.IsolatedAsyncioTestCase):
             async with DaprStateCheckpointStorage("statestore", http=shared_http) as cp_shared:
                 self.assertIs(cp_shared._http, shared_http)
                 self.assertIsNone(await cp_shared.get_halt("app", "orders", "s1"))
+                client = shared_http.get_client()
+            self.assertFalse(client.is_closed)
+            self.assertIs(shared_http.get_client(), client)
             await shared_http.state_get("statestore", "still-open")
             await shared_http.close()
 

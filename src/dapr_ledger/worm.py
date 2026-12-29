@@ -311,10 +311,9 @@ async def probe_stream_tail(
 async def _fill_probe_span(
     prober: _BoundedVersionProber, start: int, stop: int, missing: set[int]
 ) -> None:
-    needed = sum(
-        1 for ver in range(start, stop) if ver not in prober.fetched and ver not in prober.absent
-    )
-    if needed > prober._probes_left:
+    cached = sum(start <= v < stop for v in prober.fetched)
+    cached += sum(start <= v < stop for v in prober.absent)
+    if stop - start - cached > prober._probes_left:
         raise StorageUnavailableError(prober._budget_message)
     for ver in range(start, stop):
         if await prober.probe(ver) is None:
@@ -786,10 +785,11 @@ def _verify_direct_record(
         if ver != expected_ver:
             reasons.append(f"version_gap:expected_{expected_ver}_got_{ver}")
         if entry.prev_hash is None and entry.allow_chain_reset:
-            if policy is not None and not policy.allows_chain_reset(app_id, ledger_id):
+            is_reset = policy is None or policy.allows_direct_reset(
+                app_id, ledger_id, raw_rec.entry_hash
+            )
+            if not is_reset:
                 reasons.append("chain_reset_not_allowed")
-            else:
-                is_reset = True
         elif entry.prev_hash != prev_entry_hash:
             reasons.append("prev_hash_mismatch")
     rec = direct_event_to_checkpoint(

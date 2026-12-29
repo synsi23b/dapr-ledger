@@ -97,6 +97,13 @@ class AllowlistPolicy:
         if self._forbid_unsigned and any(e.allow_unsigned for e in cfg.apps.values()):
             raise ValueError("allowlist sets allow_unsigned=true (rejected when forbid_unsigned)")
 
+    def enforce_receiver_restrictions(self) -> None:
+        """Permanently apply production receiver checks to this policy and future reloads."""
+        with self._reloader.lock:
+            self._strict = True
+            self._forbid_unsigned = True
+            self._validate_config(self.config)
+
     def _load_from_disk(self, path: Path) -> AllowlistConfig:
         data = json.loads(path.read_text(encoding="utf-8"))
         cfg = AllowlistConfig.model_validate(data)
@@ -110,6 +117,13 @@ class AllowlistPolicy:
     def active_config(self) -> AllowlistConfig:
         """Return the current allowlist config, triggering hot-reload if due."""
         return self._reloader.get()
+
+    def allows_direct_reset(self, app_id: str, ledger_id: str, entry_hash: str) -> bool:
+        """A sealed direct stream can retain exact pins for previously accepted resets."""
+        entry = self.active_config().apps.get(app_id)
+        return entry is not None and (
+            ledger_id in entry.chain_reset_ledgers or entry_hash in entry.historical_reset_hashes
+        )
 
     def allows_chain_reset(self, app_id: str, ledger_id: str) -> bool:
         """Return whether the active allowlist permits chain reset for (app_id, ledger_id)."""

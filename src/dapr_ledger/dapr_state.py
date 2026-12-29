@@ -500,8 +500,6 @@ class DaprStateLedgerStorage(DaprClientMixin, LedgerStorage):
         entries.sort(
             key=lambda e: (0, v) if (v := inspect_stored_entry(e).version) is not None else (1, 0)
         )
-        if limit is not None:
-            return entries[:limit]
         expected_count = end_ver - start_ver + 1
         if (
             end_ver == max_ver
@@ -509,7 +507,7 @@ class DaprStateLedgerStorage(DaprClientMixin, LedgerStorage):
             and (not entries or inspect_stored_entry(entries[-1]).version != max_ver)
         ):
             entries.append({"version": None, "missing_head_version": max_ver})
-        return entries
+        return entries if limit is None else entries[:limit]
 
     async def put_snapshot(self, ledger_id: str, snapshot: StreamSnapshot) -> None:
         if snapshot.snapshot.ledger_id != ledger_id:

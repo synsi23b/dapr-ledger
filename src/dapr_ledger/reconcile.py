@@ -737,52 +737,6 @@ class Reconciler:
                 producer_head_version=prod_ver,
             )
 
-        if prod_ver == wm_ver:
-            (
-                prod_by_ver,
-                prod_reasons_by_ver,
-                prod_all_reasons,
-                unversioned,
-            ) = await self._verify_producer_entries(
-                ledger_id,
-                stream_key,
-                [latest_raw] if latest_raw is not None else [],
-                allow_chain_reset=False,
-                start_version=wm_ver,
-            )
-            tail = await worm_reader.load_stream_tail(
-                *sid, after_version=wm_ver, through_version=wm_ver
-            )
-            is_direct = (
-                isinstance(tail.records[0], LedgerEntryAppendedEvent)
-                if tail.records
-                else watermark.verified_checkpoint_hash is None
-            )
-            worm_tip = max((r.entry.version for r in tail.records), default=wm_ver)
-            worm_tamper: list[str] = [
-                f"missing_worm_checkpoint:v{v}" for v in tail.missing_versions
-            ]
-            return StreamEvidence(
-                app_id=self._app_id,
-                ledger_id=ledger_id,
-                stream_key=stream_key,
-                policy_status=pol,
-                worm_head_version=worm_tip,
-                worm_head_entry_hash=watermark.verified_entry_hash,
-                worm_head_checkpoint_hash=None if is_direct else watermark.verified_checkpoint_hash,
-                is_direct_records=is_direct,
-                worm_hashes={wm_ver: watermark.verified_entry_hash},
-                worm_tamper_reasons=tuple(worm_tamper),
-                missing_worm_versions=tail.missing_versions,
-                watermark_anchor=base_anchor,
-                producer_head_version=prod_ver,
-                producer_head_entry_hash=prod_hash,
-                producer_docs=prod_by_ver,
-                producer_reasons_by_version=prod_reasons_by_ver,
-                producer_tamper_reasons=tuple(prod_all_reasons),
-                unversioned_producer_reasons=unversioned,
-            )
-
         # Load and verify WORM tail FIRST so Direct-to-WORM Chain Resets are normalized
         # before inspecting worm_reset_versions.
         tail = await worm_reader.load_stream_tail(
@@ -814,14 +768,21 @@ class Reconciler:
         w_tip = max(worm_by_ver, default=wm_ver)
         w_tip_rec = worm_by_ver.get(w_tip)
 
-        docs = await self._producer_storage.get_history(ledger_id, stream_key, min_version=wm_ver)
+        if prod_ver == wm_ver:
+            docs = [latest_raw] if latest_raw is not None else []
+        else:
+            docs = await self._producer_storage.get_history(
+                ledger_id, stream_key, min_version=wm_ver
+            )
         prod_is_reset: dict[int, bool] = {}
         for d in docs:
             m = inspect_stored_entry(d)
             if m.version is not None and m.is_chain_reset():
                 prod_is_reset[m.version] = True
         reset_at_next = pol.allows_chain_reset and prod_is_reset.get(w_tip + 1, False)
-        if reset_at_next:
+        if prod_ver == wm_ver:
+            verify_start = wm_ver
+        elif reset_at_next:
             verify_start = w_tip + 1
         elif worm_resets:
             verify_start = max(worm_resets)

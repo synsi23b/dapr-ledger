@@ -265,6 +265,7 @@ class LedgerPolicyRecord(BaseModel):
 class AppAllowlistEntry(BaseModel):
     ledgers: list[str] = Field(default_factory=list)
     chain_reset_ledgers: list[str] = Field(default_factory=list)
+    historical_reset_hashes: frozenset[str] = Field(default_factory=frozenset)
     key_ids: list[str] = Field(default_factory=list)
     allow_unsigned: bool = Field(default=False, strict=True)
 

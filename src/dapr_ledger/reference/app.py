@@ -490,6 +490,8 @@ def create_app(
     _enforce_insecure_settings(problems, insecure_dev=cfg.insecure_dev)
     if policy_error is not None:
         raise policy_error
+    if policy is not None and not cfg.insecure_dev:
+        policy.enforce_receiver_restrictions()
 
     app = FastAPI(
         title="dapr-ledger-checkpoint",

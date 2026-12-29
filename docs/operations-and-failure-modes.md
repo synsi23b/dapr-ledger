@@ -135,7 +135,11 @@ In Mode A, monitor `GET /readyz` and `GET /metrics/prometheus` on `CheckpointRec
 
 In Mode B, assign separate permissions to the producer and the cron job:
 
-- Producer identity: grant blob-create permission on its dedicated locked WORM container, and grant Key Vault sign permission (when signed; omit in unsigned mode).
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:5ec176142896ca0fd71cad09d7cd16428d7a8ab4e0294073563cdbf3df0926fd -->
+
+- Producer identity: grant blob create and read permissions on its dedicated locked WORM container (for example, container-scoped `Storage Blob Data Contributor`). Retries read existing blobs to confirm identical content before advancing the publish cursor. Signed producers also need Key Vault sign permission.
 - Cron job identity: grant read-only access on the WORM container, the producer database, and (when signed; omit in unsigned mode) Key Vault public keys.
 - Watermark container: grant read and write access on the separate non-WORM `reconcile-state` container to the cron job identity only.
 - Monitoring: alert on cron exit code `2`, cron exit code `1`, and missed scheduled runs.
@@ -181,7 +185,8 @@ In Mode B, follow these steps:
 3. Clear or replace the verification watermark container, prefix, or file.
 4. If the replacement database is a non-empty backup, set `expected_start_versions` to `"any"` in the cron job allowlist.
 5. Update producer and cron job configuration to use the new WORM location.
-6. Start the producer pods against the replacement database.
+6. For a non-empty backup, keep producers stopped and run a one-off verify job for all ledgers with `RECONCILE_REPLAY_AHEAD=true`, `--full-verify`, and the matching `--publisher-backend` (`azure-blob`, `dapr-state`, or `file`). Omit `--no-replay-ahead` and `--dry-run`. Use an identity that can read producer history, update publication cursors, read and create WORM records, and access the verification keys and watermark store. Changing start pins does not queue entries already marked published, so idle streams need this replay.
+7. Run verification with `--full-verify --no-replay-ahead --fail-on-ahead` and confirm all streams are in sync before restarting producers and resuming the normal cron schedule.
 
 ## Keeping critical writes open during tampering
 
@@ -191,9 +196,11 @@ When a producer detects tampering or missing rows on stream `alice`, `Ledger.app
 
 If your application runs live queries or aggregation pipelines on one new collection, configure `on_tamper="continue"` on that `Ledger` and list its `ledger_id` in `chain_reset_ledgers` inside `AllowlistConfig` on `CheckpointReceiver`. When tampering or row loss occurs on an active stream `alice`, the producer writes the next highest version in place with `prev_hash=null` and `allow_chain_reset=true`. The receiver logs a non-halting `chain_reset_detected` security incident in WORM and keeps saving every new receipt in WORM under `alice`. Switching a ledger from allowed back to disallowed (`on_tamper="halt"` or removing it from `chain_reset_ledgers`) writes an irreversible seal, so historical resets remain verifiable while future resets are permanently blocked.
 
-In Mode B, there is no live `CheckpointReceiver` halt marker. You can still set `on_tamper="continue"` with `chain_reset_ledgers` in the cron job allowlist, or use a separate quarantine ledger to isolate damaged streams.
+In Mode B, there is no live `CheckpointReceiver` halt marker. You can still set `on_tamper="continue"` with `chain_reset_ledgers` in the cron job allowlist, or use a separate quarantine ledger to isolate damaged streams. Before removing a ledger from `chain_reset_ledgers`, verify its WORM history and save the `entry_hash` of each accepted reset in the app’s `historical_reset_hashes` list. Direct events lack a receiver seal record. These pins let the verifier accept those exact resets after sealing without authorizing new ones.
 
 If you evaluate `dapr-ledger` in shadow mode without `on_tamper="continue"`, call `best_effort_append` as a drop-in replacement for `append`. It logs `LedgerError` or storage and signer failures, runs an optional `on_error` callback, and returns `None` without writing onto a damaged stream.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 If a user-facing action for `alice` must never fail and must still leave a WORM receipt during an investigation, use a separate quarantine ledger. Because each quarantine stream starts cleanly at version 1, `CheckpointReceiver` accepts it and writes a permanent WORM receipt. A quarantine ledger records the pending business action in WORM without touching the damaged stream:
 

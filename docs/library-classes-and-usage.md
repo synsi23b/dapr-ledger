@@ -490,6 +490,10 @@ Use Direct-to-WORM publishers in Mode B when you do not run a message broker or 
 
 When a write collides with an existing record, each publisher reads the existing record back. Identical signed content succeeds, and differing content raises `LedgerTamperedError` without advancing `mark_published`. Pair these publishers with `AzureBlobWormReader` (`checkpoints_container="checkpoints"`), `DaprStateWormReader` (`store_name="worm-statestore"`), or `FileWormReader(...)` during scheduled cron runs. Use `InMemoryWormPublisher` in unit tests.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:0c4afc0a67b602422246ff91a7fc99f90e8627d9c8f7116ecab68cb7258e22fd -->
+
 ```python
 from dapr_ledger import LedgerRuntime, LocalSigner
 from dapr_ledger.testing import InMemoryLedgerStorage
@@ -519,6 +523,8 @@ async with LedgerRuntime.create(
 ) as runtime:
     orders = runtime.get_ledger("orders", stream_key="order_id")
     await orders.append({"order_id": "o-1"}, actor="api@example.com", notes="create")
+    if not await runtime.flush():
+        raise RuntimeError("Outbox did not drain; check WORM publication")
 
 await reader.close()
 await publisher.close()
@@ -558,7 +564,6 @@ reconciler = Reconciler(
 )
 report = await reconciler.verify(
     ["orders"],
-    mode="verify",
     replay_ahead=False,
     max_ahead_age_seconds=600.0,
 )
@@ -620,7 +625,9 @@ await resolver.close()
 
 Use `NoopSigner` and `NoopKeyResolver` only in Mode B (Direct-to-WORM) when cloud RBAC locks who can write to each WORM container. Producers can pass `signer=NoopSigner()` or `signer=None` to `Ledger`, `LedgerRuntime.create`, or `dapr_ledger.configure`. Omitting `signer` still raises `TypeError`.
 
-In the allowlist, set `"allow_unsigned": true` on the app entry instead of putting `"none"` inside `key_ids`. Non-`NoopKeyResolver` instances always reject `algorithm="none"` with `unsupported_algorithm`. The Mode A Pub/Sub receiver refuses to start with `NoopKeyResolver`, `KEY_RESOLVER_BACKEND=none`, or `allow_unsigned: true` unless `DAPR_LEDGER_INSECURE_DEV=1` is set.
+In the allowlist, set `"allow_unsigned": true` on the app entry instead of putting `"none"` inside `key_ids`. Non-`NoopKeyResolver` instances always reject `algorithm="none"` with `unsupported_algorithm`. The Mode A reference server refuses to start with `NoopKeyResolver`, `KEY_RESOLVER_BACKEND=none`, or `allow_unsigned: true` unless `DAPR_LEDGER_INSECURE_DEV=1` is set. When embedding `CheckpointReceiver`, supply a signing-key resolver and build the policy with `strict=True, forbid_unsigned=True` to enforce these allowlist checks at startup and on reload.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ```python
 from dapr_ledger import LedgerRuntime, NoopKeyResolver, NoopSigner
