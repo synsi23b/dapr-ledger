@@ -272,6 +272,16 @@ class LedgerStorage(ABC):
         self, ledger_id: str, record: StoredLedgerEntry
     ) -> StoredLedgerEntry: ...
 
+    async def read_latest_for_append(
+        self, ledger_id: str, stream_key: str
+    ) -> tuple[StoredEntry | None, Any]:
+        return await self.get_latest(ledger_id, stream_key), None
+
+    async def commit_append_entry(
+        self, ledger_id: str, record: StoredLedgerEntry, token: Any = None
+    ) -> StoredLedgerEntry:
+        return await self.append_entry(ledger_id, record)
+
     @abstractmethod
     async def mark_published(
         self, ledger_id: str, stream_key: str, versions: int | Sequence[int]
@@ -298,10 +308,7 @@ class LedgerStorage(ABC):
         """Yield unpublished Entry batches until exhausted; observes live exclude_streams."""
         while True:
             docs = await self.list_unpublished(
-                ledger_id,
-                limit=limit,
-                stream_keys=stream_keys,
-                exclude_streams=exclude_streams,
+                ledger_id, limit=limit, stream_keys=stream_keys, exclude_streams=exclude_streams
             )
             if not docs:
                 return
@@ -311,12 +318,7 @@ class LedgerStorage(ABC):
 
     @abstractmethod
     async def try_acquire_stream_lease(
-        self,
-        ledger_id: str,
-        stream_key: str,
-        owner: str,
-        *,
-        ttl_seconds: float = 15.0,
+        self, ledger_id: str, stream_key: str, owner: str, *, ttl_seconds: float = 15.0
     ) -> bool: ...
 
     @abstractmethod

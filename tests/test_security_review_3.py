@@ -496,7 +496,7 @@ class TestSecurityReview3(unittest.IsolatedAsyncioTestCase):
             allowed_key_ids=[self.signer.key_id],
         )
 
-        async def _store_rogue(version: int, prev_hash: str | None):
+        async def _store_rogue(version: int, prev_hash: str | None, _token: object = None):
             from dapr_ledger.models import StoredLedgerEntry
 
             rec = StoredLedgerEntry.model_validate(

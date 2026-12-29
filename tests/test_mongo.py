@@ -13,14 +13,18 @@ from unittest.mock import patch
 
 try:
     from pymongo import ReadPreference
-    from pymongo.errors import DuplicateKeyError
+    from pymongo.errors import ClientBulkWriteException, DuplicateKeyError
 except ImportError:  # pragma: no cover
+    ClientBulkWriteException = None  # type: ignore[assignment,misc]
     DuplicateKeyError = None  # type: ignore[assignment,misc]
     ReadPreference = None  # type: ignore[assignment,misc]
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from _fake_mongo import (  # noqa: E402
+    FakeAsyncClient as _FakeAsyncClient,
+)
 from _fake_mongo import (  # noqa: E402
     FakeAsyncCollection as _FakeAsyncCollection,
 )
@@ -98,7 +102,9 @@ class _RestrictedDatabase:
         cursors_collection: str,
     ) -> None:
         self._inner = inner
+        self.name = inner.name
         self._mutable = {heads_collection, cursors_collection}
+        self.client = _FakeAsyncClient(self)
 
     def __getitem__(self, name: str) -> _RestrictedCollection:
         return _RestrictedCollection(self._inner[name], allow_update=(name in self._mutable))
@@ -162,37 +168,60 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(heads.find_filters, [])
             self.assertEqual(cursors.find_filters, [])
 
-            # DuplicateKeyError on heads upsert retries cleanly once
-            heads.inject_duplicate_on_next_update = True
+            # Warm append executes exactly 2 RTTs: 1 find_one (get_latest) + 1 client.bulk_write
+            col.find_one_calls = 0
+            db.client.bulk_write_calls = 0
             v3 = await ledger.append(
-                {"total": 30}, actor="bob", notes="head-race", stream_key="ord-1"
+                {"total": 30}, actor="bob", notes="two-rtt", stream_key="ord-1"
             )
             self.assertEqual(v3.version, 3)
+            self.assertEqual((col.find_one_calls, db.client.bulk_write_calls), (1, 1))
 
-            # DuplicateKeyError on col.insert_one -> ConcurrentWriteError
+            # DuplicateKeyError on heads upsert (idx 0) retries bulk_write cleanly once
+            heads.inject_duplicate_on_next_update = True
+            v4 = await ledger.append(
+                {"total": 35}, actor="bob", notes="head-race", stream_key="ord-1"
+            )
+            self.assertEqual(v4.version, 4)
+
+            # DuplicateKeyError on col insert (idx 1) -> ConcurrentWriteError
             col.inject_duplicate_on_next_insert = True
             with self.assertRaises(ConcurrentWriteError):
                 await ledger.append({"total": 40}, actor="bob", notes="race", stream_key="ord-1")
 
-            # Stale version passed directly -> ConcurrentWriteError
+            # Non-11000 ClientBulkWriteException and repeated idx=0 E11000 propagate unmodified
+            for err_doc in (
+                {"idx": 1, "code": 13, "errmsg": "Unauthorized"},
+                {"idx": 0, "code": 11000, "errmsg": "persistent heads duplicate"},
+            ):
+                if err_doc["idx"] == 0:
+                    heads.inject_duplicate_on_next_update = True
+                db.client.inject_bulk_error_next = ClientBulkWriteException(
+                    {"error": None, "writeErrors": [err_doc], "writeConcernErrors": []},
+                    False,
+                )
+                with self.assertRaises(ClientBulkWriteException):
+                    await ledger.append({"total": 45}, actor="bob", notes="err", stream_key="ord-1")
+
+            # Stale version passed directly -> ConcurrentWriteError via unique (sk, v) index
             assert isinstance(raw_latest, StoredLedgerEntry)
             with self.assertRaises(ConcurrentWriteError):
                 await storage.append_entry("orders", raw_latest)
 
-            # Corrupt v1 caught in full get_history(); corrupt head v3 caught in warm get_latest()
+            # Corrupt v1 caught in full get_history(); corrupt head v4 caught in warm get_latest()
             col.docs[0]["p"] = "corrupted-non-dict"
             with self.assertRaises(LedgerTamperedError) as ctx:
                 await ledger.get_history("ord-1")
             self.assertIn("v1:schema_violation", ctx.exception.reasons)
 
-            col.docs[2]["p"] = "corrupted-non-dict"
+            col.docs[3]["p"] = "corrupted-non-dict"
             with self.assertRaises(LedgerTamperedError) as ctx2:
                 await ledger.get_latest("ord-1")
-            self.assertIn("v3:schema_violation", ctx2.exception.reasons)
+            self.assertIn("v4:schema_violation", ctx2.exception.reasons)
 
-            col.docs[2]["eh"] = ""
+            col.docs[3]["eh"] = ""
             with self.assertRaises(LedgerTamperedError):
-                await storage.append_entry("orders", raw_latest)
+                await ledger.append({"total": 50}, actor="bob", notes="bad", stream_key="ord-1")
 
     async def test_duplicate_alias_blocks_later_versions_during_flush(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

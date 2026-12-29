@@ -371,7 +371,9 @@ class Ledger(Generic[TPayload]):
         async with self._stream_locks.acquire(stream_clean):
             can_reset = await self._policy_seal.enforce()
 
-            async def _sign_and_store(version: int, prev_hash: str | None) -> StoredLedgerEntry:
+            async def _sign_and_store(
+                version: int, prev_hash: str | None, append_token: Any = None
+            ) -> StoredLedgerEntry:
                 timestamp_iso = utc_now_iso()
                 digest = canonical_entry_digest(
                     {
@@ -408,7 +410,7 @@ class Ledger(Generic[TPayload]):
                     algorithm=self._signer.algorithm,
                     signature=base64.b64encode(sig_bytes).decode("ascii"),
                 )
-                return await self._storage.append_entry(self.ledger_id, record)
+                return await self._storage.commit_append_entry(self.ledger_id, record, append_token)
 
             commit = await self._verifier.commit_append(
                 stream_clean,

@@ -21,7 +21,6 @@ from dapr_ledger.storage import (
     normalize_published_versions,
     resolve_unpublished_filter,
     serialize_stored_entry,
-    validate_append_continuity,
     validate_lease_request,
 )
 
@@ -182,13 +181,22 @@ def _require_duplicate_key_error() -> type[Exception]:
     return DuplicateKeyError
 
 
+def _require_bulk_ops() -> tuple[type[Exception], Any, Any]:
+    _require_duplicate_key_error()
+    from pymongo.errors import ClientBulkWriteException
+    from pymongo.operations import InsertOne, UpdateOne
+
+    return ClientBulkWriteException, InsertOne, UpdateOne
+
+
 class MongoLedgerStorage(LedgerStorage):
-    """Append-only MongoDB LedgerStorage with two-head stream cursors and leases.
+    """Append-only MongoDB 8.0+ LedgerStorage with two-head stream cursors and leases.
 
     Persists immutable entries in `{ledger_id}` and snapshots in `{ledger_id}__snapshots` using
-    `insert_one` only (`find`, `insert`). Tracks per-stream write heads in `heads_collection`
-    (write-ahead `$max`) and publisher watermarks/leases in `cursors_collection`
-    (`find`, `insert`, `update`; no `remove`). Requires no multi-document transactions.
+    `insert_one` / ordered client `bulk_write` only (`find`, `insert`). Tracks per-stream write
+    heads in `heads_collection` (write-ahead `$max`) and publisher watermarks/leases in
+    `cursors_collection` (`find`, `insert`, `update`; no `remove`). Requires MongoDB 8.0+ and no
+    multi-document transactions.
     """
 
     def __init__(
@@ -300,38 +308,46 @@ class MongoLedgerStorage(LedgerStorage):
     async def append_entry(self, ledger_id: str, record: StoredLedgerEntry) -> StoredLedgerEntry:
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
         stream_key = validate_identifier(record.stream_key, field_name="stream_key")
-        duplicate_key_error = _require_duplicate_key_error()
+        bulk_err_cls, insert_one, update_one = _require_bulk_ops()
 
         if self._auto_create_indexes and ledger_id not in self._indexed_ledgers:
             await self.ensure_indexes(ledger_id)
 
-        col = self._collection(ledger_id)
-        latest = await col.find_one(
-            {"sk": stream_key},
-            projection={"v": 1, "eh": 1},
-            sort=[("v", -1)],
-        )
-        current_head = None if latest is None else (latest.get("v"), latest.get("eh"))
-        validate_append_continuity(stream_key, record, current_head)
-
-        heads = self._collection(self.heads_collection)
+        db_name = self._db.name
         head_filter = {"ledger_id": ledger_id, "stream_key": stream_key}
         head_update = {
             "$max": {"head_version": record.version},
             "$set": {"updated_at": self._clock()},
         }
-        try:
-            await heads.update_one(head_filter, head_update, upsert=True)
-        except duplicate_key_error:
-            await heads.update_one(head_filter, head_update, upsert=True)
-
-        try:
-            await col.insert_one(serialize_stored_entry(record))
-        except duplicate_key_error as exc:
-            raise ConcurrentWriteError(
-                f"Concurrent update detected for stream {stream_key!r}; retry."
-            ) from exc
-        return record
+        ops = [
+            update_one(
+                head_filter,
+                head_update,
+                upsert=True,
+                namespace=f"{db_name}.{self.heads_collection}",
+            ),
+            insert_one(
+                serialize_stored_entry(record),
+                namespace=f"{db_name}.{ledger_id}",
+            ),
+        ]
+        retried = False
+        while True:
+            try:
+                await self._db.client.bulk_write(ops, ordered=True)
+                return record
+            except bulk_err_cls as exc:
+                errs = exc.write_errors or ()
+                first = None if exc.error or exc.write_concern_errors or not errs else errs[0]
+                if first and first.get("code") == 11000:
+                    if not retried and first.get("idx") == 0:
+                        retried = True
+                        continue
+                    if first.get("idx") == 1:
+                        raise ConcurrentWriteError(
+                            f"Concurrent update detected for stream {stream_key!r}; retry."
+                        ) from exc
+                raise
 
     async def mark_published(
         self, ledger_id: str, stream_key: str, versions: int | Sequence[int]

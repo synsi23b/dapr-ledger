@@ -161,52 +161,47 @@ class DaprStateLedgerStorage(DaprClientMixin, LedgerStorage):
         validate_append_continuity(record.stream_key, record, current_head)
 
     async def append_entry(self, ledger_id: str, record: StoredLedgerEntry) -> StoredLedgerEntry:
+        return await self.commit_append_entry(ledger_id, record)
+
+    async def commit_append_entry(
+        self, ledger_id: str, record: StoredLedgerEntry, token: Any = None
+    ) -> StoredLedgerEntry:
         max_retries = 5
         doc = serialize_stored_entry(record)
         meta = state_ledger_metadata(ledger_id)
         ekey = self.entry_key(ledger_id, record.stream_key, record.version)
         hkey = self.head_key(ledger_id, record.stream_key)
         skey = self._streams_key(ledger_id)
+        conflict_msg = f"Concurrent update detected for stream {record.stream_key!r}; retry."
 
         for attempt in range(max_retries):
-            head, head_etag = await self._http.state_get(self.store_name, hkey, metadata=meta)
+            if attempt == 0 and token is not None:
+                head, head_etag = token
+            else:
+                head, head_etag = await self._http.state_get(self.store_name, hkey, metadata=meta)
             self._check_head_continuity(head, record)
             if head is None:
                 existing_v1, _ = await self._http.state_get(self.store_name, ekey, metadata=meta)
                 if existing_v1 is not None:
-                    raise ConcurrentWriteError(
-                        f"Concurrent update detected for stream {record.stream_key!r}; retry."
-                    )
+                    raise ConcurrentWriteError(conflict_msg)
 
-            include_streams = False
-            streams: list[str] = []
-            streams_etag: str | None = None
+            head_val = {"version": record.version, "entry_hash": record.entry_hash}
+            tx_items: list[tuple[str, Any, str | None]] = [
+                (ekey, doc, None),
+                (hkey, head_val, head_etag),
+            ]
             if head is None or (ledger_id, record.stream_key) not in self._known_streams:
                 streams_raw, streams_etag = await self._http.state_get(
                     self.store_name, skey, metadata=meta
                 )
-                streams = (
-                    [x for x in streams_raw if isinstance(x, str)]
-                    if isinstance(streams_raw, list)
-                    else []
-                )
-                include_streams = record.stream_key not in streams
-                if include_streams:
-                    streams.append(record.stream_key)
-                    streams.sort()
-
-            head_val = {"version": record.version, "entry_hash": record.entry_hash}
-            ops: list[dict[str, Any]] = [
-                {"operation": "upsert", "request": first_write_item(ekey, doc, None)},
-                {"operation": "upsert", "request": first_write_item(hkey, head_val, head_etag)},
-            ]
-            if include_streams:
-                ops.append(
-                    {
-                        "operation": "upsert",
-                        "request": first_write_item(skey, streams, streams_etag),
-                    }
-                )
+                streams = [
+                    x
+                    for x in (streams_raw if isinstance(streams_raw, list) else ())
+                    if isinstance(x, str)
+                ]
+                if record.stream_key not in streams:
+                    tx_items.append((skey, sorted([*streams, record.stream_key]), streams_etag))
+            ops = [{"operation": "upsert", "request": first_write_item(*it)} for it in tx_items]
 
             try:
                 await self._http.state_transaction(self.store_name, ops, metadata=meta)
@@ -222,13 +217,9 @@ class DaprStateLedgerStorage(DaprClientMixin, LedgerStorage):
                 self._known_streams.discard((ledger_id, record.stream_key))
                 current_head, _ = await self._http.state_get(self.store_name, hkey, metadata=meta)
                 if current_head != head or attempt == max_retries - 1:
-                    raise ConcurrentWriteError(
-                        f"Concurrent update detected for stream {record.stream_key!r}; retry."
-                    ) from exc
+                    raise ConcurrentWriteError(conflict_msg) from exc
 
-        raise ConcurrentWriteError(  # pragma: no cover
-            f"Concurrent update detected for stream {record.stream_key!r}; retry."
-        )
+        raise ConcurrentWriteError(conflict_msg)  # pragma: no cover
 
     async def mark_published(
         self, ledger_id: str, stream_key: str, versions: int | Sequence[int]
@@ -392,23 +383,30 @@ class DaprStateLedgerStorage(DaprClientMixin, LedgerStorage):
                 entries.extend(by_stream.get(sk, ()))
         return entries
 
-    async def get_latest(self, ledger_id: str, stream_key: str) -> StoredEntry | None:
+    async def read_latest_for_append(
+        self, ledger_id: str, stream_key: str
+    ) -> tuple[StoredEntry | None, Any]:
         meta = state_ledger_metadata(ledger_id)
-        head, _ = await self._http.state_get(
+        head, head_etag = await self._http.state_get(
             self.store_name, self.head_key(ledger_id, stream_key), metadata=meta
         )
         if head is None:
-            return None
+            return None, (None, None)
         ver = _parse_head_version(head)
         if ver is None:
-            raw_ver = head.get("version") if isinstance(head, dict) else None
-            return {"version": raw_ver, "corrupted_head": head}
+            return {
+                "version": head.get("version") if isinstance(head, dict) else None,
+                "corrupted_head": head,
+            }, None
         doc, _ = await self._http.state_get(
             self.store_name, self.entry_key(ledger_id, stream_key, ver), metadata=meta
         )
         if not isinstance(doc, dict):
-            return {"version": ver, "missing_head_entry": True}
-        return deserialize_stored_entry(doc)
+            return {"version": ver, "missing_head_entry": True}, None
+        return deserialize_stored_entry(doc), (head, head_etag)
+
+    async def get_latest(self, ledger_id: str, stream_key: str) -> StoredEntry | None:
+        return (await self.read_latest_for_append(ledger_id, stream_key))[0]
 
     async def get_history(
         self,

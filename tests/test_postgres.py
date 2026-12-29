@@ -53,8 +53,10 @@ class _FakeTx:
 class _FakeConn:
     def __init__(self, pool: _FakePool) -> None:
         self._pool = pool
+        self.autocommit = pool.autocommit
 
     def transaction(self) -> _FakeTx:
+        self._pool.tx_calls += 1
         return _FakeTx()
 
     async def execute(self, query: Any, params: tuple[Any, ...] = ()) -> _FakeCursor:
@@ -130,6 +132,11 @@ class _FakeConn:
                     "signature": sig,
                 }
             )
+            if "_stream_heads" in sql_text:
+                key = (ledger_id, stream_key)
+                cur = self._pool.heads.get(key)
+                if cur is None or version >= cur[0]:
+                    self._pool.heads[key] = (version, entry_hash)
             return _FakeCursor([])
 
         if "INSERT INTO" in sql_text and "_stream_heads" in sql_text:
@@ -341,7 +348,8 @@ class _FakeConnCtx:
 
 
 class _FakePool:
-    def __init__(self) -> None:
+    def __init__(self, *, autocommit: bool = True) -> None:
+        self.autocommit = autocommit
         self.entries: list[dict[str, Any]] = []
         self.heads: dict[tuple[str, str], tuple[int, str]] = {}
         self.cursors: dict[tuple[str, str], dict[str, Any]] = {}
@@ -349,6 +357,7 @@ class _FakePool:
         self.statements: list[tuple[str, tuple[Any, ...]]] = []
         self.advisory_locks: list[str] = []
         self.ddl_calls = 0
+        self.tx_calls = 0
         self.inject_unique_violation_next = False
         self.closed = False
 
@@ -418,16 +427,23 @@ class TestPostgresLedgerStorage(unittest.IsolatedAsyncioTestCase):
             e1 = await ledger.append(
                 {"amount": 10}, actor="alice", notes="init", stream_key="ord-1"
             )
+            stmt_before_v2 = len(pool.statements)
+            tx_before_v2 = pool.tx_calls
             e2 = await ledger.append(
                 {"amount": 20}, actor="alice", notes="second", stream_key="ord-1"
             )
+            v2_stmts = pool.statements[stmt_before_v2:]
+            self.assertEqual(len(v2_stmts), 2)
+            self.assertTrue(v2_stmts[0][0].startswith("SELECT "))
+            self.assertTrue(v2_stmts[1][0].startswith("WITH inserted AS (INSERT INTO"))
+            self.assertEqual(pool.tx_calls, tx_before_v2)
             self.assertEqual((e1.version, e2.version), (1, 2))
             # Outbox-only: entries remain unpublished until flush/worker runs
             self.assertEqual(len(await storage.list_unpublished("orders")), 2)
             self.assertTrue(await ledger.flush())
             self.assertEqual(await storage.list_unpublished("orders"), [])
             self.assertEqual(pool.ddl_calls, 1)
-            self.assertEqual(len(pool.advisory_locks), 2)
+            self.assertEqual(pool.advisory_locks, [])
 
             # Audit tables never receive UPDATE or DELETE statements
             for sql_text, _ in pool.statements:
@@ -548,10 +564,16 @@ class TestPostgresLedgerStorage(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ConcurrentWriteError):
                 await storage.append_entry("orders", next_rec)
 
-            # Corrupted head row raises LedgerTamperedError
+            # Corrupted head row raises LedgerTamperedError on append
             pool.entries[1]["entry_hash"] = ""
             with self.assertRaises(LedgerTamperedError):
-                await storage.append_entry("orders", next_rec)
+                await ledger.append({"amount": 30}, actor="alice", notes="bad", stream_key="ord-1")
+
+            # Injected non-autocommit pool wraps single-statement writes in conn.transaction()
+            tx_pool = _FakePool(autocommit=False)
+            tx_storage = PostgresLedgerStorage(pool=tx_pool, auto_create_tables=False)
+            await tx_storage.append_entry("orders", stale_rec)
+            self.assertEqual(tx_pool.tx_calls, 1)
 
             await storage.close()
             self.assertFalse(pool.closed)
@@ -740,8 +762,16 @@ class TestPostgresLedgerStorage(unittest.IsolatedAsyncioTestCase):
         events: list[str] = []
 
         class _FakeAsyncPool:
-            def __init__(self, conninfo: str, *, min_size: int, max_size: int, open: bool) -> None:
-                events.append(f"init:{conninfo}:{min_size}:{max_size}:{open}")
+            def __init__(
+                self,
+                conninfo: str,
+                *,
+                min_size: int,
+                max_size: int,
+                kwargs: dict[str, Any] | None = None,
+                open: bool,
+            ) -> None:
+                events.append(f"init:{conninfo}:{min_size}:{max_size}:{kwargs}:{open}")
 
             async def open(self, wait: bool = True) -> None:
                 events.append(f"open:{wait}")
@@ -776,7 +806,12 @@ class TestPostgresLedgerStorage(unittest.IsolatedAsyncioTestCase):
             finally:
                 await st.__aexit__(None, None, None)
         self.assertEqual(
-            events, ["init:postgresql://user:pass@localhost/db:1:10:False", "open:True", "close"]
+            events,
+            [
+                "init:postgresql://user:pass@localhost/db:1:10:{'autocommit': True}:False",
+                "open:True",
+                "close",
+            ],
         )
 
         pool = _FakePool()
@@ -809,7 +844,7 @@ class TestPostgresLedgerStorage(unittest.IsolatedAsyncioTestCase):
             class _ErrConn(_FakeConn):
                 async def execute(self, query: Any, params: tuple[Any, ...] = ()) -> _FakeCursor:
                     sql_text = query.as_string(None) if hasattr(query, "as_string") else str(query)
-                    if sql_text.startswith("INSERT INTO") and "entries" in sql_text:
+                    if "INSERT INTO" in sql_text and "entries" in sql_text:
                         raise RuntimeError("pg network drop")
                     return await super().execute(query, params)
 

@@ -461,13 +461,13 @@ class StreamVerifier(Generic[TPayload]):
     async def commit_append(
         self,
         stream_key: str,
-        write: Callable[[int, str | None], Awaitable[StoredLedgerEntry]],
+        write: Callable[[int, str | None, Any], Awaitable[StoredLedgerEntry]],
         *,
         can_reset: bool = False,
         require_empty: bool = False,
     ) -> AppendCommit:
-        """Verify append continuity, invoke write(version, prev_hash), and advance HWMs."""
-        latest = await self._storage.get_latest(self._ledger_id, stream_key)
+        """Verify append continuity, invoke write(version, prev_hash, token), and advance HWMs."""
+        latest, token = await self._storage.read_latest_for_append(self._ledger_id, stream_key)
         if require_empty and latest is not None:
             raise ValueError(f"Target stream {stream_key!r} already exists")
         chain_reset = False
@@ -479,6 +479,7 @@ class StreamVerifier(Generic[TPayload]):
             if not can_reset:
                 raise
             chain_reset = True
+            token = None
             version = await self._resolve_reset_version(stream_key)
             prev_hash = None
             tail_verified = True
@@ -489,7 +490,14 @@ class StreamVerifier(Generic[TPayload]):
                 exc,
                 version,
             )
-        stored = await write(version, prev_hash)
+        if token is not None:
+            latest_head = extract_stored_head(latest)
+            expected_base = (
+                (1, None) if latest_head is None else (latest_head[0] + 1, latest_head[1])
+            )
+            if (version, prev_hash) != expected_base:
+                token = None
+        stored = await write(version, prev_hash, token)
         head = (stored.version, stored.entry_hash)
         self._remember_head(stream_key, head)
         signer_ok = is_authorized_signer(

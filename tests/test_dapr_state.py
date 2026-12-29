@@ -70,9 +70,16 @@ class TestDaprStateBackends(unittest.IsolatedAsyncioTestCase):
                 v1 = await ledger.append(
                     {"total": 10.0}, actor="svc", notes="created", stream_key="ord-1"
                 )
+                req_before_v2 = len(store.requests)
                 v2 = await ledger.append(
                     {"total": 25.5}, actor="svc", notes="updated", stream_key="ord-1"
                 )
+                v2_reqs = [(m, u) for m, u, _, _ in store.requests[req_before_v2:]]
+                self.assertEqual(len(v2_reqs), 3)
+                self.assertEqual([m for m, _ in v2_reqs], ["GET", "GET", "POST"])
+                self.assertIn("%3Ahead%3A", v2_reqs[0][1])
+                self.assertIn("%3Aentry%3A", v2_reqs[1][1])
+                self.assertTrue(v2_reqs[2][1].endswith("/transaction"))
                 self.assertEqual((v1.version, v2.version), (1, 2))
                 self.assertTrue(await ledger.flush())
                 self.assertEqual(await storage.list_unpublished("orders"), [])
@@ -173,6 +180,37 @@ class TestDaprStateBackends(unittest.IsolatedAsyncioTestCase):
                 unverified = await ledger.get_latest_unverified("ord-1")
                 assert unverified is not None
                 self.assertEqual(unverified.version, 2)
+
+                # Stale prefetched token is invalidated if another writer advances before catch-up
+                await ledger.append(
+                    {"total": 1.0}, actor="svc", notes="r-v1", stream_key="ord-race"
+                )
+                peer = Ledger(
+                    app_id="orders-svc",
+                    ledger_id="orders",
+                    stream_key="stream_key",
+                    storage=storage,
+                    signer=signer,
+                    publisher=pub,
+                )
+                await peer.append({"total": 2.0}, actor="svc", notes="r-v2", stream_key="ord-race")
+                orig_get_history = storage.get_history
+                raced_once = False
+
+                async def _advance_before_history(*args, **kwargs):
+                    nonlocal raced_once
+                    if not raced_once:
+                        raced_once = True
+                        await peer.append(
+                            {"total": 3.0}, actor="svc", notes="r-v3", stream_key="ord-race"
+                        )
+                    return await orig_get_history(*args, **kwargs)
+
+                with patch.object(storage, "get_history", side_effect=_advance_before_history):
+                    v4 = await ledger.append(
+                        {"total": 4.0}, actor="svc", notes="r-v4", stream_key="ord-race"
+                    )
+                self.assertEqual(v4.version, 4)
 
     async def test_dapr_state_checkpoint_storage_with_receiver(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

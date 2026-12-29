@@ -19,7 +19,6 @@ from dapr_ledger.storage import (
     deserialize_stream_snapshot,
     normalize_published_versions,
     resolve_unpublished_filter,
-    validate_append_continuity,
     validate_lease_request,
 )
 
@@ -220,6 +219,7 @@ class PostgresLedgerStorage(LedgerStorage):
                     conninfo=self._conninfo,
                     min_size=self._min_size,
                     max_size=self._max_size,
+                    kwargs={"autocommit": True},
                     open=False,
                 )
             if not self._pool_opened:
@@ -233,6 +233,13 @@ class PostgresLedgerStorage(LedgerStorage):
                     raise
                 self._pool_opened = True
             return self._pool
+
+    @staticmethod
+    async def _execute_write(conn: Any, stmt: Any, params: tuple[Any, ...]) -> Any:
+        if getattr(conn, "autocommit", False):
+            return await conn.execute(stmt, params)
+        async with conn.transaction():
+            return await conn.execute(stmt, params)
 
     async def close(self) -> None:
         """Close the internally owned connection pool, leaving any injected pool open."""
@@ -279,71 +286,52 @@ class PostgresLedgerStorage(LedgerStorage):
 
         entries_tbl = self._tbl(sql, self.entries_table)
         heads_tbl = self._tbl(sql, self.heads_table)
-        select_head = sql.SQL(
-            "SELECT version, entry_hash FROM {tbl} "
-            "WHERE ledger_id = %s AND stream_key = %s "
-            "ORDER BY version DESC LIMIT 1"
-        ).format(tbl=entries_tbl)
-        insert_entry = sql.SQL(
-            "INSERT INTO {tbl} ("
+        append_cte = sql.SQL(
+            "WITH inserted AS ("
+            "INSERT INTO {entries} ("
             "ledger_id, stream_key, version, schema_version, allow_chain_reset, "
             "app_id, ledger_module_version, "
             "actor, notes, timestamp, prev_hash, payload, entry_hash, key_id, algorithm, signature"
-            ") VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s)"
-        ).format(tbl=entries_tbl)
-        upsert_head = sql.SQL(
+            ") VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s) "
+            "RETURNING ledger_id, stream_key, version, entry_hash"
+            ") "
             "INSERT INTO {heads} (ledger_id, stream_key, head_version, head_hash) "
-            "VALUES (%s, %s, %s, %s) "
+            "SELECT ledger_id, stream_key, version, entry_hash FROM inserted "
             "ON CONFLICT (ledger_id, stream_key) DO UPDATE "
             "SET head_version = GREATEST({heads}.head_version, EXCLUDED.head_version), "
             "head_hash = CASE WHEN EXCLUDED.head_version >= {heads}.head_version "
             "THEN EXCLUDED.head_hash ELSE {heads}.head_hash END, "
             "updated_at = NOW()"
-        ).format(heads=heads_tbl)
+        ).format(entries=entries_tbl, heads=heads_tbl)
+        params = (
+            ledger_id,
+            stream_key,
+            record.version,
+            record.schema_version,
+            record.allow_chain_reset,
+            record.app_id,
+            record.ledger_module_version,
+            record.actor,
+            record.notes,
+            record.timestamp,
+            record.prev_hash,
+            json.dumps(record.payload),
+            record.entry_hash,
+            record.key_id,
+            record.algorithm,
+            record.signature,
+        )
 
         pool = await self._get_pool()
         async with pool.connection() as conn:
-            async with conn.transaction():
-                await conn.execute(
-                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
-                    (f"{self.schema}/{self.table_prefix}/{ledger_id}/{stream_key}",),
-                )
-                cur = await conn.execute(select_head, (ledger_id, stream_key))
-                latest = await cur.fetchone()
-                current_head = None if latest is None else (latest[0], latest[1])
-                validate_append_continuity(stream_key, record, current_head)
-
-                try:
-                    await conn.execute(
-                        insert_entry,
-                        (
-                            ledger_id,
-                            stream_key,
-                            record.version,
-                            record.schema_version,
-                            record.allow_chain_reset,
-                            record.app_id,
-                            record.ledger_module_version,
-                            record.actor,
-                            record.notes,
-                            record.timestamp,
-                            record.prev_hash,
-                            json.dumps(record.payload),
-                            record.entry_hash,
-                            record.key_id,
-                            record.algorithm,
-                            record.signature,
-                        ),
-                    )
-                except Exception as exc:
-                    if isinstance(exc, UniqueViolation) or type(exc).__name__ == "UniqueViolation":
-                        raise ConcurrentWriteError(
-                            f"Concurrent update detected for stream {stream_key!r}; retry."
-                        ) from exc
-                    raise
-                await conn.execute(
-                    upsert_head, (ledger_id, stream_key, record.version, record.entry_hash)
-                )
+            try:
+                await self._execute_write(conn, append_cte, params)
+            except Exception as exc:
+                if isinstance(exc, UniqueViolation) or type(exc).__name__ == "UniqueViolation":
+                    raise ConcurrentWriteError(
+                        f"Concurrent update detected for stream {stream_key!r}; retry."
+                    ) from exc
+                raise
         return record
 
     async def mark_published(
@@ -414,11 +402,10 @@ class PostgresLedgerStorage(LedgerStorage):
         ).format(cur=cursors_tbl)
         pool = await self._get_pool()
         async with pool.connection() as conn:
-            async with conn.transaction():
-                cur = await conn.execute(
-                    stmt, (ledger_id, stream_key, owner, now + ttl_seconds, now)
-                )
-                row = await cur.fetchone()
+            cur = await self._execute_write(
+                conn, stmt, (ledger_id, stream_key, owner, now + ttl_seconds, now)
+            )
+            row = await cur.fetchone()
         return row is not None
 
     def _select_entries(self, sql: Any) -> Any:
@@ -557,11 +544,11 @@ class PostgresLedgerStorage(LedgerStorage):
         ).format(snaps=self._tbl(sql, self.snapshots_table))
         pool = await self._get_pool()
         async with pool.connection() as conn:
-            async with conn.transaction():
-                await conn.execute(
-                    stmt,
-                    (ledger_id, stream_key, snapshot.snapshot.version, snapshot.model_dump_json()),
-                )
+            await self._execute_write(
+                conn,
+                stmt,
+                (ledger_id, stream_key, snapshot.snapshot.version, snapshot.model_dump_json()),
+            )
 
     async def get_latest_snapshot(self, ledger_id: str, stream_key: str) -> StreamSnapshot | None:
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
