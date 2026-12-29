@@ -1348,18 +1348,25 @@ class TestCronVerifierAndReconcileGate(unittest.IsolatedAsyncioTestCase):
             reader = FileWormReader(log)
             to_thread_calls = 0
             orig_to_thread = asyncio.to_thread
+            entered = asyncio.Event()
+            release = asyncio.Event()
 
             async def _spy_to_thread(fn, *args, **kwargs):
                 nonlocal to_thread_calls
                 to_thread_calls += 1
+                entered.set()
+                await release.wait()
                 return await orig_to_thread(fn, *args, **kwargs)
 
             with patch("dapr_ledger.worm_readers.asyncio.to_thread", side_effect=_spy_to_thread):
-                results = await asyncio.gather(
-                    reader.discover_streams("app1", "orders"),
-                    reader.get_halt("app1", "orders", "s1"),
-                    reader.load_stream("app1", "orders", "s1"),
-                )
+                t1 = asyncio.create_task(reader.discover_streams("app1", "orders"))
+                await entered.wait()
+                t2 = asyncio.create_task(reader.get_halt("app1", "orders", "s1"))
+                t3 = asyncio.create_task(reader.load_stream("app1", "orders", "s1"))
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                release.set()
+                results = await asyncio.gather(t1, t2, t3)
                 self.assertEqual(to_thread_calls, 1)
                 self.assertEqual(results[0].stream_keys, ("s1",))
                 self.assertIsNone(results[1])

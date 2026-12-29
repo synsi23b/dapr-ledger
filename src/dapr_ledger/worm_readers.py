@@ -142,7 +142,7 @@ class FileWormReader(WormReader):
         self._checkpoints_path = Path(checkpoints_path)
         self._incidents_path = Path(incidents_path) if incidents_path is not None else None
         self._loaded = False
-        self._load_lock: asyncio.Lock | None = None
+        self._load_lock = asyncio.Lock()
         self._records: dict[tuple[str, str, str], dict[int, WormRecord]] = {}
         self._halts: dict[tuple[str, str, str], SecurityIncident] = {}
 
@@ -162,8 +162,6 @@ class FileWormReader(WormReader):
     async def _ensure_loaded(self) -> None:
         if self._loaded:
             return
-        if self._load_lock is None:
-            self._load_lock = asyncio.Lock()
         async with self._load_lock:
             if self._loaded:
                 return
