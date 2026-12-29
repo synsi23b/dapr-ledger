@@ -185,6 +185,8 @@ Signers implement the `Signer` protocol to produce 64-byte ES256 (`IEEE P1363`) 
 | `AllowlistPolicy` | `expected_start_version(app_id, ledger_id, stream_key)` | Return the configured start version pin or `None` for `"any"`. |
 | `AllowlistPolicy` | `reload(*, force=False)` | Reload allowlist JSON from disk and fail closed on errors. |
 | `AllowlistPolicy` | `allows_chain_reset(app_id, ledger_id)` | Return whether `chain_reset_ledgers` permits chain resets for this ledger. |
+| `AllowlistPolicy` | `allows_direct_reset(app_id, ledger_id, entry_hash)` | Return whether `chain_reset_ledgers` or pinned `historical_reset_hashes` permits a Direct-to-WORM reset. |
+| `AllowlistPolicy` | `enforce_receiver_restrictions()` | Atomically validate and permanently enable strict and `forbid_unsigned` checks on this policy and future reloads. |
 | `AllowlistPolicy` | `active_config()` | Return the active `AllowlistConfig`, triggering hot-reload if due. |
 | `AllowlistDecision` | `allow()` | Construct an allowed `AllowlistDecision`. |
 | `AllowlistDecision` | `deny(reason, detail)` | Construct a denied `AllowlistDecision` with reason and detail. |
@@ -490,10 +492,6 @@ Use Direct-to-WORM publishers in Mode B when you do not run a message broker or 
 
 When a write collides with an existing record, each publisher reads the existing record back. Identical signed content succeeds, and differing content raises `LedgerTamperedError` without advancing `mark_published`. Pair these publishers with `AzureBlobWormReader` (`checkpoints_container="checkpoints"`), `DaprStateWormReader` (`store_name="worm-statestore"`), or `FileWormReader(...)` during scheduled cron runs. Use `InMemoryWormPublisher` in unit tests.
 
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:0c4afc0a67b602422246ff91a7fc99f90e8627d9c8f7116ecab68cb7258e22fd -->
-
 ```python
 from dapr_ledger import LedgerRuntime, LocalSigner
 from dapr_ledger.testing import InMemoryLedgerStorage
@@ -544,7 +542,7 @@ A verification watermark is a mutable record (`VerificationWatermark`) of the ne
 - `DaprStateWatermarkStore(store_name="statestore")`: stores per-stream keys and an index with ETag concurrency.
 - `InMemoryWatermarkStore()`: stores watermarks in memory for unit tests.
 
-Pass `watermark_store=...` to `Reconciler(...)` so routine `verify(...)` calls read only new entries after the watermark plus one rollback probe.
+Pass `watermark_store=...` to `Reconciler(...)` so routine `verify(...)` calls verify the watermarked WORM record, read new entries after the watermark, and issue one rollback probe.
 
 ```python
 from dapr_ledger import Reconciler
@@ -626,8 +624,6 @@ await resolver.close()
 Use `NoopSigner` and `NoopKeyResolver` only in Mode B (Direct-to-WORM) when cloud RBAC locks who can write to each WORM container. Producers can pass `signer=NoopSigner()` or `signer=None` to `Ledger`, `LedgerRuntime.create`, or `dapr_ledger.configure`. Omitting `signer` still raises `TypeError`.
 
 In the allowlist, set `"allow_unsigned": true` on the app entry instead of putting `"none"` inside `key_ids`. Non-`NoopKeyResolver` instances always reject `algorithm="none"` with `unsupported_algorithm`. The Mode A reference server refuses to start with `NoopKeyResolver`, `KEY_RESOLVER_BACKEND=none`, or `allow_unsigned: true` unless `DAPR_LEDGER_INSECURE_DEV=1` is set. When embedding `CheckpointReceiver`, supply a signing-key resolver and build the policy with `strict=True, forbid_unsigned=True` to enforce these allowlist checks at startup and on reload.
-
-<!-- /coderabbit-ai-generated:v1 -->
 
 ```python
 from dapr_ledger import LedgerRuntime, NoopKeyResolver, NoopSigner

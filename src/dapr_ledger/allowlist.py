@@ -66,13 +66,14 @@ class AllowlistPolicy:
         *,
         source_path: Path | str | None = None,
         reload_interval_seconds: float | None = None,
-        strict: bool = False,
+        strict: bool | None = None,
         forbid_unsigned: bool = False,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        self._strict = strict
+        self._strict_initial = bool(strict)
+        self._strict = True if strict is None else strict
         self._forbid_unsigned = forbid_unsigned
-        self._validate_config(config)
+        self._validate_config(config, strict=self._strict_initial)
         path = Path(source_path) if source_path is not None else None
         self._reloader: FailClosedReloader[AllowlistConfig] = FailClosedReloader(
             initial=config,
@@ -88,21 +89,30 @@ class AllowlistPolicy:
             ),
         )
 
-    def _validate_config(self, cfg: AllowlistConfig) -> None:
-        if self._strict and cfg.allow_all_local and not cfg.apps:
+    def _validate_config(
+        self,
+        cfg: AllowlistConfig,
+        *,
+        strict: bool | None = None,
+        forbid_unsigned: bool | None = None,
+    ) -> None:
+        use_strict = self._strict if strict is None else strict
+        use_forbid = self._forbid_unsigned if forbid_unsigned is None else forbid_unsigned
+        if use_strict and cfg.allow_all_local and not cfg.apps:
             raise ValueError(
                 "allow_all_local without apps accepts any producer; "
                 "use AllowlistPolicy.from_env_insecure_dev() for local development"
             )
-        if self._forbid_unsigned and any(e.allow_unsigned for e in cfg.apps.values()):
+        if use_forbid and any(e.allow_unsigned for e in cfg.apps.values()):
             raise ValueError("allowlist sets allow_unsigned=true (rejected when forbid_unsigned)")
 
     def enforce_receiver_restrictions(self) -> None:
         """Permanently apply production receiver checks to this policy and future reloads."""
         with self._reloader.lock:
+            self._validate_config(self.config, strict=True, forbid_unsigned=True)
+            self._strict_initial = True
             self._strict = True
             self._forbid_unsigned = True
-            self._validate_config(self.config)
 
     def _load_from_disk(self, path: Path) -> AllowlistConfig:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -132,8 +142,9 @@ class AllowlistPolicy:
 
     @config.setter
     def config(self, value: AllowlistConfig) -> None:
-        self._validate_config(value)
-        self._reloader.set(value)
+        with self._reloader.lock:
+            self._validate_config(value)
+            self._reloader.set(value)
 
     def reload(self, *, force: bool = False) -> bool:
         """Reload allowlist JSON from disk if changed, failing closed to last known-good."""

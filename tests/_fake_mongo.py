@@ -97,12 +97,14 @@ class FakeAsyncCollection:
                     return False
                 if op == "$nin" and doc_val in value:
                     return False
-                if op in ("$gt", "$gte", "$lte"):
+                if op in ("$gt", "$gte", "$lt", "$lte"):
                     if not isinstance(doc_val, type(value)) or isinstance(doc_val, bool):
                         return False
                     if op == "$gt" and doc_val <= value:
                         return False
                     if op == "$gte" and doc_val < value:
+                        return False
+                    if op == "$lt" and doc_val >= value:
                         return False
                     if op == "$lte" and doc_val > value:
                         return False
@@ -234,11 +236,28 @@ class FakeAsyncCollection:
                 return UpdateResult(1)
         if not upsert:
             return UpdateResult(0)
-        new_doc = {k: copy.deepcopy(v) for k, v in filt.items() if k != "$or"}
+        new_doc = {
+            k: copy.deepcopy(v)
+            for k, v in filt.items()
+            if k != "$or" and not (isinstance(v, dict) and any(sk.startswith("$") for sk in v))
+        }
         for k, v in (update.get("$set") or {}).items():
             self._set_field(new_doc, k, v)
         for k, v in (update.get("$max") or {}).items():
             new_doc[k] = copy.deepcopy(v)
+        for keys, unique in self.indexes:
+            if not unique:
+                continue
+            key_tuple = tuple(self._get_field(new_doc, k) for k, _ in keys)
+            if any(
+                tuple(self._get_field(existing, k) for k, _ in keys) == key_tuple
+                for existing in self.docs
+            ):
+                raise DuplicateKeyError("E11000 duplicate key error")
+        if not self.indexes:
+            doc_key = self._unique_key(new_doc)
+            if any(self._unique_key(existing) == doc_key for existing in self.docs):
+                raise DuplicateKeyError("E11000 duplicate key error")
         new_doc["_id"] = f"oid-{len(self.docs) + 1}"
         self.docs.append(new_doc)
         return UpdateResult(0)

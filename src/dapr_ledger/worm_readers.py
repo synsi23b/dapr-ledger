@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Collection, Mapping, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -141,25 +142,40 @@ class FileWormReader(WormReader):
         self._checkpoints_path = Path(checkpoints_path)
         self._incidents_path = Path(incidents_path) if incidents_path is not None else None
         self._loaded = False
+        self._load_lock: asyncio.Lock | None = None
         self._records: dict[tuple[str, str, str], dict[int, WormRecord]] = {}
         self._halts: dict[tuple[str, str, str], SecurityIncident] = {}
 
-    def _ensure_loaded(self) -> None:
-        if self._loaded:
-            return
+    def _load_sync(
+        self,
+    ) -> tuple[
+        dict[tuple[str, str, str], dict[int, WormRecord]],
+        dict[tuple[str, str, str], SecurityIncident],
+    ]:
         batch = decode_worm_jsonl(
             self._checkpoints_path,
             incidents_path=self._incidents_path,
             include_halts=True,
         )
-        self._records = batch.index_strict()
-        self._halts = dict(batch.halts)
-        self._loaded = True
+        return batch.index_strict(), dict(batch.halts)
+
+    async def _ensure_loaded(self) -> None:
+        if self._loaded:
+            return
+        if self._load_lock is None:
+            self._load_lock = asyncio.Lock()
+        async with self._load_lock:
+            if self._loaded:
+                return
+            records, halts = await asyncio.to_thread(self._load_sync)
+            self._records = records
+            self._halts = halts
+            self._loaded = True
 
     async def discover_streams(self, app_id: str, ledger_id: str) -> DiscoveredStreams:
         app_clean = validate_identifier(app_id, field_name="app_id")
         ledger_clean = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
-        self._ensure_loaded()
+        await self._ensure_loaded()
         keys = {
             sid[2]
             for sid in (*self._records.keys(), *self._halts.keys())
@@ -170,7 +186,7 @@ class FileWormReader(WormReader):
     async def get_halt(
         self, app_id: str, ledger_id: str, stream_key: str
     ) -> SecurityIncident | None:
-        self._ensure_loaded()
+        await self._ensure_loaded()
         return self._halts.get((app_id, ledger_id, stream_key))
 
     async def load_stream(
@@ -181,7 +197,7 @@ class FileWormReader(WormReader):
         *,
         probe_versions: Sequence[int] = (),
     ) -> LoadedWormStream:
-        self._ensure_loaded()
+        await self._ensure_loaded()
         sid = (app_id, ledger_id, stream_key)
         by_ver = self._records.get(sid, {})
         records = tuple(by_ver[v] for v in sorted(by_ver))
@@ -204,7 +220,9 @@ async def verify_worm_jsonl(
     allowed_key_ids: Collection[str] | None = None,
 ) -> WormVerificationReport:
     """Verify a FileCheckpointStorage `checkpoints.jsonl` WORM log offline."""
-    batch = decode_worm_jsonl(path, app_id=app_id, ledger_id=ledger_id, stream_key=stream_key)
+    batch = await asyncio.to_thread(
+        decode_worm_jsonl, path, app_id=app_id, ledger_id=ledger_id, stream_key=stream_key
+    )
     return await verify_decoded_batch(
         batch,
         key_resolver=key_resolver,

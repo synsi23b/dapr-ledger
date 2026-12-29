@@ -461,7 +461,9 @@ def create_app(
 
     Requires APP_API_TOKEN (or an explicit non-empty app_api_token argument) in all modes,
     including DAPR_LEDGER_INSECURE_DEV=1. Refuses other insecure settings (in-memory storage,
-    dev auth modes) unless DAPR_LEDGER_INSECURE_DEV=1 is set.
+    dev auth modes) unless DAPR_LEDGER_INSECURE_DEV=1 is set. When DAPR_LEDGER_INSECURE_DEV is
+    not set, calls ``policy.enforce_receiver_restrictions()`` on any injected ``policy`` so
+    subsequent reloads and updates remain locked down.
     """
     cfg = config or ReferenceConfig.from_env()
     raw_app_api_token = app_api_token if app_api_token is not None else cfg.app_api_token

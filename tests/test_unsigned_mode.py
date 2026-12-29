@@ -395,6 +395,46 @@ class TestUnsignedPrimitives(unittest.IsolatedAsyncioTestCase):
             path.write_text('{"apps":{"orders":{"ledgers":["sales"]}}}')
             self.assertEqual(policy.active_config().apps["orders"].ledgers, ["sales"])
 
+            # Default AllowlistPolicy(...) allows initial allow_all_local but rejects it on reload
+            dev_path = Path(tmp) / "dev_policy.json"
+            dev_path.write_text('{"allow_all_local":true,"apps":{}}')
+            default_pol = AllowlistPolicy(
+                AllowlistConfig(allow_all_local=True),
+                source_path=dev_path,
+                reload_interval_seconds=0,
+            )
+            default_pol.config = AllowlistConfig(
+                apps={"orders": AppAllowlistEntry(ledgers=["sales"], key_ids=["k1"])}
+            )
+            dev_path.write_text('{"allow_all_local":true,"apps":{}}')
+            self.assertFalse(default_pol.active_config().allow_all_local)
+
+            # Explicit strict=False allows reloading allow_all_local without apps
+            lax_pol = AllowlistPolicy(
+                AllowlistConfig(allow_all_local=True),
+                source_path=dev_path,
+                reload_interval_seconds=0,
+                strict=False,
+            )
+            lax_pol.config = AllowlistConfig(
+                apps={"orders": AppAllowlistEntry(ledgers=["sales"], key_ids=["k1"])}
+            )
+            dev_path.write_text('{"allow_all_local":true,"apps":{},"expected_start_versions":{}}')
+            self.assertTrue(lax_pol.active_config().allow_all_local)
+
+            # enforce_receiver_restrictions() is atomic on invalid config
+            bad_pol = AllowlistPolicy(
+                AllowlistConfig(
+                    apps={"orders": AppAllowlistEntry(ledgers=["sales"], allow_unsigned=True)}
+                ),
+                strict=False,
+                forbid_unsigned=False,
+            )
+            with self.assertRaisesRegex(ValueError, "allow_unsigned"):
+                bad_pol.enforce_receiver_restrictions()
+            self.assertFalse(bad_pol._strict)
+            self.assertFalse(bad_pol._forbid_unsigned)
+
         cfg_dev = ReferenceConfig(
             storage_backend="memory",
             auth=AuthConfig(mode="local"),

@@ -78,6 +78,7 @@ from dapr_ledger.watermark import (
     WatermarkAnchor,
     WatermarkStore,
     advance_watermark,
+    verify_watermark_tail_anchor,
 )
 from dapr_ledger.worm import (
     CursorTipWormReader,
@@ -737,33 +738,20 @@ class Reconciler:
                 producer_head_version=prod_ver,
             )
 
-        # Load and verify WORM tail FIRST so Direct-to-WORM Chain Resets are normalized
-        # before inspecting worm_reset_versions.
-        tail = await worm_reader.load_stream_tail(
-            *sid, after_version=wm_ver, through_version=prod_ver
-        )
-        tail_records = tail.records
-        missing_worm = tail.missing_versions
-        is_direct = (
-            isinstance(tail_records[0], LedgerEntryAppendedEvent)
-            if tail_records
-            else watermark.verified_checkpoint_hash is None
-        )
-        worm_check = await verify_stream_checkpoints(
-            tail_records,
-            app_id=self._app_id,
-            ledger_id=ledger_id,
-            stream_key=stream_key,
-            key_resolver=self._key_resolver,
-            allowed_key_ids=self._allowed_key_ids,
-            policy=self._policy,
-            anchor=(wm_ver, watermark.verified_entry_hash, watermark.verified_checkpoint_hash),
+        (
+            obs_anchor,
+            is_direct,
+            worm_check,
+            missing_worm,
+            worm_tamper,
+        ) = await self._load_incremental_worm_tail(
+            ledger_id,
+            stream_key,
+            watermark=watermark,
+            prod_ver=prod_ver,
+            worm_reader=worm_reader,
         )
         worm_by_ver = worm_check.records_by_version
-        worm_tamper = [
-            *(f"missing_worm_checkpoint:v{v}" for v in missing_worm),
-            *worm_check.all_reasons,
-        ]
         worm_resets = frozenset(v for v, rec in worm_by_ver.items() if rec.chain_reset)
         w_tip = max(worm_by_ver, default=wm_ver)
         w_tip_rec = worm_by_ver.get(w_tip)
@@ -816,7 +804,15 @@ class Reconciler:
             allow_chain_reset=allow_reset,
             start_version=verify_start,
         )
-        worm_hashes: dict[int, str] = {wm_ver: watermark.verified_entry_hash}
+        anchor_eh = (
+            obs_anchor.entry_hash if obs_anchor is not None else watermark.verified_entry_hash
+        )
+        anchor_cp = (
+            obs_anchor.checkpoint_hash
+            if obs_anchor is not None
+            else watermark.verified_checkpoint_hash
+        )
+        worm_hashes: dict[int, str] = {wm_ver: anchor_eh}
         for v, rec in worm_by_ver.items():
             worm_hashes[v] = rec.entry_hash
 
@@ -826,17 +822,11 @@ class Reconciler:
             stream_key=stream_key,
             policy_status=pol,
             worm_head_version=w_tip,
-            worm_head_entry_hash=(
-                w_tip_rec.entry_hash if w_tip_rec is not None else watermark.verified_entry_hash
-            ),
+            worm_head_entry_hash=w_tip_rec.entry_hash if w_tip_rec is not None else anchor_eh,
             worm_head_checkpoint_hash=(
                 None
                 if is_direct
-                else (
-                    w_tip_rec.checkpoint_hash
-                    if w_tip_rec is not None
-                    else watermark.verified_checkpoint_hash
-                )
+                else (w_tip_rec.checkpoint_hash if w_tip_rec is not None else anchor_cp)
             ),
             is_direct_records=is_direct,
             worm_hashes=worm_hashes,
@@ -845,7 +835,7 @@ class Reconciler:
             worm_tamper_reasons=tuple(worm_tamper),
             missing_worm_versions=tuple(missing_worm),
             worm_reset_versions=worm_resets,
-            watermark_anchor=base_anchor,
+            watermark_anchor=obs_anchor,
             producer_head_version=prod_ver,
             producer_head_entry_hash=prod_hash,
             producer_docs=prod_by_ver,
@@ -854,6 +844,51 @@ class Reconciler:
             unversioned_producer_reasons=unversioned,
             producer_is_reset=prod_is_reset,
         )
+
+    async def _load_incremental_worm_tail(
+        self,
+        ledger_id: str,
+        stream_key: str,
+        *,
+        watermark: VerificationWatermark,
+        prod_ver: int,
+        worm_reader: TailWormReader,
+    ) -> tuple[WatermarkAnchor | None, bool, Any, tuple[int, ...], list[str]]:
+        wm_ver = watermark.verified_version
+        tail = await worm_reader.load_stream_tail(
+            self._app_id, ledger_id, stream_key, after_version=wm_ver - 1, through_version=prod_ver
+        )
+        tail_info = await verify_watermark_tail_anchor(
+            tail.records,
+            tail.missing_versions,
+            watermark=watermark,
+            app_id=self._app_id,
+            ledger_id=ledger_id,
+            stream_key=stream_key,
+            key_resolver=self._key_resolver,
+            allowed_key_ids=self._allowed_key_ids,
+            policy=self._policy,
+        )
+        tail_records, missing_worm, obs_anchor, is_direct, anchor_tamper = tail_info
+        eff = obs_anchor or WatermarkAnchor(
+            wm_ver, watermark.verified_entry_hash, watermark.verified_checkpoint_hash
+        )
+        worm_check = await verify_stream_checkpoints(
+            tail_records,
+            app_id=self._app_id,
+            ledger_id=ledger_id,
+            stream_key=stream_key,
+            key_resolver=self._key_resolver,
+            allowed_key_ids=self._allowed_key_ids,
+            policy=self._policy,
+            anchor=(eff.version, eff.entry_hash, eff.checkpoint_hash),
+        )
+        worm_tamper = [
+            *(f"missing_worm_checkpoint:v{v}" for v in missing_worm),
+            *anchor_tamper,
+            *worm_check.all_reasons,
+        ]
+        return obs_anchor, is_direct, worm_check, missing_worm, worm_tamper
 
     async def _acquire_cursor_tip(
         self,

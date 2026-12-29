@@ -63,10 +63,12 @@ from dapr_ledger.testing import (  # noqa: E402
     InMemoryEventPublisher,
     InMemoryLedgerStorage,
 )
+from dapr_ledger.watermark import InMemoryWatermarkStore  # noqa: E402
 from dapr_ledger.worm import (  # noqa: E402
     DEFAULT_WORM_KEY_PREFIX,
     direct_event_to_checkpoint,
     parse_worm_record,
+    probe_full_stream,
     worm_state_key,
 )
 from dapr_ledger.worm_publisher import (  # noqa: E402
@@ -692,8 +694,20 @@ class TestDualFormatVerification(unittest.IsolatedAsyncioTestCase):
             policy=no_reset_policy,
         )
         self.assertTrue(any("chain_reset_not_allowed" in r for r in rep_deny.all_reasons))
-        no_reset_policy.config.apps["app1"].historical_reset_hashes = frozenset(
-            {reset_ev2.entry_hash}
+        sealed_policy = AllowlistPolicy(
+            AllowlistConfig.model_validate_json(
+                json.dumps(
+                    {
+                        "apps": {
+                            "app1": {
+                                "ledgers": ["orders"],
+                                "key_ids": [self.signer.key_id],
+                                "historical_reset_hashes": [reset_ev2.entry_hash],
+                            }
+                        }
+                    }
+                )
+            )
         )
         sealed = await verify_stream_checkpoints(
             [reset_ev1, reset_ev2],
@@ -701,9 +715,64 @@ class TestDualFormatVerification(unittest.IsolatedAsyncioTestCase):
             ledger_id="orders",
             stream_key="s1",
             key_resolver=self.resolver,
-            policy=no_reset_policy,
+            policy=sealed_policy,
         )
         self.assertTrue(sealed.report.valid, sealed.all_reasons)
+        for bad_hash in ("", "A" * 64, "a" * 63, "g" * 64):
+            with self.assertRaises(ValidationError):
+                AllowlistConfig.model_validate(
+                    {
+                        "apps": {
+                            "app1": {
+                                "ledgers": ["orders"],
+                                "historical_reset_hashes": [bad_hash],
+                            }
+                        }
+                    }
+                )
+        with self.assertRaises(ValidationError):
+            AllowlistConfig.model_validate(
+                {"apps": {"app1": {"allow_chain_reset_ledgers": ["orders"]}}}
+            )
+        with self.assertRaises(ValidationError):
+            AllowlistConfig.model_validate({"unknown_key": True})
+
+        # Subsequent unpinned reset on the same sealed stream is still rejected
+        clean_v1_v2 = copy.deepcopy(store.docs["orders"][:2])
+        store.docs["orders"][1]["payload"] = {"seq": 888}
+        await ledger.append({"seq": 3}, actor="a", notes="reset2", stream_key="s1")
+        await ledger.flush()
+        reset_ev3 = pub.events[2]
+        unpinned = await verify_stream_checkpoints(
+            [reset_ev1, reset_ev2, reset_ev3],
+            app_id="app1",
+            ledger_id="orders",
+            stream_key="s1",
+            key_resolver=self.resolver,
+            policy=sealed_policy,
+        )
+        self.assertFalse(unpinned.report.valid)
+        self.assertTrue(any("chain_reset_not_allowed" in r for r in unpinned.all_reasons))
+
+        # Reconciler.verify (full & incremental) accepts sealed historical_reset_hashes
+        wm_pub = InMemoryWormPublisher()
+        await wm_pub.publish("t", reset_ev1)
+        await wm_pub.publish("t", reset_ev2)
+        wm_store = InMemoryWatermarkStore()
+        rec_store = InMemoryLedgerStorage()
+        rec_store.docs["orders"] = clean_v1_v2
+        rec = Reconciler(
+            app_id="app1",
+            producer_storage=rec_store,
+            worm_reader=wm_pub,
+            key_resolver=self.resolver,
+            policy=sealed_policy,
+            watermark_store=wm_store,
+        )
+        full_ok = await rec.verify(["orders"], full_verify=True)
+        self.assertTrue(full_ok.ok, full_ok.ledgers[0].streams)
+        inc_ok = await rec.verify(["orders"])
+        self.assertTrue(inc_ok.ok, inc_ok.ledgers[0].streams)
 
         # Direct prev_hash_mismatch & version_gap
         rep_mismatch = await verify_stream_checkpoints(
@@ -1233,6 +1302,76 @@ class TestCronVerifierAndReconcileGate(unittest.IsolatedAsyncioTestCase):
 
         # Ensure json dumps cleanly for helper sanity
         self.assertEqual(json.loads(json.dumps({"ok": True})), {"ok": True})
+
+    async def test_sparse_probe_span_fails_fast_and_jsonl_loads_off_loop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            signer = LocalSigner(root / "k.pem")
+            resolver = LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
+            store = InMemoryLedgerStorage()
+            pub = InMemoryEventPublisher()
+            ledger = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="stream_key",
+                storage=store,
+                signer=signer,
+                publisher=pub,
+            )
+            await ledger.append({"seq": 1}, actor="a", notes="v1", stream_key="s1")
+            await ledger.flush()
+            ev1 = pub.events[0]
+            ev_far = ev1.model_copy(
+                update={"entry": ev1.entry.model_copy(update={"version": 10_000_000})}
+            )
+            by_ver = {1: ev1, 10_000_000: ev_far}
+            calls: list[int] = []
+
+            async def _fetch(ver: int):
+                calls.append(ver)
+                return by_ver.get(ver)
+
+            with self.assertRaises(StorageUnavailableError):
+                await probe_full_stream(
+                    _fetch,
+                    app_id="app1",
+                    ledger_id="orders",
+                    stream_key="s1",
+                    seed_versions=(1, 10_000_000),
+                    max_probes=5,
+                )
+            self.assertLessEqual(len(calls), 5)
+
+            # FileWormReader offloads decoding and deduplicates concurrent callers
+            log = root / "events.jsonl"
+            log.write_text(ev1.model_dump_json() + "\n", encoding="utf-8")
+            reader = FileWormReader(log)
+            to_thread_calls = 0
+            orig_to_thread = asyncio.to_thread
+
+            async def _spy_to_thread(fn, *args, **kwargs):
+                nonlocal to_thread_calls
+                to_thread_calls += 1
+                return await orig_to_thread(fn, *args, **kwargs)
+
+            with patch("dapr_ledger.worm_readers.asyncio.to_thread", side_effect=_spy_to_thread):
+                results = await asyncio.gather(
+                    reader.discover_streams("app1", "orders"),
+                    reader.get_halt("app1", "orders", "s1"),
+                    reader.load_stream("app1", "orders", "s1"),
+                )
+                self.assertEqual(to_thread_calls, 1)
+                self.assertEqual(results[0].stream_keys, ("s1",))
+                self.assertIsNone(results[1])
+                self.assertEqual(len(results[2].records), 1)
+                # Cached second call does not spawn another thread
+                await reader.get_halt("app1", "orders", "s1")
+                self.assertEqual(to_thread_calls, 1)
+
+                # verify_worm_jsonl also offloads decode_worm_jsonl
+                rep = await verify_worm_jsonl(log, key_resolver=resolver)
+                self.assertTrue(rep.valid)
+                self.assertEqual(to_thread_calls, 2)
 
 
 if __name__ == "__main__":

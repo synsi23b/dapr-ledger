@@ -227,6 +227,30 @@ class TestReconcileEval(unittest.TestCase):
         self.assertEqual(dec.status, "tampered")
         self.assertEqual(dec.reasons, ("missing_worm_checkpoint:v1",))
 
+        wm_v1 = VerificationWatermark(
+            app_id="app1",
+            ledger_id="orders",
+            stream_key="s1",
+            verified_version=1,
+            verified_entry_hash="expected-h1",
+            verified_checkpoint_hash="cp1",
+            verified_at="2026-01-01T00:00:00Z",
+        )
+        ev_missing_wm_fork = StreamEvidence(
+            app_id="app1",
+            ledger_id="orders",
+            stream_key="s1",
+            policy_status=_CLEAN,
+            worm_head_version=2,
+            missing_worm_versions=(1,),
+            producer_head_version=1,
+            producer_docs={1: {"entry_hash": "forked-h1"}},
+        )
+        dec_wm_fork = evaluate_stream(ev_missing_wm_fork, intent="verify", watermark=wm_v1)
+        self.assertFalse(dec_wm_fork.can_proceed)
+        self.assertEqual(dec_wm_fork.status, "fork_detected")
+        self.assertEqual(dec_wm_fork.reasons, ("fork_detected:v1",))
+
         ev_halted = StreamEvidence(
             app_id="app1",
             ledger_id="orders",

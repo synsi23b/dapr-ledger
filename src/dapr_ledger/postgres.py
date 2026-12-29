@@ -75,6 +75,89 @@ def _row_to_stored_entry(row: tuple[Any, ...]) -> StoredEntry:
     return deserialize_stored_entry(data)
 
 
+def _build_append_cte(
+    sql: Any,
+    entries_tbl: Any,
+    heads_tbl: Any,
+    ledger_id: str,
+    stream_key: str,
+    record: StoredLedgerEntry,
+) -> tuple[Any, tuple[Any, ...]]:
+    is_reset = record.allow_chain_reset and record.prev_hash is None and record.version > 1
+    is_genesis = not is_reset and record.version == 1 and record.prev_hash is None
+    if not is_reset and not is_genesis and (record.version < 2 or not record.prev_hash):
+        raise ConcurrentWriteError(f"Concurrent update detected for stream {stream_key!r}; retry.")
+    if is_reset:
+        claim_cte = sql.SQL(
+            "WITH claimed AS ("
+            "INSERT INTO {heads} (ledger_id, stream_key, head_version, head_hash) "
+            "VALUES (%s, %s, %s, %s) "
+            "ON CONFLICT (ledger_id, stream_key) DO UPDATE "
+            "SET head_version = EXCLUDED.head_version, "
+            "head_hash = EXCLUDED.head_hash, "
+            "updated_at = NOW() "
+            "WHERE {heads}.head_version < EXCLUDED.head_version "
+            "RETURNING ledger_id)"
+        ).format(heads=heads_tbl)
+        claim_params: tuple[Any, ...] = (ledger_id, stream_key, record.version, record.entry_hash)
+    elif is_genesis:
+        claim_cte = sql.SQL(
+            "WITH claimed AS ("
+            "INSERT INTO {heads} (ledger_id, stream_key, head_version, head_hash) "
+            "VALUES (%s, %s, %s, %s) "
+            "ON CONFLICT (ledger_id, stream_key) DO NOTHING "
+            "RETURNING ledger_id)"
+        ).format(heads=heads_tbl)
+        claim_params = (ledger_id, stream_key, record.version, record.entry_hash)
+    else:
+        claim_cte = sql.SQL(
+            "WITH claimed AS ("
+            "UPDATE {heads} "
+            "SET head_version = %s, head_hash = %s, updated_at = NOW() "
+            "WHERE ledger_id = %s AND stream_key = %s "
+            "AND head_version = %s AND head_hash = %s "
+            "RETURNING ledger_id)"
+        ).format(heads=heads_tbl)
+        claim_params = (
+            record.version,
+            record.entry_hash,
+            ledger_id,
+            stream_key,
+            record.version - 1,
+            record.prev_hash,
+        )
+    stmt = claim_cte + sql.SQL(
+        ", inserted AS ("
+        "INSERT INTO {entries} ("
+        "ledger_id, stream_key, version, schema_version, allow_chain_reset, "
+        "app_id, ledger_module_version, "
+        "actor, notes, timestamp, prev_hash, payload, entry_hash, key_id, algorithm, signature"
+        ") SELECT %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s "
+        "FROM claimed "
+        "RETURNING version"
+        ") SELECT version FROM inserted"
+    ).format(entries=entries_tbl)
+    entry_params = (
+        ledger_id,
+        stream_key,
+        record.version,
+        record.schema_version,
+        record.allow_chain_reset,
+        record.app_id,
+        record.ledger_module_version,
+        record.actor,
+        record.notes,
+        record.timestamp,
+        record.prev_hash,
+        json.dumps(record.payload),
+        record.entry_hash,
+        record.key_id,
+        record.algorithm,
+        record.signature,
+    )
+    return stmt, (*claim_params, *entry_params)
+
+
 class PostgresLedgerStorage(LedgerStorage):
     """Transactional PostgreSQL LedgerStorage with immutable entries and two-head cursors.
 
@@ -286,52 +369,25 @@ class PostgresLedgerStorage(LedgerStorage):
 
         entries_tbl = self._tbl(sql, self.entries_table)
         heads_tbl = self._tbl(sql, self.heads_table)
-        append_cte = sql.SQL(
-            "WITH inserted AS ("
-            "INSERT INTO {entries} ("
-            "ledger_id, stream_key, version, schema_version, allow_chain_reset, "
-            "app_id, ledger_module_version, "
-            "actor, notes, timestamp, prev_hash, payload, entry_hash, key_id, algorithm, signature"
-            ") VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s) "
-            "RETURNING ledger_id, stream_key, version, entry_hash"
-            ") "
-            "INSERT INTO {heads} (ledger_id, stream_key, head_version, head_hash) "
-            "SELECT ledger_id, stream_key, version, entry_hash FROM inserted "
-            "ON CONFLICT (ledger_id, stream_key) DO UPDATE "
-            "SET head_version = GREATEST({heads}.head_version, EXCLUDED.head_version), "
-            "head_hash = CASE WHEN EXCLUDED.head_version >= {heads}.head_version "
-            "THEN EXCLUDED.head_hash ELSE {heads}.head_hash END, "
-            "updated_at = NOW()"
-        ).format(entries=entries_tbl, heads=heads_tbl)
-        params = (
-            ledger_id,
-            stream_key,
-            record.version,
-            record.schema_version,
-            record.allow_chain_reset,
-            record.app_id,
-            record.ledger_module_version,
-            record.actor,
-            record.notes,
-            record.timestamp,
-            record.prev_hash,
-            json.dumps(record.payload),
-            record.entry_hash,
-            record.key_id,
-            record.algorithm,
-            record.signature,
+        append_cte, params = _build_append_cte(
+            sql, entries_tbl, heads_tbl, ledger_id, stream_key, record
         )
 
         pool = await self._get_pool()
         async with pool.connection() as conn:
             try:
-                await self._execute_write(conn, append_cte, params)
+                cur = await self._execute_write(conn, append_cte, params)
+                claimed = await cur.fetchone()
             except Exception as exc:
                 if isinstance(exc, UniqueViolation) or type(exc).__name__ == "UniqueViolation":
                     raise ConcurrentWriteError(
                         f"Concurrent update detected for stream {stream_key!r}; retry."
                     ) from exc
                 raise
+        if claimed is None:
+            raise ConcurrentWriteError(
+                f"Concurrent update detected for stream {stream_key!r}; retry."
+            )
         return record
 
     async def mark_published(

@@ -13,8 +13,6 @@ reviews:
   # Exclude playground, lockfiles, and build artifacts
   path_filters:
     - "!playground/**"
-    - "!tools/**"
-    - "!scripts/**"
     - "!**/__pycache__/**"
     - "!**/*.egg-info/**"
     - "!dist/**"

@@ -4,10 +4,10 @@ import asyncio
 import json
 import threading
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, Protocol, Self
+from typing import TYPE_CHECKING, Any, Literal, Protocol, Self
 
 import httpx2
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -28,8 +28,17 @@ from dapr_ledger.errors import (
 )
 from dapr_ledger.file_storage import atomic_write_bytes, file_lock
 from dapr_ledger.jcs import MAX_SAFE_INT
-from dapr_ledger.models import validate_identifier
+from dapr_ledger.models import (
+    CheckpointRecord,
+    LedgerEntryAppendedEvent,
+    validate_identifier,
+)
+from dapr_ledger.signing import KeyResolver
 from dapr_ledger.storage import encode_storage_segment, stream_blob_prefix
+from dapr_ledger.verification import safe_compute_checkpoint_hash, verify_entry
+
+if TYPE_CHECKING:
+    from dapr_ledger.allowlist import AllowlistPolicy
 
 DEFAULT_WATERMARK_KEY_PREFIX = "dapr-ledger-wm"
 _MAX_CAS_RETRIES = 5
@@ -160,6 +169,114 @@ def verify_against_watermark(
             reasons=(f"fork_detected:v{wm_ver}",),
         )
     return WatermarkCheckResult(ok=True)
+
+
+async def verify_watermark_anchor_record(
+    record: CheckpointRecord | LedgerEntryAppendedEvent | None,
+    *,
+    watermark: VerificationWatermark,
+    app_id: str,
+    ledger_id: str,
+    stream_key: str,
+    key_resolver: KeyResolver,
+    allowed_key_ids: Collection[str] | None = None,
+    policy: AllowlistPolicy | None = None,
+) -> tuple[WatermarkAnchor | None, tuple[str, ...]]:
+    """Verify the WORM record at watermark.verified_version against keys, hashes, and policy."""
+    if record is None:
+        return None, ()
+    entry = record.entry
+    ver = watermark.verified_version
+    reasons: list[str] = []
+    if (entry.app_id, entry.ledger_id, entry.stream_key, entry.version) != (
+        app_id,
+        ledger_id,
+        stream_key,
+        ver,
+    ):
+        reasons.append(f"v{ver}:context_mismatch")
+    is_direct = isinstance(record, LedgerEntryAppendedEvent)
+    if not is_direct:
+        expected_cp = safe_compute_checkpoint_hash(
+            entry_hash=record.entry_hash,
+            prev_checkpoint_hash=record.prev_checkpoint_hash,
+            start_version=record.start_version,
+            key_id=record.key_id,
+            algorithm=record.algorithm,
+            signature=record.signature,
+            chain_reset=record.chain_reset,
+        )
+        if expected_cp is None or record.checkpoint_hash != expected_cp:
+            reasons.append(f"v{ver}:checkpoint_hash_mismatch")
+    if policy is not None:
+        decision = policy.is_authorized(app_id, ledger_id, record.key_id)
+        if not decision:
+            reasons.append(f"v{ver}:{decision.detail or 'unauthorized_producer'}")
+    check = await verify_entry(
+        entry,
+        entry_hash=record.entry_hash,
+        key_id=record.key_id,
+        algorithm=record.algorithm,
+        signature=record.signature,
+        key_resolver=key_resolver,
+        allowed_key_ids=frozenset(allowed_key_ids) if allowed_key_ids is not None else None,
+    )
+    reasons.extend(f"v{ver}:{r}" for r in check.tamper_reasons)
+    anchor = WatermarkAnchor(
+        version=ver,
+        entry_hash=record.entry_hash,
+        checkpoint_hash=None if is_direct else record.checkpoint_hash,
+    )
+    return anchor, tuple(reasons)
+
+
+async def verify_watermark_tail_anchor(
+    records: Sequence[CheckpointRecord | LedgerEntryAppendedEvent],
+    missing_versions: Sequence[int],
+    *,
+    watermark: VerificationWatermark,
+    app_id: str,
+    ledger_id: str,
+    stream_key: str,
+    key_resolver: KeyResolver,
+    allowed_key_ids: Collection[str] | None = None,
+    policy: AllowlistPolicy | None = None,
+) -> tuple[
+    tuple[CheckpointRecord | LedgerEntryAppendedEvent, ...],
+    tuple[int, ...],
+    WatermarkAnchor | None,
+    bool,
+    list[str],
+]:
+    """Split a WORM tail at watermark.verified_version and verify the anchor record."""
+    wm_ver = watermark.verified_version
+    anchor_rec = next((r for r in records if r.entry.version == wm_ver), None)
+    tail_records = tuple(r for r in records if r.entry.version > wm_ver)
+    missing_worm = (
+        tuple(sorted({wm_ver, *missing_versions}))
+        if anchor_rec is None
+        else tuple(missing_versions)
+    )
+    obs_anchor, anchor_tamper = await verify_watermark_anchor_record(
+        anchor_rec,
+        watermark=watermark,
+        app_id=app_id,
+        ledger_id=ledger_id,
+        stream_key=stream_key,
+        key_resolver=key_resolver,
+        allowed_key_ids=allowed_key_ids,
+        policy=policy,
+    )
+    is_direct = (
+        isinstance(anchor_rec, LedgerEntryAppendedEvent)
+        if anchor_rec is not None
+        else (
+            isinstance(tail_records[0], LedgerEntryAppendedEvent)
+            if tail_records
+            else watermark.verified_checkpoint_hash is None
+        )
+    )
+    return tail_records, missing_worm, obs_anchor, is_direct, list(anchor_tamper)
 
 
 async def advance_watermark(
@@ -382,7 +499,7 @@ class FileWatermarkStore(_BaseWatermarkStore):
         if type(fv) is not int or fv != 1:
             raise LedgerTamperedError(label_stream, ["corrupted_watermark"])
         wms = data.get("watermarks")
-        if not isinstance(wms, dict) or None in wms.values():
+        if not isinstance(wms, dict):
             raise LedgerTamperedError(label_stream, ["corrupted_watermark"])
         return wms
 
@@ -392,7 +509,17 @@ class FileWatermarkStore(_BaseWatermarkStore):
 
     def _get_sync(self, app_id: str, ledger_id: str, stream_key: str) -> Any:
         map_key = _watermark_map_key(app_id, ledger_id, stream_key)
-        return self._with_lock(lambda: self._load_unlocked(label_stream=stream_key).get(map_key))
+
+        def _op() -> Any:
+            wms = self._load_unlocked(label_stream=stream_key)
+            if map_key not in wms:
+                return None
+            val = wms[map_key]
+            if val is None:
+                raise LedgerTamperedError(stream_key, ["corrupted_watermark"])
+            return val
+
+        return self._with_lock(_op)
 
     def _update_sync(
         self,
@@ -405,6 +532,8 @@ class FileWatermarkStore(_BaseWatermarkStore):
 
         def _op() -> None:
             wms = self._load_unlocked(label_stream=stream_key)
+            if map_key in wms and wms[map_key] is None:
+                raise LedgerTamperedError(stream_key, ["corrupted_watermark"])
             updated = transform(wms.get(map_key))
             if updated is None:
                 return

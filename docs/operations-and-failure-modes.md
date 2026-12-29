@@ -48,7 +48,7 @@ In Mode B, producers write signed (or optional unsigned hash-chained) events str
 - The producer runs with `attest_interval=None` because no live receiver processes head attestations.
 - A scheduled `dapr-ledger-reconcile` job reads producer storage, WORM storage, and (when signed) public keys to detect tampering or rollbacks.
 
-A verification watermark stores the newest inspected version and hash per stream. With it, routine cron runs read only new entries after the watermark plus one probe past the producer head. Run a periodic `--full-verify` sweep (for example once per month) to inspect every historical record in WORM storage and cross-match the watermark.
+A verification watermark stores the newest inspected version and hash per stream. With it, routine cron runs verify the watermarked WORM record, read new entries after the watermark, and probe past the producer head. Run a periodic `--full-verify` sweep (for example once per month) to inspect every historical record in WORM storage and cross-match the watermark.
 
 ## Guarantees and limits
 
@@ -94,7 +94,7 @@ Hands-off environments run `python -m dapr_ledger.reconcile` (or `dapr-ledger-re
 
 In Mode B, you run `/app/.venv/bin/dapr-ledger-reconcile` from the `dapr-ledger-checkpoint` container image on a schedule (for example every 10 minutes). The default `Dockerfile` builds with `EXTRAS=azure,fastapi`. If the cron container connects directly to PostgreSQL or MongoDB, build with `--build-arg EXTRAS=azure,fastapi,postgres` or `--build-arg EXTRAS=azure,fastapi,mongo`.
 
-Set `RECONCILE_WATERMARK_BACKEND` to `azure`, `file`, or `dapr` so routine runs inspect only new entries (`version > watermark`) plus one probe at `prod_head + 1`. Pass `--max-ahead-age` (for example `600` seconds) so a stuck producer outbox triggers an alarm. Run a periodic sweep with `--full-verify` (for example monthly) to inspect every historical record in WORM storage and cross-match the saved watermark.
+Set `RECONCILE_WATERMARK_BACKEND` to `azure`, `file`, or `dapr` so routine runs verify the watermarked WORM record, inspect new entries (`version > watermark`), and probe `prod_head + 1`. Pass `--max-ahead-age` (for example `600` seconds) so a stuck producer outbox triggers an alarm. Run a periodic sweep with `--full-verify` (for example monthly) to inspect every historical record in WORM storage and cross-match the saved watermark.
 
 The cron command uses three exit codes:
 
@@ -134,10 +134,6 @@ Producer services never update or delete ledger rows during normal operation. Da
 In Mode A, monitor `GET /readyz` and `GET /metrics/prometheus` on `CheckpointReceiver`. Alert on any increase in `dapr_ledger_streams_halted` (`halted_streams`) or `dapr_ledger_incidents_recorded_total` (`incidents_recorded`).
 
 In Mode B, assign separate permissions to the producer and the cron job:
-
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:5ec176142896ca0fd71cad09d7cd16428d7a8ab4e0294073563cdbf3df0926fd -->
 
 - Producer identity: grant blob create and read permissions on its dedicated locked WORM container (for example, container-scoped `Storage Blob Data Contributor`). Retries read existing blobs to confirm identical content before advancing the publish cursor. Signed producers also need Key Vault sign permission.
 - Cron job identity: grant read-only access on the WORM container, the producer database, and (when signed; omit in unsigned mode) Key Vault public keys.
@@ -199,8 +195,6 @@ If your application runs live queries or aggregation pipelines on one new collec
 In Mode B, there is no live `CheckpointReceiver` halt marker. You can still set `on_tamper="continue"` with `chain_reset_ledgers` in the cron job allowlist, or use a separate quarantine ledger to isolate damaged streams. Before removing a ledger from `chain_reset_ledgers`, verify its WORM history and save the `entry_hash` of each accepted reset in the app’s `historical_reset_hashes` list. Direct events lack a receiver seal record. These pins let the verifier accept those exact resets after sealing without authorizing new ones.
 
 If you evaluate `dapr-ledger` in shadow mode without `on_tamper="continue"`, call `best_effort_append` as a drop-in replacement for `append`. It logs `LedgerError` or storage and signer failures, runs an optional `on_error` callback, and returns `None` without writing onto a damaged stream.
-
-<!-- /coderabbit-ai-generated:v1 -->
 
 If a user-facing action for `alice` must never fail and must still leave a WORM receipt during an investigation, use a separate quarantine ledger. Because each quarantine stream starts cleanly at version 1, `CheckpointReceiver` accepts it and writes a permanent WORM receipt. A quarantine ledger records the pending business action in WORM without touching the damaged stream:
 

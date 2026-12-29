@@ -12,6 +12,7 @@ from dapr_ledger.schema import MAX_SCHEMA_VERSION
 TPayload = TypeVar("TPayload")
 
 _IDENTIFIER_RE = re.compile(r"\A[A-Za-z0-9._-]{1,128}\Z")
+_SHA256_HEX_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 POLICY_STREAM_KEY = "system.policy"
 POLICY_OPT_IN_HASH = "policy:chain_reset_opt_in"
 POLICY_SEALED_HASH = "policy:chain_reset_sealed"
@@ -263,9 +264,11 @@ class LedgerPolicyRecord(BaseModel):
 
 
 class AppAllowlistEntry(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     ledgers: list[str] = Field(default_factory=list)
     chain_reset_ledgers: list[str] = Field(default_factory=list)
-    historical_reset_hashes: frozenset[str] = Field(default_factory=frozenset)
+    historical_reset_hashes: list[str] = Field(default_factory=list)
     key_ids: list[str] = Field(default_factory=list)
     allow_unsigned: bool = Field(default=False, strict=True)
 
@@ -274,6 +277,8 @@ StartVersionPin = Annotated[int, Field(strict=True, ge=1, le=MAX_SAFE_INT)] | Li
 
 
 class AllowlistConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     apps: dict[str, AppAllowlistEntry] = Field(default_factory=dict)
     expected_start_versions: dict[str, StartVersionPin] = Field(default_factory=dict)
     allow_all_local: bool = False
@@ -291,6 +296,12 @@ class AllowlistConfig(BaseModel):
                     raise ValueError(
                         f"chain_reset_ledgers entry {reset_ledger!r} for app {app_id!r} "
                         "must also appear in ledgers"
+                    )
+            for entry_hash in entry.historical_reset_hashes:
+                if not _SHA256_HEX_RE.fullmatch(entry_hash):
+                    raise ValueError(
+                        f"app {app_id!r} historical_reset_hashes entries must be "
+                        "64-char lowercase hex SHA-256 hashes"
                     )
             if UNSIGNED_KEY_ID in entry.key_ids:
                 raise ValueError(

@@ -503,6 +503,7 @@ class DaprStateLedgerStorage(DaprClientMixin, LedgerStorage):
         expected_count = end_ver - start_ver + 1
         if (
             end_ver == max_ver
+            and (limit is None or len(entries) < limit)
             and len(entries) < expected_count
             and (not entries or inspect_stored_entry(entries[-1]).version != max_ver)
         ):

@@ -393,6 +393,19 @@ class TestDaprStateEdgeCases(unittest.IsolatedAsyncioTestCase):
                 await storage.get_history("orders", "s1", limit=1),
                 [{"version": None, "missing_head_version": 1}],
             )
+            # When v1 exists and head points to missing v2, limit=1 returns v1 cleanly
+            sidecar.items[ekey1] = (rec1.model_dump(mode="json"), "e1")
+            sidecar.items[hkey] = ({"version": 2, "entry_hash": rec1.entry_hash}, "h2")
+            self.assertEqual(
+                len(await storage.get_history("orders", "s1", limit=1)),
+                1,
+            )
+            self.assertEqual(
+                await storage.get_history("orders", "s1", min_version=2, limit=1),
+                [{"version": None, "missing_head_version": 2}],
+            )
+            del sidecar.items[ekey1]
+            sidecar.items[hkey] = ({"version": 1, "entry_hash": rec1.entry_hash}, "h1")
 
             # Snapshot early return when existing >= new, 5-retry exhaustion, and corrupted snapshot
             snap1 = StreamSnapshot(

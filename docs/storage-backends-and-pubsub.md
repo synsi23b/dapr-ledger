@@ -438,7 +438,7 @@ Direct-WORM streams always inspect signatures, hash chains, the allowlist, and p
 
 High-volume deployments with hundreds of thousands of entries per year cannot scan every historical blob on every cron tick. Enable a verification watermark (the newest inspected version and hash per stream) so each tick inspects only new data:
 
-- Idle stream (`prod_head == watermark`): the job reads the newest producer entry and probes `watermark + 1` in WORM. It downloads zero historical blobs.
+- Idle stream (`prod_head == watermark`): the job reads the newest producer entry, verifies the watermarked WORM record, and probes `watermark + 1` in WORM. It downloads zero older historical blobs (`< watermark`).
 - Active stream (`prod_head > watermark`): the job reads producer entries from `watermark`, fetches WORM records in `(watermark, prod_head]`, probes past `prod_head`, inspects anchor continuity, and advances the watermark.
 - Deep sweep (`--full-verify`): the job bypasses the incremental path, inspects every WORM record from version `1`, and cross-matches the saved watermark.
 

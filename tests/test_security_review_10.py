@@ -56,10 +56,10 @@ class TestFinding1UntrustedIncidentIds(unittest.IsolatedAsyncioTestCase):
                 apps={
                     "orders-app": AppAllowlistEntry(
                         ledgers=["orders"],
-                        expected_start_versions={"orders": 1},
                         key_ids=["k1"],
                     )
-                }
+                },
+                expected_start_versions={"orders-app/orders/*": 1},
             )
         )
         receiver = CheckpointReceiver(
@@ -267,10 +267,10 @@ class TestFinding3CursorRecoveryAndIsolation(unittest.IsolatedAsyncioTestCase):
                     apps={
                         "app1": AppAllowlistEntry(
                             ledgers=["orders"],
-                            expected_start_versions={"orders": 1},
                             key_ids=[signer.key_id],
                         )
-                    }
+                    },
+                    expected_start_versions={"app1/orders/*": 1},
                 )
             )
             receiver = CheckpointReceiver(

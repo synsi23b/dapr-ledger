@@ -21,6 +21,7 @@ from dapr_ledger.storage import (
     normalize_published_versions,
     resolve_unpublished_filter,
     serialize_stored_entry,
+    validate_append_continuity,
     validate_lease_request,
 )
 
@@ -90,8 +91,9 @@ async def _read_stream(
         return items, last if _integer(last) and last < head_ver else None
     if not any(doc.get("v") == head_ver for doc in docs) and is_stale(head.get("updated_at")):
         # The read skipped already published versions; use the actual tail for repair.
-        latest = await entries.find_one({"sk": sk}, projection={"v": 1}, sort=[("v", -1)])
+        latest = await entries.find_one({"sk": sk}, projection={"v": 1, "eh": 1}, sort=[("v", -1)])
         actual = latest.get("v") if latest else 0
+        actual_hash = latest.get("eh") if latest else None
         if _integer(actual) and actual < head_ver:
             await heads.update_one(
                 {
@@ -100,7 +102,7 @@ async def _read_stream(
                     "head_version": head_ver,
                     "updated_at": head.get("updated_at"),
                 },
-                {"$set": {"head_version": actual}},
+                {"$set": {"head_version": actual, "head_hash": actual_hash}},
             )
     return items, None
 
@@ -305,7 +307,56 @@ class MongoLedgerStorage(LedgerStorage):
             self._meta_indexed = True
         self._indexed_ledgers.add(ledger_id)
 
+    async def read_latest_for_append(
+        self, ledger_id: str, stream_key: str
+    ) -> tuple[StoredEntry | None, bool]:
+        latest = await self.get_latest(ledger_id, stream_key)
+        return latest, (latest is not None)
+
+    async def commit_append_entry(
+        self, ledger_id: str, record: StoredLedgerEntry, token: Any = None
+    ) -> StoredLedgerEntry:
+        return await self._append_entry(ledger_id, record, head_known_present=bool(token))
+
     async def append_entry(self, ledger_id: str, record: StoredLedgerEntry) -> StoredLedgerEntry:
+        return await self._append_entry(ledger_id, record, head_known_present=False)
+
+    async def _recover_head_conflict(
+        self, ledger_id: str, stream_key: str, record: StoredLedgerEntry, *, retried: bool
+    ) -> bool:
+        col = self._collection(ledger_id)
+        latest = await col.find_one(
+            {"sk": stream_key}, projection={"v": 1, "eh": 1}, sort=[("v", -1)]
+        )
+        current_head = None if latest is None else (latest.get("v"), latest.get("eh"))
+        validate_append_continuity(stream_key, record, current_head)
+        if retried:
+            return False
+        actual_ver, actual_hash = (0, None) if current_head is None else current_head
+        heads = self._collection(self.heads_collection)
+        hdoc = await heads.find_one({"ledger_id": ledger_id, "stream_key": stream_key})
+        if hdoc is not None and (hdoc.get("head_version"), hdoc.get("head_hash")) != (
+            actual_ver,
+            actual_hash,
+        ):
+            await heads.update_one(
+                {
+                    "ledger_id": ledger_id,
+                    "stream_key": stream_key,
+                    "head_version": hdoc.get("head_version"),
+                    "updated_at": hdoc.get("updated_at"),
+                },
+                {"$set": {"head_version": actual_ver, "head_hash": actual_hash}},
+            )
+        return True
+
+    async def _append_entry(
+        self,
+        ledger_id: str,
+        record: StoredLedgerEntry,
+        *,
+        head_known_present: bool,
+    ) -> StoredLedgerEntry:
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
         stream_key = validate_identifier(record.stream_key, field_name="stream_key")
         bulk_err_cls, insert_one, update_one = _require_bulk_ops()
@@ -313,11 +364,34 @@ class MongoLedgerStorage(LedgerStorage):
         if self._auto_create_indexes and ledger_id not in self._indexed_ledgers:
             await self.ensure_indexes(ledger_id)
 
+        is_reset = record.allow_chain_reset and record.prev_hash is None and record.version > 1
+        is_genesis = not is_reset and record.version == 1 and record.prev_hash is None
+        if not is_reset and not is_genesis and (record.version < 2 or not record.prev_hash):
+            raise ConcurrentWriteError(
+                f"Concurrent update detected for stream {stream_key!r}; retry."
+            )
+        if not is_reset and not is_genesis and not head_known_present:
+            latest = await self._collection(ledger_id).find_one(
+                {"sk": stream_key}, projection={"v": 1, "eh": 1}, sort=[("v", -1)]
+            )
+            current_head = None if latest is None else (latest.get("v"), latest.get("eh"))
+            validate_append_continuity(stream_key, record, current_head)
+
         db_name = self._db.name
-        head_filter = {"ledger_id": ledger_id, "stream_key": stream_key}
+        head_filter: dict[str, Any] = {"ledger_id": ledger_id, "stream_key": stream_key}
+        if is_genesis:
+            head_filter["head_version"] = 0
+        elif is_reset:
+            head_filter["head_version"] = {"$lt": record.version}
+        else:
+            head_filter["head_version"] = record.version - 1
+            head_filter["head_hash"] = record.prev_hash
         head_update = {
-            "$max": {"head_version": record.version},
-            "$set": {"updated_at": self._clock()},
+            "$set": {
+                "head_version": record.version,
+                "head_hash": record.entry_hash,
+                "updated_at": self._clock(),
+            }
         }
         ops = [
             update_one(
@@ -340,7 +414,9 @@ class MongoLedgerStorage(LedgerStorage):
                 errs = exc.write_errors or ()
                 first = None if exc.error or exc.write_concern_errors or not errs else errs[0]
                 if first and first.get("code") == 11000:
-                    if not retried and first.get("idx") == 0:
+                    if first.get("idx") == 0 and await self._recover_head_conflict(
+                        ledger_id, stream_key, record, retried=retried
+                    ):
                         retried = True
                         continue
                     if first.get("idx") == 1:

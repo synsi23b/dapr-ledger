@@ -845,7 +845,8 @@ class TestSecurityReview4(unittest.IsolatedAsyncioTestCase):
             _ = policy.config
             self.assertEqual(spy.enters, 1)
             policy.config = cfg_b
-            self.assertEqual(spy.enters, 2)
+            # getter (1) + setter validate/set (1) + FailClosedReloader.set re-entry (1)
+            self.assertEqual(spy.enters, 3)
             self.assertEqual(policy.config, cfg_b)
 
     async def test_f8_runtime_reconfigure_stops_worker_and_closes_owned_publisher(self) -> None:
