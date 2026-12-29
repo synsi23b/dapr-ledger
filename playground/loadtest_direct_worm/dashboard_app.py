@@ -14,6 +14,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import math
 import os
 import time
 from collections.abc import AsyncIterator
@@ -50,6 +51,12 @@ DEFAULT_WORM_LIMIT = 200
 MAX_WORM_LIMIT = 500
 MAX_WORM_PATH_LEN = 512
 DASHBOARD_HTML_PATH = Path(__file__).with_name("dashboard.html")
+
+
+def _parse_latency_ms(value: Any, *, default: float = -1.0) -> float:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        return float(value)
+    return default
 
 
 def _parse_age_seconds(ts: str | None) -> float | None:
@@ -333,6 +340,7 @@ class DashboardReader:
                 "uncontended_avg_ms": replicas_data["uncontended_avg_ms"],
                 "multi_stream_avg_ms": replicas_data["multi_stream_avg_ms"],
                 "stress_avg_ms": replicas_data["stress_avg_ms"],
+                "worm_write_avg_ms": replicas_data["worm_write_avg_ms"],
                 "total_wins": replicas_data["total_wins"],
                 "total_conflicts": replicas_data["total_conflicts"],
                 "total_errors": replicas_data["total_errors"],
@@ -382,6 +390,7 @@ class DashboardReader:
         uncontended_pairs: list[tuple[float | None, int]] = []
         multi_pairs: list[tuple[float | None, int]] = []
         stress_pairs: list[tuple[float | None, int]] = []
+        worm_pairs: list[tuple[float | None, int]] = []
 
         for sk, doc in zip(stream_keys, latest_docs, strict=True):
             cur = cursor_map.get(sk) or {}
@@ -405,6 +414,13 @@ class DashboardReader:
             uncontended = payload.get("uncontended_stats_writes") or {}
             multi = payload.get("multi_stream") or {}
             stress = payload.get("stress") or {}
+            worm_writes = payload.get("worm_writes") or {}
+            raw_worm_last = (
+                payload["worm_write_latency_ms"]
+                if "worm_write_latency_ms" in payload
+                else worm_writes.get("last_latency_ms")
+            )
+            worm_write_latency_ms = _parse_latency_ms(raw_worm_last)
 
             wins = int(payload.get("wins") or 0)
             conflicts = int(payload.get("conflicts") or 0)
@@ -422,6 +438,9 @@ class DashboardReader:
             )
             multi_pairs.append((multi.get("avg_latency_ms"), int(multi.get("wins") or 0)))
             stress_pairs.append((stress.get("avg_latency_ms"), int(stress.get("wins") or 0)))
+            worm_pairs.append(
+                (worm_writes.get("avg_latency_ms"), int(worm_writes.get("wins") or 0))
+            )
 
             replicas.append(
                 {
@@ -437,6 +456,8 @@ class DashboardReader:
                     "uncontended_stats_writes": uncontended,
                     "multi_stream": multi,
                     "stress": stress,
+                    "worm_write_latency_ms": worm_write_latency_ms,
+                    "worm_writes": worm_writes,
                     "wins": wins,
                     "conflicts": conflicts,
                     "errors": errors,
@@ -465,6 +486,7 @@ class DashboardReader:
             "uncontended_avg_ms": _weighted_avg(uncontended_pairs),
             "multi_stream_avg_ms": _weighted_avg(multi_pairs),
             "stress_avg_ms": _weighted_avg(stress_pairs),
+            "worm_write_avg_ms": _weighted_avg(worm_pairs),
         }
 
     async def _query_stress_ledger(self, db: Any, cursors_col: Any) -> dict[str, Any]:
@@ -505,6 +527,9 @@ class DashboardReader:
                     "version": _doc_version(doc),
                     "winner": winner or "-",
                     "attempts_to_win": attempts,
+                    "worm_write_latency_ms": _parse_latency_ms(
+                        payload.get("worm_write_latency_ms")
+                    ),
                     "timestamp": str(doc.get("ts") or "") if doc else None,
                     "notes": notes,
                 }
@@ -583,6 +608,9 @@ class DashboardReader:
                         "lease_owner": str(lease_owner) if lease_owner else None,
                         "last_winner": winner or None,
                         "last_attempts": attempts,
+                        "last_worm_write_latency_ms": _parse_latency_ms(
+                            payload.get("worm_write_latency_ms")
+                        ),
                         "last_notes": notes,
                         "last_timestamp": str(doc.get("ts") or "") if doc else None,
                     }

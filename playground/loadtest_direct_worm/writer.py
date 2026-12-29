@@ -39,6 +39,26 @@ logging.getLogger("httpx2").setLevel(os.getenv("HTTP_LOG_LEVEL", "WARNING").uppe
 logging.getLogger("azure").setLevel(os.getenv("AZURE_LOG_LEVEL", "WARNING").upper())
 
 
+class TimedWormPublisher:
+    """Publisher wrapper that updates in-memory outbox-to-WORM write latency."""
+
+    def __init__(self, inner: AzureBlobWormPublisher, stats: InMemoryLatencyStats) -> None:
+        self._inner = inner
+        self._stats = stats
+
+    async def publish(self, topic: str, event: Any) -> None:
+        if not hasattr(event, "entry"):
+            await self._inner.publish(topic, event)
+            return
+        t0 = time.perf_counter()
+        try:
+            await self._inner.publish(topic, event)
+        except Exception as exc:
+            self._stats.record_worm_write_error(f"{type(exc).__name__}: {exc}")
+            raise
+        self._stats.record_worm_write((time.perf_counter() - t0) * 1000.0)
+
+
 class DirectWormWriter:
     """Runs baseline, periodic stats, stress-stream, and multi-stream writer loops."""
 
@@ -110,7 +130,7 @@ class DirectWormWriter:
                 app_id=self.cfg.app_id,
                 storage=self._storage,
                 signer=NoopSigner(),
-                publisher=self._publisher,
+                publisher=TimedWormPublisher(self._publisher, self.stats),
                 attest_interval=None,
                 outbox_interval=self.cfg.outbox_interval,
                 outbox_lease_ttl=self.cfg.outbox_lease_ttl,
@@ -230,6 +250,7 @@ class DirectWormWriter:
                         "sample_index": idx,
                         "total_samples": self.cfg.baseline_writes,
                         "prev_sample_ms": prev_ms,
+                        "worm_write_latency_ms": self.stats.last_worm_write_ms,
                         "ts": utc_iso(),
                     },
                     actor=f"{self.cfg.replica_name}@loadtest.local",
@@ -326,6 +347,7 @@ class DirectWormWriter:
                 "winner": self.cfg.replica_name,
                 "attempts_to_win": attempt_num,
                 "worker": worker_idx,
+                "worm_write_latency_ms": self.stats.last_worm_write_ms,
                 "ts": utc_iso(),
             }
             try:

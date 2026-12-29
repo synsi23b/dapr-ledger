@@ -298,6 +298,8 @@ class InMemoryLatencyStats:
         )
         self._baseline_samples: list[float] = []
         self._uncontended = LedgerLatencyBucket(window_size=window_size)
+        self._worm_writes = LedgerLatencyBucket(window_size=window_size)
+        self._last_worm_write_ms: float = -1.0
         self._overall = LedgerLatencyBucket(window_size=window_size)
         self._by_ledger: dict[str, LedgerLatencyBucket] = {
             lid: LedgerLatencyBucket(window_size=window_size) for lid in contended_ledger_ids
@@ -315,8 +317,21 @@ class InMemoryLatencyStats:
         if math.isfinite(latency_ms) and latency_ms >= 0:
             self._baseline_samples.append(round(latency_ms, 2))
 
+    @property
+    def last_worm_write_ms(self) -> float:
+        return self._last_worm_write_ms
+
     def record_uncontended_write(self, latency_ms: float) -> None:
         self._uncontended.record_win(latency_ms, attempts_to_win=1)
+
+    def record_worm_write(self, latency_ms: float) -> None:
+        if not math.isfinite(latency_ms) or latency_ms < 0:
+            return
+        self._last_worm_write_ms = round(latency_ms, 2)
+        self._worm_writes.record_win(latency_ms, attempts_to_win=1)
+
+    def record_worm_write_error(self, error_text: str) -> None:
+        self._worm_writes.record_error(error_text)
 
     def record_win(self, ledger_id: str, latency_ms: float, *, attempts_to_win: int = 1) -> None:
         self._overall.record_win(latency_ms, attempts_to_win=attempts_to_win)
@@ -368,6 +383,8 @@ class InMemoryLatencyStats:
 
     def reset(self) -> None:
         self._uncontended.reset()
+        self._worm_writes.reset()
+        self._last_worm_write_ms = -1.0
         self._overall.reset()
         for bucket in self._by_ledger.values():
             bucket.reset()
@@ -383,12 +400,16 @@ class InMemoryLatencyStats:
         uptime = max(time.monotonic() - self._started_at, 1e-6)
         overall = self._overall.to_dict()
         stress = self._bucket(self._stress_ledger_id).to_dict()
+        worm_writes = self._worm_writes.to_dict()
+        worm_writes["last_latency_ms"] = self._last_worm_write_ms
         return {
             "replica": replica_name,
             "writes_per_second": _finite_round(self._overall.wins / uptime) or 0.0,
             "uptime_seconds": _finite_round(uptime, 1) or 0.0,
             "outbox_ticks": outbox_ticks,
             "outbox_errors": outbox_errors,
+            "worm_write_latency_ms": self._last_worm_write_ms,
+            "worm_writes": worm_writes,
             "startup_baseline": self.baseline_summary(),
             "uncontended_stats_writes": self._uncontended.to_dict(),
             "multi_stream": self._multi_stream_summary(),

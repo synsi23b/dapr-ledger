@@ -366,6 +366,7 @@
             <div class="tier-item"><span>Ongoing Uncontended</span><strong id="tierUncontended">-</strong></div>
             <div class="tier-item"><span>Multi-Stream</span><strong id="tierMulti">-</strong></div>
             <div class="tier-item"><span>Hot-Stream Stress</span><strong id="tierStress">-</strong></div>
+            <div class="tier-item"><span>Outbox → WORM</span><strong id="tierWorm">-</strong></div>
           </div>
         </div>
         <div class="card">
@@ -391,6 +392,8 @@
                 <th class="num">Uncontended (ms)</th>
                 <th class="num">Multi-Stream (ms)</th>
                 <th class="num">Stress (ms)</th>
+                <th class="num">WORM Write (ms)</th>
+                <th class="num">WORM Last (ms)</th>
                 <th class="num">p95 (ms)</th>
                 <th class="num">Wins</th>
                 <th class="num">Conflicts</th>
@@ -417,6 +420,7 @@
                 <th class="num">Version</th>
                 <th>Winner</th>
                 <th class="num">Attempts to Win</th>
+                <th class="num">WORM (ms)</th>
                 <th>Timestamp</th>
                 <th>Notes</th>
               </tr>
@@ -525,6 +529,12 @@
     function fmtMs(val) {
       if (val === null || val === undefined || Number.isNaN(val)) return "-";
       return `${Number(val).toFixed(2)} ms`;
+    }
+
+    function fmtWormMs(val) {
+      if (val === null || val === undefined || Number.isNaN(val)) return "-";
+      if (Number(val) < 0) return "-1";
+      return Number(val).toFixed(2);
     }
 
     function fmtBytes(val) {
@@ -666,12 +676,14 @@
       document.getElementById("kpiIndexBreakdown").textContent =
         `multi: ${multi.total_index ?? 0} · stress: ${stress.current_index ?? 0} · stats: ${stats.total_index ?? 0}`;
       document.getElementById("kpiPublished").textContent = String(t.total_published ?? 0);
-      document.getElementById("kpiLag").textContent = `outbox lag: ${t.total_lag ?? 0}`;
+      document.getElementById("kpiLag").textContent =
+        `outbox lag: ${t.total_lag ?? 0} · avg write: ${fmtMs(t.worm_write_avg_ms)}`;
 
       document.getElementById("tierBaseline").textContent = fmtMs(t.startup_baseline_avg_ms);
       document.getElementById("tierUncontended").textContent = fmtMs(t.uncontended_avg_ms);
       document.getElementById("tierMulti").textContent = fmtMs(t.multi_stream_avg_ms);
       document.getElementById("tierStress").textContent = fmtMs(t.stress_avg_ms);
+      document.getElementById("tierWorm").textContent = fmtMs(t.worm_write_avg_ms);
 
       document.getElementById("kpiStressIndex").textContent = String(stress.current_index ?? 0);
       document.getElementById("kpiContentionMeta").textContent =
@@ -685,7 +697,7 @@
       tbody.textContent = "";
       if (!replicas.length) {
         tbody.appendChild(el("tr", {}, [
-          el("td", { colspan: "14", className: "notes", textContent: "No replicas have written to latencystats yet." }),
+          el("td", { colspan: "16", className: "notes", textContent: "No replicas have written to latencystats yet." }),
         ]));
         return;
       }
@@ -703,6 +715,7 @@
         const uncAvg = r.uncontended_stats_writes ? r.uncontended_stats_writes.avg_latency_ms : null;
         const multiAvg = r.multi_stream ? r.multi_stream.avg_latency_ms : null;
         const stressAvg = r.stress ? r.stress.avg_latency_ms : null;
+        const wormAvg = r.worm_writes ? r.worm_writes.avg_latency_ms : null;
         tbody.appendChild(el("tr", {}, [
           el("td", {}, [repBtn]),
           el("td", {}, [badge]),
@@ -711,6 +724,8 @@
           el("td", { className: "num", textContent: fmtNum(uncAvg) }),
           el("td", { className: "num", textContent: fmtNum(multiAvg) }),
           el("td", { className: "num", textContent: fmtNum(stressAvg) }),
+          el("td", { className: "num", textContent: fmtNum(wormAvg) }),
+          el("td", { className: "num", textContent: fmtWormMs(r.worm_write_latency_ms) }),
           el("td", { className: "num", textContent: fmtNum(r.p95_ms) }),
           el("td", { className: "num", textContent: String(r.wins ?? 0) }),
           el("td", { className: "num", textContent: String(r.conflicts ?? 0) }),
@@ -756,7 +771,7 @@
       const wins = stress.recent_wins || [];
       if (!wins.length) {
         tbody.appendChild(el("tr", {}, [
-          el("td", { colspan: "5", className: "notes", textContent: "No winning writes recorded yet." }),
+          el("td", { colspan: "6", className: "notes", textContent: "No winning writes recorded yet." }),
         ]));
         return;
       }
@@ -765,6 +780,7 @@
           el("td", { className: "num", textContent: `v${w.version}` }),
           el("td", { className: "mono", textContent: w.winner }),
           el("td", { className: "num", textContent: w.attempts_to_win !== null && w.attempts_to_win !== undefined ? String(w.attempts_to_win) : "-" }),
+          el("td", { className: "num", textContent: fmtWormMs(w.worm_write_latency_ms) }),
           el("td", { className: "mono", textContent: w.timestamp || "-" }),
           el("td", { className: "notes", textContent: w.notes || "-" }),
         ]));
@@ -799,6 +815,7 @@
             el("td", { className: "num", textContent: String(s.lag) }),
             el("td", { className: "mono", textContent: s.last_winner || "-" }),
             el("td", { className: "num", textContent: s.last_attempts !== null && s.last_attempts !== undefined ? String(s.last_attempts) : "-" }),
+            el("td", { className: "num", textContent: fmtWormMs(s.last_worm_write_latency_ms) }),
             el("td", { className: "mono", textContent: s.lease_owner || "-" }),
             el("td", { className: "notes", textContent: s.last_notes || "-" }),
           ]));
@@ -819,6 +836,7 @@
                   el("th", { className: "num", textContent: "Lag" }),
                   el("th", { textContent: "Last Winner" }),
                   el("th", { className: "num", textContent: "Attempts" }),
+                  el("th", { className: "num", textContent: "WORM (ms)" }),
                   el("th", { textContent: "Lease Owner" }),
                   el("th", { textContent: "Last Notes" }),
                 ]),

@@ -21,7 +21,7 @@ from common import (  # noqa: E402
     sanitize_stream_key,
 )
 from dashboard_app import DashboardReader, create_dashboard_app  # noqa: E402
-from writer import DirectWormWriter  # noqa: E402
+from writer import DirectWormWriter, TimedWormPublisher  # noqa: E402
 
 from dapr_ledger.jcs import canonicalize  # noqa: E402
 from playground.loadtest_direct_worm.check_gaps import DirectWormGapChecker  # noqa: E402
@@ -105,6 +105,19 @@ class TestCommonAndStats(unittest.TestCase):
             stress_ledger_id="stress_ledger",
             window_size=3,
         )
+        self.assertEqual(stats.last_worm_write_ms, -1.0)
+        initial_snap = stats.snapshot(replica_name="rep-1", outbox_ticks=0, outbox_errors=0)
+        self.assertEqual(initial_snap["worm_write_latency_ms"], -1.0)
+        self.assertEqual(initial_snap["worm_writes"]["last_latency_ms"], -1.0)
+        self.assertEqual(initial_snap["worm_writes"]["wins"], 0)
+
+        stats.record_worm_write(float("nan"))
+        stats.record_worm_write(-2.0)
+        self.assertEqual(stats.last_worm_write_ms, -1.0)
+
+        stats.record_worm_write(14.5)
+        stats.record_worm_write(18.5)
+        stats.record_worm_write_error("timeout")
         stats.record_baseline_sample(4.0)
         stats.record_baseline_sample(6.0)
         stats.record_uncontended_write(5.0)
@@ -117,6 +130,12 @@ class TestCommonAndStats(unittest.TestCase):
         snap = stats.snapshot(replica_name="rep-1", outbox_ticks=4, outbox_errors=0)
         # Must canonicalize cleanly under RFC 8785 (no NaN/Infinity).
         self.assertIsInstance(canonicalize(snap), bytes)
+        self.assertEqual(snap["worm_write_latency_ms"], 18.5)
+        self.assertEqual(snap["worm_writes"]["last_latency_ms"], 18.5)
+        self.assertEqual(snap["worm_writes"]["avg_latency_ms"], 16.5)
+        self.assertEqual(snap["worm_writes"]["wins"], 2)
+        self.assertEqual(snap["worm_writes"]["errors"], 1)
+        self.assertEqual(snap["worm_writes"]["last_error"], "timeout")
         self.assertEqual(
             snap["startup_baseline"], {"samples": 2, "avg_ms": 5.0, "min_ms": 4.0, "max_ms": 6.0}
         )
@@ -127,6 +146,15 @@ class TestCommonAndStats(unittest.TestCase):
         self.assertEqual(snap["wins"], 2)
         self.assertEqual(snap["conflicts"], 2)
         self.assertEqual(snap["avg_attempts_to_win"], 2.0)
+
+        stats.reset()
+        self.assertEqual(stats.last_worm_write_ms, -1.0)
+        self.assertEqual(
+            stats.snapshot(replica_name="rep-1", outbox_ticks=0, outbox_errors=0)["worm_writes"][
+                "wins"
+            ],
+            0,
+        )
 
 
 class TestCombinedDirectWormLoadtest(unittest.IsolatedAsyncioTestCase):
@@ -290,8 +318,13 @@ class TestCombinedDirectWormLoadtest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(snap["stress"]["current_index"], 6)
             self.assertEqual(snap["stress"]["lag"], 0)
             self.assertEqual(snap["stress"]["recent_max_attempts"], 2)
+            self.assertIn("worm_write_latency_ms", snap["stress"]["recent_wins"][0])
             self.assertEqual(snap["multi_ledgers"]["total_index"], 10)
             self.assertEqual(snap["multi_ledgers"]["total_lag"], 0)
+            self.assertIn(
+                "last_worm_write_latency_ms",
+                snap["multi_ledgers"]["ledgers"][0]["streams"][0],
+            )
             self.assertEqual(len(snap["replicas"]), 5)
         finally:
             for w in writers:
@@ -376,9 +409,12 @@ class TestCombinedDirectWormLoadtest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(snap["totals"]["completed_replicas"], 2)
                 self.assertEqual(snap["totals"]["active_replicas"], 0)
                 self.assertEqual(snap["totals"]["total_lag"], 0)
+                self.assertIsNotNone(snap["totals"]["worm_write_avg_ms"])
                 for rep in snap["replicas"]:
                     self.assertEqual(rep["status"], "completed")
                     self.assertIsNotNone(rep["startup_baseline"]["avg_ms"])
+                    self.assertGreaterEqual(rep["worm_write_latency_ms"], 0.0)
+                    self.assertGreater(rep["worm_writes"]["wins"], 0)
                 root_list = client.get("/api/worm/list").json()
                 self.assertTrue(root_list["configured"])
                 self.assertEqual(
@@ -405,6 +441,52 @@ class TestCombinedDirectWormLoadtest(unittest.IsolatedAsyncioTestCase):
             {lid: len(db[lid].docs) for lid in ledgers},
             counts_after_complete,
         )
+
+    async def test_worm_write_latency_defaults_to_minus_one_and_updates_from_outbox(self) -> None:
+        db = FakeAsyncDatabase()
+        blobs = FakeBlobServiceClient()
+        writer = DirectWormWriter(
+            _make_config("rep-worm", baseline_writes=0, auto_start=False),
+            database=db,
+            blob_service_client=blobs,
+        )
+        await writer.start()
+        try:
+            self.assertEqual(writer.stats.last_worm_write_ms, -1.0)
+            self.assertTrue(await writer.append_contended("ledger_alpha", "stream-01"))
+            self.assertEqual(db["ledger_alpha"].docs[0]["p"]["worm_write_latency_ms"], -1.0)
+
+            assert writer._runtime is not None
+            self.assertTrue(await writer._runtime.flush())
+            measured_ms = writer.stats.last_worm_write_ms
+            self.assertGreaterEqual(measured_ms, 0.0)
+            snap = writer.stats.snapshot(replica_name="rep-worm", outbox_ticks=0, outbox_errors=0)
+            self.assertGreaterEqual(snap["worm_writes"]["wins"], 1)
+
+            self.assertTrue(await writer.append_contended("ledger_alpha", "stream-01"))
+            self.assertEqual(
+                db["ledger_alpha"].docs[1]["p"]["worm_write_latency_ms"],
+                measured_ms,
+            )
+
+            class _FailingPublisher:
+                async def publish(self, topic: str, event: object) -> None:
+                    raise RuntimeError("blob fail")
+
+            class _FakeEvent:
+                entry = object()
+
+            timed = TimedWormPublisher(_FailingPublisher(), writer.stats)  # type: ignore[arg-type]
+            with self.assertRaises(RuntimeError):
+                await timed.publish("topic", _FakeEvent())
+            self.assertEqual(writer.stats.last_worm_write_ms, measured_ms)
+            err_snap = writer.stats.snapshot(
+                replica_name="rep-worm", outbox_ticks=0, outbox_errors=0
+            )
+            self.assertEqual(err_snap["worm_writes"]["errors"], 1)
+            self.assertIn("blob fail", err_snap["worm_writes"]["last_error"])
+        finally:
+            await writer.stop(drain=False, publish_final_stats=False)
 
     async def test_writer_start_cleans_up_on_ensure_container_failure(self) -> None:
         db = FakeAsyncDatabase()

@@ -15,6 +15,9 @@ Every writer replica uses `MongoLedgerStorage`, `NoopSigner()`, and `AzureBlobWo
    - Each winning write records both `winner` and `attempts_to_win` in the payload **and** in `notes` (`winner=<replica> attempts=<n> ledger=stress_ledger stream=hot-stream`).
 3. **`ledger_alpha`, `ledger_beta` × 20 stream keys (multi-stream contention)**
    - All replicas compete across 40 shared streams (`stream-01` .. `stream-20` on both ledgers), recording `winner` and `attempts_to_win` in both payload and `notes`.
+4. **Outbox-to-WORM write latency (no orchestration)**
+   - Each replica's outbox worker updates an in-memory outbox-to-WORM write latency metric on every event publish (defaulting to `-1` on startup before the first WORM write).
+   - DB writers simply copy `worm_write_latency_ms` directly into their payloads with no extra logic, and `latencystats` snapshots + the dashboard expose both the latest value (`worm_write_latency_ms`) and aggregated `worm_writes` latency metrics (`avg_latency_ms`, `p50_ms`, `p95_ms`, `max_ms`, `errors`).
 
 ## 1. Run offline (Docker Compose + MongoDB + Azurite)
 
