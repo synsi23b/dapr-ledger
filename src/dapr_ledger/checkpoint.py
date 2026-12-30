@@ -25,13 +25,18 @@ from dapr_ledger.models import (
     LedgerEntryAppendedEvent,
     MetricsSummary,
     SecurityIncident,
+    SecurityIncidentPage,
     StreamCursor,
     StreamCursorPage,
     validate_identifier,
 )
 from dapr_ledger.receiver_policy import ReceiverChainResetSeal
 from dapr_ledger.signing import KeyResolver
-from dapr_ledger.storage import CheckpointStorage, validate_incident_limit
+from dapr_ledger.storage import (
+    CheckpointStorage,
+    encode_incident_cursor,
+    validate_incident_query,
+)
 from dapr_ledger.verification import (
     IncomingResult,
     RejectedEvent,
@@ -529,10 +534,60 @@ class CheckpointReceiver:
     ) -> CheckpointRecord | None:
         return await self._storage.get_checkpoint(app_id, ledger_id, stream_key, version)
 
-    async def list_incidents(self, limit: int = 100) -> list[SecurityIncident]:
-        if validate_incident_limit(limit) == 0:
-            return []
-        return await self._storage.list_incidents(limit=limit)
+    async def list_incidents(
+        self,
+        *,
+        app_id: str | None = None,
+        ledger_id: str | None = None,
+        stream_key: str | None = None,
+        halted: bool | None = None,
+        limit: int = 100,
+        offset: int = 0,
+        cursor: str | None = None,
+    ) -> SecurityIncidentPage:
+        """List security incidents with optional filters and offset or cursor pagination."""
+        q = validate_incident_query(
+            app_id=app_id,
+            ledger_id=ledger_id,
+            stream_key=stream_key,
+            halted=halted,
+            limit=limit,
+            offset=offset,
+            cursor=cursor,
+        )
+        incidents = await self._storage.list_incidents(limit=None)
+        filtered = [
+            inc
+            for inc in incidents
+            if (q.app_id is None or inc.app_id == q.app_id)
+            and (q.ledger_id is None or inc.ledger_id == q.ledger_id)
+            and (q.stream_key is None or inc.stream_key == q.stream_key)
+            and (q.halted is None or inc.halted is q.halted)
+        ]
+        total = len(filtered)
+        if q.cursor_key is not None:
+            remaining = [
+                inc for inc in filtered if (inc.detected_at, inc.incident_id) < q.cursor_key
+            ]
+            page = remaining[: q.limit]
+            has_more = len(remaining) > len(page)
+        else:
+            page = filtered[q.offset : q.offset + q.limit]
+            has_more = (q.offset + len(page)) < total
+        next_cursor = (
+            encode_incident_cursor(page[-1].detected_at, page[-1].incident_id)
+            if has_more and page
+            else None
+        )
+        return SecurityIncidentPage(
+            items=page,
+            total=total,
+            limit=q.limit,
+            offset=q.offset,
+            cursor=q.cursor,
+            next_cursor=next_cursor,
+            has_more=has_more,
+        )
 
     async def get_metrics(self) -> MetricsSummary:
         await self._policy_seal.sync_seals()

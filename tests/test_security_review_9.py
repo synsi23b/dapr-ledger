@@ -468,7 +468,16 @@ class TestSecurityReview9(unittest.IsolatedAsyncioTestCase):
                         return httpx2.Response(404)
                     return httpx2.Response(200, json=rec.model_dump(mode="json"))
                 if path == "/incidents":
-                    return httpx2.Response(200, json=[])
+                    return httpx2.Response(
+                        200,
+                        json={
+                            "items": [],
+                            "total": 0,
+                            "limit": 1000,
+                            "offset": 0,
+                            "has_more": False,
+                        },
+                    )
                 return httpx2.Response(404)
 
             async with CheckpointReceiverClient(

@@ -488,20 +488,22 @@ class FileCheckpointStorage(BaseCheckpointStorage):
     ) -> None:
         await self._run_io("writing incident", self._put_incident_sync, incident, halt_stream)
 
-    def _list_incidents_sync(self, limit: int) -> list[tuple[str, bytes]]:
+    def _list_incidents_sync(self, limit: int | None) -> list[tuple[str, bytes]]:
         with self._lock:
             self._inc_log.sync()
             targets = sorted(
                 self._inc_offsets.values(),
                 key=lambda item: item[0],
                 reverse=True,
-            )[:limit]
+            )
+            if limit is not None:
+                targets = targets[:limit]
             return [
                 (sort_key, self._inc_log.read_slice(off, length))
                 for sort_key, off, length in targets
             ]
 
-    async def _raw_list_incidents(self, limit: int) -> list[tuple[str, bytes]]:
+    async def _raw_list_incidents(self, limit: int | None) -> list[tuple[str, bytes]]:
         return await self._run_io("listing incidents", self._list_incidents_sync, limit)
 
     def _get_halt_sync(self, app_id: str, ledger_id: str, stream_key: str) -> bytes | None:

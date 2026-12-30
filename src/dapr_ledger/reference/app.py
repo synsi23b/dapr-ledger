@@ -24,7 +24,7 @@ from dapr_ledger.jcs import MAX_SAFE_INT
 from dapr_ledger.models import (
     CheckpointRecord,
     MetricsSummary,
-    SecurityIncident,
+    SecurityIncidentPage,
     StreamCursor,
     StreamCursorPage,
     validate_identifier,
@@ -434,14 +434,31 @@ def _register_api_routes(app: FastAPI) -> None:
             )
         return record
 
-    @app.get("/incidents", response_model=list[SecurityIncident])
+    @app.get("/incidents", response_model=SecurityIncidentPage)
     async def list_incidents(
         request: Request,
+        app_id: str | None = Query(default=None),
+        ledger_id: str | None = Query(default=None),
+        stream_key: str | None = Query(default=None),
+        halted: bool | None = Query(default=None),
         limit: int = Query(100, ge=1, le=1000),
+        offset: int = Query(0, ge=0, le=MAX_SAFE_INT),
+        cursor: str | None = Query(default=None),
         _actor: AuthenticatedActor = Depends(get_current_actor),
     ):
         receiver: CheckpointReceiver = request.app.state.receiver
-        return await receiver.list_incidents(limit=limit)
+        try:
+            return await receiver.list_incidents(
+                app_id=app_id,
+                ledger_id=ledger_id,
+                stream_key=stream_key,
+                halted=halted,
+                limit=limit,
+                offset=offset,
+                cursor=cursor,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 def create_app(

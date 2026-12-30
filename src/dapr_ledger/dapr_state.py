@@ -848,11 +848,13 @@ class DaprStateCheckpointStorage(DaprClientMixin, BaseCheckpointStorage):
         )
         return list(fetched.items())
 
-    async def _raw_list_incidents(self, limit: int) -> list[tuple[str, Any]]:
+    async def _raw_list_incidents(self, limit: int | None) -> list[tuple[str, Any]]:
         idx_raw, _ = await self._http.state_get(self.store_name, self._incidents_index_key())
         if not isinstance(idx_raw, list) or not idx_raw:
             return []
-        keys = sorted((str(k) for k in idx_raw), reverse=True)[:limit]
+        keys = sorted((str(k) for k in idx_raw), reverse=True)
+        if limit is not None:
+            keys = keys[:limit]
         fetched = await self._http.state_bulk_get(self.store_name, keys, chunk_size=_SCAN_WAVE_SIZE)
         return [(k, fetched.get(k)) for k in keys]
 

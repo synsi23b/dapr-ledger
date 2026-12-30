@@ -700,7 +700,7 @@ class AzureBlobCheckpointStorage(BaseCheckpointStorage):
             self._incidents_container, "halts/", label="halts", sort=False, ignore_missing_blob=True
         )
 
-    async def _raw_list_incidents(self, limit: int) -> list[tuple[str, bytes | None]]:
+    async def _raw_list_incidents(self, limit: int | None) -> list[tuple[str, bytes | None]]:
         return await self._blobs.download_blobs_with_prefix(
             self._incidents_container,
             "incidents/",

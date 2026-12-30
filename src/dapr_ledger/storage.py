@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import logging
+import re
 from abc import ABC, abstractmethod
 from collections.abc import (
     AsyncIterator,
@@ -414,7 +417,7 @@ class CheckpointStorage(WormStreamReader, Protocol):
     async def put_cursor(self, cursor: StreamCursor, etag: str | None) -> None: ...
     async def list_cursors(self) -> list[StreamCursor]: ...
     async def put_incident(self, incident: SecurityIncident) -> None: ...
-    async def list_incidents(self, limit: int = 100) -> list[SecurityIncident]: ...
+    async def list_incidents(self, limit: int | None = 100) -> list[SecurityIncident]: ...
     async def list_halts(self) -> list[SecurityIncident]: ...
     async def put_ledger_policy_if_absent(self, record: LedgerPolicyRecord) -> None: ...
     async def get_ledger_policy(
@@ -507,6 +510,96 @@ def validate_incident_limit(limit: int) -> int:
     return limit
 
 
+_MAX_INCIDENT_CURSOR_LEN = 512
+_INCIDENT_CURSOR_RE = re.compile(r"\A[A-Za-z0-9_-]+\Z")
+
+
+def encode_incident_cursor(detected_at: str, incident_id: str) -> str:
+    """Encode an incident pagination cursor from (detected_at, incident_id)."""
+    raw = json.dumps([detected_at, incident_id], separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def decode_incident_cursor(cursor: str) -> tuple[str, str]:
+    """Decode and validate an incident pagination cursor into (detected_at, incident_id)."""
+    if (
+        not isinstance(cursor, str)
+        or not cursor
+        or len(cursor) > _MAX_INCIDENT_CURSOR_LEN
+        or not _INCIDENT_CURSOR_RE.fullmatch(cursor)
+    ):
+        raise ValueError("Invalid incident pagination cursor")
+    padded = cursor + "=" * (-len(cursor) % 4)
+    try:
+        decoded = base64.urlsafe_b64decode(padded.encode("ascii"))
+        parsed = json.loads(decoded.decode("utf-8"))
+    except (binascii.Error, UnicodeDecodeError, ValueError) as exc:
+        raise ValueError("Invalid incident pagination cursor") from exc
+    if (
+        not isinstance(parsed, list)
+        or len(parsed) != 2
+        or not all(isinstance(part, str) and part for part in parsed)
+    ):
+        raise ValueError("Invalid incident pagination cursor")
+    return parsed[0], parsed[1]
+
+
+@dataclass(frozen=True, slots=True)
+class IncidentQuery:
+    """Validated filter and pagination parameters for listing Security Incidents."""
+
+    app_id: str | None
+    ledger_id: str | None
+    stream_key: str | None
+    halted: bool | None
+    limit: int
+    offset: int
+    cursor: str | None
+    cursor_key: tuple[str, str] | None
+
+
+def validate_incident_query(
+    *,
+    app_id: str | None = None,
+    ledger_id: str | None = None,
+    stream_key: str | None = None,
+    halted: bool | None = None,
+    limit: int = 100,
+    offset: int = 0,
+    cursor: str | None = None,
+) -> IncidentQuery:
+    """Validate incident filters and offset/cursor pagination arguments."""
+    clean_app = validate_identifier(app_id, field_name="app_id") if app_id is not None else None
+    clean_ledger = (
+        validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
+        if ledger_id is not None
+        else None
+    )
+    clean_stream = (
+        validate_identifier(stream_key, field_name="stream_key") if stream_key is not None else None
+    )
+    if halted is not None and not isinstance(halted, bool):
+        raise ValueError("halted must be a boolean")
+    validate_pos_int("limit", limit)
+    if not _is_strict_int(offset) or offset < 0:
+        raise ValueError("offset must be >= 0")
+    cursor_key: tuple[str, str] | None = None
+    if cursor is not None:
+        if offset > 0:
+            raise ValueError("Cannot specify both cursor and offset")
+        cursor_key = decode_incident_cursor(cursor)
+    return IncidentQuery(
+        app_id=clean_app,
+        ledger_id=clean_ledger,
+        stream_key=clean_stream,
+        halted=halted,
+        limit=limit,
+        offset=offset,
+        cursor=cursor,
+        cursor_key=cursor_key,
+    )
+
+
 def halt_stream_id(incident: SecurityIncident) -> tuple[str, str, str] | None:
     """Return (app_id, ledger_id, stream_key) iff incident is a Halt Marker for one Stream."""
     if incident.halted and incident.app_id and incident.ledger_id and incident.stream_key:
@@ -591,7 +684,7 @@ class BaseCheckpointStorage(ABC):
     ) -> None: ...
 
     @abstractmethod
-    async def _raw_list_incidents(self, limit: int) -> Iterable[tuple[Any, Any]]: ...
+    async def _raw_list_incidents(self, limit: int | None) -> Iterable[tuple[Any, Any]]: ...
 
     @abstractmethod
     async def _raw_get_halt(self, app_id: str, ledger_id: str, stream_key: str) -> Any: ...
@@ -675,8 +768,8 @@ class BaseCheckpointStorage(ABC):
     async def put_incident(self, incident: SecurityIncident) -> None:
         await self._raw_put_incident(incident, halt_stream_id(incident))
 
-    async def list_incidents(self, limit: int = 100) -> list[SecurityIncident]:
-        if validate_incident_limit(limit) == 0:
+    async def list_incidents(self, limit: int | None = 100) -> list[SecurityIncident]:
+        if limit is not None and validate_incident_limit(limit) == 0:
             return []
         out = [
             inc
@@ -685,7 +778,7 @@ class BaseCheckpointStorage(ABC):
             )
         ]
         out.sort(key=lambda i: (i.detected_at, i.incident_id), reverse=True)
-        return out[:limit]
+        return out[:limit] if limit is not None else out
 
     async def get_halt(
         self, app_id: str, ledger_id: str, stream_key: str

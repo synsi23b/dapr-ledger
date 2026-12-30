@@ -525,6 +525,8 @@ async def op_receiver(
     app_id: str | None = None,
     ledger_id: str | None = None,
     status: Literal["active", "halted"] | None = None,
+    halted: bool | None = None,
+    cursor: str | None = None,
     transport: httpx2.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
     """Query the Checkpoint Receiver read API."""
@@ -532,8 +534,16 @@ async def op_receiver(
         if action == "metrics":
             return (await rx.get_metrics()).model_dump(mode="json")
         if action == "incidents":
-            items = await rx.list_incidents(limit=limit)
-            return {"count": len(items), "items": [i.model_dump(mode="json") for i in items]}
+            inc_page = await rx.list_incidents(
+                app_id=app_id,
+                ledger_id=ledger_id,
+                stream_key=stream,
+                halted=halted,
+                limit=limit,
+                offset=offset,
+                cursor=cursor,
+            )
+            return inc_page.model_dump(mode="json")
         if action == "checkpoints":
             page = await rx.list_cursors(
                 app_id=app_id, ledger_id=ledger_id, status=status, limit=limit, offset=offset

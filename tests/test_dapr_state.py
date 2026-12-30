@@ -367,7 +367,7 @@ class TestDaprStateBackends(unittest.IsolatedAsyncioTestCase):
                 res_bad = await receiver.handle_event(bad)
                 self.assertEqual(res_bad.action, "DROP")
 
-                incidents = await receiver.list_incidents()
+                incidents = (await receiver.list_incidents()).items
                 self.assertEqual(len(incidents), 1)
                 metrics = await receiver.get_metrics()
                 self.assertEqual(metrics.halted_streams, 0)

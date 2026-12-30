@@ -199,7 +199,7 @@ Signers implement the `Signer` protocol to produce 64-byte ES256 (`IEEE P1363`) 
 | `CheckpointReceiver` | `get_checkpoint(app_id, ledger_id, stream_key, version)` | Return one `CheckpointRecord` from WORM storage, or `None`. |
 | `CheckpointReceiver` | `get_cursor(app_id, ledger_id, stream_key)` | Return the `StreamCursor` with WORM halt markers applied. |
 | `CheckpointReceiver` | `list_cursors(*, app_id=None, ledger_id=None, status=None, limit=100, offset=0)` | Return a paginated `StreamCursorPage` of stream cursors. |
-| `CheckpointReceiver` | `list_incidents(limit=100)` | Return recent `SecurityIncident` records. |
+| `CheckpointReceiver` | `list_incidents(*, app_id=None, ledger_id=None, stream_key=None, halted=None, limit=100, offset=0, cursor=None)` | Return a filtered, paginated `SecurityIncidentPage` of `SecurityIncident` records. |
 | `CheckpointReceiver` | `get_metrics()` | Return a `MetricsSummary` snapshot of stream and event counters. |
 
 ### Checkpoint storage, testing, audit, and reconciliation methods
@@ -216,7 +216,7 @@ Every checkpoint storage adapter implements the `CheckpointStorage` protocol. In
 | `CheckpointStorage` | `put_cursor(cursor, etag)` | Write or update a `StreamCursor` using conditional ETag comparisons. |
 | `CheckpointStorage` | `list_cursors()` | Return all stored `StreamCursor` records. |
 | `CheckpointStorage` | `put_incident(incident)` | Persist a `SecurityIncident` and a halt marker when `halted=True`. |
-| `CheckpointStorage` | `list_incidents(limit=100)` | Return newest `SecurityIncident` records up to `limit`. |
+| `CheckpointStorage` | `list_incidents(limit=100)` | Return newest `SecurityIncident` records up to `limit` (or all when `limit=None`). |
 | `CheckpointStorage` | `get_halt(app_id, ledger_id, stream_key)` | Return the WORM halt `SecurityIncident` for a stream, or `None`. |
 | `CheckpointStorage` | `list_halts()` | Return all WORM halt `SecurityIncident` records. |
 | `CheckpointStorage` | `put_ledger_policy_if_absent(record)` | Persist an immutable `LedgerPolicyRecord` marker for a ledger. |
@@ -719,7 +719,7 @@ print("allowed:", decision.allowed, "start_pin:", start_pin)
 
 `CheckpointReceiver` inspects incoming entry events and head attestations against `AllowlistPolicy` and `KeyResolver`, then writes immutable checkpoints to `CheckpointStorage`. A stream cursor is the mutable receiver record of the newest accepted version for one stream. A fork is two different entries that share one version. A rollback is deleting the newest entries from producer storage.
 
-Pass `handle_bytes(raw)` or `handle_event(payload)` to receive a `ProcessResult` with `action` (`"SUCCESS"`, `"RETRY"`, or `"DROP"`), `detail`, and an optional `SecurityIncident`. Pending version-gap tracking is bounded in memory by `max_gap_states` (default `10000`, LRU eviction) and idle TTL `gap_state_ttl_seconds` (default `3600.0`, or `None` to disable TTL pruning). Query receiver state with `get_checkpoint`, `get_cursor`, `list_cursors` (returning a paginated `StreamCursorPage`), `list_incidents`, and `get_metrics` (returning `MetricsSummary`).
+Pass `handle_bytes(raw)` or `handle_event(payload)` to receive a `ProcessResult` with `action` (`"SUCCESS"`, `"RETRY"`, or `"DROP"`), `detail`, and an optional `SecurityIncident`. Pending version-gap tracking is bounded in memory by `max_gap_states` (default `10000`, LRU eviction) and idle TTL `gap_state_ttl_seconds` (default `3600.0`, or `None` to disable TTL pruning). Query receiver state with `get_checkpoint`, `get_cursor`, `list_cursors` (returning a paginated `StreamCursorPage`), `list_incidents` (returning a filtered, paginated `SecurityIncidentPage`), and `get_metrics` (returning `MetricsSummary`).
 
 ```python
 from dapr_ledger import (
@@ -744,7 +744,12 @@ result = await receiver.handle_event(cloudevent_body)
 print(result.action, result.detail)
 
 page = await receiver.list_cursors(app_id="time-tracker", status="active", limit=50, offset=0)
-incidents = await receiver.list_incidents(limit=20)
+incidents_page = await receiver.list_incidents(app_id="time-tracker", halted=True, limit=20)
+next_page = (
+    await receiver.list_incidents(app_id="time-tracker", halted=True, limit=20, cursor=incidents_page.next_cursor)
+    if incidents_page.next_cursor
+    else None
+)
 metrics = await receiver.get_metrics()
 print("streams:", metrics.total_streams, "halted:", metrics.halted_streams)
 ```

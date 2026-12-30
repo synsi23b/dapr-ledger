@@ -209,7 +209,7 @@ class TestDeliverySemantics(unittest.IsolatedAsyncioTestCase):
         r_dedup = await rcv.handle_event(ev3)
         self.assertEqual(r_dedup.action, "RETRY")
         self.assertIsNone(r_dedup.incident)
-        self.assertEqual(len(await rcv.list_incidents()), 1)
+        self.assertEqual(len((await rcv.list_incidents()).items), 1)
         self.assertEqual((await rcv.get_metrics()).gap_timeouts, 1)
 
         # Late v2 and v3 recover cleanly and clear gap state
@@ -274,7 +274,7 @@ class TestDeliverySemantics(unittest.IsolatedAsyncioTestCase):
         res2 = await rcv.handle_event(att)
         self.assertEqual(res2.action, "DROP")
         self.assertEqual(res2.detail, "attestation_incidents:2:incident=2")
-        reasons = sorted(inc.reason for inc in await rcv.list_incidents())
+        reasons = sorted(inc.reason for inc in (await rcv.list_incidents()).items)
         self.assertEqual(
             reasons,
             [
@@ -290,7 +290,7 @@ class TestDeliverySemantics(unittest.IsolatedAsyncioTestCase):
         clock.advance(60.0)
         res3 = await rcv.handle_event(att)
         self.assertEqual(res3.action, "SUCCESS")
-        self.assertEqual(len(await rcv.list_incidents()), 2)
+        self.assertEqual(len((await rcv.list_incidents()).items), 2)
         self.assertEqual((await rcv.get_metrics()).gap_timeouts, 2)
 
         # Late events recover cleanly

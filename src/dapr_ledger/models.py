@@ -254,6 +254,16 @@ class SecurityIncident(BaseModel):
     raw_event: dict[str, Any]
 
 
+class SecurityIncidentPage(BaseModel):
+    items: list[SecurityIncident]
+    total: int
+    limit: int
+    offset: int = 0
+    cursor: str | None = None
+    next_cursor: str | None = None
+    has_more: bool
+
+
 class LedgerPolicyRecord(BaseModel):
     """Immutable per-ledger policy marker persisted in receiver WORM storage."""
 

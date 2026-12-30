@@ -324,6 +324,8 @@ class InMemoryCheckpointStorage(BaseCheckpointStorage):
     async def _raw_list_halts(self) -> list[tuple[str, str]]:
         return list(self.halts.items())
 
-    async def _raw_list_incidents(self, limit: int) -> list[tuple[str, str]]:
-        keys = sorted(self.incidents, reverse=True)[:limit]
+    async def _raw_list_incidents(self, limit: int | None) -> list[tuple[str, str]]:
+        keys = sorted(self.incidents, reverse=True)
+        if limit is not None:
+            keys = keys[:limit]
         return [(k, self.incidents[k]) for k in keys]

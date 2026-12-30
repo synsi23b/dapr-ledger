@@ -127,3 +127,19 @@ These environment variables control the FastAPI server:
 | `READYZ_FAIL_ON_HALTED` | Set to `1`, `true`, or `yes` so that `/readyz` returns HTTP 503 when any stream is halted or has a gap timeout (default false) |
 | `DASHBOARD_ENABLED` | Set to `1`, `true`, or `yes` to enable the read-only auto-refreshing SPA dashboard at `GET /dashboard` (default false. Data endpoints stay protected by `AUTH_MODE`) |
 | `LOG_FORMAT` | Set to `json` for single-line JSON logs on `stderr` with `event="security_incident"`, `halt_stream`, `severity`, `reason`, and stream metadata for SIEM alerting (default `text`) |
+
+### `GET /incidents` filtering and pagination
+
+`GET /incidents` returns a `SecurityIncidentPage` (`items`, `total`, `limit`, `offset`, `cursor`, `next_cursor`, `has_more`) ordered newest-first by `(detected_at, incident_id)`.
+
+| Query parameter | Type / constraint | Description |
+|---|---|---|
+| `app_id` | Optional safe identifier | Filter incidents by `app_id` |
+| `ledger_id` | Optional safe identifier | Filter incidents by `ledger_id` |
+| `stream_key` | Optional safe identifier | Filter incidents by `stream_key` |
+| `halted` | Optional boolean (`true` / `false`) | Filter halting incidents (`true`) or non-halting warnings (`false`) |
+| `limit` | Integer `1..1000` (default `100`) | Maximum incidents returned in `items` |
+| `offset` | Integer `>= 0` (default `0`) | Zero-based offset for offset pagination (cannot be combined with `cursor` when `> 0`) |
+| `cursor` | Optional opaque string (`<= 512` chars) | Pass the previous page's `next_cursor` for keyset pagination stable against newly arriving incidents |
+
+Invalid identifiers, malformed or oversized cursors, or combining `cursor` with `offset > 0` return HTTP `422`.

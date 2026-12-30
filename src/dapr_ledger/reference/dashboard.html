@@ -1407,12 +1407,15 @@
               <option value="halted">Halting only</option>
               <option value="warning">Warning only</option>
             </select>
-            <input type="text" id="incidents-search" placeholder="Search reason / stream / key" aria-label="Search incidents">
+            <input type="text" id="incidents-app-filter" placeholder="app_id (server)" aria-label="Filter incidents by app_id">
+            <input type="text" id="incidents-ledger-filter" placeholder="ledger_id (server)" aria-label="Filter incidents by ledger_id">
+            <input type="text" id="incidents-stream-filter" placeholder="stream_key (server)" aria-label="Filter incidents by stream_key">
+            <input type="text" id="incidents-search" placeholder="Search reason / key (page)" aria-label="Search incidents">
             <select id="incidents-limit" aria-label="Incident limit">
-              <option value="50">50 rows</option>
-              <option value="100" selected>100 rows</option>
-              <option value="250">250 rows</option>
-              <option value="500">500 rows</option>
+              <option value="50">50 / page</option>
+              <option value="100" selected>100 / page</option>
+              <option value="250">250 / page</option>
+              <option value="500">500 / page</option>
             </select>
           </div>
         </div>
@@ -1433,6 +1436,13 @@
               <tr class="empty-row"><td colspan="7">Loading incidents...</td></tr>
             </tbody>
           </table>
+        </div>
+        <div class="panel-footer">
+          <span id="incidents-page-info" class="mono">0 items</span>
+          <div class="panel-actions">
+            <button type="button" id="incidents-prev-btn" class="btn">Prev</button>
+            <button type="button" id="incidents-next-btn" class="btn">Next</button>
+          </div>
         </div>
       </div>
     </section>
@@ -1530,11 +1540,15 @@
         },
         streamsPage: { items: [], total: 0, limit: 50, offset: 0, has_more: false },
         incidentsFilter: {
+          app_id: "",
+          ledger_id: "",
+          stream_key: "",
           severity: "",
           search: "",
-          limit: 100
+          limit: 100,
+          offset: 0
         },
-        incidents: [],
+        incidentsPage: { items: [], total: 0, limit: 100, offset: 0, next_cursor: null, has_more: false },
         drawer: null
       };
 
@@ -2093,7 +2107,7 @@
         document.getElementById("kpi-gaps").textContent = m ? String(m.gaps_deferred) : "--";
         const gapTimeouts = m ? m.gap_timeouts : (state.readyz ? state.readyz.gap_timeouts : null);
         document.getElementById("kpi-gap-timeouts").textContent = gapTimeouts !== null && gapTimeouts !== undefined ? String(gapTimeouts) : "--";
-        document.getElementById("tab-incidents-count").textContent = m ? String(m.incidents_recorded) : String(state.incidents.length);
+        document.getElementById("tab-incidents-count").textContent = m ? String(m.incidents_recorded) : String(state.incidentsPage.total);
 
         document.getElementById("kpi-attestations").textContent = m ? String(m.attestations_verified) : "--";
         const lastAtt = document.getElementById("kpi-last-attestation");
@@ -2240,7 +2254,7 @@
 
       function renderTables() {
         renderStreamsRows(document.getElementById("ov-streams-body"), state.overviewStreams);
-        renderIncidentsRows(document.getElementById("ov-incidents-body"), state.incidents.slice(0, 10));
+        renderIncidentsRows(document.getElementById("ov-incidents-body"), state.incidentsPage.items.slice(0, 10));
 
         const search = state.streamsFilter.search.trim().toLowerCase();
         const pageItems = search
@@ -2266,7 +2280,7 @@
 
         const incSev = state.incidentsFilter.severity;
         const incQuery = state.incidentsFilter.search.trim().toLowerCase();
-        const filteredInc = state.incidents.filter(function (inc) {
+        const filteredInc = state.incidentsPage.items.filter(function (inc) {
           if (incSev === "halted" && !inc.halted) {
             return false;
           }
@@ -2290,6 +2304,16 @@
           return haystack.indexOf(incQuery) !== -1;
         });
         renderIncidentsRows(document.getElementById("incidents-body"), filteredInc);
+
+        const incTotal = state.incidentsPage.total || 0;
+        const incOffset = state.incidentsPage.offset || 0;
+        const incShown = state.incidentsPage.items.length;
+        const incFrom = incTotal === 0 ? 0 : incOffset + 1;
+        const incTo = incOffset + incShown;
+        document.getElementById("incidents-page-info").textContent =
+          "Showing " + incFrom + "-" + incTo + " of " + incTotal;
+        document.getElementById("incidents-prev-btn").disabled = incOffset <= 0;
+        document.getElementById("incidents-next-btn").disabled = !state.incidentsPage.has_more;
       }
 
       function addKvRow(grid, key, value, mono) {
@@ -2555,7 +2579,22 @@
         ovParams.set("offset", "0");
 
         const incParams = new URLSearchParams();
+        if (state.incidentsFilter.app_id.trim()) {
+          incParams.set("app_id", state.incidentsFilter.app_id.trim());
+        }
+        if (state.incidentsFilter.ledger_id.trim()) {
+          incParams.set("ledger_id", state.incidentsFilter.ledger_id.trim());
+        }
+        if (state.incidentsFilter.stream_key.trim()) {
+          incParams.set("stream_key", state.incidentsFilter.stream_key.trim());
+        }
+        if (state.incidentsFilter.severity === "halted") {
+          incParams.set("halted", "true");
+        } else if (state.incidentsFilter.severity === "warning") {
+          incParams.set("halted", "false");
+        }
         incParams.set("limit", String(state.incidentsFilter.limit));
+        incParams.set("offset", String(state.incidentsFilter.offset));
 
         let errMessage = "";
         let coreSucceeded = false;
@@ -2612,8 +2651,8 @@
               state.overviewStreams = ovStreamsRes.body.items || [];
             }
 
-            if (incRes.ok && Array.isArray(incRes.body)) {
-              state.incidents = incRes.body;
+            if (incRes.ok && incRes.body && Array.isArray(incRes.body.items)) {
+              state.incidentsPage = incRes.body;
             } else if (!incRes.ok && !errMessage) {
               errMessage = (incRes.body && incRes.body.detail) || "Failed to load /incidents";
             }
@@ -2764,7 +2803,23 @@
 
         document.getElementById("incidents-severity-filter").addEventListener("change", function (ev) {
           state.incidentsFilter.severity = ev.target.value;
-          renderTables();
+          state.incidentsFilter.offset = 0;
+          refreshAll();
+        });
+        document.getElementById("incidents-app-filter").addEventListener("change", function (ev) {
+          state.incidentsFilter.app_id = ev.target.value;
+          state.incidentsFilter.offset = 0;
+          refreshAll();
+        });
+        document.getElementById("incidents-ledger-filter").addEventListener("change", function (ev) {
+          state.incidentsFilter.ledger_id = ev.target.value;
+          state.incidentsFilter.offset = 0;
+          refreshAll();
+        });
+        document.getElementById("incidents-stream-filter").addEventListener("change", function (ev) {
+          state.incidentsFilter.stream_key = ev.target.value;
+          state.incidentsFilter.offset = 0;
+          refreshAll();
         });
         document.getElementById("incidents-search").addEventListener("input", function (ev) {
           state.incidentsFilter.search = ev.target.value;
@@ -2772,7 +2827,18 @@
         });
         document.getElementById("incidents-limit").addEventListener("change", function (ev) {
           state.incidentsFilter.limit = Number(ev.target.value) || 100;
+          state.incidentsFilter.offset = 0;
           refreshAll();
+        });
+        document.getElementById("incidents-prev-btn").addEventListener("click", function () {
+          state.incidentsFilter.offset = Math.max(0, state.incidentsFilter.offset - state.incidentsFilter.limit);
+          refreshAll();
+        });
+        document.getElementById("incidents-next-btn").addEventListener("click", function () {
+          if (state.incidentsPage.has_more) {
+            state.incidentsFilter.offset += state.incidentsFilter.limit;
+            refreshAll();
+          }
         });
 
         document.getElementById("drawer-close-btn").addEventListener("click", closeDrawer);

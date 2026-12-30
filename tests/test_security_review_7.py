@@ -293,7 +293,13 @@ class TestSecurityReview7(unittest.IsolatedAsyncioTestCase):
                 if request.url.path == "/incidents":
                     return httpx2.Response(
                         200,
-                        json=[halt_inc.model_dump(mode="json")],
+                        json={
+                            "items": [halt_inc.model_dump(mode="json")],
+                            "total": 1,
+                            "limit": 1000,
+                            "offset": 0,
+                            "has_more": False,
+                        },
                     )
                 return httpx2.Response(404)
 

@@ -998,8 +998,10 @@ class TestReferenceFastApiApp(unittest.TestCase):
             self.assertEqual(r_bad_json.status_code, 200)
             self.assertEqual(r_bad_json.json(), {"status": "DROP"})
             incs = client.get("/incidents", headers={"X-Actor": "auditor"}).json()
-            self.assertEqual(len(incs), 1)
-            self.assertEqual(incs[0]["reason"], "invalid_event_payload")
+            self.assertEqual(incs["total"], 1)
+            self.assertEqual(len(incs["items"]), 1)
+            self.assertFalse(incs["has_more"])
+            self.assertEqual(incs["items"][0]["reason"], "invalid_event_payload")
 
             # Version path param enforces >= 1
             self.assertEqual(
@@ -2395,6 +2397,125 @@ class TestReferenceFastApiApp(unittest.TestCase):
             # AllowlistPolicy.from_source() works directly without touching os.environ
             src_pol = AllowlistPolicy.from_source(allowlist_json=valid_json)
             self.assertTrue(src_pol.is_authorized("app1", "orders", "k1"))
+
+    def test_incidents_filtering_pagination_and_validation(self) -> None:
+        from dapr_ledger.models import SecurityIncident
+        from dapr_ledger.reference.auth import AuthConfig
+
+        with tempfile.TemporaryDirectory() as td:
+            signer = LocalSigner(Path(td) / "k.pem")
+            cp_store = InMemoryCheckpointStorage()
+            app = create_app(
+                storage=cp_store,
+                key_resolver=LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem}),
+                policy=AllowlistPolicy(
+                    AllowlistConfig(
+                        apps={"app-a": AppAllowlistEntry(ledgers=["l1"], key_ids=[signer.key_id])}
+                    )
+                ),
+                authenticator=Authenticator(mode="insecure-headers"),
+                app_api_token="dev-tok",
+                dashboard_enabled=True,
+                config=ReferenceConfig(
+                    insecure_dev=True,
+                    auth=AuthConfig(mode="insecure-headers"),
+                    app_api_token="dev-tok",
+                ),
+            )
+            seed = [
+                ("inc-1", "2026-12-01T00:00:00Z", "app-a", "l1", "s1", True),
+                ("inc-2", "2026-12-02T00:00:00Z", "app-a", "l1", "s2", False),
+                ("inc-3", "2026-12-02T00:00:00Z", "app-a", "l2", "s1", True),
+                ("inc-4", "2026-12-03T00:00:00Z", "app-b", "l1", "s1", False),
+            ]
+            for iid, ts, aid, lid, sk, halted in seed:
+                asyncio.run(
+                    cp_store.put_incident(
+                        SecurityIncident(
+                            incident_id=iid,
+                            detected_at=ts,
+                            reason=f"r-{iid}",
+                            app_id=aid,
+                            ledger_id=lid,
+                            stream_key=sk,
+                            halted=halted,
+                            raw_event={},
+                        )
+                    )
+                )
+
+            hdrs = {"X-Actor": "auditor"}
+            with TestClient(app) as client:
+                dash = client.get("/dashboard")
+                self.assertEqual(dash.status_code, 200)
+                for marker in (
+                    "incidents-app-filter",
+                    "incidents-ledger-filter",
+                    "incidents-stream-filter",
+                    "incidents-page-info",
+                    "incidents-prev-btn",
+                    "incidents-next-btn",
+                    "state.incidentsPage",
+                ):
+                    self.assertIn(marker, dash.text)
+
+                r_app = client.get("/incidents", params={"app_id": "app-a"}, headers=hdrs).json()
+                self.assertEqual(
+                    [i["incident_id"] for i in r_app["items"]], ["inc-3", "inc-2", "inc-1"]
+                )
+                self.assertEqual(r_app["total"], 3)
+
+                r_ledger = client.get("/incidents", params={"ledger_id": "l2"}, headers=hdrs).json()
+                self.assertEqual([i["incident_id"] for i in r_ledger["items"]], ["inc-3"])
+
+                r_stream = client.get(
+                    "/incidents", params={"stream_key": "s2"}, headers=hdrs
+                ).json()
+                self.assertEqual([i["incident_id"] for i in r_stream["items"]], ["inc-2"])
+
+                r_halted = client.get("/incidents", params={"halted": "true"}, headers=hdrs).json()
+                self.assertEqual([i["incident_id"] for i in r_halted["items"]], ["inc-3", "inc-1"])
+
+                r_warn = client.get("/incidents", params={"halted": "false"}, headers=hdrs).json()
+                self.assertEqual([i["incident_id"] for i in r_warn["items"]], ["inc-4", "inc-2"])
+
+                # Offset pagination
+                off = client.get(
+                    "/incidents", params={"limit": 2, "offset": 1}, headers=hdrs
+                ).json()
+                self.assertEqual([i["incident_id"] for i in off["items"]], ["inc-3", "inc-2"])
+                self.assertTrue(off["has_more"])
+                self.assertEqual(off["offset"], 1)
+
+                # Cursor pagination
+                p1 = client.get("/incidents", params={"limit": 2}, headers=hdrs).json()
+                self.assertEqual([i["incident_id"] for i in p1["items"]], ["inc-4", "inc-3"])
+                self.assertTrue(p1["has_more"])
+                p2 = client.get(
+                    "/incidents",
+                    params={"limit": 2, "cursor": p1["next_cursor"]},
+                    headers=hdrs,
+                ).json()
+                self.assertEqual([i["incident_id"] for i in p2["items"]], ["inc-2", "inc-1"])
+                self.assertFalse(p2["has_more"])
+                self.assertIsNone(p2["next_cursor"])
+
+                # Validation errors -> HTTP 422
+                for bad_params in (
+                    {"app_id": "../bad"},
+                    {"ledger_id": "system.policy"},
+                    {"stream_key": "a/b"},
+                    {"cursor": "not-valid!"},
+                    {"cursor": p1["next_cursor"], "offset": 1},
+                    {"limit": 0},
+                    {"limit": 1001},
+                    {"offset": -1},
+                ):
+                    with self.subTest(bad_params=bad_params):
+                        self.assertEqual(
+                            client.get("/incidents", params=bad_params, headers=hdrs).status_code,
+                            422,
+                        )
 
 
 if __name__ == "__main__":

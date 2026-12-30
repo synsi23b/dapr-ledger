@@ -51,6 +51,8 @@ from dapr_ledger.models import (  # noqa: E402
 from dapr_ledger.storage import (  # noqa: E402
     checkpoint_blob_name,
     cursor_blob_name,
+    decode_incident_cursor,
+    encode_incident_cursor,
     encode_storage_segment,
     halt_blob_name,
     halt_stream_id,
@@ -58,6 +60,7 @@ from dapr_ledger.storage import (  # noqa: E402
     select_latest_checkpoint_blob,
     stream_blob_prefix,
     validate_incident_limit,
+    validate_incident_query,
 )
 from dapr_ledger.testing import (  # noqa: E402
     InMemoryCheckpointStorage,
@@ -982,6 +985,166 @@ class TestCheckpointStorageHelpers(unittest.TestCase):
                 SecurityIncident(**base, halted=True, app_id="a", ledger_id=None, stream_key="s")
             )
         )
+
+    def test_incident_cursor_codec_and_query_validation(self) -> None:
+        tok = encode_incident_cursor("2026-12-30T10:00:00Z", "inc-1")
+        self.assertNotIn("=", tok)
+        self.assertEqual(decode_incident_cursor(tok), ("2026-12-30T10:00:00Z", "inc-1"))
+
+        bad_inputs = [
+            123,  # non-string
+            "",
+            "a" * 513,  # exceeds 512 chars
+            "abc=def",  # padding / non-base64url char
+            "a",  # invalid base64url length (% 4 == 1)
+            base64.urlsafe_b64encode(b"\xff\xfe").rstrip(b"=").decode("ascii"),  # bad UTF-8
+            base64.urlsafe_b64encode(b"{not-json").rstrip(b"=").decode("ascii"),  # bad JSON
+            base64.urlsafe_b64encode(b'{"a":1}').rstrip(b"=").decode("ascii"),  # non-list
+            base64.urlsafe_b64encode(b'["only-one"]').rstrip(b"=").decode("ascii"),  # wrong len
+            base64.urlsafe_b64encode(b'["ts",""]').rstrip(b"=").decode("ascii"),  # empty string
+            base64.urlsafe_b64encode(b'["ts",1]').rstrip(b"=").decode("ascii"),  # non-string
+        ]
+        for bad in bad_inputs:
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "Invalid incident"):
+                decode_incident_cursor(bad)  # type: ignore[arg-type]
+
+        # Query validation edge cases
+        q = validate_incident_query(
+            app_id="app-1",
+            ledger_id="orders",
+            stream_key="s-1",
+            halted=True,
+            limit=5,
+            offset=0,
+            cursor=tok,
+        )
+        self.assertEqual(q.cursor_key, ("2026-12-30T10:00:00Z", "inc-1"))
+        with self.assertRaises(ValueError):
+            validate_incident_query(app_id="../bad")
+        with self.assertRaises(ValueError):
+            validate_incident_query(ledger_id="system.policy")
+        with self.assertRaises(ValueError):
+            validate_incident_query(stream_key="bad/stream")
+        with self.assertRaisesRegex(ValueError, "halted must be a boolean"):
+            validate_incident_query(halted="true")  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            validate_incident_query(limit=0)
+        with self.assertRaises(ValueError):
+            validate_incident_query(limit=True)  # type: ignore[arg-type]
+        for bad_off in (-1, True, False, "0"):
+            with self.assertRaisesRegex(ValueError, "offset must be >= 0"):
+                validate_incident_query(offset=bad_off)  # type: ignore[arg-type]
+        with self.assertRaisesRegex(ValueError, "Cannot specify both cursor and offset"):
+            validate_incident_query(cursor=tok, offset=1)
+
+    async def test_receiver_list_incidents_filters_and_pagination(self) -> None:
+        cp_store = InMemoryCheckpointStorage()
+        with tempfile.TemporaryDirectory() as tmp:
+            signer = LocalSigner(Path(tmp) / "k.pem")
+            rcv = CheckpointReceiver(
+                storage=cp_store,
+                key_resolver=LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem}),
+                policy=AllowlistPolicy(
+                    AllowlistConfig(
+                        apps={"app-a": AppAllowlistEntry(ledgers=["l1"], key_ids=[signer.key_id])}
+                    )
+                ),
+            )
+            seed = [
+                ("inc-1", "2026-12-01T00:00:00Z", "app-a", "l1", "s1", True),
+                ("inc-2", "2026-12-02T00:00:00Z", "app-a", "l1", "s2", False),
+                ("inc-3", "2026-12-02T00:00:00Z", "app-a", "l2", "s1", True),
+                ("inc-4", "2026-12-03T00:00:00Z", "app-b", "l1", "s1", False),
+                ("inc-5", "2026-12-04T00:00:00Z", "app-a", "l1", "s1", False),
+            ]
+            for iid, ts, aid, lid, sk, halted in seed:
+                await cp_store.put_incident(
+                    SecurityIncident(
+                        incident_id=iid,
+                        detected_at=ts,
+                        reason=f"r-{iid}",
+                        app_id=aid,
+                        ledger_id=lid,
+                        stream_key=sk,
+                        halted=halted,
+                        raw_event={},
+                    )
+                )
+
+            # Filter checks and combinations
+            all_page = await rcv.list_incidents(limit=10)
+            self.assertEqual(
+                [i.incident_id for i in all_page.items],
+                ["inc-5", "inc-4", "inc-3", "inc-2", "inc-1"],
+            )
+            self.assertEqual(all_page.total, 5)
+            self.assertFalse(all_page.has_more)
+            self.assertIsNone(all_page.next_cursor)
+
+            self.assertEqual(
+                [i.incident_id for i in (await rcv.list_incidents(app_id="app-a")).items],
+                ["inc-5", "inc-3", "inc-2", "inc-1"],
+            )
+            self.assertEqual(
+                [i.incident_id for i in (await rcv.list_incidents(ledger_id="l2")).items],
+                ["inc-3"],
+            )
+            self.assertEqual(
+                [i.incident_id for i in (await rcv.list_incidents(stream_key="s1")).items],
+                ["inc-5", "inc-4", "inc-3", "inc-1"],
+            )
+            self.assertEqual(
+                [i.incident_id for i in (await rcv.list_incidents(halted=True)).items],
+                ["inc-3", "inc-1"],
+            )
+            self.assertEqual(
+                [i.incident_id for i in (await rcv.list_incidents(halted=False)).items],
+                ["inc-5", "inc-4", "inc-2"],
+            )
+            combo = await rcv.list_incidents(
+                app_id="app-a", ledger_id="l1", stream_key="s1", halted=True
+            )
+            self.assertEqual([i.incident_id for i in combo.items], ["inc-1"])
+            self.assertEqual(combo.total, 1)
+
+            # Offset pagination
+            off1 = await rcv.list_incidents(limit=2, offset=1)
+            self.assertEqual([i.incident_id for i in off1.items], ["inc-4", "inc-3"])
+            self.assertEqual(off1.offset, 1)
+            self.assertTrue(off1.has_more)
+            self.assertIsNotNone(off1.next_cursor)
+
+            # Cursor pagination including tie-breaking on identical detected_at (inc-3 vs inc-2)
+            # and stability when a newer incident arrives mid-walk
+            p1 = await rcv.list_incidents(limit=2)
+            self.assertEqual([i.incident_id for i in p1.items], ["inc-5", "inc-4"])
+            self.assertTrue(p1.has_more)
+            assert p1.next_cursor is not None
+
+            await cp_store.put_incident(
+                SecurityIncident(
+                    incident_id="inc-6",
+                    detected_at="2026-12-05T00:00:00Z",
+                    reason="r-inc-6",
+                    app_id="app-a",
+                    ledger_id="l1",
+                    stream_key="s1",
+                    halted=False,
+                    raw_event={},
+                )
+            )
+
+            p2 = await rcv.list_incidents(limit=2, cursor=p1.next_cursor)
+            self.assertEqual([i.incident_id for i in p2.items], ["inc-3", "inc-2"])
+            self.assertEqual(p2.cursor, p1.next_cursor)
+            self.assertEqual(p2.total, 6)
+            self.assertTrue(p2.has_more)
+            assert p2.next_cursor is not None
+
+            p3 = await rcv.list_incidents(limit=2, cursor=p2.next_cursor)
+            self.assertEqual([i.incident_id for i in p3.items], ["inc-1"])
+            self.assertFalse(p3.has_more)
+            self.assertIsNone(p3.next_cursor)
 
 
 if __name__ == "__main__":

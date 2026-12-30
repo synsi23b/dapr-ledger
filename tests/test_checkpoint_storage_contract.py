@@ -296,6 +296,9 @@ class _CheckpointStorageContractMixin:
             listed = await st.list_incidents(limit=10)
         tc.assertEqual([i.incident_id for i in listed], ["inc-3", "inc-2", "inc-1"])
         tc.assertEqual([i.incident_id for i in await st.list_incidents(limit=1)], ["inc-3"])
+        with tc.assertLogs(self.logger_name, level="WARNING"):
+            all_inc = await st.list_incidents(limit=None)
+        tc.assertEqual([i.incident_id for i in all_inc], ["inc-3", "inc-2", "inc-1"])
 
     async def test_halts_identity_first_write_wins_and_canonical_sorting(self) -> None:
         tc: Any = self

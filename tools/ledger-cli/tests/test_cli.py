@@ -224,7 +224,7 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
         await attack_spoof_app(self.cfg, stream="clean-stream", target_app="other", transport=tr)
         await attack_malformed(self.cfg, stream="clean-stream", extra_bytes=6000, transport=tr)
 
-        incidents = await self.receiver.list_incidents(limit=20)
+        incidents = (await self.receiver.list_incidents(limit=20)).items
         reasons = [inc.reason for inc in incidents]
         self.assertTrue(any(r == "signature_invalid" for r in reasons), reasons)
         self.assertTrue(any(r == "entry_hash_mismatch" for r in reasons), reasons)
@@ -429,15 +429,23 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
             if request.url.path == "/incidents":
                 return httpx2.Response(
                     200,
-                    json=[
-                        {
-                            "incident_id": "inc-1",
-                            "detected_at": "2026-12-21T00:00:00Z",
-                            "reason": "test",
-                            "halted": False,
-                            "raw_event": {},
-                        }
-                    ],
+                    json={
+                        "items": [
+                            {
+                                "incident_id": "inc-1",
+                                "detected_at": "2026-12-21T00:00:00Z",
+                                "reason": "test",
+                                "halted": False,
+                                "raw_event": {},
+                            }
+                        ],
+                        "total": 1,
+                        "limit": int(request.url.params.get("limit", "100")),
+                        "offset": int(request.url.params.get("offset", "0")),
+                        "cursor": request.url.params.get("cursor"),
+                        "next_cursor": None,
+                        "has_more": False,
+                    },
                 )
             if request.url.path == "/checkpoints":
                 self.assertEqual(request.url.params.get("status"), "halted")
@@ -486,7 +494,9 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
         m = await op_receiver(self.cfg, action="metrics", transport=tr)
         self.assertEqual(m["total_streams"], 1)
         inc = await op_receiver(self.cfg, action="incidents", limit=5, transport=tr)
-        self.assertEqual(inc["count"], 1)
+        self.assertEqual(inc["total"], 1)
+        self.assertEqual(len(inc["items"]), 1)
+        self.assertFalse(inc["has_more"])
         cps = await op_receiver(
             self.cfg, action="checkpoints", status="halted", limit=10, offset=0, transport=tr
         )
@@ -510,6 +520,95 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ns.json)
         self.assertEqual(ns.stream, "hb")
         self.assertEqual(ns.count, 2)
+
+        from dapr_ledger.storage import encode_incident_cursor
+
+        seen_inc: list[dict[str, str]] = []
+        tok = encode_incident_cursor("2026-12-21T00:00:00Z", "inc-1")
+
+        def _inc_spy(request: httpx2.Request) -> httpx2.Response:
+            seen_inc.append(dict(request.url.params))
+            return httpx2.Response(
+                200,
+                json={
+                    "items": [],
+                    "total": 0,
+                    "limit": int(request.url.params.get("limit", "100")),
+                    "offset": int(request.url.params.get("offset", "0")),
+                    "cursor": request.url.params.get("cursor"),
+                    "next_cursor": None,
+                    "has_more": False,
+                },
+            )
+
+        spy_tr = httpx2.MockTransport(_inc_spy)
+        res_cur = await op_receiver(
+            self.cfg,
+            action="incidents",
+            app_id="playground-producer",
+            ledger_id="demo_ledger",
+            stream="s1",
+            halted=True,
+            limit=5,
+            cursor=tok,
+            transport=spy_tr,
+        )
+        self.assertEqual(res_cur["cursor"], tok)
+        self.assertEqual(
+            seen_inc[-1],
+            {
+                "app_id": "playground-producer",
+                "ledger_id": "demo_ledger",
+                "stream_key": "s1",
+                "halted": "true",
+                "limit": "5",
+                "offset": "0",
+                "cursor": tok,
+            },
+        )
+        await op_receiver(
+            self.cfg, action="incidents", halted=False, limit=10, offset=2, transport=spy_tr
+        )
+        self.assertEqual(seen_inc[-1], {"halted": "false", "limit": "10", "offset": "2"})
+
+        ns_inc = parser.parse_args(
+            [
+                "receiver",
+                "incidents",
+                "--filter-app-id",
+                "playground-producer",
+                "--filter-ledger-id",
+                "demo_ledger",
+                "--stream",
+                "s1",
+                "--halted",
+                "true",
+                "--limit",
+                "15",
+                "--offset",
+                "0",
+                "--cursor",
+                tok,
+            ]
+        )
+        self.assertEqual(ns_inc.filter_app_id, "playground-producer")
+        self.assertEqual(ns_inc.filter_ledger_id, "demo_ledger")
+        self.assertEqual(ns_inc.stream, "s1")
+        self.assertEqual(ns_inc.halted, "true")
+        self.assertEqual(ns_inc.limit, 15)
+        self.assertEqual(ns_inc.offset, 0)
+        self.assertEqual(ns_inc.cursor, tok)
+
+        from unittest.mock import AsyncMock, patch
+
+        with patch("ledger_cli.cli.op_receiver", new_callable=AsyncMock) as mock_op:
+            mock_op.return_value = {"items": [], "total": 0}
+            rc, _ = await cli._dispatch(ns_inc, self.cfg)
+            self.assertEqual(rc, 0)
+            mock_op.assert_awaited_once()
+            self.assertEqual(mock_op.call_args.kwargs["halted"], True)
+            self.assertEqual(mock_op.call_args.kwargs["cursor"], tok)
+            self.assertEqual(mock_op.call_args.kwargs["stream"], "s1")
 
     async def test_verify_worm_cli_command(self) -> None:
         from dapr_ledger import FileCheckpointStorage
@@ -659,8 +758,8 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
                         else httpx2.Response(404)
                     )
                 if p == "/incidents":
-                    incs = await receiver.list_incidents(limit=100)
-                    return httpx2.Response(200, json=[i.model_dump(mode="json") for i in incs])
+                    inc_page = await receiver.list_incidents(limit=100)
+                    return httpx2.Response(200, json=inc_page.model_dump(mode="json"))
                 return httpx2.Response(404)
 
             recv_tr = httpx2.MockTransport(_recv_http)
@@ -820,7 +919,16 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
                 if p == f"/checkpoints/{self.cfg.app_id}/{self.cfg.ledger_id}/f5-s1/2":
                     return httpx2.Response(200, json=cp2.model_dump(mode="json"))
                 if p == "/incidents":
-                    return httpx2.Response(200, json=[inc.model_dump(mode="json")])
+                    return httpx2.Response(
+                        200,
+                        json={
+                            "items": [inc.model_dump(mode="json")],
+                            "total": 1,
+                            "limit": 1000,
+                            "offset": 0,
+                            "has_more": False,
+                        },
+                    )
                 return httpx2.Response(404)
 
             async with CheckpointReceiverClient(
@@ -841,14 +949,16 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
                 )
             return loaded.worm_records, loaded.cursor, loaded.halt_incident, calls
 
-        # 1. Deleted cursor (404) still recovers v1..v2, halt incident, and queries limit=1000
+        # 1. Deleted cursor (404) recovers v1..v2, halt incident, queries halted=true&limit=1000
         w404, c404, h404, calls404 = await _run_case(None, cur_status=404)
         self.assertEqual([r.entry.version for r in w404], [1, 2])
         assert c404 is not None
         self.assertEqual(c404.status, "halted")
         self.assertEqual(c404.last_version, 2)
         self.assertIsNotNone(h404)
-        self.assertTrue(any(p == "/incidents" and "limit=1000" in q for p, q in calls404))
+        self.assertTrue(
+            any(p == "/incidents" and "halted=true" in q and "limit=1000" in q for p, q in calls404)
+        )
 
         # 2. Synthetic halted cursor (last_version=0) still recovers v1..v2
         w0, _, _, _ = await _run_case(real_cur.model_copy(update={"last_version": 0}))
