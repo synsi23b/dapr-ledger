@@ -14,7 +14,7 @@ from collections.abc import (
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import zip_longest
-from typing import Any, Protocol, TypeGuard, TypeVar, cast
+from typing import Any, Protocol, TypeGuard, TypeVar, cast, overload
 from urllib.parse import quote
 
 from pydantic import BaseModel, ValidationError
@@ -87,6 +87,14 @@ def stored_entry_to_dict(raw: StoredEntry | LedgerEntryData | Mapping[str, Any])
     if isinstance(raw, (StoredLedgerEntry, LedgerEntryData)):
         return raw.model_dump(mode="json")
     return dict(raw)
+
+
+@overload
+def extract_stored_head(raw: StoredEntry | Mapping[str, Any]) -> tuple[int, str]: ...
+
+
+@overload
+def extract_stored_head(raw: None) -> None: ...
 
 
 def extract_stored_head(raw: StoredEntry | Mapping[str, Any] | None) -> tuple[int, str] | None:
@@ -365,6 +373,19 @@ class LedgerStorage(ABC):
 
     @abstractmethod
     async def list_stream_keys(self, ledger_id: str) -> list[str]: ...
+
+    async def list_stream_heads(self, ledger_id: str) -> dict[str, StoredEntry]:
+        """Return the latest StoredEntry per stream in sorted stream_key order.
+
+        Backends with dedicated stream-head tables/collections override this to
+        eliminate N+1 ``get_latest()`` loops.
+        """
+        heads: dict[str, StoredEntry] = {}
+        for stream_key in await self.list_stream_keys(ledger_id):
+            raw = await self.get_latest(ledger_id, stream_key)
+            if raw is not None:
+                heads[stream_key] = raw
+        return heads
 
 
 class WormStreamReader(Protocol):

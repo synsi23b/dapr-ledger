@@ -13,7 +13,7 @@ Checkable roadmap of post-`0.5` improvements deferred after the core library, co
 
 - [x] **Bound in-memory stream maps (`StreamVerifier` and `IncidentTracker`)**
   - Add an optional LRU cap to `StreamVerifier._known_heads` and `_verified_heads` (documenting rollback-detection trade-offs for evicted streams), and bound/evict stale entries in `IncidentTracker._gap_states`.
-- [ ] **Add bulk `list_stream_heads()` on `LedgerStorage`**
+- [x] **Add bulk `list_stream_heads()` on `LedgerStorage`**
   - Expose a bulk read backed by the `stream_heads` tables/collections (PostgreSQL, MongoDB, etc.) to eliminate N+1 `get_latest()` loops in `Ledger.publish_head_attestation()` and `Ledger.list_streams()`.
 - [ ] **Add filtering and pagination to `GET /incidents`**
   - Support `app_id`, `ledger_id`, `stream_key`, and `halted` filters plus offset/cursor pagination on the reference `CheckpointReceiver` API.

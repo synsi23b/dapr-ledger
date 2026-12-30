@@ -642,3 +642,33 @@ class MongoLedgerStorage(LedgerStorage):
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
         keys = await self._collection(ledger_id).distinct("sk")
         return sorted({str(k) for k in keys})
+
+    async def list_stream_heads(self, ledger_id: str) -> dict[str, StoredEntry]:
+        ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
+        heads_col = self._collection(self.heads_collection)
+        entries_col = self._collection(ledger_id)
+        result: dict[str, StoredEntry] = {}
+        page: list[tuple[str, int]] = []
+
+        async def _flush_page() -> None:
+            docs = await entries_col.find(
+                {"$or": [{"sk": sk, "v": ver} for sk, ver in page]}
+            ).to_list()
+            by_key = {(d["sk"], d["v"]): d for d in docs}
+            for sk, ver in page:
+                doc = by_key.get((sk, ver))
+                if doc is not None:
+                    result[sk] = deserialize_stored_entry(doc)
+                else:
+                    fallback = await self.get_latest(ledger_id, sk)
+                    if fallback is not None:
+                        result[sk] = fallback
+            page.clear()
+
+        async for head in _stream_heads(heads_col, ledger_id, None):
+            page.append((head["stream_key"], head["head_version"]))
+            if len(page) >= _HEAD_PAGE_SIZE:
+                await _flush_page()
+        if page:
+            await _flush_page()
+        return result

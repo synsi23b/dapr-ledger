@@ -505,14 +505,10 @@ class Ledger(Generic[TPayload]):
         attested_at = utc_now_iso()
         batch_id = uuid.uuid4().hex
         heads: list[StreamHead] = []
-        for stream_key in await self._storage.list_stream_keys(self.ledger_id):
-            raw = await self._storage.get_latest(self.ledger_id, stream_key)
+        for stream_key, raw in (await self._storage.list_stream_heads(self.ledger_id)).items():
             try:
-                head = extract_stored_head(raw)
-                if head is not None:
-                    heads.append(
-                        StreamHead(stream_key=stream_key, version=head[0], entry_hash=head[1])
-                    )
+                ver, entry_hash = extract_stored_head(raw)
+                heads.append(StreamHead(stream_key=stream_key, version=ver, entry_hash=entry_hash))
             except (KeyError, TypeError, ValueError):
                 logger.warning("Skipping unreadable head for %s in attestation", stream_key)
 
@@ -649,14 +645,11 @@ class Ledger(Generic[TPayload]):
         return await self._verifier.verify_stream(self._clean_stream_key(stream_key))
 
     async def list_streams(self) -> list[StreamSummary[TPayload]]:
-        keys = await self._storage.list_stream_keys(self.ledger_id)
-        summaries: list[StreamSummary[TPayload]] = []
-        for stream_key in keys:
-            raw = await self._storage.get_latest(self.ledger_id, stream_key)
-            if raw is None:
-                continue
-            summaries.append(self._verifier.summarize_unverified(stream_key, raw))
-        return summaries
+        heads = await self._storage.list_stream_heads(self.ledger_id)
+        return [
+            self._verifier.summarize_unverified(stream_key, raw)
+            for stream_key, raw in heads.items()
+        ]
 
     async def verify_all(self) -> list[StreamSummary[TPayload]]:
         await self._policy_seal.enforce()

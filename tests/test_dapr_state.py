@@ -862,6 +862,53 @@ class TestDaprStateEdgeCases(unittest.IsolatedAsyncioTestCase):
             await shared_http.state_get("statestore", "still-open")
             await shared_http.close()
 
+    async def test_list_stream_heads_bulk_and_corruption_parity(self) -> None:
+        sidecar = FakeDaprSidecar()
+        async with sidecar.client() as client:
+            storage = DaprStateLedgerStorage("statestore", client=client)
+            self.assertEqual(await storage.list_stream_heads("empty"), {})
+            with tempfile.TemporaryDirectory() as tmp:
+                signer = LocalSigner(Path(tmp) / "k.pem")
+                led = Ledger(
+                    app_id="app",
+                    ledger_id="bulk",
+                    stream_key="stream_key",
+                    storage=storage,
+                    signer=signer,
+                    publisher=InMemoryEventPublisher(),
+                )
+                for sk in ("s-c", "s-a", "s-b", "s-d"):
+                    await led.append({"n": 1}, actor="alice", notes="v1", stream_key=sk)
+                await led.append({"n": 2}, actor="alice", notes="v2", stream_key="s-b")
+
+                # Healthy multi-stream ledger uses 3 HTTP calls: GET streams + 2x POST bulk
+                req_start = len(sidecar.requests)
+                heads = await storage.list_stream_heads("bulk")
+                reqs = [(m, u) for m, u, _, _ in sidecar.requests[req_start:]]
+                self.assertEqual(len(reqs), 3)
+                self.assertEqual([m for m, _ in reqs], ["GET", "POST", "POST"])
+                self.assertIn("/bulk?", reqs[1][1])
+                self.assertIn("/bulk?", reqs[2][1])
+                self.assertEqual(list(heads), ["s-a", "s-b", "s-c", "s-d"])
+                self.assertEqual(heads["s-b"].version, 2)  # type: ignore[union-attr]
+
+                # Missing head, corrupted head, and missing entry match get_latest() parity
+                del sidecar.items[storage.head_key("bulk", "s-a")]
+                sidecar.items[storage.head_key("bulk", "s-c")] = ({"version": "bad"}, 9)
+                del sidecar.items[storage.entry_key("bulk", "s-d", 1)]
+                heads_bad = await storage.list_stream_heads("bulk")
+                self.assertEqual(list(heads_bad), ["s-b", "s-c", "s-d"])
+                for sk in ("s-b", "s-c", "s-d"):
+                    self.assertEqual(heads_bad[sk], await storage.get_latest("bulk", sk))
+                self.assertIsNone(await storage.get_latest("bulk", "s-a"))
+
+                # All heads missing skips entry bulk fetch cleanly
+                for sk in ("s-a", "s-b", "s-c", "s-d"):
+                    sidecar.items.pop(storage.head_key("bulk", sk), None)
+                req_empty = len(sidecar.requests)
+                self.assertEqual(await storage.list_stream_heads("bulk"), {})
+                self.assertEqual(len(sidecar.requests) - req_empty, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

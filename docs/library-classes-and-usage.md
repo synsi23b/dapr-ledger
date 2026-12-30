@@ -127,6 +127,7 @@ Every producer storage adapter implements the `LedgerStorage` protocol. `DaprSta
 | `LedgerStorage` | `put_snapshot(ledger_id, snapshot)` | Persist a signed `StreamSnapshot` for cold-start reads. |
 | `LedgerStorage` | `get_latest_snapshot(ledger_id, stream_key)` | Return the newest `StreamSnapshot` for one stream, or `None`. |
 | `LedgerStorage` | `list_stream_keys(ledger_id)` | Return sorted stream keys stored in `ledger_id`. |
+| `LedgerStorage` | `list_stream_heads(ledger_id)` | Return a mapping of sorted stream keys to their latest stored entry, using bulk head reads where supported. |
 | `DaprStateLedgerStorage` | `close()` | Close the internally owned `httpx2.AsyncClient`. |
 | `DaprStateLedgerStorage` | `close_nowait()` | Schedule client closure without awaiting. |
 | `MongoLedgerStorage` | `grant_append_only_role_js(role_name, *, database, ledger_ids, ...)` | Return a `mongosh` script for a `find` and `insert` role. |

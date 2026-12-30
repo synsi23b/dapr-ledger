@@ -33,7 +33,11 @@ from dapr_ledger.models import (  # noqa: E402
     LedgerEntryAppendedEvent,
     StoredLedgerEntry,
 )
-from dapr_ledger.storage import AppendTail, deserialize_stream_snapshot  # noqa: E402
+from dapr_ledger.storage import (  # noqa: E402
+    AppendTail,
+    LedgerStorage,
+    deserialize_stream_snapshot,
+)
 from dapr_ledger.stream_verifier import StreamVerifier  # noqa: E402
 from dapr_ledger.testing import (  # noqa: E402
     InMemoryEventPublisher,
@@ -1897,6 +1901,57 @@ class TestBestEffortAppend(unittest.IsolatedAsyncioTestCase):
             with patch.object(storage, "get_history", side_effect=_spy_history):
                 self.assertEqual((await ledger.get_latest("s1")).version, 2)
             self.assertEqual(min_versions, [2])
+
+    async def test_list_stream_heads_default_fallback_and_ledger_uses_bulk(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            signer = LocalSigner(Path(tmp) / "k.pem")
+            pub = InMemoryEventPublisher()
+            storage = InMemoryLedgerStorage()
+            ledger = Ledger(
+                app_id="app",
+                ledger_id="orders",
+                stream_key="stream_key",
+                storage=storage,
+                signer=signer,
+                publisher=pub,
+            )
+            await ledger.append({"stream_key": "s2", "n": 1}, actor="a", notes="v1")
+            await ledger.append({"stream_key": "s1", "n": 1}, actor="a", notes="v1")
+            await ledger.append({"stream_key": "s1", "n": 2}, actor="a", notes="v2")
+
+            # LedgerStorage default implementation falls back to list_stream_keys + get_latest
+            class _DefaultHeadsStorage(InMemoryLedgerStorage):
+                async def list_stream_keys(self, ledger_id: str) -> list[str]:
+                    return sorted([*(await super().list_stream_keys(ledger_id)), "ghost"])
+
+                async def list_stream_heads(self, ledger_id: str) -> dict[str, Any]:
+                    return await LedgerStorage.list_stream_heads(self, ledger_id)
+
+            fallback_store = _DefaultHeadsStorage()
+            fallback_store.docs["orders"] = [dict(d) for d in storage.docs["orders"]]
+            fallback_heads = await fallback_store.list_stream_heads("orders")
+            self.assertEqual(list(fallback_heads), ["s1", "s2"])
+            self.assertEqual(fallback_heads["s1"].version, 2)  # type: ignore[union-attr]
+            self.assertEqual(fallback_heads["s2"].version, 1)  # type: ignore[union-attr]
+
+            # Out-of-order docs in InMemoryLedgerStorage still select the highest version
+            unordered_store = InMemoryLedgerStorage()
+            unordered_store.docs["orders"] = [dict(d) for d in reversed(storage.docs["orders"])]
+            unordered_heads = await unordered_store.list_stream_heads("orders")
+            self.assertEqual(list(unordered_heads), ["s1", "s2"])
+            self.assertEqual(unordered_heads["s1"].version, 2)  # type: ignore[union-attr]
+
+            # Ledger.publish_head_attestation() and list_streams() do NOT call get_latest()
+            with patch.object(
+                storage, "get_latest", side_effect=AssertionError("unexpected get_latest")
+            ):
+                listed = await ledger.list_streams()
+                self.assertEqual([s.stream_key for s in listed], ["s1", "s2"])
+                self.assertEqual(await ledger.publish_head_attestation(), 1)
+            self.assertEqual(
+                [(h.stream_key, h.version) for h in pub.attestations[0].attestation.heads],
+                [("s1", 2), ("s2", 1)],
+            )
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Memory bounds:** Added optional LRU-bounded stream tracking (`max_tracked_streams`) to `StreamVerifier`, `Ledger`, and `LedgerRuntime` via shared `BoundedLRUMap`, and bounded `IncidentTracker._gap_states` with LRU eviction (`max_gap_states` / `MAX_GAP_STATES`, default `10000`) and idle TTL pruning (`gap_state_ttl_seconds` / `GAP_STATE_TTL_SECONDS`, default `3600.0`) on `IncidentTracker`, `CheckpointReceiver`, and `ReferenceConfig`.
+- **Bulk stream-head reads:** Added `LedgerStorage.list_stream_heads()` with bulk/single-query overrides in `PostgresLedgerStorage`, `MongoLedgerStorage`, `DaprStateLedgerStorage`, and `InMemoryLedgerStorage`, and updated `Ledger.publish_head_attestation()` and `Ledger.list_streams()` to use it instead of N+1 `get_latest()` loops. Added `@overload` signatures to `extract_stored_head()`.
 
 ### Changed
 

@@ -604,6 +604,45 @@ class DaprStateLedgerStorage(DaprClientMixin, LedgerStorage):
             return []
         return sorted({str(s) for s in streams_raw})
 
+    async def list_stream_heads(self, ledger_id: str) -> dict[str, StoredEntry]:
+        streams = await self.list_stream_keys(ledger_id)
+        if not streams:
+            return {}
+        meta = state_ledger_metadata(ledger_id)
+        head_keys = [self.head_key(ledger_id, sk) for sk in streams]
+        fetched_heads = await self._http.state_bulk_get(
+            self.store_name, head_keys, metadata=meta, chunk_size=_SCAN_WAVE_SIZE
+        )
+        heads: dict[str, StoredEntry] = {}
+        entry_reqs: list[tuple[str, int, str]] = []
+        for sk, hkey in zip(streams, head_keys, strict=True):
+            head = fetched_heads.get(hkey)
+            if head is None:
+                continue
+            ver = _parse_head_version(head)
+            if ver is None:
+                heads[sk] = {
+                    "version": head.get("version") if isinstance(head, dict) else None,
+                    "corrupted_head": head,
+                }
+            else:
+                entry_reqs.append((sk, ver, self.entry_key(ledger_id, sk, ver)))
+        if entry_reqs:
+            fetched_entries = await self._http.state_bulk_get(
+                self.store_name,
+                [ekey for _, _, ekey in entry_reqs],
+                metadata=meta,
+                chunk_size=_SCAN_WAVE_SIZE,
+            )
+            for sk, ver, ekey in entry_reqs:
+                doc = fetched_entries.get(ekey)
+                heads[sk] = (
+                    deserialize_stored_entry(doc)
+                    if isinstance(doc, dict)
+                    else {"version": ver, "missing_head_entry": True}
+                )
+        return {sk: heads[sk] for sk in streams if sk in heads}
+
 
 class DaprStateCheckpointStorage(DaprClientMixin, BaseCheckpointStorage):
     """CheckpointStorage backed by a Dapr State Store.

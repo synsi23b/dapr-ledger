@@ -636,3 +636,36 @@ class PostgresLedgerStorage(LedgerStorage):
             cur = await conn.execute(query, (ledger_id,))
             rows = await cur.fetchall()
         return [str(r[0]) for r in rows]
+
+    async def list_stream_heads(self, ledger_id: str) -> dict[str, StoredEntry]:
+        ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
+        sql, _, _ = _require_psycopg()
+        cols = sql.SQL(", ").join(sql.Identifier("e", c) for c in _ENTRY_COLUMNS)
+        query = sql.SQL(
+            "SELECT h.stream_key, {cols} "
+            "FROM {heads} h "
+            "LEFT JOIN {entries} e "
+            "ON e.ledger_id = h.ledger_id "
+            "AND e.stream_key = h.stream_key "
+            "AND e.version = h.head_version "
+            "WHERE h.ledger_id = %s "
+            "ORDER BY h.stream_key ASC"
+        ).format(
+            cols=cols,
+            heads=self._tbl(sql, self.heads_table),
+            entries=self._tbl(sql, self.entries_table),
+        )
+        pool = await self._get_pool()
+        async with pool.connection() as conn:
+            cur = await conn.execute(query, (ledger_id,))
+            rows = await cur.fetchall()
+        heads: dict[str, StoredEntry] = {}
+        for row in rows:
+            sk = str(row[0])
+            if row[1] is not None:
+                heads[sk] = _row_to_stored_entry(row[1:])
+            else:
+                fallback = await self.get_latest(ledger_id, sk)
+                if fallback is not None:
+                    heads[sk] = fallback
+        return heads

@@ -163,7 +163,10 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
             self.assertIn({"sk": "ord-1", "v": {"$gte": 2}}, col.find_filters)
             self.assertEqual(len(await ledger.get_history("ord-1")), 2)
             self.assertEqual([s.stream_key for s in await ledger.list_streams()], ["ord-1"])
+            self.assertEqual(heads.find_filters, [{"ledger_id": "orders"}])
+            self.assertEqual(cursors.find_filters, [])
 
+            heads.find_filters.clear()
             raw_latest = await storage.get_latest("orders", "ord-1")
             self.assertIsInstance(raw_latest, StoredLedgerEntry)
             self.assertEqual(heads.find_filters, [])
@@ -869,6 +872,61 @@ class TestCompactEntryStorageCodec(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 (ghost_h["head_version"], ghost_h["head_hash"]), (1, ghost_v1.entry_hash)
             )
+
+    async def test_list_stream_heads_bulk_pagination_and_orphan_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = _FakeAsyncDatabase()
+            storage = MongoLedgerStorage(db)
+            signer = LocalSigner(Path(tmp) / "k.pem")
+            ledger = Ledger(
+                app_id="orders-svc",
+                ledger_id="orders",
+                stream_key="sk",
+                storage=storage,
+                signer=signer,
+                publisher=NullPublisher(),
+            )
+            stream_count = 135
+            for i in range(stream_count):
+                await ledger.append({"sk": f"s{i:03}"}, actor="alice", notes="v1")
+            await ledger.append({"sk": "s000"}, actor="alice", notes="v2")
+
+            col = db["orders"]
+            heads_col = db[storage.heads_collection]
+            col.find_one_calls = 0
+            col.find_filters.clear()
+            heads_col.find_filters.clear()
+
+            heads = await storage.list_stream_heads("orders")
+            self.assertEqual(col.find_one_calls, 0)
+            self.assertEqual(len(heads_col.find_filters), 2)
+            self.assertEqual(len(col.find_filters), 2)
+            self.assertIn("$or", col.find_filters[0])
+            self.assertEqual(len(col.find_filters[0]["$or"]), 128)
+            self.assertEqual(len(col.find_filters[1]["$or"]), 7)
+            self.assertEqual(list(heads), [f"s{i:03}" for i in range(stream_count)])
+            self.assertEqual(heads["s000"].version, 2)  # type: ignore[union-attr]
+            self.assertEqual(heads["s134"].version, 1)  # type: ignore[union-attr]
+
+            # Orphan write-ahead heads: older-version fallback and genesis-absent skip
+            await heads_col.update_one(
+                {"ledger_id": "orders", "stream_key": "s000"},
+                {"$set": {"head_version": 5, "head_hash": "f" * 64}},
+            )
+            await heads_col.insert_one(
+                {
+                    "ledger_id": "orders",
+                    "stream_key": "s999",
+                    "head_version": 1,
+                    "head_hash": "g" * 64,
+                }
+            )
+            col.find_one_calls = 0
+            heads_fb = await storage.list_stream_heads("orders")
+            self.assertEqual(col.find_one_calls, 2)
+            self.assertEqual(len(heads_fb), stream_count)
+            self.assertEqual(heads_fb["s000"].version, 2)  # type: ignore[union-attr]
+            self.assertNotIn("s999", heads_fb)
 
 
 if __name__ == "__main__":

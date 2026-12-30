@@ -230,6 +230,15 @@ class InMemoryLedgerStorage(LedgerStorage):
     async def list_stream_keys(self, ledger_id: str) -> list[str]:
         return sorted({str(d["stream_key"]) for d in self.docs.get(ledger_id, [])})
 
+    async def list_stream_heads(self, ledger_id: str) -> dict[str, StoredEntry]:
+        best: dict[str, dict[str, Any]] = {}
+        for doc in self.docs.get(ledger_id, []):
+            sk = str(doc["stream_key"])
+            prev = best.get(sk)
+            if prev is None or self._version_sort_key(doc) > self._version_sort_key(prev):
+                best[sk] = doc
+        return {sk: deserialize_stored_entry(best[sk]) for sk in sorted(best)}
+
 
 class InMemoryCheckpointStorage(BaseCheckpointStorage):
     """In-memory two-container CheckpointStorage fake for unit tests."""

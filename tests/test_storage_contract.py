@@ -193,6 +193,34 @@ class _LedgerStorageContractMixin:
         with tc.assertRaises(ValueError):
             await st.put_snapshot("other", snap1)
 
+    async def test_list_stream_heads(self) -> None:
+        tc: Any = self
+        st = self.storage
+        await st.ensure_indexes("orders")
+        tc.assertEqual(await st.list_stream_heads("orders"), {})
+
+        z1 = await self._make_entry("orders", "z-stream", 1)
+        a1 = await self._make_entry("orders", "a-stream", 1)
+        a2 = await self._make_entry("orders", "a-stream", 2, prev_hash=a1.entry_hash)
+        m1 = await self._make_entry("orders", "m-stream", 1)
+        await st.append_entry("orders", z1)
+        await st.append_entry("orders", a1)
+        await st.append_entry("orders", a2)
+        await st.append_entry("orders", m1)
+
+        heads = await st.list_stream_heads("orders")
+        tc.assertEqual(list(heads), ["a-stream", "m-stream", "z-stream"])
+        tc.assertEqual(inspect_stored_entry(heads["a-stream"]).version, 2)
+        tc.assertEqual(inspect_stored_entry(heads["m-stream"]).version, 1)
+        tc.assertEqual(inspect_stored_entry(heads["z-stream"]).version, 1)
+
+        m2 = await self._make_entry("orders", "m-stream", 2, prev_hash=None, allow_chain_reset=True)
+        await st.append_entry("orders", m2)
+        updated = await st.list_stream_heads("orders")
+        tc.assertEqual(list(updated), ["a-stream", "m-stream", "z-stream"])
+        tc.assertEqual(inspect_stored_entry(updated["m-stream"]).version, 2)
+        tc.assertEqual(inspect_stored_entry(updated["m-stream"]).entry_hash, m2.entry_hash)
+
 
 class TestInMemoryLedgerStorageContract(
     _LedgerStorageContractMixin, unittest.IsolatedAsyncioTestCase
