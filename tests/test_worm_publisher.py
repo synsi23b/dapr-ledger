@@ -474,6 +474,111 @@ class TestDaprStateWormPublisherAndReader(unittest.IsolatedAsyncioTestCase):
             )
             self.assertTrue(ok_rep.valid)
 
+    async def test_verify_worm_dapr_state_rejects_empty_and_missing_streams(self) -> None:
+        sidecar = FakeDaprSidecar("worm-store")
+        events_s1, _ = await _make_events(self.signer, stream_counts={"s1": 2})
+        events_hi, _ = await _make_events(self.signer, stream_counts={"s_hi": 3})
+        async with DaprHttpClient(
+            dapr_http_url="http://dapr.local", api_token=None, transport=sidecar.transport()
+        ) as http:
+            # 1. Empty stream_keys rejected up front
+            with self.assertRaisesRegex(ValueError, "stream_keys must contain at least one"):
+                await verify_worm_dapr_state(
+                    store_name="worm-store",
+                    app_id="app1",
+                    ledger_id="orders",
+                    stream_keys=[],
+                    key_resolver=self.resolver,
+                    policy=self.policy,
+                    http=http,
+                )
+
+            # 2. Empty store / missing single stream fails closed
+            empty_rep = await verify_worm_dapr_state(
+                store_name="worm-store",
+                app_id="app1",
+                ledger_id="orders",
+                stream_keys=["typo"],
+                key_resolver=self.resolver,
+                policy=self.policy,
+                http=http,
+            )
+            self.assertFalse(empty_rep.valid)
+            self.assertEqual(empty_rep.total_records, 0)
+            self.assertEqual(empty_rep.total_streams, 1)
+            s_empty = empty_rep.streams[0]
+            self.assertFalse(s_empty.valid)
+            self.assertEqual(s_empty.record_count, 0)
+            self.assertEqual(len(s_empty.issues), 1)
+            issue = s_empty.issues[0]
+            self.assertEqual(issue.source, "dapr:worm-store:typo")
+            self.assertEqual(issue.app_id, "app1")
+            self.assertEqual(issue.ledger_id, "orders")
+            self.assertEqual(issue.stream_key, "typo")
+            self.assertIsNone(issue.version)
+            self.assertEqual(issue.reasons, ["no_worm_records_found"])
+
+            # 3. Valid stream cannot hide a mistyped second stream
+            pub = DaprStateWormPublisher("worm-store", http=http)
+            for ev in events_s1:
+                await pub.publish("t", ev)
+            mixed_rep = await verify_worm_dapr_state(
+                store_name="worm-store",
+                app_id="app1",
+                ledger_id="orders",
+                stream_keys=["s1", "typo"],
+                key_resolver=self.resolver,
+                policy=self.policy,
+                http=http,
+            )
+            self.assertFalse(mixed_rep.valid)
+            self.assertEqual(mixed_rep.total_streams, 2)
+            self.assertEqual(mixed_rep.total_records, 2)
+            by_sk = {s.stream_key: s for s in mixed_rep.streams}
+            self.assertTrue(by_sk["s1"].valid)
+            self.assertEqual(by_sk["s1"].issues, [])
+            self.assertFalse(by_sk["typo"].valid)
+            self.assertEqual(by_sk["typo"].record_count, 0)
+            self.assertIn("no_worm_records_found", by_sk["typo"].issues[0].reasons)
+
+            # 4. Stream starting above v1: fails without start pin, passes with pin
+            await pub.publish("t", events_hi[1])
+            await pub.publish("t", events_hi[2])
+            await pub.close()
+
+            unpinned_rep = await verify_worm_dapr_state(
+                store_name="worm-store",
+                app_id="app1",
+                ledger_id="orders",
+                stream_keys=["s_hi"],
+                key_resolver=self.resolver,
+                policy=self.policy,
+                http=http,
+            )
+            self.assertFalse(unpinned_rep.valid)
+            self.assertEqual(unpinned_rep.total_records, 0)
+            self.assertIn("no_worm_records_found", unpinned_rep.streams[0].issues[0].reasons)
+
+            pinned_policy = AllowlistPolicy(
+                AllowlistConfig(
+                    apps={
+                        "app1": AppAllowlistEntry(ledgers=["orders"], key_ids=[self.signer.key_id])
+                    },
+                    expected_start_versions={"app1/orders/s_hi": 2},
+                )
+            )
+            pinned_rep = await verify_worm_dapr_state(
+                store_name="worm-store",
+                app_id="app1",
+                ledger_id="orders",
+                stream_keys=["s_hi"],
+                key_resolver=self.resolver,
+                policy=pinned_policy,
+                http=http,
+            )
+            self.assertTrue(pinned_rep.valid)
+            self.assertEqual(pinned_rep.total_records, 2)
+
 
 class TestFileAndInMemoryWormPublisher(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:

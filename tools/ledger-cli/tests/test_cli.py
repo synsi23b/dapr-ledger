@@ -1879,6 +1879,131 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
             )
         mock_kv.assert_not_called()
 
+    async def test_verify_worm_dapr_state_rejects_missing_streams(self) -> None:
+        from dapr_ledger import Ledger
+        from dapr_ledger.testing import InMemoryLedgerStorage
+        from dapr_ledger.worm import DEFAULT_WORM_KEY_PREFIX, worm_state_key
+        from dapr_ledger.worm_publisher import DaprStateWormPublisher
+
+        from ledger_cli.client import op_verify_worm
+
+        # 1. Empty state store returns exit 2 with no_worm_records_found
+        empty_tr = httpx2.MockTransport(lambda _r: httpx2.Response(204))
+        rc_empty, out_empty = await op_verify_worm(
+            dapr_worm_statestore="worm-statestore",
+            dapr_http_url="http://localhost:3500",
+            dapr_api_token=None,
+            app_id=self.cfg.app_id,
+            ledger_id=self.cfg.ledger_id,
+            stream_keys=["typo"],
+            public_key=self.pub_path,
+            dapr_transport=empty_tr,
+        )
+        self.assertEqual(rc_empty, 2)
+        self.assertFalse(out_empty["valid"])
+        self.assertEqual(out_empty["total_records"], 0)
+        self.assertEqual(out_empty["total_streams"], 1)
+        self.assertFalse(out_empty["streams"][0]["valid"])
+        self.assertEqual(
+            out_empty["streams"][0]["issues"][0]["reasons"],
+            ["no_worm_records_found"],
+        )
+
+        # 2. Populated store: valid stream cannot hide a mistyped second stream
+        sidecar = FakeDaprSidecar("worm-statestore")
+        tr = sidecar.transport()
+        pub = DaprStateWormPublisher(
+            "worm-statestore",
+            dapr_http_url="http://localhost:3500",
+            api_token=None,
+            transport=tr,
+        )
+        ldg = Ledger(
+            app_id=self.cfg.app_id,
+            ledger_id=self.cfg.ledger_id,
+            stream_key="stream_key",
+            storage=InMemoryLedgerStorage(),
+            signer=self.signer,
+            publisher=pub,
+        )
+        await ldg.append({"stream_key": "s1", "n": 1}, actor="a", notes="v1")
+        await ldg.append({"stream_key": "s1", "n": 2}, actor="a", notes="v2")
+        await ldg.flush()
+        await pub.close()
+
+        rc_mix, out_mix = await op_verify_worm(
+            dapr_worm_statestore="worm-statestore",
+            dapr_http_url="http://localhost:3500",
+            dapr_api_token=None,
+            app_id=self.cfg.app_id,
+            ledger_id=self.cfg.ledger_id,
+            stream_keys=["s1", "typo"],
+            public_key=self.pub_path,
+            dapr_transport=tr,
+        )
+        self.assertEqual(rc_mix, 2)
+        self.assertFalse(out_mix["valid"])
+        self.assertEqual(out_mix["total_records"], 2)
+        self.assertEqual(out_mix["total_streams"], 2)
+        by_sk = {s["stream_key"]: s for s in out_mix["streams"]}
+        self.assertTrue(by_sk["s1"]["valid"])
+        self.assertFalse(by_sk["typo"]["valid"])
+        self.assertEqual(by_sk["typo"]["record_count"], 0)
+        self.assertEqual(by_sk["typo"]["issues"][0]["reasons"], ["no_worm_records_found"])
+
+        # 3. Stream starting above v1 fails without start pin and passes with allowlist pin
+        hi_sidecar = FakeDaprSidecar("worm-statestore")
+        hi_sidecar.items = dict(sidecar.items)
+        v1_key = worm_state_key(
+            DEFAULT_WORM_KEY_PREFIX, self.cfg.app_id, self.cfg.ledger_id, "s1", 1
+        )
+        hi_sidecar.items.pop(v1_key)
+        hi_tr = hi_sidecar.transport()
+
+        rc_unpin, out_unpin = await op_verify_worm(
+            dapr_worm_statestore="worm-statestore",
+            dapr_http_url="http://localhost:3500",
+            dapr_api_token=None,
+            app_id=self.cfg.app_id,
+            ledger_id=self.cfg.ledger_id,
+            stream_keys=["s1"],
+            public_key=self.pub_path,
+            dapr_transport=hi_tr,
+        )
+        self.assertEqual(rc_unpin, 2)
+        self.assertFalse(out_unpin["valid"])
+        self.assertEqual(out_unpin["total_records"], 0)
+        self.assertEqual(
+            out_unpin["streams"][0]["issues"][0]["reasons"],
+            ["no_worm_records_found"],
+        )
+
+        pin_allowlist = AllowlistConfig(
+            apps={
+                self.cfg.app_id: AppAllowlistEntry(
+                    ledgers=[self.cfg.ledger_id],
+                    key_ids=[self.signer.key_id],
+                )
+            },
+            expected_start_versions={f"{self.cfg.app_id}/{self.cfg.ledger_id}/s1": 2},
+        )
+        pin_path = Path(self._tmp.name) / "pin_allowlist.json"
+        pin_path.write_text(pin_allowlist.model_dump_json(), encoding="utf-8")
+        rc_pin, out_pin = await op_verify_worm(
+            dapr_worm_statestore="worm-statestore",
+            dapr_http_url="http://localhost:3500",
+            dapr_api_token=None,
+            app_id=self.cfg.app_id,
+            ledger_id=self.cfg.ledger_id,
+            stream_keys=["s1"],
+            public_key=self.pub_path,
+            allowlist_path=pin_path,
+            dapr_transport=hi_tr,
+        )
+        self.assertEqual(rc_pin, 0)
+        self.assertTrue(out_pin["valid"])
+        self.assertEqual(out_pin["total_records"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

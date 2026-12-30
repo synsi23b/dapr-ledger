@@ -754,6 +754,11 @@ async def verify_worm_dapr_state(
     """Verify direct-WORM events stored in a Dapr State Store offline."""
     app_clean = validate_identifier(app_id, field_name="app_id")
     ledger_clean = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
+    clean_streams = sorted(
+        {validate_identifier(raw_sk, field_name="stream_key") for raw_sk in stream_keys}
+    )
+    if not clean_streams:
+        raise ValueError("stream_keys must contain at least one stream_key")
     async with DaprStateWormReader(
         store_name=store_name,
         dapr_http_url=dapr_http_url,
@@ -766,8 +771,7 @@ async def verify_worm_dapr_state(
     ) as reader:
         streams: list[WormStreamReport] = []
         total_records = 0
-        for raw_sk in sorted(set(stream_keys)):
-            sk = validate_identifier(raw_sk, field_name="stream_key")
+        for sk in clean_streams:
             pinned = policy.expected_start_version(app_clean, ledger_clean, sk) if policy else None
             probes = [1]
             if pinned is not None:
@@ -786,18 +790,29 @@ async def verify_worm_dapr_state(
                 allowed_key_ids=allowed_key_ids,
             )
             report = res.report
-            if loaded.missing_versions:
-                extra = [
+            extra = [
+                WormRecordIssue(
+                    source=f"dapr:{store_name}:{sk}:v{v}",
+                    app_id=app_clean,
+                    ledger_id=ledger_clean,
+                    stream_key=sk,
+                    version=v,
+                    reasons=["missing_worm_checkpoint"],
+                )
+                for v in loaded.missing_versions
+            ]
+            if not loaded.records:
+                extra.insert(
+                    0,
                     WormRecordIssue(
-                        source=f"dapr:{store_name}:{sk}:v{v}",
+                        source=f"dapr:{store_name}:{sk}",
                         app_id=app_clean,
                         ledger_id=ledger_clean,
                         stream_key=sk,
-                        version=v,
-                        reasons=["missing_worm_checkpoint"],
-                    )
-                    for v in loaded.missing_versions
-                ]
+                        reasons=["no_worm_records_found"],
+                    ),
+                )
+            if extra:
                 report = report.model_copy(
                     update={"valid": False, "issues": [*report.issues, *extra]}
                 )
