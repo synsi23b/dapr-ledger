@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from dapr_ledger._internal import parse_utc_timestamp, utc_now_iso
 from dapr_ledger.allowlist import AllowlistPolicy
@@ -319,11 +319,12 @@ async def _commit_healed_cursor(
     if updated.last_version < found.entry.version:
         raise PreconditionFailedError(conflict)
     if not recovering or updated.last_version > found.entry.version:
-        found = await reader.get_checkpoint(*sid, updated.last_version)
-        if found is None:
+        refreshed = await reader.get_checkpoint(*sid, updated.last_version)
+        if refreshed is None:
             if recovering:
                 raise PreconditionFailedError(conflict)
             raise StorageUnavailableError("WORM checkpoint vanished during fast-forward")
+        found = refreshed
     if (updated.start_version, updated.last_entry_hash, updated.last_checkpoint_hash) != (
         found.start_version,
         found.entry_hash,
@@ -347,33 +348,41 @@ async def _resolve_stream_impl(
     known_halt: Any = _UNSET,
 ) -> WormStreamState:
     sid = app_id, ledger_id, stream_key
-    cursor, etag = await reader.get_cursor(*sid) if known_cursor is _UNSET else (known_cursor, None)
+    if known_cursor is _UNSET:
+        cursor, etag = await reader.get_cursor(*sid)
+    else:
+        cursor, etag = cast(StreamCursor | None, known_cursor), None
     halt_inc = await reader.get_halt(*sid) if known_halt is _UNSET else known_halt
     if halt_inc is not None and halt_inc.halted:
         return await _resolve_halted_stream(heal_storage, sid, cursor, etag, halt_inc)
 
-    tip = None
-    if cursor is not None and cursor.status == "active" and cursor.last_version:
-        tip = await reader.get_checkpoint(*sid, cursor.last_version)
-    recovering = tip is None or (tip.start_version, tip.entry_hash, tip.checkpoint_hash) != (
-        cursor.start_version,
-        cursor.last_entry_hash,
-        cursor.last_checkpoint_hash,
+    tip = (
+        await reader.get_checkpoint(*sid, cursor.last_version)
+        if cursor is not None and cursor.status == "active" and cursor.last_version
+        else None
     )
-    if recovering:
+    if (
+        cursor is None
+        or tip is None
+        or (tip.start_version, tip.entry_hash, tip.checkpoint_hash)
+        != (cursor.start_version, cursor.last_entry_hash, cursor.last_checkpoint_hash)
+    ):
         if cursor is not None:
             probe_versions = (*probe_versions, 1, cursor.start_version, cursor.last_version)
         found = await _recover_tip(reader, *sid, probe_versions) if probe_versions else None
         if found is None:
             return EmptyStream(etag=etag)
-    elif fast_forward or (fast_forward_if_above or 0) > cursor.last_version + 1:
-        scan = _checked_tip if heal_storage else _scan_worm_tip
-        found = await scan(reader, tip)
+        recovering = True
     else:
-        found = tip
+        recovering = False
+        if fast_forward or (fast_forward_if_above or 0) > cursor.last_version + 1:
+            scan = _checked_tip if heal_storage else _scan_worm_tip
+            found = await scan(reader, tip)
+        else:
+            found = tip
+        if found is tip:
+            return ActiveStream(cursor=cursor, tip=tip, etag=etag)
 
-    if not recovering and found is tip:
-        return ActiveStream(cursor=cursor, tip=tip, etag=etag)
     if heal_storage is None:
         return ActiveStream(cursor=_active_cursor(found), tip=found, etag=etag)
     return await _commit_healed_cursor(

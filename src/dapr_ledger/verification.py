@@ -88,6 +88,7 @@ def _entry_to_canonical_dict(
     acr = _extract_allow_chain_reset(entry)
     if not _valid_allow_chain_reset(acr):
         raise ValueError(f"Invalid allow_chain_reset: {acr!r}")
+    ts_val: Any = val("timestamp")
     return {
         "app_id": val("app_id"),
         "ledger_id": val("ledger_id"),
@@ -98,7 +99,7 @@ def _entry_to_canonical_dict(
         "allow_chain_reset": acr,
         "actor": val("actor"),
         "notes": val("notes"),
-        "timestamp": normalize_timestamp(val("timestamp")),
+        "timestamp": normalize_timestamp(ts_val),
         "prev_hash": val("prev_hash"),
         "payload": val("payload"),
     }
@@ -368,10 +369,10 @@ async def verify_chain(
             for field, expected in expected_context.items()
             if expected is not None and doc.get(field) != expected
         ]
-        version = doc.get("version")
-        valid_ver = isinstance(version, int) and not isinstance(version, bool)
-        if not valid_ver or version != expected_version:
-            reasons.append(f"version_gap:expected_{expected_version}_got_{version}")
+        raw_ver = doc.get("version")
+        ver_int = raw_ver if isinstance(raw_ver, int) and not isinstance(raw_ver, bool) else None
+        if ver_int is None or ver_int != expected_version:
+            reasons.append(f"version_gap:expected_{expected_version}_got_{raw_ver}")
 
         raw_acr = doc["allow_chain_reset"] if "allow_chain_reset" in doc else False
         valid_acr = _valid_allow_chain_reset(raw_acr)
@@ -381,14 +382,14 @@ async def verify_chain(
         reset_ver_ok = (
             allow_chain_reset
             if isinstance(allow_chain_reset, bool)
-            else (valid_ver and version in allow_chain_reset)
+            else (ver_int is not None and ver_int in allow_chain_reset)
         )
         is_chain_reset = bool(
             reset_ver_ok
             and valid_acr
             and raw_acr
-            and valid_ver
-            and version > 1
+            and ver_int is not None
+            and ver_int > 1
             and doc.get("prev_hash") is None
         )
         if (
@@ -436,7 +437,7 @@ async def verify_chain(
                 "ledger_id": doc.get("ledger_id"),
                 "ledger_module_version": doc.get("ledger_module_version"),
                 "stream_key": doc.get("stream_key"),
-                "version": version,
+                "version": raw_ver,
                 "schema_version": raw_sv,
                 "allow_chain_reset": raw_acr,
                 "actor": raw_actor if isinstance(raw_actor, str) else "",
@@ -460,7 +461,7 @@ async def verify_chain(
         results.append(ChainEntryResult(doc=doc, status=status, tamper_reasons=reasons))
 
         seen_any = True
-        expected_version = (version + 1) if valid_ver else expected_version + 1
+        expected_version = (ver_int + 1) if ver_int is not None else expected_version + 1
         expected_prev_hash = doc.get("entry_hash")
 
     return results

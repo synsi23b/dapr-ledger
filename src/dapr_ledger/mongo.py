@@ -127,7 +127,7 @@ async def _unpublished_batches(
         result: list[StoredEntry] = []
         remaining = limit or 1
         while remaining:
-            selected = []
+            selected: list[tuple[dict[str, Any], int]] = []
             capacity = _HEAD_PAGE_SIZE if limit is None else min(remaining, _HEAD_PAGE_SIZE)
             while len(selected) < capacity:
                 head = None if exhausted else await anext(source, None)
@@ -427,8 +427,11 @@ class MongoLedgerStorage(LedgerStorage):
                 await self._db.client.bulk_write(ops, ordered=True)
                 return record
             except bulk_err_cls as exc:
-                errs = exc.write_errors or ()
-                first = None if exc.error or exc.write_concern_errors or not errs else errs[0]
+                bulk_exc: Any = exc
+                errs = bulk_exc.write_errors or ()
+                first = (
+                    None if bulk_exc.error or bulk_exc.write_concern_errors or not errs else errs[0]
+                )
                 if first and first.get("code") == 11000:
                     if first.get("idx") == 0 and await self._recover_head_conflict(
                         ledger_id, stream_key, record, retried=retried

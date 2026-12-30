@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Run unit tests, SLOC checks, Ruff (lint/format/Bandit SAST), pip-audit,
+# Run unit tests, SLOC checks, Ruff (lint/format/Bandit SAST), mypy type checks, pip-audit,
 # hardened container smoke tests, Trivy scans, and live integration tests
 # locally using Docker or Podman.
 #
 # Usage:
-#   ./scripts/check.sh                # Run tests, lint, audit, and container checks
+#   ./scripts/check.sh                # Run tests, lint, typecheck, audit, and container checks
 #   ./scripts/check.sh tests lint     # Run selected checks
 #   ./scripts/check.sh integration    # Run live Playground + daprd/Postgres/MongoDB tests
 #   ./scripts/check.sh --help         # Show available targets
@@ -89,10 +89,11 @@ Usage: ./scripts/check.sh [target ...]
 Targets (default: all):
   tests        Run unit tests (core + ledger-cli), SLOC budgets, and coverage ratchet in container
   lint         Run Ruff lint (incl. Bandit SAST) and format checks
+  typecheck    Run mypy static type checks
   audit        Run pip-audit against installed dependencies
   container    Build hardened distroless image, verify invariants/smoke test, and run Trivy
   integration  Run live Playground Compose and daprd + PostgreSQL + MongoDB integration suite
-  all          Run tests, lint, audit, and container
+  all          Run tests, lint, typecheck, audit, and container
 EOF
 }
 
@@ -138,6 +139,12 @@ run_lint() {
   "${CONTAINER_RUNTIME}" run --rm "${TEST_IMAGE}" ruff format --check src tests tools/ledger-cli playground scripts
 }
 
+run_typecheck() {
+  ensure_test_image
+  echo "==> Running mypy static type checks"
+  "${CONTAINER_RUNTIME}" run --rm "${TEST_IMAGE}" mypy src/dapr_ledger tools/ledger-cli/ledger_cli
+}
+
 run_audit() {
   ensure_test_image
   echo "==> Running pip-audit dependency CVE scan"
@@ -158,7 +165,7 @@ import importlib.metadata, importlib.util, os, pathlib, shutil, ssl, httpx2
 assert os.getuid() == 65532 and os.getgid() == 65532, (os.getuid(), os.getgid())
 assert shutil.which('pip') is None and shutil.which('uv') is None and shutil.which('sh') is None
 dists = {d.metadata['Name'].lower() for d in importlib.metadata.distributions()}
-for forbidden in ('pip', 'setuptools', 'wheel', 'hatchling', 'pymongo', 'psycopg', 'psycopg-pool', 'ruff', 'uvloop', 'pyyaml', 'websockets', 'watchfiles', 'python-dotenv', 'httptools', 'httpx'):
+for forbidden in ('pip', 'setuptools', 'wheel', 'hatchling', 'pymongo', 'psycopg', 'psycopg-pool', 'ruff', 'mypy', 'uvloop', 'pyyaml', 'websockets', 'watchfiles', 'python-dotenv', 'httptools', 'httpx'):
     assert forbidden not in dists, f'unexpected dist: {forbidden}'
 assert 'httpx2' in dists and importlib.util.find_spec('httpx') is None
 from dapr_ledger.reference.app import load_dashboard_template
@@ -282,6 +289,9 @@ for target in "$@"; do
     lint)
       run_lint
       ;;
+    typecheck)
+      run_typecheck
+      ;;
     audit)
       run_audit
       ;;
@@ -294,6 +304,7 @@ for target in "$@"; do
     all)
       run_tests
       run_lint
+      run_typecheck
       run_audit
       run_container
       ;;

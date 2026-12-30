@@ -338,7 +338,7 @@ class Reconciler:
         app_id: str,
         producer_storage: LedgerStorage,
         key_resolver: KeyResolver,
-        worm_reader: WormStreamReader | None = None,
+        worm_reader: WormReader | WormStreamReader | None = None,
         publisher: EventPublisher | None = None,
         topic_name: str = "ledger-entries",
         allowed_key_ids: Collection[str] | None = None,
@@ -1405,7 +1405,7 @@ class Reconciler:
                 loaded.missing_versions,
             )
         else:
-            records, missing_worm = list(worm_checkpoints), []
+            records, missing_worm = tuple(worm_checkpoints), ()
         evidence = await self._acquire_full_evidence(
             ledger_clean,
             stream_clean,

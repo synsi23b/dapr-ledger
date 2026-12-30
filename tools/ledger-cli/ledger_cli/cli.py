@@ -638,7 +638,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         exit_code, output = asyncio.run(_run_parsed(args))
     except (LedgerTamperedError, LedgerRollbackError) as exc:
-        err = {"error": type(exc).__name__, "detail": str(exc), "reasons": exc.reasons}
+        err: dict[str, Any] = {
+            "error": type(exc).__name__,
+            "detail": str(exc),
+            "reasons": exc.reasons,
+        }
         print(json.dumps(err, indent=2), file=sys.stderr)
         return 2
     except httpx2.HTTPStatusError as exc:

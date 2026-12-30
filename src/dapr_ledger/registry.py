@@ -6,7 +6,7 @@ import logging
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType, TracebackType
-from typing import Any, Literal, Self, TypedDict, TypeVar, Unpack, overload
+from typing import Any, Literal, Self, TypedDict, TypeVar, Unpack, cast, overload
 
 from pydantic import BaseModel
 
@@ -434,11 +434,11 @@ class LedgerRuntime:
         except RuntimeError:
             res = close_fn()
             if inspect.isawaitable(res):
-                asyncio.run(res)
+                asyncio.run(cast(Any, res))
             return
         res = close_fn()
         if inspect.isawaitable(res):
-            self._track_task(loop.create_task(res))
+            self._track_task(loop.create_task(cast(Any, res)))
 
     def configure(
         self,

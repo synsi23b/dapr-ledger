@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **Performance:** Keep multi-replica `Ledger.append()` at 2 RTTs via bounded tail reads (`LedgerStorage.read_tail_for_append`, implemented in `DaprStateLedgerStorage`, `MongoLedgerStorage`, and `StreamVerifier`), falling back to a full tail read only when a replica lags by more than 64 versions.
+- **Packaging:** Updated `pyproject.toml` classifier from `Development Status :: 3 - Alpha` to `Development Status :: 4 - Beta` (matching `README.md`), and included `CHANGELOG.md` in sdist builds.
+- **CI:** Added `mypy` static type checking (`dev` extra, `[tool.mypy]`, `Dockerfile.test`, `.github/workflows/ci.yml`, and `scripts/check.sh typecheck`) and added `'mypy'` to distroless image forbidden-package checks.
+- **Typing:** Made `Signer` protocol attributes (`key_id`, `algorithm`, `public_key`) covariant read-only properties and typed `Reconciler.__init__`'s `worm_reader` as `WormReader | WormStreamReader | None`.
 
 ### Documentation
 

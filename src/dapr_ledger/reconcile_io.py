@@ -939,7 +939,7 @@ def _resolve_publisher_spec(
 
 def _resolve_key_and_allowlist(
     args: argparse.Namespace, env: Mapping[str, str]
-) -> tuple[KeyResolverSpec, AllowlistSource, tuple[str, ...] | None]:
+) -> tuple[KeyResolverSpec, AllowlistSource | None, tuple[str, ...] | None]:
     if args.key_vault_allowed_hosts is not None:
         if not args.key_vault_allowed_hosts.strip():
             raise ValueError("--key-vault-allowed-hosts must not be blank")

@@ -5,7 +5,7 @@ import inspect
 import logging
 import re
 from collections.abc import Callable, Iterable
-from typing import Any, Self
+from typing import Any, Self, cast
 from urllib.parse import urlparse
 
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -93,9 +93,9 @@ def _close_on_init_error(*objs: Any) -> None:
             if inspect.isawaitable(res):
                 try:
                     loop = asyncio.get_running_loop()
-                    loop.create_task(res)
+                    loop.create_task(cast(Any, res))
                 except RuntimeError:
-                    asyncio.run(res)
+                    asyncio.run(cast(Any, res))
         except Exception as exc:
             logger.debug("Ignoring close error during init cleanup: %s", exc)
 

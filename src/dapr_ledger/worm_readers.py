@@ -97,9 +97,10 @@ def decode_worm_jsonl(
     halts: dict[tuple[str, str, str], SecurityIncident] = {}
     if include_halts:
         if incidents_path is not None:
-            inc_path: Path | None = Path(incidents_path)
-            if not inc_path.is_file():
-                raise FileNotFoundError(f"Incidents JSONL file not found: {inc_path}")
+            explicit_inc = Path(incidents_path)
+            if not explicit_inc.is_file():
+                raise FileNotFoundError(f"Incidents JSONL file not found: {explicit_inc}")
+            inc_path: Path | None = explicit_inc
         else:
             inc_path = cand if (cand := log_path.with_name("incidents.jsonl")).is_file() else None
         if inc_path is not None and inc_path.is_file():
@@ -348,11 +349,13 @@ async def decode_worm_azure_blobs(
             name = halt_blob_name(*expected_sid)
             raw_halt = await blobs.download_blob(incidents_container, name, label="Azure WORM halt")
             if raw_halt is not None:
-                inc, sid, issue = _decode_azure_halt_blob(name, raw_halt, expected_sid=expected_sid)
+                inc, halt_sid, issue = _decode_azure_halt_blob(
+                    name, raw_halt, expected_sid=expected_sid
+                )
                 if issue is not None:
                     parse_issues.append(issue)
-                elif inc is not None and sid is not None:
-                    halts[sid] = inc
+                elif inc is not None and halt_sid is not None:
+                    halts[halt_sid] = inc
         else:
             halt_prefix = stream_blob_prefix(
                 app_id, ledger_id, stream_key, namespace="halts", leaf=True, validate=True
@@ -365,11 +368,11 @@ async def decode_worm_azure_blobs(
                 ignore_missing_container=ignore_missing_container,
             )
             for name, raw_halt in halt_blobs:
-                inc, sid, issue = _decode_azure_halt_blob(name, raw_halt)
+                inc, halt_sid, issue = _decode_azure_halt_blob(name, raw_halt)
                 if issue is not None:
                     parse_issues.append(issue)
-                elif inc is not None and sid is not None:
-                    halts.setdefault(sid, inc)
+                elif inc is not None and halt_sid is not None:
+                    halts.setdefault(halt_sid, inc)
 
     return DecodedWormBatch(
         records=records,

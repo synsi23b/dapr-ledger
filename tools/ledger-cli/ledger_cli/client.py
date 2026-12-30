@@ -453,11 +453,11 @@ async def op_verify(
                 "entries": [v.model_dump(mode="json") for v in verified],
             }
         summaries = await ctx.ledger.verify_all()
-        tampered = [s for s in summaries if s.status != "valid"]
+        tampered_streams = [s for s in summaries if s.status != "valid"]
         return {
             "scope": "ledger",
             "ledger_id": cfg.ledger_id,
-            "valid": not tampered,
+            "valid": not tampered_streams,
             "count": len(summaries),
             "streams": [s.model_dump(mode="json") for s in summaries],
         }
@@ -614,7 +614,7 @@ async def op_reconcile(
         return out
 
     if public_key is not None and cutover_to is None:
-        resolver = LocalPemKeyResolver(key_path=public_key)
+        resolver: KeyResolver = LocalPemKeyResolver(key_path=public_key)
         storage = DaprStateLedgerStorage(
             store_name=cfg.statestore,
             dapr_http_url=cfg.dapr_http_url,

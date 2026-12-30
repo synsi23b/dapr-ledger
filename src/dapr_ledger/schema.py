@@ -93,7 +93,7 @@ class LedgerSchema:
         """Compile a model, versioned sequence, None, or existing LedgerSchema."""
         if schema is None and schema_version is None:
             return _UNTYPED_V0
-        if isinstance(schema, cls):
+        if isinstance(schema, LedgerSchema):
             if schema_version is not None and _require_version(schema_version) != schema.version:
                 raise ValueError(
                     f"schema_version ({schema_version}) does not match "

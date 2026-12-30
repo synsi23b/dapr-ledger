@@ -31,11 +31,11 @@ Checkable roadmap of post-`0.5` improvements deferred after the core library, co
 
 ## CI, Packaging & Documentation Polish
 
-- [ ] **Add static type-checking in CI**
+- [x] **Add static type-checking in CI**
   - Run `mypy` or `pyright` in `.github/workflows/ci.yml` and `scripts/check.sh` to enforce the `Typing :: Typed` / `py.typed` contract.
 - [ ] **Refresh `docs/benchmark-results.md`**
   - Re-run and update recorded benchmark numbers (currently from `0.3.0`) to reflect the 2-RTT append optimizations.
-- [ ] **Align `pyproject.toml` development status classifier**
+- [x] **Align `pyproject.toml` development status classifier**
   - Update `Development Status :: 3 - Alpha` to Beta to match `README.md`.
 - [ ] **Add `--dapr-worm-statestore` to `dapr-ledger-cli verify-worm`**
   - Match `dapr-ledger-reconcile` backend parity for inspecting direct-to-WORM Dapr state stores.

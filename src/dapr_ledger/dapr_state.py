@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable, Collection, Sequence
-from typing import Any
+from typing import Any, TypeGuard
 
 import httpx2
 
@@ -87,7 +87,7 @@ def state_pub_cursor_key(
     return _state_key(key_prefix, "pub-cursor", ledger_id, stream_key)
 
 
-def _is_int(val: Any) -> bool:
+def _is_int(val: Any) -> TypeGuard[int]:
     return isinstance(val, int) and not isinstance(val, bool)
 
 

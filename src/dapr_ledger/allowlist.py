@@ -124,6 +124,12 @@ class AllowlistPolicy:
     def config(self) -> AllowlistConfig:
         return self._reloader.current
 
+    @config.setter
+    def config(self, value: AllowlistConfig) -> None:
+        with self._reloader.lock:
+            self._validate_config(value)
+            self._reloader.set(value)
+
     def active_config(self) -> AllowlistConfig:
         """Return the current allowlist config, triggering hot-reload if due."""
         return self._reloader.get()
@@ -139,12 +145,6 @@ class AllowlistPolicy:
         """Return whether the active allowlist permits chain reset for (app_id, ledger_id)."""
         entry = self._reloader.get().apps.get(app_id)
         return entry is not None and ledger_id in entry.chain_reset_ledgers
-
-    @config.setter
-    def config(self, value: AllowlistConfig) -> None:
-        with self._reloader.lock:
-            self._validate_config(value)
-            self._reloader.set(value)
 
     def reload(self, *, force: bool = False) -> bool:
         """Reload allowlist JSON from disk if changed, failing closed to last known-good."""
