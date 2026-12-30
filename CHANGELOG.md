@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Benchmark:** Switched the `playground/benchmark` MongoDB micro-phase to the 2-RTT `read_latest_for_append` + `commit_append_entry` path, dropped scratch collections in `_setup()`, and made benchmark MongoDB storage ephemeral in `docker-compose.yml`.
+
+### Documentation
+
+- Refreshed `docs/benchmark-results.md` with `0.5.2` 2-RTT MongoDB 8 `bulk_write` benchmark results (`1.904 ms` End-to-End, `0.696 ms` MongoDB).
+
 ## [0.5.1] - 2026-12-30
 
 ### Added

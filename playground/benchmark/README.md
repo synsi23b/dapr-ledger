@@ -20,7 +20,7 @@ The [`bare_append_and_publish`](bare_append.py) function omits `dapr-ledger`'s s
 [`benchmark.py`](benchmark.py) times four phases with `timeit.Timer` (alternating order across `repeats` rounds on a single persistent `asyncio.Runner` event loop):
 
 - **End-to-End**: `Ledger.append(...)` vs `bare_append_and_publish(...)`
-- **MongoDB**: `MongoLedgerStorage` (`get_latest` + `append_entry` + `mark_published`) vs raw `find_one` + `insert_one`
+- **MongoDB**: `MongoLedgerStorage` (`read_latest_for_append` + `commit_append_entry` + `mark_published`) vs raw `find_one` + `insert_one`
 - **Dapr Pub/Sub**: `DaprEventPublisher.publish(...)` vs raw `httpx2.AsyncClient.post(...)`
 - **Local ES256**: `canonical_entry_digest` + `LocalSigner.sign` vs `json.dumps` + `hashlib.sha256` + `private_key.sign`
 

@@ -320,3 +320,6 @@ class FakeAsyncDatabase:
 
     def __getitem__(self, name: str) -> FakeAsyncCollection:
         return self.collections.setdefault(name, FakeAsyncCollection())
+
+    async def drop_collection(self, name: str) -> None:
+        self.collections.pop(name, None)
