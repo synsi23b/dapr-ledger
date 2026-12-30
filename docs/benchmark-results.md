@@ -4,20 +4,52 @@ Recorded `timeit` micro-benchmark results comparing full `dapr-ledger` (`MongoLe
 
 ## Comparison Summary
 
-Side-by-side comparison of `dapr-ledger` median latency (`Med (ms)`) and throughput (`Ops/s`) between the previous inline implementation and the current two-head outbox-only implementation:
+Side-by-side comparison of `dapr-ledger` median latency (`Med (ms)`) and throughput (`Ops/s`) between the `0.3.0` two-head outbox-only implementation and the current `0.5.2` two-head 2-RTT `bulk_write` implementation:
 
-| Phase | Previous Med (ms) | Previous Ops/s | Previous vs `bare` | Current Med (ms) | Current Ops/s | Current vs `bare` | Delta (Current vs Previous) |
+| Phase | Previous (`0.3.0`) Med (ms) | Previous Ops/s | Previous vs `bare` | Current (`0.5.2`) Med (ms) | Current Ops/s | Current vs `bare` | Delta (Current vs Previous) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| End-to-End | 1.401 | 701.1 | 1.90x | 2.120 | 470.8 | 2.93x | +0.719ms (+51.3%) |
-| MongoDB | 0.770 | 1298.2 | 2.58x | 0.948 | 1054.2 | 3.18x | +0.178ms (+23.1%) |
-| Dapr Pub/Sub | 0.366 | 2635.9 | 1.07x | 0.352 | 2818.7 | 1.04x | -0.014ms (-3.8%, within run variance) |
-| Local ES256 | 0.047 | 19909.5 | 2.09x | 0.045 | 21966.6 | 2.17x | -0.002ms (-4.3%, within run variance) |
+| End-to-End | 2.120 | 470.8 | 2.93x | 1.904 | 523.2 | 2.57x | -0.216ms (-10.2%) |
+| MongoDB | 0.948 | 1054.2 | 3.18x | 0.696 | 1436.5 | 2.31x | -0.252ms (-26.6%) |
+| Dapr Pub/Sub | 0.352 | 2818.7 | 1.04x | 0.355 | 2813.8 | 1.03x | +0.003ms (+0.9%, within run variance) |
+| Local ES256 | 0.045 | 21966.6 | 2.17x | 0.045 | 22063.6 | 2.14x | 0.000ms (0.0%, within run variance) |
 
-- Single-entry synchronous `append()` + `flush()` executes 9 MongoDB round-trips (4 in `append` + 3 in `list_unpublished` + 2 in `mark_published_batch` CAS) vs 5 previously, accounting for the `+0.719 ms` End-to-End delta.
-- The MongoDB micro-phase executes 6 round-trips (`get_latest`, continuity `find_one`, `heads.update_one` `$max`, `col.insert_one`, plus 2-step `cursors.find_one` + `cursors.update_one` CAS) vs 5 previously (`+0.178 ms`).
-- In production with `BackgroundWorker`, callers only block on `append()` (4 DB round-trips, with no Dapr Pub/Sub HTTP wait on the write path), while `flush()` / `retry_unpublished()` amortizes cursor reads and CAS updates across batches of up to 50–200 entries, removes `remove`/`DELETE` from the MongoDB role, and eliminates outbox bloat during Pub/Sub outages.
+- Single-entry synchronous `append()` + `flush()` now executes **7** MongoDB round-trips (`2` in `append` via `read_tail_for_append` + MongoDB 8 ordered client `bulk_write([UpdateOne(heads), InsertOne(entry)])`, plus `3` in `list_unpublished` and `2` in `mark_published` CAS) vs 9 previously (`-0.216 ms`, `+11.1%` ops/s).
+- The MongoDB micro-phase (`read_latest_for_append` + `commit_append_entry` + `mark_published`) now executes **4** round-trips instead of 6 (`-0.252 ms`, `+36.3%` ops/s), outperforming even the `0.3.0` inline outbox (`0.770 ms`, `1298.2 ops/s`).
+- In production with `BackgroundWorker`, callers only wait on 2-RTT `append()` (`~0.6–0.7 ms`, with no Dapr Pub/Sub wait on the write path), while `flush()` / `retry_unpublished()` amortizes cursor reads and CAS updates across batches.
 
-## Current Implementation — Two-Head Outbox-Only (2026-12-21)
+## Current Implementation — Two-Head 2-RTT Bulk Write (2026-12-30)
+
+### Run Environment
+
+- **Date**: `2026-12-30`
+- **Machine / Runtime**: MacBook Air M5, 24 GB RAM, Podman
+- **Stack**: `mongo:8.0`, `redis:7.4-alpine`, `daprio/daprd:1.15.4`, `python:3.14-slim` (`dapr-ledger` `0.5.2`, 2-RTT `read_tail_for_append` + MongoDB 8 ordered client `bulk_write`, based on commit `901774b` working tree)
+- **Parameters**: `iterations=100`, `repeats=5`, `warmup=10`, local ES256 signing (`stream=bench-dcc56c8e`, `key=local-es256-520da76a8343...`)
+- **End-to-End measurement**: Runs `await ledger.append(...)` followed immediately by `await ledger.flush(stream_keys=[stream_key], use_lease=False)` per iteration to measure full synchronous append-to-published latency against `bare_append_and_publish`.
+
+### Results
+
+| Phase | Impl | Min (ms) | Med (ms) | Mean (ms) | Ops/s | Overhead |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| End-to-End | `dapr-ledger` | 1.874 | 1.904 | 1.911 | 523.2 | +1.163ms (+157.0%, 2.57x) |
+| End-to-End | `bare` | 0.737 | 0.741 | 0.747 | 1339.0 | — |
+| MongoDB | `dapr-ledger` | 0.689 | 0.696 | 0.696 | 1436.5 | +0.395ms (+131.3%, 2.31x) |
+| MongoDB | `bare` | 0.295 | 0.301 | 0.301 | 3327.6 | — |
+| Dapr Pub/Sub | `dapr-ledger` | 0.352 | 0.355 | 0.355 | 2813.8 | +0.010ms (+3.0%, 1.03x) |
+| Dapr Pub/Sub | `bare` | 0.335 | 0.345 | 0.345 | 2896.7 | — |
+| Local ES256 | `dapr-ledger` | 0.044 | 0.045 | 0.045 | 22063.6 | +0.024ms (+114.4%, 2.14x) |
+| Local ES256 | `bare` | 0.020 | 0.021 | 0.021 | 48069.1 | — |
+
+Post-run verification: `dapr_ledger_docs=510 (valid=True)`, `bare_docs=510 (valid=True)`, `outbox_empty=True`.
+
+### Breakdown & Takeaways
+
+- **MongoDB write + cursor update (~34% of overhead, `+0.395 ms`)**: 4 round-trips (`read_latest_for_append`, MongoDB 8 ordered client `bulk_write([UpdateOne(heads), InsertOne(entry)])`, `cursors.find_one`, `cursors.update_one` CAS) vs 2 in `bare`.
+- **Synchronous per-entry `flush()` read-back (~48% of overhead, `~+0.56 ms`)**: 3 extra MongoDB round-trips (`heads.find`, `cursors.find`, and `col.find` to re-read the newly inserted entry) executed on every iteration in the worst-case 1-entry synchronous `flush()` loop. Amortized across batches by `BackgroundWorker`.
+- **`Ledger.append` safety checks (~15% of overhead, `~+0.17 ms`)**: Previous-head ES256 signature verification (`verify_chain([latest])`), input/JCS validation, Pydantic models, and `KeyedAsyncLock`.
+- **Local ES256 + JCS (~2.1% of overhead, `+0.024 ms`)** and **Dapr Pub/Sub (~0.9% of overhead, `+0.010 ms`)**: Unchanged.
+
+## Previous Implementation — Two-Head Outbox-Only (2026-12-21)
 
 ### Run Environment
 

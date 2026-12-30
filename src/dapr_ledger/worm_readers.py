@@ -97,9 +97,10 @@ def decode_worm_jsonl(
     halts: dict[tuple[str, str, str], SecurityIncident] = {}
     if include_halts:
         if incidents_path is not None:
-            inc_path: Path | None = Path(incidents_path)
-            if not inc_path.is_file():
-                raise FileNotFoundError(f"Incidents JSONL file not found: {inc_path}")
+            explicit_inc = Path(incidents_path)
+            if not explicit_inc.is_file():
+                raise FileNotFoundError(f"Incidents JSONL file not found: {explicit_inc}")
+            inc_path: Path | None = explicit_inc
         else:
             inc_path = cand if (cand := log_path.with_name("incidents.jsonl")).is_file() else None
         if inc_path is not None and inc_path.is_file():
@@ -348,11 +349,13 @@ async def decode_worm_azure_blobs(
             name = halt_blob_name(*expected_sid)
             raw_halt = await blobs.download_blob(incidents_container, name, label="Azure WORM halt")
             if raw_halt is not None:
-                inc, sid, issue = _decode_azure_halt_blob(name, raw_halt, expected_sid=expected_sid)
+                inc, halt_sid, issue = _decode_azure_halt_blob(
+                    name, raw_halt, expected_sid=expected_sid
+                )
                 if issue is not None:
                     parse_issues.append(issue)
-                elif inc is not None and sid is not None:
-                    halts[sid] = inc
+                elif inc is not None and halt_sid is not None:
+                    halts[halt_sid] = inc
         else:
             halt_prefix = stream_blob_prefix(
                 app_id, ledger_id, stream_key, namespace="halts", leaf=True, validate=True
@@ -365,11 +368,11 @@ async def decode_worm_azure_blobs(
                 ignore_missing_container=ignore_missing_container,
             )
             for name, raw_halt in halt_blobs:
-                inc, sid, issue = _decode_azure_halt_blob(name, raw_halt)
+                inc, halt_sid, issue = _decode_azure_halt_blob(name, raw_halt)
                 if issue is not None:
                     parse_issues.append(issue)
-                elif inc is not None and sid is not None:
-                    halts.setdefault(sid, inc)
+                elif inc is not None and halt_sid is not None:
+                    halts.setdefault(halt_sid, inc)
 
     return DecodedWormBatch(
         records=records,
@@ -742,6 +745,7 @@ async def verify_worm_dapr_state(
     key_prefix: str = DEFAULT_WORM_KEY_PREFIX,
     dapr_http_url: str | None = None,
     api_token: ApiTokenArg = ENV_API_TOKEN,
+    timeout_seconds: float = 5.0,
     client: httpx2.AsyncClient | None = None,
     transport: httpx2.AsyncBaseTransport | None = None,
     http: DaprHttpClient | None = None,
@@ -750,19 +754,24 @@ async def verify_worm_dapr_state(
     """Verify direct-WORM events stored in a Dapr State Store offline."""
     app_clean = validate_identifier(app_id, field_name="app_id")
     ledger_clean = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
+    clean_streams = sorted(
+        {validate_identifier(raw_sk, field_name="stream_key") for raw_sk in stream_keys}
+    )
+    if not clean_streams:
+        raise ValueError("stream_keys must contain at least one stream_key")
     async with DaprStateWormReader(
         store_name=store_name,
         dapr_http_url=dapr_http_url,
         api_token=api_token,
         key_prefix=key_prefix,
+        timeout_seconds=timeout_seconds,
         client=client,
         transport=transport,
         http=http,
     ) as reader:
         streams: list[WormStreamReport] = []
         total_records = 0
-        for raw_sk in sorted(set(stream_keys)):
-            sk = validate_identifier(raw_sk, field_name="stream_key")
+        for sk in clean_streams:
             pinned = policy.expected_start_version(app_clean, ledger_clean, sk) if policy else None
             probes = [1]
             if pinned is not None:
@@ -781,18 +790,29 @@ async def verify_worm_dapr_state(
                 allowed_key_ids=allowed_key_ids,
             )
             report = res.report
-            if loaded.missing_versions:
-                extra = [
+            extra = [
+                WormRecordIssue(
+                    source=f"dapr:{store_name}:{sk}:v{v}",
+                    app_id=app_clean,
+                    ledger_id=ledger_clean,
+                    stream_key=sk,
+                    version=v,
+                    reasons=["missing_worm_checkpoint"],
+                )
+                for v in loaded.missing_versions
+            ]
+            if not loaded.records:
+                extra.insert(
+                    0,
                     WormRecordIssue(
-                        source=f"dapr:{store_name}:{sk}:v{v}",
+                        source=f"dapr:{store_name}:{sk}",
                         app_id=app_clean,
                         ledger_id=ledger_clean,
                         stream_key=sk,
-                        version=v,
-                        reasons=["missing_worm_checkpoint"],
-                    )
-                    for v in loaded.missing_versions
-                ]
+                        reasons=["no_worm_records_found"],
+                    ),
+                )
+            if extra:
                 report = report.model_copy(
                     update={"valid": False, "issues": [*report.issues, *extra]}
                 )

@@ -797,14 +797,20 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(code_res, 0)
         self.assertEqual(res_payload["ledgers"][0]["streams"][0]["restored_versions"], [1])
 
-        # Config error -> main() returns 1
+        # Config error -> main() returns 1 and writes JSON error payload to stdout
+        err_stdout_buf = io.StringIO()
         stderr_buf = io.StringIO()
         with (
             patch.dict("os.environ", {}, clear=True),
+            contextlib.redirect_stdout(err_stdout_buf),
             contextlib.redirect_stderr(stderr_buf),
         ):
             rc = await asyncio.to_thread(main, ["--json"])
         self.assertEqual(rc, 1)
+        err_payload = json.loads(err_stdout_buf.getvalue())
+        self.assertFalse(err_payload["ok"])
+        self.assertEqual(err_payload["error"], "ValueError")
+        self.assertIn("app_id is required", err_payload["detail"])
         out_buf = io.StringIO()
         with contextlib.redirect_stdout(out_buf):
             rc_ok = await asyncio.to_thread(

@@ -87,6 +87,7 @@ class TestPlaygroundBenchmark(unittest.IsolatedAsyncioTestCase):
 class TestRunBenchmark(unittest.TestCase):
     def test_run_benchmark_end_to_end_and_formatting(self) -> None:
         db = _FakeDatabase()
+        db["bench_dapr_ledger"].docs.append({"stream_key": "legacy", "version": 1})
         publish_count = 0
 
         def _handler(request: httpx2.Request) -> httpx2.Response:
@@ -118,6 +119,8 @@ class TestRunBenchmark(unittest.TestCase):
         self.assertTrue(ver["dapr_ledger_chain_valid"])
         self.assertTrue(ver["bare_chain_valid"])
         self.assertTrue(ver["outbox_empty"])
+        self.assertEqual(len(db["bench_db_ledger"].docs), 10)
+        self.assertEqual(db["bench_db_ledger"].find_one_calls, 10)
 
         # warmup (2*2=4) + end_to_end (5*2*2=20) + dapr_pubsub (5*2*2=20) = 44 publishes
         self.assertEqual(publish_count, 44)

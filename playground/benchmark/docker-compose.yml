@@ -11,8 +11,6 @@ services:
     restart: unless-stopped
     ports:
       - "127.0.0.1:${BENCH_MONGO_PORT:-27018}:27017"
-    volumes:
-      - benchmark-mongo:/data/db
     healthcheck:
       test: ["CMD", "mongosh", "--quiet", "--eval", "db.runCommand({ ping: 1 }).ok"]
       interval: 3s
@@ -84,6 +82,3 @@ services:
         condition: service_healthy
       bench-dapr:
         condition: service_started
-
-volumes:
-  benchmark-mongo:

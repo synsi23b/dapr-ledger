@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "dapr-ledger"
-version = "0.5.1"
+version = "0.5.2"
 description = "Tamper-evident audit ledger and WORM checkpoint receiver for Dapr."
 readme = "README.md"
 license = { text = "MIT" }
@@ -12,7 +12,7 @@ requires-python = ">=3.11"
 authors = [{ name = "Johannes Völker" }]
 keywords = ["dapr", "ledger", "audit-log", "worm", "jcs", "rfc8785", "azure", "cryptography"]
 classifiers = [
-  "Development Status :: 3 - Alpha",
+  "Development Status :: 4 - Beta",
   "Intended Audience :: Developers",
   "License :: OSI Approved :: MIT License",
   "Operating System :: OS Independent",
@@ -50,6 +50,7 @@ postgres = [
 ]
 dev = [
   "coverage>=7.6.0",
+  "mypy>=1.14.0",
   "pip-audit>=2.9.0",
   "ruff>=0.9.0",
 ]
@@ -112,3 +113,8 @@ exclude_also = [
   "if __name__ == .__main__.:",
   "^\\s*\\.\\.\\.\\s*$",
 ]
+
+[tool.mypy]
+python_version = "3.11"
+warn_unused_configs = true
+check_untyped_defs = true

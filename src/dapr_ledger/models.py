@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
-from typing import Annotated, Any, Generic, Literal, TypeVar
+from typing import Annotated, Any, Final, Generic, Literal, TypeVar
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
@@ -79,8 +79,8 @@ class LedgerEntryAppendedEvent(BaseModel):
     signature: str = Field(..., max_length=512)
 
 
-HEAD_ATTESTATION_TYPE = "dapr-ledger/head-attestation/v1"
-STREAM_SNAPSHOT_TYPE = "dapr-ledger/stream-snapshot/v1"
+HEAD_ATTESTATION_TYPE: Final = "dapr-ledger/head-attestation/v1"
+STREAM_SNAPSHOT_TYPE: Final = "dapr-ledger/stream-snapshot/v1"
 
 
 class StreamSnapshotData(BaseModel):

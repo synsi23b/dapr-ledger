@@ -1565,6 +1565,515 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rc_ki, 0)
         self.assertIn("key_id", ki)
 
+    async def test_verify_worm_dapr_state_end_to_end_and_cli_options(self) -> None:
+        import os
+        from unittest.mock import AsyncMock, patch
+
+        from dapr_ledger import Ledger, NoopSigner
+        from dapr_ledger.dapr_http import ENV_API_TOKEN
+        from dapr_ledger.testing import InMemoryLedgerStorage
+        from dapr_ledger.worm import DEFAULT_WORM_KEY_PREFIX, worm_state_key
+        from dapr_ledger.worm_publisher import DaprStateWormPublisher
+
+        from ledger_cli.client import op_verify_worm
+
+        # 1. Signed direct-to-WORM events across two streams + allowlist
+        sidecar = FakeDaprSidecar("worm-statestore")
+        tr = sidecar.transport()
+        pub = DaprStateWormPublisher(
+            "worm-statestore",
+            dapr_http_url="http://localhost:3500",
+            api_token=None,
+            transport=tr,
+        )
+        ldg = Ledger(
+            app_id=self.cfg.app_id,
+            ledger_id=self.cfg.ledger_id,
+            stream_key="stream_key",
+            storage=InMemoryLedgerStorage(),
+            signer=self.signer,
+            publisher=pub,
+        )
+        await ldg.append({"stream_key": "s1", "n": 1}, actor="a", notes="v1")
+        await ldg.append({"stream_key": "s1", "n": 2}, actor="a", notes="v2")
+        await ldg.append({"stream_key": "s2", "n": 1}, actor="a", notes="v1")
+        await ldg.flush()
+        await pub.close()
+
+        allowlist = AllowlistConfig(
+            apps={
+                self.cfg.app_id: AppAllowlistEntry(
+                    ledgers=[self.cfg.ledger_id],
+                    key_ids=[self.signer.key_id],
+                )
+            }
+        )
+        allowlist_path = Path(self._tmp.name) / "dapr_allowlist.json"
+        allowlist_path.write_text(allowlist.model_dump_json(), encoding="utf-8")
+
+        rc, out = await op_verify_worm(
+            dapr_worm_statestore="worm-statestore",
+            dapr_http_url="http://localhost:3500",
+            dapr_api_token=None,
+            app_id=self.cfg.app_id,
+            ledger_id=self.cfg.ledger_id,
+            stream_keys=["s1", "s2", "s1"],
+            public_key=self.pub_path,
+            allowlist_path=allowlist_path,
+            dapr_transport=tr,
+        )
+        self.assertEqual(rc, 0)
+        self.assertTrue(out["valid"])
+        self.assertEqual(out["total_streams"], 2)
+        self.assertEqual(out["total_records"], 3)
+
+        # Single stream via backward-compatible stream_key parameter
+        rc_one, out_one = await op_verify_worm(
+            dapr_worm_statestore="worm-statestore",
+            dapr_http_url="http://localhost:3500",
+            dapr_api_token=None,
+            app_id=self.cfg.app_id,
+            ledger_id=self.cfg.ledger_id,
+            stream_key="s1",
+            public_key=self.pub_path,
+            dapr_transport=tr,
+        )
+        self.assertEqual(rc_one, 0)
+        self.assertEqual(out_one["total_streams"], 1)
+        self.assertEqual(out_one["total_records"], 2)
+
+        # 2. Unsigned direct-to-WORM -> valid, then mutate payload -> exit 2
+        unsigned_sidecar = FakeDaprSidecar("worm-statestore")
+        u_tr = unsigned_sidecar.transport()
+        u_pub = DaprStateWormPublisher(
+            "worm-statestore",
+            dapr_http_url="http://localhost:3500",
+            api_token=None,
+            transport=u_tr,
+        )
+        u_ldg = Ledger(
+            app_id=self.cfg.app_id,
+            ledger_id=self.cfg.ledger_id,
+            stream_key="stream_key",
+            storage=InMemoryLedgerStorage(),
+            signer=NoopSigner(),
+            publisher=u_pub,
+        )
+        await u_ldg.append({"stream_key": "u1", "x": 1}, actor="a", notes="v1")
+        await u_ldg.flush()
+        await u_pub.close()
+
+        rc_u, out_u = await op_verify_worm(
+            dapr_worm_statestore="worm-statestore",
+            dapr_http_url="http://localhost:3500",
+            dapr_api_token=None,
+            app_id=self.cfg.app_id,
+            ledger_id=self.cfg.ledger_id,
+            stream_keys=["u1"],
+            unsigned=True,
+            dapr_transport=u_tr,
+        )
+        self.assertEqual(rc_u, 0)
+        self.assertTrue(out_u["valid"])
+
+        u_key = worm_state_key(
+            DEFAULT_WORM_KEY_PREFIX, self.cfg.app_id, self.cfg.ledger_id, "u1", 1
+        )
+        u_val, u_etag = unsigned_sidecar.items[u_key]
+        u_val["entry"]["payload"]["x"] = 999
+        unsigned_sidecar.items[u_key] = (u_val, u_etag)
+        rc_ubad, out_ubad = await op_verify_worm(
+            dapr_worm_statestore="worm-statestore",
+            dapr_http_url="http://localhost:3500",
+            dapr_api_token=None,
+            app_id=self.cfg.app_id,
+            ledger_id=self.cfg.ledger_id,
+            stream_keys=["u1"],
+            unsigned=True,
+            dapr_transport=u_tr,
+        )
+        self.assertEqual(rc_ubad, 2)
+        self.assertFalse(out_ubad["valid"])
+
+        # 3. Custom and empty worm_key_prefix
+        for prefix in ("custom", ""):
+            p_sidecar = FakeDaprSidecar("worm-statestore")
+            p_tr = p_sidecar.transport()
+            p_pub = DaprStateWormPublisher(
+                "worm-statestore",
+                dapr_http_url="http://localhost:3500",
+                api_token=None,
+                key_prefix=prefix,
+                transport=p_tr,
+            )
+            p_ldg = Ledger(
+                app_id=self.cfg.app_id,
+                ledger_id=self.cfg.ledger_id,
+                stream_key="stream_key",
+                storage=InMemoryLedgerStorage(),
+                signer=self.signer,
+                publisher=p_pub,
+            )
+            await p_ldg.append({"stream_key": "p1", "ok": True}, actor="a", notes="v1")
+            await p_ldg.flush()
+            await p_pub.close()
+
+            rc_p, out_p = await op_verify_worm(
+                dapr_worm_statestore="worm-statestore",
+                worm_key_prefix=prefix,
+                dapr_http_url="http://localhost:3500",
+                dapr_api_token=None,
+                app_id=self.cfg.app_id,
+                ledger_id=self.cfg.ledger_id,
+                stream_keys=["p1"],
+                public_key=self.pub_path,
+                dapr_transport=p_tr,
+            )
+            self.assertEqual(rc_p, 0)
+            self.assertTrue(out_p["valid"])
+
+        # 4. CLI parsing and option precedence
+        spy = AsyncMock(return_value=(0, {"valid": True}))
+        with patch("ledger_cli.cli.op_verify_worm", new=spy):
+            # --filter-app-id / --filter-ledger-id win over globals, config, and env
+            await cli.run_cli(
+                [
+                    "--app-id",
+                    "global-app",
+                    "--ledger-id",
+                    "global_ledger",
+                    "--dapr-url",
+                    "http://dapr.local:3500/",
+                    "--dapr-api-token",
+                    "",
+                    "--timeout",
+                    "9.5",
+                    "verify-worm",
+                    "--dapr-worm-statestore",
+                    "worm-store",
+                    "--worm-key-prefix",
+                    "custom",
+                    "--filter-app-id",
+                    "filter-app",
+                    "--filter-ledger-id",
+                    "filter_ledger",
+                    "--stream",
+                    "s1",
+                    "--stream",
+                    "s2",
+                    "--unsigned",
+                ],
+                config=self.cfg,
+            )
+            kw = spy.call_args.kwargs
+            self.assertEqual(kw["dapr_worm_statestore"], "worm-store")
+            self.assertEqual(kw["worm_key_prefix"], "custom")
+            self.assertEqual(kw["dapr_http_url"], "http://dapr.local:3500")
+            self.assertIsNone(kw["dapr_api_token"])
+            self.assertEqual(kw["timeout_seconds"], 9.5)
+            self.assertEqual(kw["app_id"], "filter-app")
+            self.assertEqual(kw["ledger_id"], "filter_ledger")
+            self.assertEqual(kw["stream_keys"], ["s1", "s2"])
+
+            # Fallback to config when no filter/global flags given
+            await cli.run_cli(
+                [
+                    "verify-worm",
+                    "--dapr-worm-statestore",
+                    "worm-store",
+                    "--stream",
+                    "s1",
+                    "--unsigned",
+                ],
+                config=self.cfg,
+            )
+            kw_cfg = spy.call_args.kwargs
+            self.assertEqual(kw_cfg["app_id"], self.cfg.app_id)
+            self.assertEqual(kw_cfg["ledger_id"], self.cfg.ledger_id)
+            self.assertEqual(kw_cfg["dapr_http_url"], self.cfg.dapr_http_url)
+            self.assertEqual(kw_cfg["dapr_api_token"], self.cfg.dapr_api_token)
+            self.assertEqual(kw_cfg["timeout_seconds"], self.cfg.timeout_seconds)
+
+            # Fallback to env when config=None (preserving empty WORM_KEY_PREFIX="")
+            env_patch = {
+                "DAPR_APP_ID": "env-app",
+                "LEDGER_ID": "env_ledger",
+                "WORM_KEY_PREFIX": "",
+                "DAPR_TIMEOUT_SECONDS": "12.0",
+            }
+            with patch.dict(os.environ, env_patch, clear=False):
+                await cli.run_cli(
+                    [
+                        "verify-worm",
+                        "--dapr-worm-statestore",
+                        "worm-store",
+                        "--stream",
+                        "s1",
+                        "--unsigned",
+                    ]
+                )
+            kw_env = spy.call_args.kwargs
+            self.assertEqual(kw_env["app_id"], "env-app")
+            self.assertEqual(kw_env["ledger_id"], "env_ledger")
+            self.assertEqual(kw_env["worm_key_prefix"], "")
+            self.assertEqual(kw_env["timeout_seconds"], 12.0)
+            self.assertIs(kw_env["dapr_api_token"], ENV_API_TOKEN)
+
+        # 5. Fail-closed validation errors
+        with self.assertRaisesRegex(ValueError, "Invalid Dapr dapr_worm_statestore"):
+            await op_verify_worm(
+                dapr_worm_statestore="..",
+                app_id="a",
+                ledger_id="l",
+                stream_keys=["s1"],
+                unsigned=True,
+            )
+        for bad_to in (0.0, float("nan")):
+            with self.assertRaisesRegex(ValueError, "timeout_seconds must be finite"):
+                await op_verify_worm(
+                    dapr_worm_statestore="worm-store",
+                    app_id="a",
+                    ledger_id="l",
+                    stream_keys=["s1"],
+                    timeout_seconds=bad_to,
+                    unsigned=True,
+                )
+        with self.assertRaisesRegex(ValueError, "requires --filter-app-id"):
+            await op_verify_worm(
+                dapr_worm_statestore="worm-store",
+                ledger_id="l",
+                stream_keys=["s1"],
+                unsigned=True,
+            )
+        with self.assertRaisesRegex(ValueError, "requires --filter-ledger-id"):
+            await op_verify_worm(
+                dapr_worm_statestore="worm-store",
+                app_id="a",
+                stream_keys=["s1"],
+                unsigned=True,
+            )
+        with self.assertRaisesRegex(ValueError, "requires at least one --stream"):
+            await op_verify_worm(
+                dapr_worm_statestore="worm-store",
+                app_id="a",
+                ledger_id="l",
+                unsigned=True,
+            )
+        with self.assertRaisesRegex(ValueError, "Multiple --stream values"):
+            await op_verify_worm(
+                jsonl=Path("unused.jsonl"),
+                stream_keys=["s1", "s2"],
+                unsigned=True,
+            )
+
+        # AzureKeyVaultKeyResolver must NOT be instantiated when validation fails
+        with (
+            patch("dapr_ledger.azure.AzureKeyVaultKeyResolver") as mock_kv,
+            self.assertRaisesRegex(ValueError, "requires at least one --stream"),
+        ):
+            await op_verify_worm(
+                dapr_worm_statestore="worm-store",
+                app_id="a",
+                ledger_id="l",
+                key_vault_allowed_hosts="vault.vault.azure.net",
+            )
+        mock_kv.assert_not_called()
+
+    async def test_verify_worm_dapr_state_rejects_missing_streams(self) -> None:
+        from dapr_ledger import Ledger
+        from dapr_ledger.testing import InMemoryLedgerStorage
+        from dapr_ledger.worm import DEFAULT_WORM_KEY_PREFIX, worm_state_key
+        from dapr_ledger.worm_publisher import DaprStateWormPublisher
+
+        from ledger_cli.client import op_verify_worm
+
+        # 1. Empty state store returns exit 2 with no_worm_records_found
+        empty_tr = httpx2.MockTransport(lambda _r: httpx2.Response(204))
+        rc_empty, out_empty = await op_verify_worm(
+            dapr_worm_statestore="worm-statestore",
+            dapr_http_url="http://localhost:3500",
+            dapr_api_token=None,
+            app_id=self.cfg.app_id,
+            ledger_id=self.cfg.ledger_id,
+            stream_keys=["typo"],
+            public_key=self.pub_path,
+            dapr_transport=empty_tr,
+        )
+        self.assertEqual(rc_empty, 2)
+        self.assertFalse(out_empty["valid"])
+        self.assertEqual(out_empty["total_records"], 0)
+        self.assertEqual(out_empty["total_streams"], 1)
+        self.assertFalse(out_empty["streams"][0]["valid"])
+        self.assertEqual(
+            out_empty["streams"][0]["issues"][0]["reasons"],
+            ["no_worm_records_found"],
+        )
+
+        # 2. Populated store: valid stream cannot hide a mistyped second stream
+        sidecar = FakeDaprSidecar("worm-statestore")
+        tr = sidecar.transport()
+        pub = DaprStateWormPublisher(
+            "worm-statestore",
+            dapr_http_url="http://localhost:3500",
+            api_token=None,
+            transport=tr,
+        )
+        ldg = Ledger(
+            app_id=self.cfg.app_id,
+            ledger_id=self.cfg.ledger_id,
+            stream_key="stream_key",
+            storage=InMemoryLedgerStorage(),
+            signer=self.signer,
+            publisher=pub,
+        )
+        await ldg.append({"stream_key": "s1", "n": 1}, actor="a", notes="v1")
+        await ldg.append({"stream_key": "s1", "n": 2}, actor="a", notes="v2")
+        await ldg.flush()
+        await pub.close()
+
+        rc_mix, out_mix = await op_verify_worm(
+            dapr_worm_statestore="worm-statestore",
+            dapr_http_url="http://localhost:3500",
+            dapr_api_token=None,
+            app_id=self.cfg.app_id,
+            ledger_id=self.cfg.ledger_id,
+            stream_keys=["s1", "typo"],
+            public_key=self.pub_path,
+            dapr_transport=tr,
+        )
+        self.assertEqual(rc_mix, 2)
+        self.assertFalse(out_mix["valid"])
+        self.assertEqual(out_mix["total_records"], 2)
+        self.assertEqual(out_mix["total_streams"], 2)
+        by_sk = {s["stream_key"]: s for s in out_mix["streams"]}
+        self.assertTrue(by_sk["s1"]["valid"])
+        self.assertFalse(by_sk["typo"]["valid"])
+        self.assertEqual(by_sk["typo"]["record_count"], 0)
+        self.assertEqual(by_sk["typo"]["issues"][0]["reasons"], ["no_worm_records_found"])
+
+        # 3. Stream starting above v1 fails without start pin and passes with allowlist pin
+        hi_sidecar = FakeDaprSidecar("worm-statestore")
+        hi_sidecar.items = dict(sidecar.items)
+        v1_key = worm_state_key(
+            DEFAULT_WORM_KEY_PREFIX, self.cfg.app_id, self.cfg.ledger_id, "s1", 1
+        )
+        hi_sidecar.items.pop(v1_key)
+        hi_tr = hi_sidecar.transport()
+
+        rc_unpin, out_unpin = await op_verify_worm(
+            dapr_worm_statestore="worm-statestore",
+            dapr_http_url="http://localhost:3500",
+            dapr_api_token=None,
+            app_id=self.cfg.app_id,
+            ledger_id=self.cfg.ledger_id,
+            stream_keys=["s1"],
+            public_key=self.pub_path,
+            dapr_transport=hi_tr,
+        )
+        self.assertEqual(rc_unpin, 2)
+        self.assertFalse(out_unpin["valid"])
+        self.assertEqual(out_unpin["total_records"], 0)
+        self.assertEqual(
+            out_unpin["streams"][0]["issues"][0]["reasons"],
+            ["no_worm_records_found"],
+        )
+
+        pin_allowlist = AllowlistConfig(
+            apps={
+                self.cfg.app_id: AppAllowlistEntry(
+                    ledgers=[self.cfg.ledger_id],
+                    key_ids=[self.signer.key_id],
+                )
+            },
+            expected_start_versions={f"{self.cfg.app_id}/{self.cfg.ledger_id}/s1": 2},
+        )
+        pin_path = Path(self._tmp.name) / "pin_allowlist.json"
+        pin_path.write_text(pin_allowlist.model_dump_json(), encoding="utf-8")
+        rc_pin, out_pin = await op_verify_worm(
+            dapr_worm_statestore="worm-statestore",
+            dapr_http_url="http://localhost:3500",
+            dapr_api_token=None,
+            app_id=self.cfg.app_id,
+            ledger_id=self.cfg.ledger_id,
+            stream_keys=["s1"],
+            public_key=self.pub_path,
+            allowlist_path=pin_path,
+            dapr_transport=hi_tr,
+        )
+        self.assertEqual(rc_pin, 0)
+        self.assertTrue(out_pin["valid"])
+        self.assertEqual(out_pin["total_records"], 1)
+
+    async def test_verify_worm_dapr_state_validates_inputs_before_opening_resolver(self) -> None:
+        import os
+        from unittest.mock import patch
+
+        from ledger_cli.client import op_verify_worm
+
+        seen_requests: list[str] = []
+
+        def _spy_handler(request: httpx2.Request) -> httpx2.Response:
+            seen_requests.append(str(request.url))
+            return httpx2.Response(204)
+
+        spy_tr = httpx2.MockTransport(_spy_handler)
+        base: dict[str, Any] = {
+            "dapr_worm_statestore": "worm-store",
+            "app_id": "app1",
+            "ledger_id": "orders",
+            "stream_keys": ["s1"],
+            "dapr_http_url": "http://localhost:3500",
+            "key_vault_allowed_hosts": "vault.vault.azure.net",
+            "dapr_transport": spy_tr,
+        }
+        invalid_cases: list[dict[str, Any]] = [
+            {"app_id": "bad/app"},
+            {"ledger_id": "bad/ledger"},
+            {"ledger_id": "system.meta"},
+            {"stream_keys": [""]},
+            {"stream_keys": ["a", "z/bad"]},
+            {"stream_keys": None, "stream_key": "bad/stream"},
+            {"dapr_http_url": "http://user@evil.example:3500"},
+            {"dapr_http_url": ""},
+            {"dapr_http_url": "not-a-url"},
+            {"dapr_worm_statestore": ".."},
+            {"timeout_seconds": 0.0},
+        ]
+        with patch("dapr_ledger.azure.AzureKeyVaultKeyResolver") as mock_kv:
+            for override in invalid_cases:
+                kwargs = {**base, **override}
+                with self.subTest(override=override), self.assertRaises(ValueError):
+                    await op_verify_worm(**kwargs)
+            for bad_env in (
+                {"DAPR_HTTP_URL": "ftp://bad.local:3500"},
+                {"DAPR_HTTP_URL": "", "DAPR_HTTP_PORT": "not-a-port"},
+            ):
+                with (
+                    self.subTest(bad_env=bad_env),
+                    patch.dict(os.environ, bad_env, clear=False),
+                    self.assertRaises(ValueError),
+                ):
+                    await op_verify_worm(**{**base, "dapr_http_url": None})
+        mock_kv.assert_not_called()
+        self.assertEqual(seen_requests, [])
+
+        # Valid dapr_http_url=None branch resolves default URL and proceeds to Dapr state request
+        with patch.dict(os.environ, {"DAPR_HTTP_URL": "", "DAPR_HTTP_PORT": ""}, clear=False):
+            rc, out = await op_verify_worm(
+                dapr_worm_statestore="worm-store",
+                app_id=self.cfg.app_id,
+                ledger_id=self.cfg.ledger_id,
+                stream_keys=["missing"],
+                dapr_http_url=None,
+                dapr_api_token=None,
+                public_key=self.pub_path,
+                dapr_transport=spy_tr,
+            )
+        self.assertEqual(rc, 2)
+        self.assertFalse(out["valid"])
+        self.assertTrue(seen_requests)
+        self.assertTrue(seen_requests[0].startswith("http://localhost:3500/"))
+
 
 if __name__ == "__main__":
     unittest.main()

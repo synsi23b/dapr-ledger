@@ -14,7 +14,7 @@ from collections.abc import (
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import zip_longest
-from typing import Any, Protocol, TypeVar, cast
+from typing import Any, Protocol, TypeGuard, TypeVar, cast
 from urllib.parse import quote
 
 from pydantic import BaseModel, ValidationError
@@ -706,7 +706,7 @@ class BaseCheckpointStorage(ABC):
         return frozenset(markers)
 
 
-def _is_strict_int(val: Any) -> bool:
+def _is_strict_int(val: Any) -> TypeGuard[int]:
     return isinstance(val, int) and not isinstance(val, bool)
 
 

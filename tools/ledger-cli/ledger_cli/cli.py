@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import signal
 import sys
 from collections.abc import Sequence
@@ -12,6 +13,8 @@ from typing import Any
 import httpx2
 from dapr_ledger import LedgerRollbackError, LedgerTamperedError
 from dapr_ledger.allowlist import AllowlistPolicy
+from dapr_ledger.dapr_http import ENV_API_TOKEN, ApiTokenArg
+from dapr_ledger.worm import DEFAULT_WORM_KEY_PREFIX
 
 from ledger_cli import __version__
 from ledger_cli.attacks import (
@@ -142,7 +145,10 @@ def build_parser() -> argparse.ArgumentParser:
     # verify-worm
     p_vw = sub.add_parser(
         "verify-worm",
-        help="Verify stored WORM checkpoints offline (JSONL or Azure Blob) using public keys.",
+        help=(
+            "Verify stored WORM checkpoints offline "
+            "(JSONL, Azure Blob, or Dapr state store) using public keys."
+        ),
     )
     vw_src = p_vw.add_mutually_exclusive_group(required=True)
     vw_src.add_argument("--jsonl", type=Path, help="Path to checkpoints.jsonl WORM log")
@@ -154,10 +160,21 @@ def build_parser() -> argparse.ArgumentParser:
         "--azure-account-url",
         help="Azure Storage account URL for WORM checkpoints container",
     )
+    vw_src.add_argument(
+        "--dapr-worm-statestore",
+        help="Dapr state store component name for direct-to-WORM events",
+    )
     p_vw.add_argument(
         "--checkpoints-container",
         default="checkpoints",
         help="Azure Blob container name (default: checkpoints)",
+    )
+    p_vw.add_argument(
+        "--worm-key-prefix",
+        help=(
+            "Dapr state key prefix for direct-to-WORM events "
+            f"(default: WORM_KEY_PREFIX or {DEFAULT_WORM_KEY_PREFIX!r})"
+        ),
     )
     p_vw.add_argument(
         "--public-key",
@@ -182,7 +199,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_vw.add_argument("--allowlist-path", type=Path, help="Optional allowlist JSON policy path")
     p_vw.add_argument("--filter-app-id", help="Filter verification to a single app_id")
     p_vw.add_argument("--filter-ledger-id", help="Filter verification to a single ledger_id")
-    p_vw.add_argument("--stream", help="Filter verification to a single stream_key")
+    p_vw.add_argument(
+        "--stream",
+        action="append",
+        dest="streams",
+        help=(
+            "Filter verification to stream_key "
+            "(repeatable; at least one required with --dapr-worm-statestore)"
+        ),
+    )
 
     # reconcile
     p_rec = sub.add_parser(
@@ -602,10 +627,84 @@ async def _dispatch(args: argparse.Namespace, cfg: CliConfig) -> tuple[int, Any]
     raise ValueError(f"Unknown command: {cmd!r}")
 
 
+def _resolve_dapr_worm_options(
+    args: argparse.Namespace, config: CliConfig | None
+) -> dict[str, Any]:
+    app_id = (
+        args.filter_app_id
+        if args.filter_app_id is not None
+        else (
+            args.app_id
+            if args.app_id is not None
+            else (
+                config.app_id
+                if config is not None
+                else (
+                    os.environ.get("DAPR_APP_ID", "").strip()
+                    or os.environ.get("APP_ID", "").strip()
+                    or None
+                )
+            )
+        )
+    )
+    ledger_id = (
+        args.filter_ledger_id
+        if args.filter_ledger_id is not None
+        else (
+            args.ledger_id
+            if args.ledger_id is not None
+            else (
+                config.ledger_id
+                if config is not None
+                else (os.environ.get("LEDGER_ID", "").strip() or None)
+            )
+        )
+    )
+    dapr_http_url = (
+        args.dapr_url.rstrip("/")
+        if args.dapr_url is not None
+        else (config.dapr_http_url if config is not None else None)
+    )
+    dapr_api_token: ApiTokenArg = (
+        (args.dapr_api_token.strip() or None)
+        if args.dapr_api_token is not None
+        else (config.dapr_api_token if config is not None else ENV_API_TOKEN)
+    )
+    timeout_seconds = (
+        args.timeout
+        if args.timeout is not None
+        else (
+            config.timeout_seconds
+            if config is not None
+            else float(os.environ.get("DAPR_TIMEOUT_SECONDS", "5.0").strip() or "5.0")
+        )
+    )
+    if args.worm_key_prefix is not None:
+        worm_key_prefix = args.worm_key_prefix
+    elif "WORM_KEY_PREFIX" in os.environ:
+        worm_key_prefix = os.environ["WORM_KEY_PREFIX"].strip()
+    else:
+        worm_key_prefix = DEFAULT_WORM_KEY_PREFIX
+    return {
+        "dapr_worm_statestore": args.dapr_worm_statestore,
+        "worm_key_prefix": worm_key_prefix,
+        "dapr_http_url": dapr_http_url,
+        "dapr_api_token": dapr_api_token,
+        "timeout_seconds": timeout_seconds,
+        "app_id": app_id,
+        "ledger_id": ledger_id,
+    }
+
+
 async def _run_parsed(
     args: argparse.Namespace, *, config: CliConfig | None = None
 ) -> tuple[int, Any]:
     if args.command == "verify-worm":
+        extra = (
+            _resolve_dapr_worm_options(args, config)
+            if args.dapr_worm_statestore is not None
+            else {"app_id": args.filter_app_id, "ledger_id": args.filter_ledger_id}
+        )
         return await op_verify_worm(
             jsonl=args.jsonl,
             azure_connection_string=args.azure_connection_string,
@@ -616,9 +715,8 @@ async def _run_parsed(
             unsigned=args.unsigned,
             allowed_key_ids=args.allowed_key_ids,
             allowlist_path=args.allowlist_path,
-            app_id=args.filter_app_id,
-            ledger_id=args.filter_ledger_id,
-            stream_key=args.stream,
+            stream_keys=args.streams,
+            **extra,
         )
     cfg = config if config is not None else resolve_config(args)
     return await _dispatch(args, cfg)
@@ -638,7 +736,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         exit_code, output = asyncio.run(_run_parsed(args))
     except (LedgerTamperedError, LedgerRollbackError) as exc:
-        err = {"error": type(exc).__name__, "detail": str(exc), "reasons": exc.reasons}
+        err: dict[str, Any] = {
+            "error": type(exc).__name__,
+            "detail": str(exc),
+            "reasons": exc.reasons,
+        }
         print(json.dumps(err, indent=2), file=sys.stderr)
         return 2
     except httpx2.HTTPStatusError as exc:

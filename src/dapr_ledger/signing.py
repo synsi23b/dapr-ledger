@@ -21,9 +21,12 @@ logger = logging.getLogger(__name__)
 
 
 class Signer(Protocol):
-    key_id: str
-    algorithm: str
-    public_key: ec.EllipticCurvePublicKey | None
+    @property
+    def key_id(self) -> str: ...
+    @property
+    def algorithm(self) -> str: ...
+    @property
+    def public_key(self) -> ec.EllipticCurvePublicKey | None: ...
 
     async def sign(self, digest: bytes) -> bytes: ...
 

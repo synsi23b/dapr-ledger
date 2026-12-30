@@ -1,7 +1,7 @@
 import hmac
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, TypeGuard
 
 DEFAULT_MAX_EVENT_BYTES = 1024 * 1024
 
@@ -19,7 +19,7 @@ class BytesHandler(Protocol):
     def handle_bytes(self, raw: bytes) -> Awaitable[BytesResult]: ...
 
 
-def _is_bytes_handler(obj: Any) -> bool:
+def _is_bytes_handler(obj: Any) -> TypeGuard[BytesHandler]:
     return callable(getattr(obj, "handle_bytes", None))
 
 
@@ -149,7 +149,9 @@ def mount_dapr_pubsub(
                 if total > max_event_bytes:
                     raise HTTPException(status_code=413)
                 chunks.append(chunk)
-            target = item.handler if _is_bytes_handler(item.handler) else item.handler(request)  # type: ignore[operator]
+            target: BytesHandler = (
+                item.handler if _is_bytes_handler(item.handler) else item.handler(request)  # type: ignore[operator]
+            )
             result = await target.handle_bytes(b"".join(chunks))
             return {"status": result.action}
 

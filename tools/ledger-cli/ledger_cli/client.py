@@ -4,7 +4,7 @@ import asyncio
 import json
 import math
 import os
-from collections.abc import AsyncIterator, Callable, Collection, Mapping
+from collections.abc import AsyncIterator, Callable, Collection, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -24,6 +24,7 @@ from dapr_ledger import (
     LocalSigner,
     Reconciler,
     verify_worm_azure_blob,
+    verify_worm_dapr_state,
     verify_worm_jsonl,
 )
 from dapr_ledger.config import (
@@ -39,11 +40,23 @@ from dapr_ledger.config import (
     resolve_dapr_http_url,
     split_env_csv,
 )
-from dapr_ledger.dapr_http import validate_dapr_url, validate_path_segment
+from dapr_ledger.dapr_http import ApiTokenArg, validate_dapr_url, validate_path_segment
 from dapr_ledger.errors import StorageUnavailableError
 from dapr_ledger.models import validate_identifier
 from dapr_ledger.receiver_client import CheckpointReceiverClient
 from dapr_ledger.signing import KeyResolver
+from dapr_ledger.worm import DEFAULT_WORM_KEY_PREFIX
+
+
+def _validate_timeout_seconds(timeout_seconds: float) -> float:
+    if (
+        isinstance(timeout_seconds, bool)
+        or not isinstance(timeout_seconds, (int, float))
+        or not math.isfinite(timeout_seconds)
+        or timeout_seconds <= 0
+    ):
+        raise ValueError(f"timeout_seconds must be finite and > 0, got {timeout_seconds!r}")
+    return timeout_seconds
 
 
 def _utc_now_iso() -> str:
@@ -88,15 +101,7 @@ class CliConfig:
         object.__setattr__(self, "statestore", validate_path_segment(self.statestore, "statestore"))
         object.__setattr__(self, "pubsub", validate_path_segment(self.pubsub, "pubsub"))
         object.__setattr__(self, "topic", validate_path_segment(self.topic, "topic"))
-        if (
-            isinstance(self.timeout_seconds, bool)
-            or not isinstance(self.timeout_seconds, (int, float))
-            or not math.isfinite(self.timeout_seconds)
-            or self.timeout_seconds <= 0
-        ):
-            raise ValueError(
-                f"timeout_seconds must be finite and > 0, got {self.timeout_seconds!r}"
-            )
+        _validate_timeout_seconds(self.timeout_seconds)
 
     def receiver_config(self) -> ReceiverClientConfig:
         return ReceiverClientConfig(
@@ -453,11 +458,11 @@ async def op_verify(
                 "entries": [v.model_dump(mode="json") for v in verified],
             }
         summaries = await ctx.ledger.verify_all()
-        tampered = [s for s in summaries if s.status != "valid"]
+        tampered_streams = [s for s in summaries if s.status != "valid"]
         return {
             "scope": "ledger",
             "ledger_id": cfg.ledger_id,
-            "valid": not tampered,
+            "valid": not tampered_streams,
             "count": len(summaries),
             "streams": [s.model_dump(mode="json") for s in summaries],
         }
@@ -614,7 +619,7 @@ async def op_reconcile(
         return out
 
     if public_key is not None and cutover_to is None:
-        resolver = LocalPemKeyResolver(key_path=public_key)
+        resolver: KeyResolver = LocalPemKeyResolver(key_path=public_key)
         storage = DaprStateLedgerStorage(
             store_name=cfg.statestore,
             dapr_http_url=cfg.dapr_http_url,
@@ -640,12 +645,73 @@ async def op_reconcile(
         return await _run_with_storage(ctx.storage, resolver, ctx.ledger)
 
 
+def _resolve_verify_worm_key_spec(
+    *,
+    public_key: Path | None,
+    key_vault_allowed_hosts: str | None,
+    unsigned: bool,
+) -> KeyResolverSpec:
+    if key_vault_allowed_hosts is not None and not split_env_csv(key_vault_allowed_hosts):
+        raise ValueError("--key-vault-allowed-hosts must not be blank")
+    hosts = split_env_csv(key_vault_allowed_hosts)
+    if unsigned:
+        if hosts or public_key is not None:
+            raise ValueError(
+                "--unsigned cannot be combined with --public-key or --key-vault-allowed-hosts"
+            )
+        return NoopKeyResolverSpec()
+    if hosts and public_key is not None:
+        raise ValueError("--public-key cannot be combined with --key-vault-allowed-hosts")
+    if not hosts and public_key is None:
+        raise ValueError(
+            "--public-key, --key-vault-allowed-hosts, or --unsigned is required for verify-worm"
+        )
+    if hosts:
+        return AzureKeyVaultResolverSpec(allowed_vault_hosts=hosts)
+    return LocalKeyResolverSpec(public_key_path=public_key)
+
+
+def _validate_dapr_worm_inputs(
+    *,
+    dapr_worm_statestore: str,
+    timeout_seconds: float,
+    app_id: str | None,
+    ledger_id: str | None,
+    stream_keys: tuple[str, ...],
+    dapr_http_url: str | None,
+) -> tuple[str, str, str, tuple[str, ...], str]:
+    store_name = validate_path_segment(dapr_worm_statestore, "dapr_worm_statestore")
+    _validate_timeout_seconds(timeout_seconds)
+    if not app_id:
+        raise ValueError(
+            "--dapr-worm-statestore requires --filter-app-id (or --app-id / DAPR_APP_ID)"
+        )
+    if not ledger_id:
+        raise ValueError(
+            "--dapr-worm-statestore requires --filter-ledger-id (or --ledger-id / LEDGER_ID)"
+        )
+    if not stream_keys:
+        raise ValueError("--dapr-worm-statestore requires at least one --stream")
+    clean_app_id = validate_identifier(app_id, field_name="app_id")
+    clean_ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
+    clean_streams = tuple(validate_identifier(s, field_name="stream_key") for s in stream_keys)
+    resolved_url = (
+        validate_dapr_url(dapr_http_url) if dapr_http_url is not None else resolve_dapr_http_url()
+    )
+    return store_name, clean_app_id, clean_ledger_id, clean_streams, resolved_url
+
+
 async def op_verify_worm(
     *,
     jsonl: Path | None = None,
     azure_connection_string: str | None = None,
     azure_account_url: str | None = None,
     checkpoints_container: str = "checkpoints",
+    dapr_worm_statestore: str | None = None,
+    worm_key_prefix: str = DEFAULT_WORM_KEY_PREFIX,
+    dapr_http_url: str | None = None,
+    dapr_api_token: ApiTokenArg = ENV_API_TOKEN,
+    timeout_seconds: float = 5.0,
     public_key: Path | None = None,
     key_vault_allowed_hosts: str | None = None,
     unsigned: bool = False,
@@ -654,34 +720,40 @@ async def op_verify_worm(
     app_id: str | None = None,
     ledger_id: str | None = None,
     stream_key: str | None = None,
+    stream_keys: Sequence[str] | None = None,
     key_vault_client_factory: Callable[[str], Any] | None = None,
+    dapr_transport: httpx2.AsyncBaseTransport | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    """Verify stored WORM checkpoints offline (JSONL or Azure Blob) using public keys."""
+    """Verify stored WORM checkpoints offline (JSONL, Azure Blob, or Dapr state store)."""
     policy = (
         AllowlistSource(allowlist_path=allowlist_path).load()
         if allowlist_path is not None
         else None
     )
-    if key_vault_allowed_hosts is not None and not split_env_csv(key_vault_allowed_hosts):
-        raise ValueError("--key-vault-allowed-hosts must not be blank")
-    hosts = split_env_csv(key_vault_allowed_hosts)
-    resolver_spec: KeyResolverSpec
-    if unsigned:
-        if hosts or public_key is not None:
-            raise ValueError(
-                "--unsigned cannot be combined with --public-key or --key-vault-allowed-hosts"
-            )
-        resolver_spec = NoopKeyResolverSpec()
-    elif hosts and public_key is not None:
-        raise ValueError("--public-key cannot be combined with --key-vault-allowed-hosts")
-    elif not hosts and public_key is None:
-        raise ValueError(
-            "--public-key, --key-vault-allowed-hosts, or --unsigned is required for verify-worm"
+    resolver_spec = _resolve_verify_worm_key_spec(
+        public_key=public_key,
+        key_vault_allowed_hosts=key_vault_allowed_hosts,
+        unsigned=unsigned,
+    )
+    raw_streams = [*(stream_keys or ()), *((stream_key,) if stream_key is not None else ())]
+    resolved_streams = tuple(dict.fromkeys(raw_streams))
+    dapr_args: tuple[str, str, str, tuple[str, ...], str] | None = None
+    single_stream: str | None = None
+    if dapr_worm_statestore is not None:
+        dapr_args = _validate_dapr_worm_inputs(
+            dapr_worm_statestore=dapr_worm_statestore,
+            timeout_seconds=timeout_seconds,
+            app_id=app_id,
+            ledger_id=ledger_id,
+            stream_keys=resolved_streams,
+            dapr_http_url=dapr_http_url,
         )
-    elif hosts:
-        resolver_spec = AzureKeyVaultResolverSpec(allowed_vault_hosts=hosts)
     else:
-        resolver_spec = LocalKeyResolverSpec(public_key_path=public_key)
+        if len(resolved_streams) > 1:
+            raise ValueError(
+                "Multiple --stream values are only supported with --dapr-worm-statestore"
+            )
+        single_stream = resolved_streams[0] if resolved_streams else None
 
     async with resolver_spec.open(key_client_factory=key_vault_client_factory) as resolver:
         if jsonl is not None:
@@ -691,8 +763,24 @@ async def op_verify_worm(
                 policy=policy,
                 app_id=app_id,
                 ledger_id=ledger_id,
-                stream_key=stream_key,
+                stream_key=single_stream,
                 allowed_key_ids=allowed_key_ids,
+            )
+        elif dapr_args is not None:
+            store_name, dapr_app_id, dapr_ledger_id, clean_streams, resolved_dapr_url = dapr_args
+            report = await verify_worm_dapr_state(
+                store_name=store_name,
+                app_id=dapr_app_id,
+                ledger_id=dapr_ledger_id,
+                stream_keys=clean_streams,
+                key_resolver=resolver,
+                policy=policy,
+                allowed_key_ids=allowed_key_ids,
+                key_prefix=worm_key_prefix,
+                dapr_http_url=resolved_dapr_url,
+                api_token=dapr_api_token,
+                timeout_seconds=timeout_seconds,
+                transport=dapr_transport,
             )
         else:
             report = await verify_worm_azure_blob(
@@ -703,7 +791,7 @@ async def op_verify_worm(
                 policy=policy,
                 app_id=app_id,
                 ledger_id=ledger_id,
-                stream_key=stream_key,
+                stream_key=single_stream,
                 allowed_key_ids=allowed_key_ids,
             )
     return (0 if report.valid else 2), report.model_dump(mode="json")

@@ -239,6 +239,17 @@ def run_benchmark(
                     db = database
 
                 storage = MongoLedgerStorage(db, auto_create_indexes=True)
+                for col_name in (
+                    "bench_dapr_ledger",
+                    "bench_dapr_ledger__snapshots",
+                    "bench_db_ledger",
+                    "bench_db_ledger__snapshots",
+                    "bench_bare",
+                    "bench_db_bare",
+                    storage.heads_collection,
+                    storage.cursors_collection,
+                ):
+                    await db.drop_collection(col_name)
                 publisher = DaprEventPublisher(
                     dapr_http_url=dapr_http_url,
                     pubsub_name=pubsub,
@@ -343,7 +354,7 @@ def run_benchmark(
 
                 async def _db_ledger() -> None:
                     nonlocal db_ledger_ver, db_ledger_prev
-                    await storage.get_latest("bench_db_ledger", stream_key)
+                    _, token = await storage.read_latest_for_append("bench_db_ledger", stream_key)
                     db_ledger_ver += 1
                     entry_hash = f"{db_ledger_ver:064x}"
                     record = StoredLedgerEntry(
@@ -364,7 +375,7 @@ def run_benchmark(
                         algorithm="ES256",
                         signature="A" * 86 + "==",
                     )
-                    await storage.append_entry("bench_db_ledger", record)
+                    await storage.commit_append_entry("bench_db_ledger", record, token=token)
                     await storage.mark_published("bench_db_ledger", stream_key, db_ledger_ver)
                     db_ledger_prev = entry_hash
 

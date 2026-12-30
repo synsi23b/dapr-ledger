@@ -27,6 +27,18 @@ jobs:
       - name: Check tier and per-file SLOC budgets
         run: python -m unittest tests/test_sloc.py -v
 
+  typecheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - name: Run mypy static type checks
+        run: |
+          pip install -e ".[all,dev]" -e ./tools/ledger-cli
+          mypy src/dapr_ledger tools/ledger-cli/ledger_cli
+
   test:
     runs-on: ubuntu-latest
     strategy:
@@ -92,7 +104,7 @@ jobs:
           assert os.getuid() == 65532 and os.getgid() == 65532, (os.getuid(), os.getgid())
           assert shutil.which('pip') is None and shutil.which('uv') is None and shutil.which('sh') is None
           dists = {d.metadata['Name'].lower() for d in importlib.metadata.distributions()}
-          for forbidden in ('pip', 'setuptools', 'wheel', 'hatchling', 'pymongo', 'psycopg', 'psycopg-pool', 'ruff', 'uvloop', 'pyyaml', 'websockets', 'watchfiles', 'python-dotenv', 'httptools', 'httpx'):
+          for forbidden in ('pip', 'setuptools', 'wheel', 'hatchling', 'pymongo', 'psycopg', 'psycopg-pool', 'ruff', 'mypy', 'uvloop', 'pyyaml', 'websockets', 'watchfiles', 'python-dotenv', 'httptools', 'httpx'):
               assert forbidden not in dists, f'unexpected dist: {forbidden}'
           assert 'httpx2' in dists and importlib.util.find_spec('httpx') is None
           from dapr_ledger.reference.app import load_dashboard_template

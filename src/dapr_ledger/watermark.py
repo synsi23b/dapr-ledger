@@ -7,6 +7,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from types import TracebackType
 from typing import TYPE_CHECKING, Any, Literal, Protocol, Self
 
 import httpx2
@@ -195,8 +196,7 @@ async def verify_watermark_anchor_record(
         ver,
     ):
         reasons.append(f"v{ver}:context_mismatch")
-    is_direct = isinstance(record, LedgerEntryAppendedEvent)
-    if not is_direct:
+    if isinstance(record, CheckpointRecord):
         expected_cp = safe_compute_checkpoint_hash(
             entry_hash=record.entry_hash,
             prev_checkpoint_hash=record.prev_checkpoint_hash,
@@ -225,7 +225,7 @@ async def verify_watermark_anchor_record(
     anchor = WatermarkAnchor(
         version=ver,
         entry_hash=record.entry_hash,
-        checkpoint_hash=None if is_direct else record.checkpoint_hash,
+        checkpoint_hash=record.checkpoint_hash if isinstance(record, CheckpointRecord) else None,
     )
     return anchor, tuple(reasons)
 
@@ -440,7 +440,12 @@ class _BaseWatermarkStore(ABC):
     async def __aenter__(self) -> Self:
         return self
 
-    async def __aexit__(self, *_: object) -> None:
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         await self.close()
 
 

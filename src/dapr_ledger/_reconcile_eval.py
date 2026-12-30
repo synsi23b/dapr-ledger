@@ -297,7 +297,7 @@ def check_ahead_policy(
     if fail_on_ahead:
         return False, [f"producer_ahead:v{ahead[0]}..v{ahead[-1]}"]
     if max_ahead_age_seconds is not None:
-        raw_ts = prod_by_ver.get(ahead[0], {}).get("timestamp")
+        raw_ts: Any = prod_by_ver.get(ahead[0], {}).get("timestamp")
         try:
             iso = normalize_timestamp(raw_ts).replace("Z", "+00:00")
             entry_dt = datetime.fromisoformat(iso)
