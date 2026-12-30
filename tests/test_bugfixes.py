@@ -550,8 +550,18 @@ class _CountingLedgerStorage(_TamperableStorage):
         super().__init__()
         self.history_calls: list[tuple[str, int, int]] = []
 
-    async def get_history(self, ledger_id: str, stream_key: str, *, min_version: int = 1):
-        docs = await super().get_history(ledger_id, stream_key, min_version=min_version)
+    async def get_history(
+        self,
+        ledger_id: str,
+        stream_key: str,
+        *,
+        min_version: int = 1,
+        max_version: int | None = None,
+        limit: int | None = None,
+    ):
+        docs = await super().get_history(
+            ledger_id, stream_key, min_version=min_version, max_version=max_version, limit=limit
+        )
         self.history_calls.append((stream_key, min_version, len(docs)))
         return docs
 

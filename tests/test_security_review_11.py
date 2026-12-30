@@ -263,8 +263,18 @@ class _SkewedHeadLedgerStorage(InMemoryLedgerStorage):
                 return d
         return await super().get_latest(ledger_id, stream_key)
 
-    async def get_history(self, ledger_id: str, stream_key: str, *, min_version: int = 1):
-        docs = await super().get_history(ledger_id, stream_key, min_version=min_version)
+    async def get_history(
+        self,
+        ledger_id: str,
+        stream_key: str,
+        *,
+        min_version: int = 1,
+        max_version: int | None = None,
+        limit: int | None = None,
+    ):
+        docs = await super().get_history(
+            ledger_id, stream_key, min_version=min_version, max_version=max_version, limit=limit
+        )
         return [d for d in docs if d.version in self._history_versions]
 
 

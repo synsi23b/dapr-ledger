@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "dapr-ledger"
-version = "0.5.0"
+version = "0.5.1"
 description = "Tamper-evident audit ledger and WORM checkpoint receiver for Dapr."
 readme = "README.md"
 license = { text = "MIT" }
@@ -69,6 +69,7 @@ include = [
   "src/",
   "tests/",
   "dapr/",
+  "CHANGELOG.md",
   "LICENSE",
   "README.md",
   "pyproject.toml",

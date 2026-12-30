@@ -43,6 +43,7 @@ from dapr_ledger.models import (  # noqa: E402
     StreamSnapshot,
     StreamSnapshotData,
 )
+from dapr_ledger.storage import AppendTail  # noqa: E402
 from dapr_ledger.testing import InMemoryEventPublisher, InMemoryLedgerStorage  # noqa: E402
 
 
@@ -181,7 +182,7 @@ class TestDaprStateBackends(unittest.IsolatedAsyncioTestCase):
                 assert unverified is not None
                 self.assertEqual(unverified.version, 2)
 
-                # Stale prefetched token is invalidated if another writer advances before catch-up
+                # Multi-replica handoff uses 3 HTTP hops: GET head -> POST bulk -> POST transaction
                 await ledger.append(
                     {"total": 1.0}, actor="svc", notes="r-v1", stream_key="ord-race"
                 )
@@ -194,6 +195,22 @@ class TestDaprStateBackends(unittest.IsolatedAsyncioTestCase):
                     publisher=pub,
                 )
                 await peer.append({"total": 2.0}, actor="svc", notes="r-v2", stream_key="ord-race")
+                await peer.append({"total": 3.0}, actor="svc", notes="r-v3", stream_key="ord-race")
+                req_before_v4 = len(store.requests)
+                v4 = await ledger.append(
+                    {"total": 4.0}, actor="svc", notes="r-v4", stream_key="ord-race"
+                )
+                v4_reqs = [(m, u) for m, u, _, _ in store.requests[req_before_v4:]]
+                self.assertEqual(v4.version, 4)
+                self.assertEqual(len(v4_reqs), 3)
+                self.assertEqual([m for m, _ in v4_reqs], ["GET", "POST", "POST"])
+                self.assertIn("%3Ahead%3A", v4_reqs[0][1])
+                self.assertIn("/bulk?", v4_reqs[1][1])
+                self.assertTrue(v4_reqs[2][1].endswith("/transaction"))
+
+                # Truncated tail drops stale token if another writer advances before catch-up
+                await peer.append({"total": 5.0}, actor="svc", notes="r-v5", stream_key="ord-race")
+                await peer.append({"total": 6.0}, actor="svc", notes="r-v6", stream_key="ord-race")
                 orig_get_history = storage.get_history
                 raced_once = False
 
@@ -202,15 +219,101 @@ class TestDaprStateBackends(unittest.IsolatedAsyncioTestCase):
                     if not raced_once:
                         raced_once = True
                         await peer.append(
-                            {"total": 3.0}, actor="svc", notes="r-v3", stream_key="ord-race"
+                            {"total": 7.0}, actor="svc", notes="r-v7", stream_key="ord-race"
                         )
                     return await orig_get_history(*args, **kwargs)
 
-                with patch.object(storage, "get_history", side_effect=_advance_before_history):
-                    v4 = await ledger.append(
-                        {"total": 4.0}, actor="svc", notes="r-v4", stream_key="ord-race"
+                with (
+                    patch("dapr_ledger.stream_verifier._APPEND_TAIL_LIMIT", 2),
+                    patch.object(storage, "get_history", side_effect=_advance_before_history),
+                ):
+                    v8 = await ledger.append(
+                        {"total": 8.0}, actor="svc", notes="r-v8", stream_key="ord-race"
                     )
-                self.assertEqual(v4.version, 4)
+                self.assertEqual(v8.version, 8)
+
+                # Sparse truncated tail with missing v2 (64 entries < _APPEND_TAIL_LIMIT=65)
+                # must still continue to head and append v71 on the first call.
+                sparse_a = Ledger(
+                    app_id="orders-svc",
+                    ledger_id="orders-sparse",
+                    stream_key="stream_key",
+                    storage=storage,
+                    signer=signer,
+                    publisher=pub,
+                    on_tamper="continue",
+                )
+                sparse_b = Ledger(
+                    app_id="orders-svc",
+                    ledger_id="orders-sparse",
+                    stream_key="stream_key",
+                    storage=storage,
+                    signer=signer,
+                    publisher=pub,
+                    on_tamper="continue",
+                )
+                await sparse_a.append({"total": 1.0}, actor="svc", notes="s-v1", stream_key="ord-s")
+                await sparse_b.append({"total": 2.0}, actor="svc", notes="s-v2", stream_key="ord-s")
+                del store.items[storage.entry_key("orders-sparse", "ord-s", 2)]
+                for ver in range(3, 71):
+                    last_sparse = await sparse_b.append(
+                        {"total": float(ver)},
+                        actor="svc",
+                        notes=f"s-v{ver}",
+                        stream_key="ord-s",
+                    )
+                self.assertEqual(last_sparse.version, 70)
+                sparse_read = await storage.read_tail_for_append(
+                    "orders-sparse", "ord-s", min_version=1, limit=65
+                )
+                self.assertEqual(len(sparse_read.entries), 64)
+                self.assertIsNone(sparse_read.token)
+                self.assertTrue(sparse_read.has_more)
+                v71 = await sparse_a.append(
+                    {"total": 71.0}, actor="svc", notes="s-v71", stream_key="ord-s"
+                )
+                self.assertEqual(v71.version, 71)
+                self.assertEqual(v71.prev_hash, last_sparse.entry_hash)
+
+                # Empty truncated tail (all entries in [1..65] missing) falls back cleanly to v66+
+                empty_a = Ledger(
+                    app_id="orders-svc",
+                    ledger_id="orders-empty",
+                    stream_key="stream_key",
+                    storage=storage,
+                    signer=signer,
+                    publisher=pub,
+                    on_tamper="continue",
+                )
+                empty_b = Ledger(
+                    app_id="orders-svc",
+                    ledger_id="orders-empty",
+                    stream_key="stream_key",
+                    storage=storage,
+                    signer=signer,
+                    publisher=pub,
+                    on_tamper="continue",
+                )
+                await empty_a.append({"total": 1.0}, actor="svc", notes="e-v1", stream_key="ord-e")
+                for ver in range(2, 66):
+                    await empty_b.append(
+                        {"total": float(ver)}, actor="svc", notes=f"e-v{ver}", stream_key="ord-e"
+                    )
+                for ver in range(1, 66):
+                    del store.items[storage.entry_key("orders-empty", "ord-e", ver)]
+                for ver in range(66, 71):
+                    last_empty = await empty_b.append(
+                        {"total": float(ver)}, actor="svc", notes=f"e-v{ver}", stream_key="ord-e"
+                    )
+                empty_read = await storage.read_tail_for_append(
+                    "orders-empty", "ord-e", min_version=1, limit=65
+                )
+                self.assertEqual(empty_read, AppendTail([], has_more=True))
+                ev71 = await empty_a.append(
+                    {"total": 71.0}, actor="svc", notes="e-v71", stream_key="ord-e"
+                )
+                self.assertEqual(ev71.version, 71)
+                self.assertEqual(ev71.prev_hash, last_empty.entry_hash)
 
     async def test_dapr_state_checkpoint_storage_with_receiver(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -388,7 +491,66 @@ class TestDaprStateEdgeCases(unittest.IsolatedAsyncioTestCase):
                 await storage.get_history("orders", "s1"),
                 [{"version": None, "missing_head_version": 1}],
             )
+            # read_tail_for_append edge branches
+            self.assertEqual(
+                await storage.read_tail_for_append("orders", "missing", min_version=1),
+                AppendTail([]),
+            )
+            self.assertEqual(
+                await storage.read_tail_for_append("orders", "s1", min_version=1, limit=1),
+                AppendTail([{"version": 1, "missing_head_entry": True}]),
+            )
+            self.assertEqual(
+                await storage.read_tail_for_append("orders", "s1", min_version=5),
+                AppendTail([]),
+            )
+            sidecar.items[hkey] = ({"version": 3, "entry_hash": "c" * 64}, 9)
+            self.assertEqual(
+                await storage.read_tail_for_append("orders", "s1", min_version=1, limit=5),
+                AppendTail([{"version": None, "missing_head_version": 3}]),
+            )
+            self.assertEqual(
+                await storage.read_tail_for_append("orders", "s1", min_version=1, limit=1),
+                AppendTail([], has_more=True),
+            )
+            sidecar.items[storage.entry_key("orders", "s1", 1)] = (
+                rec1.model_dump(mode="json"),
+                1,
+            )
+            sidecar.partitions[storage.entry_key("orders", "s1", 1)] = "orders"
+            sidecar.items[storage.entry_key("orders", "s1", 3)] = (
+                rec1.model_copy(update={"version": 3, "entry_hash": "c" * 64}).model_dump(
+                    mode="json"
+                ),
+                1,
+            )
+            sidecar.partitions[storage.entry_key("orders", "s1", 3)] = "orders"
+            gapped = await storage.read_tail_for_append("orders", "s1", min_version=1, limit=5)
+            self.assertEqual(len(gapped.entries), 2)
+            self.assertIsNone(gapped.token)
+            self.assertFalse(gapped.has_more)
+            trunc = await storage.read_tail_for_append("orders", "s1", min_version=1, limit=2)
+            self.assertEqual(len(trunc.entries), 1)
+            self.assertIsNone(trunc.token)
+            self.assertTrue(trunc.has_more)
+            sidecar.items[hkey] = ({"version": "bad"}, 10)
+            bad_latest, bad_latest_token = await storage.read_latest_for_append("orders", "s1")
+            self.assertIsInstance(bad_latest, dict)
+            self.assertIn("corrupted_head", bad_latest)  # type: ignore[arg-type]
+            self.assertIsNone(bad_latest_token)
+            bad_read = await storage.read_tail_for_append("orders", "s1", min_version=1)
+            self.assertIn("corrupted_head", bad_read.entries[0])
+            self.assertIsNone(bad_read.token)
+            self.assertFalse(bad_read.has_more)
+            with self.assertRaises(ValueError):
+                await storage.read_tail_for_append("orders", "s1", min_version=0)
+            with self.assertRaises(ValueError):
+                await storage.read_tail_for_append("orders", "s1", min_version=1, limit=0)
 
+            # Restore missing-v1 head state for subsequent get_history assertions
+            sidecar.items.pop(ekey1, None)
+            sidecar.items.pop(storage.entry_key("orders", "s1", 3), None)
+            sidecar.items[hkey] = ({"version": 1, "entry_hash": rec1.entry_hash}, "h1")
             self.assertEqual(
                 await storage.get_history("orders", "s1", limit=1),
                 [{"version": None, "missing_head_version": 1}],

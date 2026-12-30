@@ -261,6 +261,15 @@ def deserialize_stream_snapshot(
     return snap
 
 
+@dataclass(frozen=True, slots=True)
+class AppendTail:
+    """Result of a bounded tail read used to verify append continuity."""
+
+    entries: list[StoredEntry]
+    token: Any = None
+    has_more: bool = False
+
+
 class LedgerStorage(ABC):
     """Persistence seam for Ledger Streams."""
 
@@ -276,6 +285,17 @@ class LedgerStorage(ABC):
         self, ledger_id: str, stream_key: str
     ) -> tuple[StoredEntry | None, Any]:
         return await self.get_latest(ledger_id, stream_key), None
+
+    async def read_tail_for_append(
+        self,
+        ledger_id: str,
+        stream_key: str,
+        *,
+        min_version: int,
+        limit: int | None = None,
+    ) -> AppendTail:
+        docs = await self.get_history(ledger_id, stream_key, min_version=min_version, limit=limit)
+        return AppendTail(docs, has_more=limit is not None and len(docs) >= limit)
 
     async def commit_append_entry(
         self, ledger_id: str, record: StoredLedgerEntry, token: Any = None

@@ -32,7 +32,7 @@ from dapr_ledger.models import (  # noqa: E402
     LedgerEntryAppendedEvent,
     StoredLedgerEntry,
 )
-from dapr_ledger.storage import deserialize_stream_snapshot  # noqa: E402
+from dapr_ledger.storage import AppendTail, deserialize_stream_snapshot  # noqa: E402
 from dapr_ledger.stream_verifier import StreamVerifier  # noqa: E402
 from dapr_ledger.testing import (  # noqa: E402
     InMemoryEventPublisher,
@@ -630,6 +630,91 @@ class TestLedgerEdgeCasesAndFallbacks(unittest.IsolatedAsyncioTestCase):
         base.tamper("orders", 2, entry_hash="f" * 64)
         with self.assertRaisesRegex(LedgerRollbackError, "fork:known_v3_hash_changed"):
             await writer_a.append({"n": 4}, actor="a", notes="v4", stream_key="s1")
+
+        # Overflow continuation when peer advances past _APPEND_TAIL_LIMIT
+        ov_store = _TamperableInMemoryLedgerStorage()
+        ov_a = Ledger(
+            app_id="app",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=ov_store,
+            signer=self.signer,
+            publisher=pub,
+            key_resolver=self.resolver,
+        )
+        ov_b = Ledger(
+            app_id="app",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=ov_store,
+            signer=self.signer,
+            publisher=pub,
+            key_resolver=self.resolver,
+        )
+        await ov_a.append({"n": 1}, actor="a", notes="v1", stream_key="ov")
+        for n in range(2, 6):
+            await ov_b.append({"n": n}, actor="b", notes=f"v{n}", stream_key="ov")
+        with patch("dapr_ledger.stream_verifier._APPEND_TAIL_LIMIT", 3):
+            ov6 = await ov_a.append({"n": 6}, actor="a", notes="v6", stream_key="ov")
+        self.assertEqual(ov6.version, 6)
+
+        # Overflow with corrupted last entry falls back to full tail read from known[0]
+        corrupt_tail_docs = [dict(d) for d in ov_store.docs["orders"][-3:]]
+        corrupt_tail_docs[-1]["version"] = "bad"
+        with (
+            patch("dapr_ledger.stream_verifier._APPEND_TAIL_LIMIT", 3),
+            patch.object(
+                ov_store,
+                "read_tail_for_append",
+                return_value=AppendTail(corrupt_tail_docs, has_more=True),
+            ),
+            patch.object(
+                ov_store,
+                "get_history",
+                return_value=corrupt_tail_docs,
+            ),
+            self.assertRaises(LedgerTamperedError),
+        ):
+            await ov_a.append({"n": 7}, actor="a", notes="v7", stream_key="ov")
+
+        # require_empty=True with warm known_heads raises ValueError if present, rollback if wiped
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            await ov_a.append({"n": 7}, actor="a", notes="dup", stream_key="ov", require_empty=True)
+        ov_store.docs["orders"].clear()
+        with self.assertRaisesRegex(LedgerRollbackError, "rollback:known_v6_got_empty"):
+            await ov_a.append(
+                {"n": 1}, actor="a", notes="wiped", stream_key="ov", require_empty=True
+            )
+
+        # Warm single-doc chain reset at v > known_ver
+        rst_store = _TamperableInMemoryLedgerStorage()
+        rst_a = Ledger(
+            app_id="app",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=rst_store,
+            signer=self.signer,
+            publisher=pub,
+            key_resolver=self.resolver,
+            on_tamper="continue",
+        )
+        rst_b = Ledger(
+            app_id="app",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=rst_store,
+            signer=self.signer,
+            publisher=pub,
+            key_resolver=self.resolver,
+            on_tamper="continue",
+        )
+        await rst_a.append({"n": 1}, actor="a", notes="v1", stream_key="rs")
+        rst_store.tamper("orders", 0, entry_hash="0" * 64)
+        await rst_b.append({"n": 2}, actor="b", notes="reset-v2", stream_key="rs")
+        reset_only = [rst_store.docs["orders"][-1]]
+        with patch.object(rst_store, "read_tail_for_append", return_value=AppendTail(reset_only)):
+            rst_v3 = await rst_a.append({"n": 3}, actor="a", notes="v3", stream_key="rs")
+        self.assertEqual(rst_v3.version, 3)
 
     async def test_ledger_remaining_validation_snapshot_and_verify_edges(self) -> None:
         storage = _TamperableInMemoryLedgerStorage()

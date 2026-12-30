@@ -32,6 +32,7 @@ from dapr_ledger.models import (
 )
 from dapr_ledger.storage import (
     LEDGER_POLICY_MARKERS,
+    AppendTail,
     BaseCheckpointStorage,
     LedgerStorage,
     PublishCursor,
@@ -440,6 +441,59 @@ class DaprStateLedgerStorage(DaprClientMixin, LedgerStorage):
         if not isinstance(doc, dict):
             return {"version": ver, "missing_head_entry": True}, None
         return deserialize_stored_entry(doc), (head, head_etag)
+
+    async def read_tail_for_append(
+        self,
+        ledger_id: str,
+        stream_key: str,
+        *,
+        min_version: int,
+        limit: int | None = None,
+    ) -> AppendTail:
+        validate_pos_int("min_version", min_version)
+        validate_pos_int("limit", limit, allow_none=True)
+        meta = state_ledger_metadata(ledger_id)
+        head, head_etag = await self._http.state_get(
+            self.store_name, self.head_key(ledger_id, stream_key), metadata=meta
+        )
+        if head is None:
+            return AppendTail([])
+        max_ver = _parse_head_version(head)
+        if max_ver is None:
+            raw_ver = head.get("version") if isinstance(head, dict) else None
+            return AppendTail([{"version": raw_ver, "corrupted_head": head}])
+        if max_ver < min_version:
+            return AppendTail([])
+        end_ver = max_ver if limit is None else min(max_ver, min_version + limit - 1)
+        at_head = end_ver == max_ver
+        if end_ver == min_version:
+            doc, _ = await self._http.state_get(
+                self.store_name,
+                self.entry_key(ledger_id, stream_key, min_version),
+                metadata=meta,
+            )
+            if not isinstance(doc, dict):
+                return AppendTail(
+                    [{"version": max_ver, "missing_head_entry": True}] if at_head else [],
+                    has_more=not at_head,
+                )
+            return AppendTail(
+                [deserialize_stored_entry(doc)],
+                token=(head, head_etag) if at_head else None,
+                has_more=not at_head,
+            )
+        keys = [self.entry_key(ledger_id, stream_key, v) for v in range(min_version, end_ver + 1)]
+        fetched = await self._http.state_bulk_get(
+            self.store_name, keys, metadata=meta, chunk_size=_SCAN_WAVE_SIZE
+        )
+        entries = [
+            deserialize_stored_entry(doc) for k in keys if isinstance((doc := fetched.get(k)), dict)
+        ]
+        if at_head and (not entries or inspect_stored_entry(entries[-1]).version != max_ver):
+            entries.append({"version": None, "missing_head_version": max_ver})
+            return AppendTail(entries)
+        token = (head, head_etag) if at_head and len(entries) == len(keys) else None
+        return AppendTail(entries, token=token, has_more=not at_head)
 
     async def get_latest(self, ledger_id: str, stream_key: str) -> StoredEntry | None:
         return (await self.read_latest_for_append(ledger_id, stream_key))[0]
