@@ -2004,6 +2004,76 @@ class TestLedgerCli(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(out_pin["valid"])
         self.assertEqual(out_pin["total_records"], 1)
 
+    async def test_verify_worm_dapr_state_validates_inputs_before_opening_resolver(self) -> None:
+        import os
+        from unittest.mock import patch
+
+        from ledger_cli.client import op_verify_worm
+
+        seen_requests: list[str] = []
+
+        def _spy_handler(request: httpx2.Request) -> httpx2.Response:
+            seen_requests.append(str(request.url))
+            return httpx2.Response(204)
+
+        spy_tr = httpx2.MockTransport(_spy_handler)
+        base: dict[str, Any] = {
+            "dapr_worm_statestore": "worm-store",
+            "app_id": "app1",
+            "ledger_id": "orders",
+            "stream_keys": ["s1"],
+            "dapr_http_url": "http://localhost:3500",
+            "key_vault_allowed_hosts": "vault.vault.azure.net",
+            "dapr_transport": spy_tr,
+        }
+        invalid_cases: list[dict[str, Any]] = [
+            {"app_id": "bad/app"},
+            {"ledger_id": "bad/ledger"},
+            {"ledger_id": "system.meta"},
+            {"stream_keys": [""]},
+            {"stream_keys": ["a", "z/bad"]},
+            {"stream_keys": None, "stream_key": "bad/stream"},
+            {"dapr_http_url": "http://user@evil.example:3500"},
+            {"dapr_http_url": ""},
+            {"dapr_http_url": "not-a-url"},
+            {"dapr_worm_statestore": ".."},
+            {"timeout_seconds": 0.0},
+        ]
+        with patch("dapr_ledger.azure.AzureKeyVaultKeyResolver") as mock_kv:
+            for override in invalid_cases:
+                kwargs = {**base, **override}
+                with self.subTest(override=override), self.assertRaises(ValueError):
+                    await op_verify_worm(**kwargs)
+            for bad_env in (
+                {"DAPR_HTTP_URL": "ftp://bad.local:3500"},
+                {"DAPR_HTTP_URL": "", "DAPR_HTTP_PORT": "not-a-port"},
+            ):
+                with (
+                    self.subTest(bad_env=bad_env),
+                    patch.dict(os.environ, bad_env, clear=False),
+                    self.assertRaises(ValueError),
+                ):
+                    await op_verify_worm(**{**base, "dapr_http_url": None})
+        mock_kv.assert_not_called()
+        self.assertEqual(seen_requests, [])
+
+        # Valid dapr_http_url=None branch resolves default URL and proceeds to Dapr state request
+        with patch.dict(os.environ, {"DAPR_HTTP_URL": "", "DAPR_HTTP_PORT": ""}, clear=False):
+            rc, out = await op_verify_worm(
+                dapr_worm_statestore="worm-store",
+                app_id=self.cfg.app_id,
+                ledger_id=self.cfg.ledger_id,
+                stream_keys=["missing"],
+                dapr_http_url=None,
+                dapr_api_token=None,
+                public_key=self.pub_path,
+                dapr_transport=spy_tr,
+            )
+        self.assertEqual(rc, 2)
+        self.assertFalse(out["valid"])
+        self.assertTrue(seen_requests)
+        self.assertTrue(seen_requests[0].startswith("http://localhost:3500/"))
+
 
 if __name__ == "__main__":
     unittest.main()

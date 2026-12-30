@@ -671,6 +671,36 @@ def _resolve_verify_worm_key_spec(
     return LocalKeyResolverSpec(public_key_path=public_key)
 
 
+def _validate_dapr_worm_inputs(
+    *,
+    dapr_worm_statestore: str,
+    timeout_seconds: float,
+    app_id: str | None,
+    ledger_id: str | None,
+    stream_keys: tuple[str, ...],
+    dapr_http_url: str | None,
+) -> tuple[str, str, str, tuple[str, ...], str]:
+    store_name = validate_path_segment(dapr_worm_statestore, "dapr_worm_statestore")
+    _validate_timeout_seconds(timeout_seconds)
+    if not app_id:
+        raise ValueError(
+            "--dapr-worm-statestore requires --filter-app-id (or --app-id / DAPR_APP_ID)"
+        )
+    if not ledger_id:
+        raise ValueError(
+            "--dapr-worm-statestore requires --filter-ledger-id (or --ledger-id / LEDGER_ID)"
+        )
+    if not stream_keys:
+        raise ValueError("--dapr-worm-statestore requires at least one --stream")
+    clean_app_id = validate_identifier(app_id, field_name="app_id")
+    clean_ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
+    clean_streams = tuple(validate_identifier(s, field_name="stream_key") for s in stream_keys)
+    resolved_url = (
+        validate_dapr_url(dapr_http_url) if dapr_http_url is not None else resolve_dapr_http_url()
+    )
+    return store_name, clean_app_id, clean_ledger_id, clean_streams, resolved_url
+
+
 async def op_verify_worm(
     *,
     jsonl: Path | None = None,
@@ -707,25 +737,17 @@ async def op_verify_worm(
     )
     raw_streams = [*(stream_keys or ()), *((stream_key,) if stream_key is not None else ())]
     resolved_streams = tuple(dict.fromkeys(raw_streams))
-    store_name = ""
-    dapr_app_id = ""
-    dapr_ledger_id = ""
+    dapr_args: tuple[str, str, str, tuple[str, ...], str] | None = None
     single_stream: str | None = None
     if dapr_worm_statestore is not None:
-        store_name = validate_path_segment(dapr_worm_statestore, "dapr_worm_statestore")
-        _validate_timeout_seconds(timeout_seconds)
-        if not app_id:
-            raise ValueError(
-                "--dapr-worm-statestore requires --filter-app-id (or --app-id / DAPR_APP_ID)"
-            )
-        if not ledger_id:
-            raise ValueError(
-                "--dapr-worm-statestore requires --filter-ledger-id (or --ledger-id / LEDGER_ID)"
-            )
-        if not resolved_streams:
-            raise ValueError("--dapr-worm-statestore requires at least one --stream")
-        dapr_app_id = app_id
-        dapr_ledger_id = ledger_id
+        dapr_args = _validate_dapr_worm_inputs(
+            dapr_worm_statestore=dapr_worm_statestore,
+            timeout_seconds=timeout_seconds,
+            app_id=app_id,
+            ledger_id=ledger_id,
+            stream_keys=resolved_streams,
+            dapr_http_url=dapr_http_url,
+        )
     else:
         if len(resolved_streams) > 1:
             raise ValueError(
@@ -744,17 +766,18 @@ async def op_verify_worm(
                 stream_key=single_stream,
                 allowed_key_ids=allowed_key_ids,
             )
-        elif dapr_worm_statestore is not None:
+        elif dapr_args is not None:
+            store_name, dapr_app_id, dapr_ledger_id, clean_streams, resolved_dapr_url = dapr_args
             report = await verify_worm_dapr_state(
                 store_name=store_name,
                 app_id=dapr_app_id,
                 ledger_id=dapr_ledger_id,
-                stream_keys=resolved_streams,
+                stream_keys=clean_streams,
                 key_resolver=resolver,
                 policy=policy,
                 allowed_key_ids=allowed_key_ids,
                 key_prefix=worm_key_prefix,
-                dapr_http_url=dapr_http_url,
+                dapr_http_url=resolved_dapr_url,
                 api_token=dapr_api_token,
                 timeout_seconds=timeout_seconds,
                 transport=dapr_transport,

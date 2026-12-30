@@ -579,6 +579,38 @@ class TestDaprStateWormPublisherAndReader(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(pinned_rep.valid)
             self.assertEqual(pinned_rep.total_records, 2)
 
+    async def test_verify_worm_dapr_state_rejects_invalid_inputs_without_requests(self) -> None:
+        import httpx2
+
+        seen_requests: list[str] = []
+
+        def _spy_handler(request: httpx2.Request) -> httpx2.Response:
+            seen_requests.append(str(request.url))
+            return httpx2.Response(204)
+
+        spy_tr = httpx2.MockTransport(_spy_handler)
+        base: dict[str, Any] = {
+            "store_name": "worm-store",
+            "app_id": "app1",
+            "ledger_id": "orders",
+            "stream_keys": ["s1"],
+            "key_resolver": self.resolver,
+            "policy": self.policy,
+            "dapr_http_url": "http://dapr.local",
+            "api_token": None,
+            "transport": spy_tr,
+        }
+        for override in (
+            {"stream_keys": ["a", "z/bad"]},
+            {"stream_keys": [""]},
+            {"app_id": "bad/app"},
+            {"ledger_id": "system.meta"},
+            {"dapr_http_url": "http://user@evil.example:3500"},
+        ):
+            with self.subTest(override=override), self.assertRaises(ValueError):
+                await verify_worm_dapr_state(**{**base, **override})
+        self.assertEqual(seen_requests, [])
+
 
 class TestFileAndInMemoryWormPublisher(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
