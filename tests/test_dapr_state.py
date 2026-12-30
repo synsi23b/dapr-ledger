@@ -43,6 +43,7 @@ from dapr_ledger.models import (  # noqa: E402
     StreamSnapshot,
     StreamSnapshotData,
 )
+from dapr_ledger.storage import AppendTail  # noqa: E402
 from dapr_ledger.testing import InMemoryEventPublisher, InMemoryLedgerStorage  # noqa: E402
 
 
@@ -231,6 +232,89 @@ class TestDaprStateBackends(unittest.IsolatedAsyncioTestCase):
                     )
                 self.assertEqual(v8.version, 8)
 
+                # Sparse truncated tail with missing v2 (64 entries < _APPEND_TAIL_LIMIT=65)
+                # must still continue to head and append v71 on the first call.
+                sparse_a = Ledger(
+                    app_id="orders-svc",
+                    ledger_id="orders-sparse",
+                    stream_key="stream_key",
+                    storage=storage,
+                    signer=signer,
+                    publisher=pub,
+                    on_tamper="continue",
+                )
+                sparse_b = Ledger(
+                    app_id="orders-svc",
+                    ledger_id="orders-sparse",
+                    stream_key="stream_key",
+                    storage=storage,
+                    signer=signer,
+                    publisher=pub,
+                    on_tamper="continue",
+                )
+                await sparse_a.append({"total": 1.0}, actor="svc", notes="s-v1", stream_key="ord-s")
+                await sparse_b.append({"total": 2.0}, actor="svc", notes="s-v2", stream_key="ord-s")
+                del store.items[storage.entry_key("orders-sparse", "ord-s", 2)]
+                for ver in range(3, 71):
+                    last_sparse = await sparse_b.append(
+                        {"total": float(ver)},
+                        actor="svc",
+                        notes=f"s-v{ver}",
+                        stream_key="ord-s",
+                    )
+                self.assertEqual(last_sparse.version, 70)
+                sparse_read = await storage.read_tail_for_append(
+                    "orders-sparse", "ord-s", min_version=1, limit=65
+                )
+                self.assertEqual(len(sparse_read.entries), 64)
+                self.assertIsNone(sparse_read.token)
+                self.assertTrue(sparse_read.has_more)
+                v71 = await sparse_a.append(
+                    {"total": 71.0}, actor="svc", notes="s-v71", stream_key="ord-s"
+                )
+                self.assertEqual(v71.version, 71)
+                self.assertEqual(v71.prev_hash, last_sparse.entry_hash)
+
+                # Empty truncated tail (all entries in [1..65] missing) falls back cleanly to v66+
+                empty_a = Ledger(
+                    app_id="orders-svc",
+                    ledger_id="orders-empty",
+                    stream_key="stream_key",
+                    storage=storage,
+                    signer=signer,
+                    publisher=pub,
+                    on_tamper="continue",
+                )
+                empty_b = Ledger(
+                    app_id="orders-svc",
+                    ledger_id="orders-empty",
+                    stream_key="stream_key",
+                    storage=storage,
+                    signer=signer,
+                    publisher=pub,
+                    on_tamper="continue",
+                )
+                await empty_a.append({"total": 1.0}, actor="svc", notes="e-v1", stream_key="ord-e")
+                for ver in range(2, 66):
+                    await empty_b.append(
+                        {"total": float(ver)}, actor="svc", notes=f"e-v{ver}", stream_key="ord-e"
+                    )
+                for ver in range(1, 66):
+                    del store.items[storage.entry_key("orders-empty", "ord-e", ver)]
+                for ver in range(66, 71):
+                    last_empty = await empty_b.append(
+                        {"total": float(ver)}, actor="svc", notes=f"e-v{ver}", stream_key="ord-e"
+                    )
+                empty_read = await storage.read_tail_for_append(
+                    "orders-empty", "ord-e", min_version=1, limit=65
+                )
+                self.assertEqual(empty_read, AppendTail([], has_more=True))
+                ev71 = await empty_a.append(
+                    {"total": 71.0}, actor="svc", notes="e-v71", stream_key="ord-e"
+                )
+                self.assertEqual(ev71.version, 71)
+                self.assertEqual(ev71.prev_hash, last_empty.entry_hash)
+
     async def test_dapr_state_checkpoint_storage_with_receiver(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             pub_path = Path(tmp) / "k.pub.pem"
@@ -410,24 +494,24 @@ class TestDaprStateEdgeCases(unittest.IsolatedAsyncioTestCase):
             # read_tail_for_append edge branches
             self.assertEqual(
                 await storage.read_tail_for_append("orders", "missing", min_version=1),
-                ([], None),
+                AppendTail([]),
             )
             self.assertEqual(
                 await storage.read_tail_for_append("orders", "s1", min_version=1, limit=1),
-                ([{"version": 1, "missing_head_entry": True}], None),
+                AppendTail([{"version": 1, "missing_head_entry": True}]),
             )
             self.assertEqual(
                 await storage.read_tail_for_append("orders", "s1", min_version=5),
-                ([], None),
+                AppendTail([]),
             )
             sidecar.items[hkey] = ({"version": 3, "entry_hash": "c" * 64}, 9)
             self.assertEqual(
                 await storage.read_tail_for_append("orders", "s1", min_version=1, limit=5),
-                ([{"version": None, "missing_head_version": 3}], None),
+                AppendTail([{"version": None, "missing_head_version": 3}]),
             )
             self.assertEqual(
                 await storage.read_tail_for_append("orders", "s1", min_version=1, limit=1),
-                ([], None),
+                AppendTail([], has_more=True),
             )
             sidecar.items[storage.entry_key("orders", "s1", 1)] = (
                 rec1.model_dump(mode="json"),
@@ -441,19 +525,23 @@ class TestDaprStateEdgeCases(unittest.IsolatedAsyncioTestCase):
                 1,
             )
             sidecar.partitions[storage.entry_key("orders", "s1", 3)] = "orders"
-            gapped_tail, gapped_token = await storage.read_tail_for_append(
-                "orders", "s1", min_version=1, limit=5
-            )
-            self.assertEqual(len(gapped_tail), 2)
-            self.assertIsNone(gapped_token)
+            gapped = await storage.read_tail_for_append("orders", "s1", min_version=1, limit=5)
+            self.assertEqual(len(gapped.entries), 2)
+            self.assertIsNone(gapped.token)
+            self.assertFalse(gapped.has_more)
+            trunc = await storage.read_tail_for_append("orders", "s1", min_version=1, limit=2)
+            self.assertEqual(len(trunc.entries), 1)
+            self.assertIsNone(trunc.token)
+            self.assertTrue(trunc.has_more)
             sidecar.items[hkey] = ({"version": "bad"}, 10)
             bad_latest, bad_latest_token = await storage.read_latest_for_append("orders", "s1")
             self.assertIsInstance(bad_latest, dict)
             self.assertIn("corrupted_head", bad_latest)  # type: ignore[arg-type]
             self.assertIsNone(bad_latest_token)
-            bad_tail, bad_token = await storage.read_tail_for_append("orders", "s1", min_version=1)
-            self.assertIn("corrupted_head", bad_tail[0])
-            self.assertIsNone(bad_token)
+            bad_read = await storage.read_tail_for_append("orders", "s1", min_version=1)
+            self.assertIn("corrupted_head", bad_read.entries[0])
+            self.assertIsNone(bad_read.token)
+            self.assertFalse(bad_read.has_more)
             with self.assertRaises(ValueError):
                 await storage.read_tail_for_append("orders", "s1", min_version=0)
             with self.assertRaises(ValueError):

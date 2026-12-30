@@ -473,12 +473,13 @@ class StreamVerifier(Generic[TPayload]):
                 raise LedgerRollbackError(stream_key, _anchor_violations(known, head=None))
             base = await self._verify_single_append_head(stream_key, latest, can_reset=can_reset)
             return (*base, token)
-        tail, token = await self._storage.read_tail_for_append(
+        read = await self._storage.read_tail_for_append(
             self._ledger_id, stream_key, min_version=known[0], limit=_APPEND_TAIL_LIMIT
         )
-        if len(tail) >= _APPEND_TAIL_LIMIT:
+        tail, token = read.entries, read.token
+        if read.has_more:
             token = None
-            last_ver = inspect_stored_entry(tail[-1]).version
+            last_ver = inspect_stored_entry(tail[-1]).version if tail else None
             cont_from = last_ver + 1 if last_ver is not None and last_ver >= known[0] else known[0]
             rest = await self._storage.get_history(
                 self._ledger_id, stream_key, min_version=cont_from

@@ -32,7 +32,7 @@ from dapr_ledger.models import (  # noqa: E402
     LedgerEntryAppendedEvent,
     StoredLedgerEntry,
 )
-from dapr_ledger.storage import deserialize_stream_snapshot  # noqa: E402
+from dapr_ledger.storage import AppendTail, deserialize_stream_snapshot  # noqa: E402
 from dapr_ledger.stream_verifier import StreamVerifier  # noqa: E402
 from dapr_ledger.testing import (  # noqa: E402
     InMemoryEventPublisher,
@@ -666,7 +666,7 @@ class TestLedgerEdgeCasesAndFallbacks(unittest.IsolatedAsyncioTestCase):
             patch.object(
                 ov_store,
                 "read_tail_for_append",
-                return_value=(corrupt_tail_docs, None),
+                return_value=AppendTail(corrupt_tail_docs, has_more=True),
             ),
             patch.object(
                 ov_store,
@@ -712,7 +712,7 @@ class TestLedgerEdgeCasesAndFallbacks(unittest.IsolatedAsyncioTestCase):
         rst_store.tamper("orders", 0, entry_hash="0" * 64)
         await rst_b.append({"n": 2}, actor="b", notes="reset-v2", stream_key="rs")
         reset_only = [rst_store.docs["orders"][-1]]
-        with patch.object(rst_store, "read_tail_for_append", return_value=(reset_only, None)):
+        with patch.object(rst_store, "read_tail_for_append", return_value=AppendTail(reset_only)):
             rst_v3 = await rst_a.append({"n": 3}, actor="a", notes="v3", stream_key="rs")
         self.assertEqual(rst_v3.version, 3)
 

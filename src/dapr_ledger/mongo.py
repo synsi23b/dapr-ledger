@@ -12,6 +12,7 @@ from dapr_ledger._internal import validate_pos_int
 from dapr_ledger.errors import ConcurrentWriteError
 from dapr_ledger.models import StoredLedgerEntry, StreamSnapshot, validate_identifier
 from dapr_ledger.storage import (
+    AppendTail,
     LedgerStorage,
     PublishCursor,
     StoredEntry,
@@ -320,9 +321,13 @@ class MongoLedgerStorage(LedgerStorage):
         *,
         min_version: int,
         limit: int | None = None,
-    ) -> tuple[list[StoredEntry], bool]:
+    ) -> AppendTail:
         docs = await self.get_history(ledger_id, stream_key, min_version=min_version, limit=limit)
-        return docs, bool(docs)
+        return AppendTail(
+            docs,
+            token=bool(docs),
+            has_more=limit is not None and len(docs) >= limit,
+        )
 
     async def commit_append_entry(
         self, ledger_id: str, record: StoredLedgerEntry, token: Any = None

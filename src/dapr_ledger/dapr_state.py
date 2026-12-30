@@ -32,6 +32,7 @@ from dapr_ledger.models import (
 )
 from dapr_ledger.storage import (
     LEDGER_POLICY_MARKERS,
+    AppendTail,
     BaseCheckpointStorage,
     LedgerStorage,
     PublishCursor,
@@ -448,7 +449,7 @@ class DaprStateLedgerStorage(DaprClientMixin, LedgerStorage):
         *,
         min_version: int,
         limit: int | None = None,
-    ) -> tuple[list[StoredEntry], Any]:
+    ) -> AppendTail:
         validate_pos_int("min_version", min_version)
         validate_pos_int("limit", limit, allow_none=True)
         meta = state_ledger_metadata(ledger_id)
@@ -456,13 +457,13 @@ class DaprStateLedgerStorage(DaprClientMixin, LedgerStorage):
             self.store_name, self.head_key(ledger_id, stream_key), metadata=meta
         )
         if head is None:
-            return [], None
+            return AppendTail([])
         max_ver = _parse_head_version(head)
         if max_ver is None:
             raw_ver = head.get("version") if isinstance(head, dict) else None
-            return [{"version": raw_ver, "corrupted_head": head}], None
+            return AppendTail([{"version": raw_ver, "corrupted_head": head}])
         if max_ver < min_version:
-            return [], None
+            return AppendTail([])
         end_ver = max_ver if limit is None else min(max_ver, min_version + limit - 1)
         at_head = end_ver == max_ver
         if end_ver == min_version:
@@ -472,8 +473,15 @@ class DaprStateLedgerStorage(DaprClientMixin, LedgerStorage):
                 metadata=meta,
             )
             if not isinstance(doc, dict):
-                return ([{"version": max_ver, "missing_head_entry": True}] if at_head else []), None
-            return [deserialize_stored_entry(doc)], (head, head_etag) if at_head else None
+                return AppendTail(
+                    [{"version": max_ver, "missing_head_entry": True}] if at_head else [],
+                    has_more=not at_head,
+                )
+            return AppendTail(
+                [deserialize_stored_entry(doc)],
+                token=(head, head_etag) if at_head else None,
+                has_more=not at_head,
+            )
         keys = [self.entry_key(ledger_id, stream_key, v) for v in range(min_version, end_ver + 1)]
         fetched = await self._http.state_bulk_get(
             self.store_name, keys, metadata=meta, chunk_size=_SCAN_WAVE_SIZE
@@ -483,9 +491,9 @@ class DaprStateLedgerStorage(DaprClientMixin, LedgerStorage):
         ]
         if at_head and (not entries or inspect_stored_entry(entries[-1]).version != max_ver):
             entries.append({"version": None, "missing_head_version": max_ver})
-            return entries, None
+            return AppendTail(entries)
         token = (head, head_etag) if at_head and len(entries) == len(keys) else None
-        return entries, token
+        return AppendTail(entries, token=token, has_more=not at_head)
 
     async def get_latest(self, ledger_id: str, stream_key: str) -> StoredEntry | None:
         return (await self.read_latest_for_append(ledger_id, stream_key))[0]
