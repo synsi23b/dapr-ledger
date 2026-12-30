@@ -35,6 +35,7 @@ logger = logging.getLogger(__name__)
 TPayload = TypeVar("TPayload")
 StreamHeadRef = tuple[int, str]
 SchemaSource = LedgerSchema | Callable[[], LedgerSchema]
+_APPEND_TAIL_LIMIT = 65
 
 
 @dataclass(frozen=True, slots=True)
@@ -386,53 +387,10 @@ class StreamVerifier(Generic[TPayload]):
             highest = snap.snapshot.version
         return highest + 1
 
-    async def _verify_append_base(
+    async def _verify_single_append_head(
         self, stream_key: str, latest: StoredEntry | None, *, can_reset: bool
     ) -> tuple[int, str | None, bool]:
         head = _extract_head_or_tampered(stream_key, latest)
-        known = self._known_heads.get(stream_key)
-        if known is not None:
-            known_ver, known_hash = known
-            if head is not None and head[0] == known_ver and head[1] != known_hash:
-                raise LedgerRollbackError(stream_key, [f"fork:known_v{known_ver}_hash_changed"])
-            if head is None or head[0] != known_ver:
-                docs = await self._storage.get_history(
-                    self._ledger_id, stream_key, min_version=known_ver
-                )
-                if not docs:
-                    violations = _anchor_violations(known, head=head)
-                    raise LedgerRollbackError(
-                        stream_key, violations or [f"rollback:known_v{known_ver}_got_empty"]
-                    )
-                reset_tail = _find_chain_reset_tail(docs, min_version=known_ver + 1)
-                if reset_tail is not None:
-                    tail_checked = await self._verify_docs(
-                        stream_key, reset_tail[0], expected_start_version=reset_tail[1]
-                    )
-                    if not any(c.tamper_reasons for c in tail_checked):
-                        last_doc = tail_checked[-1].doc
-                        tip = (int(last_doc["version"]), str(last_doc["entry_hash"]))
-                        self._remember_head(stream_key, tip)
-                        self._remember_verified_head(stream_key, tip)
-                        return tip[0] + 1, tip[1], True
-                checked = await self._verify_docs(
-                    stream_key, docs, expected_start_version=known_ver
-                )
-                if checked[0].doc.get("entry_hash") != known_hash:
-                    raise LedgerRollbackError(stream_key, [f"fork:known_v{known_ver}_hash_changed"])
-                reasons = [
-                    f"v{c.doc.get('version')}:{r}" for c in checked for r in c.tamper_reasons
-                ]
-                if reasons:
-                    raise LedgerTamperedError(stream_key, reasons)
-                last_doc = checked[-1].doc
-                tip = (int(last_doc["version"]), str(last_doc["entry_hash"]))
-                self._remember_head(stream_key, tip)
-                anchor_ok = self._verified_heads.get(stream_key) == (known_ver, known_hash)
-                if anchor_ok:
-                    self._remember_verified_head(stream_key, tip)
-                return tip[0] + 1, tip[1], anchor_ok
-
         if latest is None or head is None:
             return 1, None, True
         ver, eh = head
@@ -458,6 +416,77 @@ class StreamVerifier(Generic[TPayload]):
             raise LedgerTamperedError(stream_key, [f"v{ver}:{r}" for r in reasons])
         return ver + 1, eh, (self._verified_heads.get(stream_key) == (ver, eh))
 
+    async def _verify_known_append_tail(
+        self,
+        stream_key: str,
+        docs: list[StoredEntry],
+        known: StreamHeadRef,
+        *,
+        can_reset: bool,
+    ) -> tuple[int, str | None, bool]:
+        known_ver, known_hash = known
+        if not docs:
+            raw = await self._storage.get_latest(self._ledger_id, stream_key)
+            bad = _anchor_violations(known, head=_extract_head_or_tampered(stream_key, raw))
+            raise LedgerRollbackError(stream_key, bad or [f"rollback:known_v{known_ver}_got_empty"])
+        if len(docs) == 1:
+            head = _extract_head_or_tampered(stream_key, docs[0])
+            if head and head[0] == known_ver:
+                if head[1] != known_hash:
+                    raise LedgerRollbackError(stream_key, [f"fork:known_v{known_ver}_hash_changed"])
+                return await self._verify_single_append_head(
+                    stream_key, docs[0], can_reset=can_reset
+                )
+        reset_tail = _find_chain_reset_tail(docs, min_version=known_ver + 1)
+        if reset_tail is not None:
+            rdocs, rver = reset_tail
+            tail_checked = await self._verify_docs(stream_key, rdocs, expected_start_version=rver)
+            if not any(c.tamper_reasons for c in tail_checked):
+                last_doc = tail_checked[-1].doc
+                tip = (int(last_doc["version"]), str(last_doc["entry_hash"]))
+                self._remember_head(stream_key, tip)
+                self._remember_verified_head(stream_key, tip)
+                return tip[0] + 1, tip[1], True
+        checked = await self._verify_docs(stream_key, docs, expected_start_version=known_ver)
+        if checked[0].doc.get("entry_hash") != known_hash:
+            raise LedgerRollbackError(stream_key, [f"fork:known_v{known_ver}_hash_changed"])
+        reasons = [f"v{c.doc.get('version')}:{r}" for c in checked for r in c.tamper_reasons]
+        if reasons:
+            raise LedgerTamperedError(stream_key, reasons)
+        last_doc = checked[-1].doc
+        tip = (int(last_doc["version"]), str(last_doc["entry_hash"]))
+        self._remember_head(stream_key, tip)
+        anchor_ok = self._verified_heads.get(stream_key) == known
+        if anchor_ok:
+            self._remember_verified_head(stream_key, tip)
+        return tip[0] + 1, tip[1], anchor_ok
+
+    async def _read_append_base(
+        self, stream_key: str, *, can_reset: bool, require_empty: bool
+    ) -> tuple[int, str | None, bool, Any]:
+        known = self._known_heads.get(stream_key)
+        if known is None or require_empty:
+            latest, token = await self._storage.read_latest_for_append(self._ledger_id, stream_key)
+            if require_empty and latest is not None:
+                raise ValueError(f"Target stream {stream_key!r} already exists")
+            if known is not None:
+                raise LedgerRollbackError(stream_key, _anchor_violations(known, head=None))
+            base = await self._verify_single_append_head(stream_key, latest, can_reset=can_reset)
+            return (*base, token)
+        tail, token = await self._storage.read_tail_for_append(
+            self._ledger_id, stream_key, min_version=known[0], limit=_APPEND_TAIL_LIMIT
+        )
+        if len(tail) >= _APPEND_TAIL_LIMIT:
+            token = None
+            last_ver = inspect_stored_entry(tail[-1]).version
+            cont_from = last_ver + 1 if last_ver is not None and last_ver >= known[0] else known[0]
+            rest = await self._storage.get_history(
+                self._ledger_id, stream_key, min_version=cont_from
+            )
+            tail = [*tail, *rest] if cont_from > known[0] else rest
+        base = await self._verify_known_append_tail(stream_key, tail, known, can_reset=can_reset)
+        return (*base, token)
+
     async def commit_append(
         self,
         stream_key: str,
@@ -467,22 +496,16 @@ class StreamVerifier(Generic[TPayload]):
         require_empty: bool = False,
     ) -> AppendCommit:
         """Verify append continuity, invoke write(version, prev_hash, token), and advance HWMs."""
-        latest, token = await self._storage.read_latest_for_append(self._ledger_id, stream_key)
-        if require_empty and latest is not None:
-            raise ValueError(f"Target stream {stream_key!r} already exists")
         chain_reset = False
         try:
-            version, prev_hash, tail_verified = await self._verify_append_base(
-                stream_key, latest, can_reset=can_reset
+            version, prev_hash, tail_verified, token = await self._read_append_base(
+                stream_key, can_reset=can_reset, require_empty=require_empty
             )
         except LedgerTamperedError as exc:
             if not can_reset:
                 raise
-            chain_reset = True
-            token = None
+            chain_reset, token, prev_hash, tail_verified = True, None, None, True
             version = await self._resolve_reset_version(stream_key)
-            prev_hash = None
-            tail_verified = True
             logger.error(
                 "Tamper or rollback detected on %s/%s (%s); continuing with chain reset at v%d",
                 self._ledger_id,
@@ -490,13 +513,6 @@ class StreamVerifier(Generic[TPayload]):
                 exc,
                 version,
             )
-        if token is not None:
-            latest_head = extract_stored_head(latest)
-            expected_base = (
-                (1, None) if latest_head is None else (latest_head[0] + 1, latest_head[1])
-            )
-            if (version, prev_hash) != expected_base:
-                token = None
         stored = await write(version, prev_hash, token)
         head = (stored.version, stored.entry_hash)
         self._remember_head(stream_key, head)

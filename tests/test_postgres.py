@@ -596,6 +596,28 @@ class TestPostgresLedgerStorage(unittest.IsolatedAsyncioTestCase):
             await tx_storage.append_entry("orders", stale_rec)
             self.assertEqual(tx_pool.tx_calls, 1)
 
+            # Multi-replica handoff stays at 2 SQL statements (1 bounded tail SELECT + 1 CTE)
+            await ledger.append({"amount": 1}, actor="alice", notes="h-1", stream_key="ord-h")
+            peer = Ledger(
+                app_id="pg-app",
+                ledger_id="orders",
+                stream_key="stream_key",
+                storage=storage,
+                signer=signer,
+                publisher=NullPublisher(),
+            )
+            await peer.append({"amount": 2}, actor="bob", notes="h-2", stream_key="ord-h")
+            await peer.append({"amount": 3}, actor="bob", notes="h-3", stream_key="ord-h")
+            stmt_before_h4 = len(pool.statements)
+            tx_before_h4 = pool.tx_calls
+            h4 = await ledger.append({"amount": 4}, actor="alice", notes="h-4", stream_key="ord-h")
+            h4_stmts = pool.statements[stmt_before_h4:]
+            self.assertEqual(h4.version, 4)
+            self.assertEqual(len(h4_stmts), 2)
+            self.assertIn("ORDER BY e.version ASC LIMIT %s", h4_stmts[0][0])
+            self.assertTrue(h4_stmts[1][0].startswith("WITH claimed AS ("))
+            self.assertEqual(pool.tx_calls, tx_before_h4)
+
             await storage.close()
             self.assertFalse(pool.closed)
 

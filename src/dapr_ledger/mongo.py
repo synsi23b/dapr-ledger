@@ -313,6 +313,17 @@ class MongoLedgerStorage(LedgerStorage):
         latest = await self.get_latest(ledger_id, stream_key)
         return latest, (latest is not None)
 
+    async def read_tail_for_append(
+        self,
+        ledger_id: str,
+        stream_key: str,
+        *,
+        min_version: int,
+        limit: int | None = None,
+    ) -> tuple[list[StoredEntry], bool]:
+        docs = await self.get_history(ledger_id, stream_key, min_version=min_version, limit=limit)
+        return docs, bool(docs)
+
     async def commit_append_entry(
         self, ledger_id: str, record: StoredLedgerEntry, token: Any = None
     ) -> StoredLedgerEntry:

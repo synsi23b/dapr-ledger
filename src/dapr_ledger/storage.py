@@ -277,6 +277,19 @@ class LedgerStorage(ABC):
     ) -> tuple[StoredEntry | None, Any]:
         return await self.get_latest(ledger_id, stream_key), None
 
+    async def read_tail_for_append(
+        self,
+        ledger_id: str,
+        stream_key: str,
+        *,
+        min_version: int,
+        limit: int | None = None,
+    ) -> tuple[list[StoredEntry], Any]:
+        return (
+            await self.get_history(ledger_id, stream_key, min_version=min_version, limit=limit),
+            None,
+        )
+
     async def commit_append_entry(
         self, ledger_id: str, record: StoredLedgerEntry, token: Any = None
     ) -> StoredLedgerEntry:

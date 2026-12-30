@@ -169,14 +169,23 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(heads.find_filters, [])
             self.assertEqual(cursors.find_filters, [])
 
-            # Warm append executes exactly 2 RTTs: 1 find_one (get_latest) + 1 client.bulk_write
+            # Warm append executes exactly 2 RTTs: 1 bounded tail find + 1 client.bulk_write
+            from dapr_ledger.stream_verifier import _APPEND_TAIL_LIMIT
+
             col.find_one_calls = 0
+            col.find_filters.clear()
+            col.limits_seen.clear()
             db.client.bulk_write_calls = 0
             v3 = await ledger.append(
                 {"total": 30}, actor="bob", notes="two-rtt", stream_key="ord-1"
             )
             self.assertEqual(v3.version, 3)
-            self.assertEqual((col.find_one_calls, db.client.bulk_write_calls), (1, 1))
+            self.assertEqual(
+                (col.find_one_calls, len(col.find_filters), db.client.bulk_write_calls),
+                (0, 1, 1),
+            )
+            self.assertEqual(col.find_filters, [{"sk": "ord-1", "v": {"$gte": 2}}])
+            self.assertEqual(col.limits_seen, [_APPEND_TAIL_LIMIT])
 
             # DuplicateKeyError on heads upsert (idx 0) retries bulk_write cleanly once
             heads.inject_duplicate_on_next_update = True
@@ -228,6 +237,58 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
             col.docs[3]["eh"] = ""
             with self.assertRaises(LedgerTamperedError):
                 await ledger.append({"total": 50}, actor="bob", notes="bad", stream_key="ord-1")
+
+    async def test_multi_replica_handoff_uses_two_rtts(self) -> None:
+        from dapr_ledger.stream_verifier import _APPEND_TAIL_LIMIT
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = _FakeAsyncDatabase()
+            storage = MongoLedgerStorage(db)
+            signer = LocalSigner(Path(tmp) / "k.pem")
+            rt = LedgerRuntime.create(
+                app_id="orders-svc",
+                storage=storage,
+                signer=signer,
+                publisher=NullPublisher(),
+                background_worker=False,
+            )
+            writer_a = rt.get_ledger("orders", stream_key="stream_key")
+            await writer_a.append({"total": 10}, actor="a", notes="v1", stream_key="ord-h")
+
+            # Cold peer append uses 2 RTTs: 1 find_one (read_latest_for_append) + 1 bulk_write
+            col = db["orders"]
+            writer_b = LedgerRuntime.create(
+                app_id="orders-svc",
+                storage=storage,
+                signer=signer,
+                publisher=NullPublisher(),
+                background_worker=False,
+            ).get_ledger("orders", stream_key="stream_key")
+            col.find_one_calls = 0
+            col.find_filters.clear()
+            db.client.bulk_write_calls = 0
+            v2 = await writer_b.append({"total": 20}, actor="b", notes="v2", stream_key="ord-h")
+            self.assertEqual(v2.version, 2)
+            self.assertEqual(
+                (col.find_one_calls, len(col.find_filters), db.client.bulk_write_calls),
+                (1, 0, 1),
+            )
+            v3 = await writer_b.append({"total": 30}, actor="b", notes="v3", stream_key="ord-h")
+            self.assertEqual(v3.version, 3)
+
+            # Warm handoff on writer_a uses 2 RTTs: 1 bounded tail find + 1 bulk_write
+            col.find_one_calls = 0
+            col.find_filters.clear()
+            col.limits_seen.clear()
+            db.client.bulk_write_calls = 0
+            v4 = await writer_a.append({"total": 40}, actor="a", notes="v4", stream_key="ord-h")
+            self.assertEqual(v4.version, 4)
+            self.assertEqual(
+                (col.find_one_calls, len(col.find_filters), db.client.bulk_write_calls),
+                (0, 1, 1),
+            )
+            self.assertEqual(col.find_filters, [{"sk": "ord-h"}])
+            self.assertEqual(col.limits_seen, [_APPEND_TAIL_LIMIT])
 
     async def test_duplicate_alias_blocks_later_versions_during_flush(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -416,6 +477,8 @@ class TestMongoLedgerStorage(unittest.IsolatedAsyncioTestCase):
 
             entries = db["orders"]
             heads = db[storage.heads_collection]
+            entries.find_filters.clear()
+            entries.limits_seen.clear()
             page = await storage.list_unpublished("orders", limit=7)
             self.assertEqual([e.stream_key for e in page], [f"s{i:03}" for i in range(7)])
             self.assertEqual(len(entries.find_filters), 7)

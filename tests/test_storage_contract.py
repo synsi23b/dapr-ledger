@@ -97,6 +97,13 @@ class _LedgerStorageContractMixin:
             with tc.assertRaises(ValueError):
                 await st.get_history("orders", "s1", limit=bad_limit)
 
+        tail, _ = await st.read_tail_for_append("orders", "s1", min_version=2, limit=10)
+        tc.assertEqual([inspect_stored_entry(d).version for d in tail], [2, 3])
+        capped, _ = await st.read_tail_for_append("orders", "s1", min_version=1, limit=2)
+        tc.assertEqual([inspect_stored_entry(d).version for d in capped], [1, 2])
+        tc.assertEqual((await st.read_tail_for_append("orders", "s1", min_version=4))[0], [])
+        tc.assertEqual((await st.read_tail_for_append("orders", "missing", min_version=1))[0], [])
+
         tc.assertEqual(await st.list_stream_keys("orders"), ["s1"])
 
     async def test_unpublished_round_robin_batches_and_mark_published(self) -> None:
