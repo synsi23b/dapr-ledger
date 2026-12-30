@@ -37,6 +37,6 @@ Checkable roadmap of post-`0.5` improvements deferred after the core library, co
   - Re-run and update recorded benchmark numbers (currently from `0.3.0`) to reflect the 2-RTT append optimizations.
 - [x] **Align `pyproject.toml` development status classifier**
   - Update `Development Status :: 3 - Alpha` to Beta to match `README.md`.
-- [ ] **Add `--dapr-worm-statestore` to `dapr-ledger-cli verify-worm`**
+- [x] **Add `--dapr-worm-statestore` to `dapr-ledger-cli verify-worm`**
   - Match `dapr-ledger-reconcile` backend parity for inspecting direct-to-WORM Dapr state stores.
 - [x] **Start and maintain `CHANGELOG.md`**

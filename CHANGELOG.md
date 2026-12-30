@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.5.1] - 2026-12-30
 
+### Added
+
+- **CLI:** Added `--dapr-worm-statestore`, `--worm-key-prefix`, and repeatable `--stream` to `dapr-ledger-cli verify-worm` for direct-to-WORM Dapr state store parity with `dapr-ledger-reconcile`, and added `timeout_seconds` to `verify_worm_dapr_state`.
+
 ### Changed
 
 - **Performance:** Keep multi-replica `Ledger.append()` at 2 RTTs via bounded tail reads (`LedgerStorage.read_tail_for_append`, implemented in `DaprStateLedgerStorage`, `MongoLedgerStorage`, and `StreamVerifier`), falling back to a full tail read only when a replica lags by more than 64 versions.

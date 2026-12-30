@@ -84,7 +84,7 @@ dapr-ledger-cli receiver checkpoint --stream orders --version 1
 
 ## Offline WORM auditing
 
-Use `verify-worm` to audit WORM (storage that prevents edits or deletes after a write) checkpoints offline with public keys. Pass `--jsonl` for local logs, or pass `--azure-connection-string` or `--azure-account-url` with `--checkpoints-container` for Azure Blob. Supply public keys with `--public-key` or `--key-vault-allowed-hosts`. You can filter or restrict with `--allowlist-path`, `--allowed-key-id`, `--filter-app-id`, `--filter-ledger-id`, and `--stream`. The command exits with status code 0 if valid and status code 2 if invalid.
+Use `verify-worm` to audit WORM (storage that prevents edits or deletes after a write) checkpoints offline with public keys. Pass `--jsonl` for local logs, `--azure-connection-string` or `--azure-account-url` with `--checkpoints-container` for Azure Blob, or `--dapr-worm-statestore` (with optional `--worm-key-prefix`) for direct-to-WORM events in a Dapr state store. Supply public keys with `--public-key` or `--key-vault-allowed-hosts`, or pass `--unsigned` for keyless Direct-to-WORM hash-chain checks. You can filter or restrict with `--allowlist-path`, `--allowed-key-id`, `--filter-app-id`, `--filter-ledger-id`, and `--stream` (repeatable; at least one `--stream` is required with `--dapr-worm-statestore`). The command exits with status code 0 if valid and status code 2 if invalid.
 
 ```bash
 # Audit a local checkpoints.jsonl WORM log using public PEM keys
@@ -92,6 +92,9 @@ dapr-ledger-cli verify-worm --jsonl /var/lib/dapr-ledger/worm/checkpoints.jsonl 
 
 # Audit an Azure Blob WORM container for one stream
 dapr-ledger-cli verify-worm --azure-account-url https://myacct.blob.core.windows.net --key-vault-allowed-hosts my-vault.vault.azure.net --stream orders
+
+# Audit direct-to-WORM events in a Dapr state store
+dapr-ledger-cli verify-worm --dapr-worm-statestore worm-statestore --filter-app-id playground-producer --filter-ledger-id demo_ledger --stream orders --stream payments --public-key /etc/dapr-ledger/keys
 ```
 
 ## Reconciling and recovering halted streams
