@@ -1,0 +1,44 @@
+# Changelog
+
+All notable changes to `dapr-ledger` are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+> Note: `dapr-ledger` is beta software; interfaces and storage layouts may still change before `1.0.0`.
+
+## [Unreleased]
+
+## [0.5.1] - 2026-12-30
+
+### Changed
+
+- **Performance:** Keep multi-replica `Ledger.append()` at 2 RTTs via bounded tail reads (`LedgerStorage.read_tail_for_append`, implemented in `DaprStateLedgerStorage`, `MongoLedgerStorage`, and `StreamVerifier`), falling back to a full tail read only when a replica lags by more than 64 versions.
+
+### Documentation
+
+- Started `CHANGELOG.md` and expanded `NICE_TO_HAVE.md` into a checkable post-`0.5` roadmap checklist.
+
+## [0.5.0] - 2026-12-29
+
+### Added
+
+- **Direct-to-WORM publishing (Mode B):** Added write-once WORM publishers (`AzureBlobWormPublisher`, `DaprStateWormPublisher`, `FileWormPublisher`, `InMemoryWormPublisher`) and readers (`AzureBlobWormReader`, `DaprStateWormReader`, `FileWormReader`, `verify_worm_dapr_state`), along with the Direct-to-WORM load-test playground and decoupled Terraform WORM retention config.
+- **Incremental watermarked cron verification:** Added persistent verification watermarks (`AzureBlobWatermarkStore`, `FileWatermarkStore`, `DaprStateWatermarkStore`, `InMemoryWatermarkStore`) and anchored incremental stream verification in `dapr-ledger-reconcile` with `--full-verify` sweep support.
+- **Optional keyless unsigned mode (Direct-to-WORM):** Added `NoopSigner`, `NoopKeyResolver`, `KEY_RESOLVER_BACKEND=none`, `signer=None` shorthand on `Ledger`/`LedgerRuntime.create`/`configure`, `AppAllowlistEntry.allow_unsigned`, and `dapr-ledger-cli verify-worm --unsigned`.
+- **Quality gates:** Added tier SLOC budgets, Ruff complexity lints, and the PR diff-size CI gate.
+
+### Changed
+
+- **Breaking:** Renamed `StreamReconciliation` to `StreamInspection`.
+- **Breaking:** Replaced flat `ReconcileGateConfig` fields with self-validating typed specs (`StorageSpec`, `PublisherSpec`, `WormSourceSpec`, `WatermarkSpec`, `DaprSidecarSpec`, `AzureBlobSpec`); replaced `build_key_resolver` and `build_allowlist_policy` with `resolve_key_resolver_spec` and `AllowlistPolicy.from_source`.
+- **Breaking:** Merged `dapr_ledger.reference.dashboard` into `dapr_ledger.reference.app` and updated `ReferenceConfig` to typed `auth` and allowlist fields.
+- **Breaking:** Moved WORM readers (`verify_worm_jsonl`, `verify_worm_azure_blob`) to `dapr_ledger.worm_readers` (still re-exported from top-level `dapr_ledger`) and unified on `WormReader`.
+- **Breaking:** Converted `LedgerStorage` to an `ABC` (`iter_unpublished_batches`), `CheckpointStorage` adapters to `BaseCheckpointStorage`, and deepened `WormStreamView`, `WormStreamCoordinator`, and `IncidentTracker` seams.
+- **Performance:** Cut append round-trips across MongoDB 8, PostgreSQL, and Dapr State.
+
+### Security
+
+- Completed security review passes 9, 10, and 11 (`sec_reviews/`).
+- Enforced production receiver restrictions (forbidding `allow_unsigned` on Mode A Pub/Sub receivers, including on hot-reload).
+- Hardened watermark downgrade and corruption handling, historical WORM reset validation, and bounded JSON / receiver response decoding.

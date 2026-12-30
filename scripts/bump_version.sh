@@ -49,6 +49,8 @@ FILES=(
 # automatically prefixed with ":!" before passing to git grep.
 EXCLUDES=(
   ":!scripts/bump_version.sh"
+  ":!CHANGELOG.md"
+  ":!NICE_TO_HAVE.md"
   ":!tests/"
   ":!tools/ledger-cli/tests/"
   ":!sec_reviews/"
