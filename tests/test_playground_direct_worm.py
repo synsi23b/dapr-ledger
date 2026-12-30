@@ -5,6 +5,7 @@ import os
 import sys
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
@@ -366,6 +367,21 @@ class TestCombinedDirectWormLoadtest(unittest.IsolatedAsyncioTestCase):
     async def test_writer_auto_stops_drains_and_dashboard_keeps_completed_stats(self) -> None:
         db = FakeAsyncDatabase()
         blobs = FakeBlobServiceClient()
+        choice_idx = 0
+
+        class _DeterministicRng:
+            def expovariate(self, lambd: float) -> float:
+                return 1.0 / lambd
+
+            def choice(self, seq: Any) -> Any:
+                nonlocal choice_idx
+                item = seq[choice_idx % len(seq)]
+                choice_idx += 1
+                return item
+
+            def uniform(self, a: float, b: float) -> float:
+                return (a + b) / 2.0
+
         writers = [
             DirectWormWriter(
                 _make_config(
@@ -373,9 +389,9 @@ class TestCombinedDirectWormLoadtest(unittest.IsolatedAsyncioTestCase):
                     streams_per_ledger=2,
                     baseline_writes=2,
                     auto_start=True,
-                    duration_seconds=0.25,
-                    replica_rps=20.0,
-                    stress_rps=10.0,
+                    duration_seconds=0.35,
+                    replica_rps=40.0,
+                    stress_rps=20.0,
                 ),
                 database=db,
                 blob_service_client=blobs,
@@ -383,14 +399,15 @@ class TestCombinedDirectWormLoadtest(unittest.IsolatedAsyncioTestCase):
             for i in range(1, 3)
         ]
 
-        for w in writers:
-            await w.start()
         try:
-            deadline = asyncio.get_running_loop().time() + 5.0
-            while not all(w.is_completed for w in writers):
-                if asyncio.get_running_loop().time() >= deadline:
-                    self.fail("Writers did not auto-complete within 5s")
-                await asyncio.sleep(0.05)
+            with patch("writer.random.Random", _DeterministicRng):
+                for w in writers:
+                    await w.start()
+                deadline = asyncio.get_running_loop().time() + 5.0
+                while not all(w.is_completed for w in writers):
+                    if asyncio.get_running_loop().time() >= deadline:
+                        self.fail("Writers did not auto-complete within 5s")
+                    await asyncio.sleep(0.05)
 
             ledgers = ("ledger_alpha", "ledger_beta", "stress_ledger", "latencystats")
             counts_after_complete = {lid: len(db[lid].docs) for lid in ledgers}
@@ -398,7 +415,7 @@ class TestCombinedDirectWormLoadtest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual({lid: len(db[lid].docs) for lid in ledgers}, counts_after_complete)
 
             reader = DashboardReader(
-                _make_config("dashboard", duration_seconds=0.25),
+                _make_config("dashboard", duration_seconds=0.35),
                 database=db,
                 blob_service_client=blobs,
             )
