@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import sys
 import time
 import uuid
@@ -10,7 +11,13 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from dapr_ledger._internal import _cap_str, utc_now_iso, validate_pos_float
+from dapr_ledger._internal import (
+    BoundedLRUMap,
+    _cap_str,
+    utc_now_iso,
+    validate_pos_float,
+    validate_pos_int,
+)
 from dapr_ledger.jcs import MAX_SAFE_INT
 from dapr_ledger.models import (
     LedgerEntryAppendedEvent,
@@ -25,6 +32,8 @@ from dapr_ledger.version import __version__
 StreamId = tuple[str, str, str]
 MAX_UNTRUSTED_RAW_BYTES = 4096
 MAX_RAW_EVENT_DEPTH = 64
+DEFAULT_MAX_GAP_STATES = 10_000
+DEFAULT_GAP_STATE_TTL_SECONDS = 3600.0
 INCIDENT_LOGGER_NAME = "dapr_ledger.checkpoint"
 OTEL_METER_NAME = "dapr_ledger.checkpoint"
 
@@ -68,6 +77,11 @@ class GapState:
     expected_version: int
     first_seen: float
     incident_recorded: bool = False
+    last_seen: float = math.nan
+
+    def __post_init__(self) -> None:
+        if math.isnan(self.last_seen):
+            self.last_seen = self.first_seen
 
 
 def _incident_metric_reason(reason: str) -> str:
@@ -95,16 +109,24 @@ class IncidentTracker:
         storage: CheckpointStorage,
         *,
         gap_timeout_seconds: float | None = 60.0,
+        max_gap_states: int = DEFAULT_MAX_GAP_STATES,
+        gap_state_ttl_seconds: float | None = DEFAULT_GAP_STATE_TTL_SECONDS,
         clock: Callable[[], float] = time.monotonic,
         meter: Any = None,
     ) -> None:
         validate_pos_float("gap_timeout_seconds", gap_timeout_seconds, allow_none=True)
+        validate_pos_int("max_gap_states", max_gap_states)
+        validate_pos_float("gap_state_ttl_seconds", gap_state_ttl_seconds, allow_none=True)
         self._storage = storage
         self._gap_timeout_seconds = gap_timeout_seconds
+        self._max_gap_states = max_gap_states
+        self._gap_state_ttl_seconds = gap_state_ttl_seconds
         self._clock = clock
         self._meter = meter
         self._otel_counters: dict[str, Any] = {}
-        self._gap_states: dict[StreamId, GapState] = {}
+        self._gap_states: BoundedLRUMap[StreamId, GapState] = BoundedLRUMap(
+            max_entries=max_gap_states
+        )
         self._checkpoints_written = 0
         self._duplicates_accepted = 0
         self._gaps_deferred = 0
@@ -115,9 +137,36 @@ class IncidentTracker:
         self._last_attestation_at: str | None = None
 
     @property
+    def max_gap_states(self) -> int:
+        """Maximum number of pending version-gap states retained in memory."""
+        return self._max_gap_states
+
+    @property
+    def gap_state_ttl_seconds(self) -> float | None:
+        """Idle TTL in seconds before stale version-gap entries are evicted, or None."""
+        return self._gap_state_ttl_seconds
+
+    @property
     def pending_gaps(self) -> dict[StreamId, GapState]:
         """Return a snapshot copy of currently tracked version-gap states."""
         return dict(self._gap_states)
+
+    def _prune_stale_gaps(self, now: float) -> int:
+        ttl = self._gap_state_ttl_seconds
+        if ttl is None or not self._gap_states:
+            return 0
+        evicted = 0
+        while self._gap_states:
+            oldest = next(iter(self._gap_states.values()))
+            if (now - oldest.last_seen) < ttl:
+                break
+            self._gap_states.popitem(last=False)
+            evicted += 1
+        return evicted
+
+    def prune_stale_gaps(self) -> int:
+        """Evict pending gap-state entries idle for at least gap_state_ttl_seconds."""
+        return self._prune_stale_gaps(self._clock())
 
     def emit_counter(
         self, name: str, amount: int = 1, attributes: dict[str, Any] | None = None
@@ -266,10 +315,14 @@ class IncidentTracker:
         event_id: str | None = None,
     ) -> SecurityIncident | None:
         now = self._clock()
+        self._prune_stale_gaps(now)
         state = self._gap_states.get(stream_id)
         if state is None or state.expected_version != expected_version:
-            state = GapState(expected_version=expected_version, first_seen=now)
-            self._gap_states[stream_id] = state
+            state = GapState(expected_version=expected_version, first_seen=now, last_seen=now)
+            self._gap_states.put(stream_id, state)
+        else:
+            state.last_seen = now
+            self._gap_states.touch(stream_id)
         if (
             self._gap_timeout_seconds is None
             or state.incident_recorded
@@ -319,6 +372,8 @@ class IncidentTracker:
         self._checkpoints_written += 1
         self.emit_counter("dapr_ledger.checkpoints_written")
         self._last_accepted_at = accepted_at
+        if self._gap_states and self._gap_state_ttl_seconds is not None:
+            self._prune_stale_gaps(self._clock())
 
     def record_duplicate_accepted(self) -> None:
         self._duplicates_accepted += 1

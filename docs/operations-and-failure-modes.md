@@ -70,6 +70,8 @@ The system also has four explicit limits that operators and product owners must 
 
 In Mode B, rollback and tamper alarms fire on the next cron run instead of within seconds. Each producer identity also holds create permission on its own locked WORM container instead of sending messages through a separate receiver process. The locked WORM retention policy still blocks edits or deletes after a write.
 
+For high-cardinality deployments, configure `max_tracked_streams` on `Ledger` or `LedgerRuntime` to bound producer in-memory high-water-mark maps (`_known_heads` and `_verified_heads`) with LRU eviction. Evicted streams lose their local in-process rollback anchor until seen again (relying on receiver/reconciler checks for rollbacks occurring while evicted) and re-verify on the next `get_latest()` from the latest signed snapshot anchor (or `v1` if none exists), so pair `max_tracked_streams` with `snapshot_interval`. On `CheckpointReceiver`, pending version-gap tracking (`_gap_states`) is bounded by `max_gap_states` (`MAX_GAP_STATES`, default `10000`) and idle TTL `gap_state_ttl_seconds` (`GAP_STATE_TTL_SECONDS`, default `3600.0`).
+
 ## Day-to-day operations
 
 Daily operation of `dapr-ledger` requires no manual database edits or receiver maintenance. Teams handle business corrections with new entries, run an automated pre-start gate on each deploy, and keep historical public keys readable during key rotation. Database permissions and two health metrics protect the system between deployments.

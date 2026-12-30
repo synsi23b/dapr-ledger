@@ -3,13 +3,17 @@ from __future__ import annotations
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
 from types import MappingProxyType
 from typing import Any, Generic, Literal, TypeVar
 
 from pydantic import ValidationError
 
-from dapr_ledger._internal import normalize_allowed_key_ids, normalize_timestamp, validate_pos_int
+from dapr_ledger._internal import (
+    BoundedLRUMap,
+    normalize_allowed_key_ids,
+    parse_optional_timestamp,
+    validate_pos_int,
+)
 from dapr_ledger.errors import LedgerRollbackError, LedgerTamperedError
 from dapr_ledger.models import (
     LedgerEntry,
@@ -101,8 +105,20 @@ class StreamVerifier(Generic[TPayload]):
         known_heads: Mapping[str, StreamHeadRef] | None = None,
         verified_heads: Mapping[str, StreamHeadRef] | None = None,
         max_read_attempts: int = 4,
+        max_tracked_streams: int | None = None,
     ) -> None:
+        """Initialize the verifier with optional LRU capping on tracked stream maps.
+
+        When ``max_tracked_streams`` is set and a stream is evicted from the LRU maps,
+        its in-process high-water-mark rollback anchor is forgotten until the stream is
+        observed again (so an external rollback or truncation occurring while evicted is
+        not caught locally by this verifier), and the next ``get_latest()`` re-verifies
+        from the latest signed snapshot anchor (or ``v1`` if no snapshot exists).
+        Contradictions in seeded ``known_heads`` / ``verified_heads`` are always checked
+        across all seeded entries before any LRU truncation is applied.
+        """
         validate_pos_int("max_read_attempts", max_read_attempts)
+        validate_pos_int("max_tracked_streams", max_tracked_streams, allow_none=True)
         self._allowed_key_ids: frozenset[str] | None = normalize_allowed_key_ids(allowed_key_ids)
 
         self._storage = storage
@@ -114,18 +130,24 @@ class StreamVerifier(Generic[TPayload]):
         self._ledger_module_version = ledger_module_version
         self._max_read_attempts = max_read_attempts
 
-        self._known_heads: dict[str, StreamHeadRef] = dict(known_heads) if known_heads else {}
-        self._verified_heads: dict[str, StreamHeadRef] = (
-            dict(verified_heads) if verified_heads else {}
-        )
-        for sk, vh in self._verified_heads.items():
-            kh = self._known_heads.get(sk)
+        known_map: dict[str, StreamHeadRef] = dict(known_heads) if known_heads else {}
+        verified_map: dict[str, StreamHeadRef] = dict(verified_heads) if verified_heads else {}
+        for sk, vh in verified_map.items():
+            kh = known_map.get(sk)
             if kh is None:
-                self._known_heads[sk] = vh
+                known_map[sk] = vh
             elif vh[0] > kh[0] or (vh[0] == kh[0] and vh[1] != kh[1]):
                 raise ValueError(
                     f"Contradictory seeded heads for stream {sk!r}: verified={vh}, known={kh}"
                 )
+        self._known_heads = BoundedLRUMap(known_map, max_entries=max_tracked_streams)
+        v_seed = {sk: vh for sk, vh in verified_map.items() if sk in self._known_heads}
+        self._verified_heads = BoundedLRUMap(v_seed, max_entries=max_tracked_streams)
+
+    @property
+    def max_tracked_streams(self) -> int | None:
+        """Maximum streams retained in-memory for HWM rollback tracking, or None if unbounded."""
+        return self._known_heads.max_entries
 
     @property
     def known_heads(self) -> Mapping[str, StreamHeadRef]:
@@ -151,12 +173,17 @@ class StreamVerifier(Generic[TPayload]):
     def _remember_head(self, stream_key: str, head: StreamHeadRef) -> None:
         known = self._known_heads.get(stream_key)
         if known is None or head[0] > known[0]:
-            self._known_heads[stream_key] = head
+            for evicted_key, _ in self._known_heads.put(stream_key, head):
+                self._verified_heads.pop(evicted_key, None)
+        else:
+            self._known_heads.touch(stream_key)
 
     def _remember_verified_head(self, stream_key: str, head: StreamHeadRef) -> None:
         known = self._verified_heads.get(stream_key)
         if known is None or head[0] > known[0]:
-            self._verified_heads[stream_key] = head
+            self._verified_heads.put(stream_key, head)
+        else:
+            self._verified_heads.touch(stream_key)
 
     async def _confirm_or_raise(
         self,
@@ -345,19 +372,7 @@ class StreamVerifier(Generic[TPayload]):
             latest_version = (
                 raw_ver if isinstance(raw_ver, int) and not isinstance(raw_ver, bool) else None
             )
-            raw_ts = doc.get("timestamp")
-            parsed_ts: datetime | str | None
-            if isinstance(raw_ts, datetime):
-                parsed_ts = raw_ts
-            elif isinstance(raw_ts, str):
-                try:
-                    parsed_ts = datetime.fromisoformat(
-                        normalize_timestamp(raw_ts).replace("Z", "+00:00")
-                    )
-                except ValueError:
-                    parsed_ts = raw_ts
-            else:
-                parsed_ts = None
+            parsed_ts = parse_optional_timestamp(doc.get("timestamp"))
             return StreamSummary(
                 stream_key=stream_key,
                 latest_version=latest_version,
@@ -723,7 +738,7 @@ class StreamVerifier(Generic[TPayload]):
         cursor_ver = min_version
         expected_prev_hash: str | None = None
         seen_any = False
-        known = self._known_heads.get(stream_key)
+        known = self._known_heads.touch(stream_key)
         if known is not None and min_version > known[0]:
             expected_prev_hash = await self._verify_iter_prefix(stream_key, known, min_version)
 
@@ -782,7 +797,7 @@ class StreamVerifier(Generic[TPayload]):
         if not docs:
             return []
         out = self._wrap_verified_docs(await self._verify_docs(stream_key, docs))
-        known = self._known_heads.get(stream_key)
+        known = self._known_heads.touch(stream_key)
         if not out or known is None:
             return out
         known_ver, known_hash = known

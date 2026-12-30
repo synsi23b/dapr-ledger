@@ -13,7 +13,12 @@ from dapr_ledger.errors import (
     PreconditionFailedError,
     StorageUnavailableError,
 )
-from dapr_ledger.incidents import IncidentTracker, StreamId
+from dapr_ledger.incidents import (
+    DEFAULT_GAP_STATE_TTL_SECONDS,
+    DEFAULT_MAX_GAP_STATES,
+    IncidentTracker,
+    StreamId,
+)
 from dapr_ledger.models import (
     CheckpointRecord,
     HeadAttestationEvent,
@@ -95,6 +100,8 @@ class CheckpointReceiver:
         policy: AllowlistPolicy,
         attestation_clock_skew_seconds: float = 60.0,
         gap_timeout_seconds: float | None = 60.0,
+        max_gap_states: int = DEFAULT_MAX_GAP_STATES,
+        gap_state_ttl_seconds: float | None = DEFAULT_GAP_STATE_TTL_SECONDS,
         clock: Callable[[], float] = time.monotonic,
         meter: Any = None,
     ) -> None:
@@ -107,6 +114,8 @@ class CheckpointReceiver:
         self._incidents = IncidentTracker(
             storage,
             gap_timeout_seconds=gap_timeout_seconds,
+            max_gap_states=max_gap_states,
+            gap_state_ttl_seconds=gap_state_ttl_seconds,
             clock=clock,
             meter=meter,
         )

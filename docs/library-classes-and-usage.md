@@ -97,6 +97,7 @@ Use this table as a table of contents for the library classes. Each row links to
 | `Ledger` | `schema_version` | Integer schema version stamped onto newly appended entries. |
 | `Ledger` | `schema_for_version(schema_version)` | Return the registered payload model class for `schema_version`. |
 | `Ledger` | `allowed_key_ids` | Frozenset of accepted signing key IDs, or `None`. |
+| `Ledger` | `max_tracked_streams` | Maximum streams retained in-memory for HWM rollback tracking, or `None` if unbounded. |
 | `Ledger` | `on_tamper` | Policy on tampering or rollback (`"halt"` or `"continue"`, new ledgers only). |
 | `BackgroundWorker` | `start()` | Start the configured outbox and attestation asyncio tasks. |
 | `BackgroundWorker` | `stop()` | Stop the loops and await clean task termination. |
@@ -243,7 +244,7 @@ Each section below matches one row or group in the class directory above. Read e
 
 ### LedgerRuntime and module functions
 
-`LedgerRuntime` owns producer configuration, registered `Ledger` instances, and the `BackgroundWorker`. Call `dapr_ledger.configure(...)` once at startup to configure the global default runtime, or call `LedgerRuntime.create(...)` for an isolated runtime per test or tenant. Both support `app_id` (falling back to `DAPR_APP_ID` or `APP_ID`), `storage`, `signer`, `key_resolver`, `allowed_key_ids`, `pubsub`, `topic`, `snapshot_interval`, and `on_tamper` (which can also be overridden per ledger on `get_ledger(..., on_tamper=...)`).
+`LedgerRuntime` owns producer configuration, registered `Ledger` instances, and the `BackgroundWorker`. Call `dapr_ledger.configure(...)` once at startup to configure the global default runtime, or call `LedgerRuntime.create(...)` for an isolated runtime per test or tenant. Both support `app_id` (falling back to `DAPR_APP_ID` or `APP_ID`), `storage`, `signer`, `key_resolver`, `allowed_key_ids`, `pubsub`, `topic`, `snapshot_interval`, `max_tracked_streams`, and `on_tamper` (which can also be overridden per ledger on `get_ledger(..., on_tamper=...)`).
 
 Call `await runtime.close()` (or `await dapr_ledger.close()`) during shutdown to stop the background worker and close runtime-owned publishers. Calling `configure()` again also cancels the previous background worker and closes the previous owned publisher.
 
@@ -292,7 +293,7 @@ await dapr_ledger.close()
 
 `Ledger` appends entries signed with ES256 (an elliptic-curve digital signature algorithm). It signs digests built with RFC 8785 JCS (a formatter that turns JSON into one exact byte sequence). Pass `schema=MyModel` for a single schema, `schema=[(5, ModelV2), (0, ModelV1)]` (plus optional `schema_version=N`) for versioned schema evolution, or omit `schema` to use raw dictionaries. Pass `stream_key` when registering the ledger so `append()` extracts the stream key from each payload automatically.
 
-Safe reads (`get_latest()`, `get_history()`, `iter_history()`) replay the hash chain and raise `LedgerTamperedError` or `LedgerRollbackError` on tampering. A high-water mark is the newest version and hash that a process remembers in memory. Fast reads (`get_latest_unverified()`, `get_history_unverified()`, `iter_history_unverified()`) return stored entries without chain replay. A stream snapshot is a signed anchor at one stream version that speeds up cold-start reads. Use `best_effort_append()` when audit failures must not block business requests, and use `verify_stream()` or `verify_all()` to inspect streams without raising.
+Safe reads (`get_latest()`, `get_history()`, `iter_history()`) replay the hash chain and raise `LedgerTamperedError` or `LedgerRollbackError` on tampering. A high-water mark is the newest version and hash that a process remembers in memory. Pass `max_tracked_streams` on `Ledger` or `LedgerRuntime` to cap the in-memory high-water-mark maps (`_known_heads` and `_verified_heads`) with LRU eviction (`None` leaves them unbounded). Evicted streams lose their in-process rollback anchor until seen again (so rollbacks or truncations occurring while evicted are not caught locally by that verifier) and re-verify on the next `get_latest()` from the latest signed snapshot anchor (or `v1` if no snapshot exists). Pair `max_tracked_streams` with `snapshot_interval` in high-cardinality workloads. Fast reads (`get_latest_unverified()`, `get_history_unverified()`, `iter_history_unverified()`) return stored entries without chain replay. A stream snapshot is a signed anchor at one stream version that speeds up cold-start reads. Use `best_effort_append()` when audit failures must not block business requests, and use `verify_stream()` or `verify_all()` to inspect streams without raising.
 
 ```python
 from dapr_ledger import LedgerRuntime, LocalPemKeyResolver, LocalSigner
@@ -717,7 +718,7 @@ print("allowed:", decision.allowed, "start_pin:", start_pin)
 
 `CheckpointReceiver` inspects incoming entry events and head attestations against `AllowlistPolicy` and `KeyResolver`, then writes immutable checkpoints to `CheckpointStorage`. A stream cursor is the mutable receiver record of the newest accepted version for one stream. A fork is two different entries that share one version. A rollback is deleting the newest entries from producer storage.
 
-Pass `handle_bytes(raw)` or `handle_event(payload)` to receive a `ProcessResult` with `action` (`"SUCCESS"`, `"RETRY"`, or `"DROP"`), `detail`, and an optional `SecurityIncident`. Query receiver state with `get_checkpoint`, `get_cursor`, `list_cursors` (returning a paginated `StreamCursorPage`), `list_incidents`, and `get_metrics` (returning `MetricsSummary`).
+Pass `handle_bytes(raw)` or `handle_event(payload)` to receive a `ProcessResult` with `action` (`"SUCCESS"`, `"RETRY"`, or `"DROP"`), `detail`, and an optional `SecurityIncident`. Pending version-gap tracking is bounded in memory by `max_gap_states` (default `10000`, LRU eviction) and idle TTL `gap_state_ttl_seconds` (default `3600.0`, or `None` to disable TTL pruning). Query receiver state with `get_checkpoint`, `get_cursor`, `list_cursors` (returning a paginated `StreamCursorPage`), `list_incidents`, and `get_metrics` (returning `MetricsSummary`).
 
 ```python
 from dapr_ledger import (
@@ -733,6 +734,8 @@ receiver = CheckpointReceiver(
     policy=AllowlistPolicy.from_env(),
     attestation_clock_skew_seconds=60.0,
     gap_timeout_seconds=60.0,
+    max_gap_states=10_000,
+    gap_state_ttl_seconds=3600.0,
 )
 
 # Pass a Dapr CloudEvent or unwrapped event dict (entry or head attestation)

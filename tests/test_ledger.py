@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import httpx2
@@ -1705,6 +1706,197 @@ class TestBestEffortAppend(unittest.IsolatedAsyncioTestCase):
                 await scripted_ledger.best_effort_append(
                     {"stream_key": "s2", "n": 1}, actor="a", notes="n"
                 )
+
+    async def test_bounded_lru_map_and_parse_optional_timestamp(self) -> None:
+        from datetime import UTC, datetime
+
+        from dapr_ledger._internal import BoundedLRUMap, parse_optional_timestamp
+
+        for bad in (0, -1, True):
+            with self.assertRaisesRegex(ValueError, "max_entries"):
+                BoundedLRUMap(max_entries=bad)  # type: ignore[arg-type]
+
+        unbounded: BoundedLRUMap[str, int] = BoundedLRUMap()
+        self.assertIsNone(unbounded.max_entries)
+        self.assertEqual(unbounded.put("a", 1), [])
+        self.assertEqual(unbounded.put("b", 2), [])
+        self.assertIsNone(unbounded.touch("missing"))
+        self.assertEqual(unbounded.touch("a"), 1)
+        self.assertEqual(list(unbounded.keys()), ["a", "b"])
+
+        bounded: BoundedLRUMap[str, int] = BoundedLRUMap({"a": 1, "b": 2, "c": 3}, max_entries=2)
+        self.assertEqual(bounded.max_entries, 2)
+        self.assertEqual(list(bounded.items()), [("b", 2), ("c", 3)])
+        self.assertIsNone(bounded.touch("a"))
+        self.assertEqual(bounded.touch("b"), 2)
+        self.assertEqual(list(bounded.keys()), ["c", "b"])
+        self.assertEqual(bounded.put("c", 30), [])
+        self.assertEqual(list(bounded.items()), [("b", 2), ("c", 30)])
+        self.assertEqual(bounded.put("d", 4), [("b", 2)])
+        self.assertEqual(list(bounded.items()), [("c", 30), ("d", 4)])
+
+        now = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+        self.assertIs(parse_optional_timestamp(now), now)
+        self.assertEqual(parse_optional_timestamp("2026-01-02T03:04:05Z"), now)
+        self.assertEqual(parse_optional_timestamp("not-a-timestamp"), "not-a-timestamp")
+        self.assertIsNone(parse_optional_timestamp(None))
+        self.assertIsNone(parse_optional_timestamp(123))
+
+    async def test_max_tracked_streams_validation_lru_and_eviction_tradeoffs(self) -> None:
+        from dapr_ledger.registry import LedgerRuntime
+
+        with tempfile.TemporaryDirectory() as tmp:
+            signer = LocalSigner(Path(tmp) / "k.pem")
+            resolver = LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
+            storage = _TamperableInMemoryLedgerStorage()
+            pub = InMemoryEventPublisher()
+
+            for bad in (0, -1, True):
+                with self.assertRaisesRegex(ValueError, "max_tracked_streams"):
+                    StreamVerifier(
+                        storage,
+                        app_id="app",
+                        ledger_id="orders",
+                        key_resolver=resolver,
+                        max_tracked_streams=bad,  # type: ignore[arg-type]
+                    )
+                with self.assertRaisesRegex(ValueError, "max_tracked_streams"):
+                    Ledger(
+                        app_id="app",
+                        ledger_id="orders",
+                        stream_key="stream_key",
+                        storage=storage,
+                        signer=signer,
+                        publisher=pub,
+                        max_tracked_streams=bad,  # type: ignore[arg-type]
+                    )
+                with self.assertRaisesRegex(ValueError, "max_tracked_streams"):
+                    LedgerRuntime.create(
+                        app_id="app",
+                        storage=storage,
+                        signer=signer,
+                        publisher=pub,
+                        background_worker=False,
+                        max_tracked_streams=bad,  # type: ignore[arg-type]
+                    )
+
+            # Contradictory seeded heads must still fail even when evicted by max_tracked_streams
+            with self.assertRaisesRegex(ValueError, "Contradictory seeded heads"):
+                StreamVerifier(
+                    storage,
+                    app_id="app",
+                    ledger_id="orders",
+                    key_resolver=resolver,
+                    known_heads={"s1": (1, "h1"), "s2": (1, "h2")},
+                    verified_heads={"s1": (2, "h1-bad")},
+                    max_tracked_streams=1,
+                )
+
+            # Seeded truncation keeps verified_heads a subset of known_heads
+            seeded = StreamVerifier(
+                storage,
+                app_id="app",
+                ledger_id="orders",
+                key_resolver=resolver,
+                known_heads={"s1": (1, "h1"), "s2": (1, "h2"), "s3": (1, "h3")},
+                verified_heads={"s1": (1, "h1"), "s3": (1, "h3")},
+                max_tracked_streams=2,
+            )
+            self.assertEqual(seeded.max_tracked_streams, 2)
+            self.assertEqual(list(seeded.known_heads.keys()), ["s2", "s3"])
+            self.assertEqual(list(seeded.verified_heads.keys()), ["s3"])
+            self.assertLessEqual(set(seeded.verified_heads), set(seeded.known_heads))
+
+            # LedgerRuntime forwards max_tracked_streams and enforces LRU order across ops
+            runtime = LedgerRuntime.create(
+                app_id="app",
+                storage=storage,
+                signer=signer,
+                key_resolver=resolver,
+                publisher=pub,
+                background_worker=False,
+                max_tracked_streams=2,
+            )
+            ledger = runtime.get_ledger("orders", stream_key="stream_key")
+            self.assertEqual(ledger.max_tracked_streams, 2)
+
+            await ledger.append({"stream_key": "s1", "n": 1}, actor="a", notes="v1")
+            await ledger.append({"stream_key": "s1", "n": 2}, actor="a", notes="v2")
+            await ledger.append({"stream_key": "s2", "n": 1}, actor="a", notes="v1")
+            self.assertEqual(list(ledger._verifier.known_heads.keys()), ["s1", "s2"])
+
+            # Repeated get_latest refreshes s1 (exercises else: touch() on both maps)
+            self.assertEqual((await ledger.get_latest("s1")).version, 2)
+            self.assertEqual(list(ledger._verifier.known_heads.keys()), ["s2", "s1"])
+            self.assertEqual(list(ledger._verifier.verified_heads.keys()), ["s2", "s1"])
+
+            # Appending s3 evicts s2 from both known_heads and verified_heads
+            await ledger.append({"stream_key": "s3", "n": 1}, actor="a", notes="v1")
+            self.assertEqual(list(ledger._verifier.known_heads.keys()), ["s1", "s3"])
+            self.assertEqual(list(ledger._verifier.verified_heads.keys()), ["s1", "s3"])
+
+            # iter_history refreshes s1 ahead of s3
+            hist = [e async for e in ledger.iter_history("s1")]
+            self.assertEqual([e.version for e in hist], [1, 2])
+            self.assertEqual(list(ledger._verifier.known_heads.keys()), ["s3", "s1"])
+
+            # verify_stream refreshes s3 ahead of s1
+            rep = await ledger.verify_stream("s3")
+            self.assertEqual(len(rep), 1)
+            self.assertEqual(list(ledger._verifier.known_heads.keys()), ["s1", "s3"])
+
+            # guard_heads does NOT reorder LRU
+            await ledger._verifier.guard_heads(dict(ledger._verifier.known_heads))
+            self.assertEqual(list(ledger._verifier.known_heads.keys()), ["s1", "s3"])
+
+            # verify_all updates valid streams via _remember_head while staying bounded
+            await ledger.verify_all()
+            self.assertEqual(list(ledger._verifier.known_heads.keys()), ["s2", "s3"])
+            self.assertEqual(list(ledger._verifier.verified_heads.keys()), ["s2", "s3"])
+
+            # Eviction trade-off (no snapshot): rollback while evicted is not caught locally
+            # and cold-append continues cleanly from remaining tip
+            self.assertNotIn("s1", ledger._verifier.known_heads)
+            self.assertNotIn("s1", ledger._verifier.verified_heads)
+            storage.docs["orders"] = [
+                d
+                for d in storage.docs["orders"]
+                if not (d["stream_key"] == "s1" and d["version"] == 2)
+            ]  # remove v2 while s1 is evicted
+            self.assertEqual((await ledger.get_latest("s1")).version, 1)
+            appended = await ledger.append({"stream_key": "s1", "n": 20}, actor="a", notes="v2")
+            self.assertEqual(appended.version, 2)
+
+            # Eviction trade-off (with snapshot): re-verifies from signed snapshot anchor
+            await ledger.create_snapshot("s1")
+            await ledger.append({"stream_key": "s5", "n": 1}, actor="a", notes="v1")
+            await ledger.append({"stream_key": "s6", "n": 1}, actor="a", notes="v1")
+            self.assertNotIn("s1", ledger._verifier.known_heads)
+
+            orig_get_history = storage.get_history
+            min_versions: list[int] = []
+
+            async def _spy_history(
+                ledger_id: str,
+                stream_key: str,
+                *,
+                min_version: int = 1,
+                max_version: int | None = None,
+                limit: int | None = None,
+            ) -> list[Any]:
+                if stream_key == "s1":
+                    min_versions.append(min_version)
+                return await orig_get_history(
+                    ledger_id,
+                    stream_key,
+                    min_version=min_version,
+                    max_version=max_version,
+                    limit=limit,
+                )
+
+            with patch.object(storage, "get_history", side_effect=_spy_history):
+                self.assertEqual((await ledger.get_latest("s1")).version, 2)
+            self.assertEqual(min_versions, [2])
 
 
 if __name__ == "__main__":

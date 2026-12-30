@@ -831,3 +831,144 @@ class TestWormState(unittest.IsolatedAsyncioTestCase):
                     ),
                     "skipped",
                 )
+
+    async def test_incident_tracker_gap_bounds_and_ttl(self) -> None:
+        import math
+
+        from dapr_ledger.incidents import (
+            DEFAULT_GAP_STATE_TTL_SECONDS,
+            DEFAULT_MAX_GAP_STATES,
+            GapState,
+        )
+
+        # GapState preserves positional default and respects explicit last_seen
+        gs_default = GapState(1, 5.0)
+        self.assertEqual(gs_default.last_seen, 5.0)
+        gs_explicit = GapState(expected_version=2, first_seen=1.0, last_seen=9.0)
+        self.assertEqual(gs_explicit.last_seen, 9.0)
+
+        storage = _CountingCpStorage()
+        for bad_max in (0, -1, True):
+            with self.assertRaisesRegex(ValueError, "max_gap_states"):
+                IncidentTracker(storage, max_gap_states=bad_max)  # type: ignore[arg-type]
+        for bad_ttl in (0.0, -5.0, math.nan, math.inf, True):
+            with self.assertRaisesRegex(ValueError, "gap_state_ttl_seconds"):
+                IncidentTracker(storage, gap_state_ttl_seconds=bad_ttl)  # type: ignore[arg-type]
+
+        now_box = [100.0]
+
+        def clock() -> float:
+            return now_box[0]
+
+        tracker = IncidentTracker(
+            storage,
+            gap_timeout_seconds=60.0,
+            max_gap_states=2,
+            gap_state_ttl_seconds=30.0,
+            clock=clock,
+        )
+        self.assertEqual(tracker.max_gap_states, 2)
+        self.assertEqual(tracker.gap_state_ttl_seconds, 30.0)
+        self.assertEqual(tracker.prune_stale_gaps(), 0)
+        # record_checkpoint_written with empty gaps skips pruning cleanly
+        tracker.record_checkpoint_written(accepted_at="2026-01-01T00:00:00Z")
+
+        s1, s2, s3 = ("a", "l", "s1"), ("a", "l", "s2"), ("a", "l", "s3")
+        await tracker.check_gap_timeout(
+            stream_id=s1, expected_version=1, reason="gap", raw_event={}
+        )
+        now_box[0] = 105.0
+        await tracker.check_gap_timeout(
+            stream_id=s2, expected_version=1, reason="gap", raw_event={}
+        )
+        # Retry on s1 refreshes last_seen and promotes s1 ahead of s2
+        now_box[0] = 110.0
+        self.assertIsNone(
+            await tracker.check_gap_timeout(
+                stream_id=s1, expected_version=1, reason="gap", raw_event={}
+            )
+        )
+        self.assertEqual(tracker.pending_gaps[s1].first_seen, 100.0)
+        self.assertEqual(tracker.pending_gaps[s1].last_seen, 110.0)
+
+        # Adding s3 evicts LRU s2 while preserving active s1
+        now_box[0] = 115.0
+        await tracker.check_gap_timeout(
+            stream_id=s3, expected_version=1, reason="gap", raw_event={}
+        )
+        self.assertEqual(list(tracker.pending_gaps.keys()), [s1, s3])
+
+        # Active retries keep s1 alive past TTL until gap_timeout_seconds triggers incident
+        now_box[0] = 135.0
+        self.assertIsNone(
+            await tracker.check_gap_timeout(
+                stream_id=s1, expected_version=1, reason="gap", raw_event={}
+            )
+        )
+        # At t=160.0, s3 (last_seen=115.0) is pruned; active s1 (135.0) times out (160-100 >= 60)
+        now_box[0] = 160.0
+        inc = await tracker.check_gap_timeout(
+            stream_id=s1, expected_version=1, reason="gap", raw_event={}
+        )
+        self.assertIsNotNone(inc)
+        self.assertEqual(list(tracker.pending_gaps.keys()), [s1])
+
+        # Expected version change resets state via put()
+        now_box[0] = 170.0
+        self.assertIsNone(
+            await tracker.check_gap_timeout(
+                stream_id=s1, expected_version=2, reason="gap", raw_event={}
+            )
+        )
+        self.assertEqual(tracker.pending_gaps[s1].expected_version, 2)
+        self.assertEqual(tracker.pending_gaps[s1].first_seen, 170.0)
+
+        # Explicit prune_stale_gaps() stops at first non-stale entry and evicts stale ones
+        now_box[0] = 180.0
+        await tracker.check_gap_timeout(
+            stream_id=s2, expected_version=1, reason="gap", raw_event={}
+        )
+        self.assertEqual(tracker.prune_stale_gaps(), 0)
+        now_box[0] = 205.0
+        self.assertEqual(tracker.prune_stale_gaps(), 1)
+        self.assertEqual(list(tracker.pending_gaps.keys()), [s2])
+
+        # record_checkpoint_written reclaims stale gap entries automatically
+        now_box[0] = 215.0
+        tracker.record_checkpoint_written(accepted_at="2026-01-01T00:01:00Z")
+        self.assertEqual(tracker.pending_gaps, {})
+
+        # Disabled TTL never expires by age, yet still enforces max_gap_states
+        no_ttl = IncidentTracker(
+            storage,
+            max_gap_states=1,
+            gap_state_ttl_seconds=None,
+            clock=clock,
+        )
+        await no_ttl.check_gap_timeout(stream_id=s1, expected_version=1, reason="gap", raw_event={})
+        now_box[0] = 10_000.0
+        self.assertEqual(no_ttl.prune_stale_gaps(), 0)
+        no_ttl.record_checkpoint_written(accepted_at="2026-01-01T00:02:00Z")
+        self.assertIn(s1, no_ttl.pending_gaps)
+        await no_ttl.check_gap_timeout(stream_id=s2, expected_version=1, reason="gap", raw_event={})
+        self.assertEqual(list(no_ttl.pending_gaps.keys()), [s2])
+
+        # CheckpointReceiver forwards defaults and explicit bounds
+        with tempfile.TemporaryDirectory() as tmp:
+            signer = LocalSigner(Path(tmp) / "k.pem")
+            resolver = LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
+            policy = AllowlistPolicy(AllowlistConfig(allow_all_local=True))
+            rcv_default = CheckpointReceiver(storage=storage, key_resolver=resolver, policy=policy)
+            self.assertEqual(rcv_default._incidents.max_gap_states, DEFAULT_MAX_GAP_STATES)
+            self.assertEqual(
+                rcv_default._incidents.gap_state_ttl_seconds, DEFAULT_GAP_STATE_TTL_SECONDS
+            )
+            rcv_custom = CheckpointReceiver(
+                storage=storage,
+                key_resolver=resolver,
+                policy=policy,
+                max_gap_states=5,
+                gap_state_ttl_seconds=None,
+            )
+            self.assertEqual(rcv_custom._incidents.max_gap_states, 5)
+            self.assertIsNone(rcv_custom._incidents.gap_state_ttl_seconds)

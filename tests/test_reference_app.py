@@ -665,6 +665,27 @@ class TestReferenceFastApiApp(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ReferenceConfig.from_env({"GAP_TIMEOUT_SECONDS": bad_gap})
 
+        from dapr_ledger.incidents import DEFAULT_GAP_STATE_TTL_SECONDS, DEFAULT_MAX_GAP_STATES
+
+        default_cfg = ReferenceConfig.from_env({})
+        self.assertEqual(default_cfg.max_gap_states, DEFAULT_MAX_GAP_STATES)
+        self.assertEqual(default_cfg.gap_state_ttl_seconds, DEFAULT_GAP_STATE_TTL_SECONDS)
+        self.assertEqual(ReferenceConfig.from_env({"MAX_GAP_STATES": "42"}).max_gap_states, 42)
+        for bad_max in ("0", "-1", "abc", "1.5"):
+            with self.assertRaises(ValueError):
+                ReferenceConfig.from_env({"MAX_GAP_STATES": bad_max})
+        for disabled in ("none", "OFF", "disabled"):
+            self.assertIsNone(
+                ReferenceConfig.from_env({"GAP_STATE_TTL_SECONDS": disabled}).gap_state_ttl_seconds
+            )
+        self.assertEqual(
+            ReferenceConfig.from_env({"GAP_STATE_TTL_SECONDS": "120.5"}).gap_state_ttl_seconds,
+            120.5,
+        )
+        for bad_ttl in ("0", "-5", "nan", "inf"):
+            with self.assertRaises(ValueError):
+                ReferenceConfig.from_env({"GAP_STATE_TTL_SECONDS": bad_ttl})
+
         self.assertEqual(ReferenceConfig.from_env({}).log_format, "text")
         self.assertEqual(ReferenceConfig.from_env({"LOG_FORMAT": "JSON"}).log_format, "json")
         with self.assertRaises(ValueError):
@@ -2316,6 +2337,8 @@ class TestReferenceFastApiApp(unittest.TestCase):
                     "APP_API_TOKEN": "dev-tok",
                     "LOCAL_PUBLIC_KEY_PATH": str(pub_path),
                     "ALLOWLIST_JSON": allowlist_json,
+                    "MAX_GAP_STATES": "77",
+                    "GAP_STATE_TTL_SECONDS": "90.0",
                 }
             )
             with self.assertLogs("dapr_ledger.reference.app", level="WARNING") as logs:
@@ -2324,6 +2347,8 @@ class TestReferenceFastApiApp(unittest.TestCase):
             with self.assertNoLogs("dapr_ledger.reference.app", level="WARNING"):
                 with TestClient(dev_app) as client:
                     self.assertEqual(client.get("/health").status_code, 200)
+                    self.assertEqual(dev_app.state.receiver._incidents.max_gap_states, 77)
+                    self.assertEqual(dev_app.state.receiver._incidents.gap_state_ttl_seconds, 90.0)
 
             # Direct construction without from_env() builds both Authenticator and AllowlistPolicy
             direct_cfg = ReferenceConfig(

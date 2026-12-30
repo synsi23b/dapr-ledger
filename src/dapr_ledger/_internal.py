@@ -6,6 +6,7 @@ import math
 import os
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable, Hashable, Iterable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -17,6 +18,7 @@ from dapr_ledger.models import validate_identifier
 
 K = TypeVar("K", bound=Hashable)
 T = TypeVar("T")
+V = TypeVar("V")
 _MISSING = object()
 
 
@@ -66,6 +68,46 @@ def validate_pos_int(name: str, value: Any, *, allow_none: bool = False) -> int 
         suffix = " or None" if allow_none else ""
         raise ValueError(f"{name} must be >= 1{suffix}")
     return value
+
+
+class BoundedLRUMap(OrderedDict[K, V]):
+    """OrderedDict with optional LRU eviction when inserting past max_entries."""
+
+    def __init__(
+        self,
+        initial: Mapping[K, V] | None = None,
+        *,
+        max_entries: int | None = None,
+    ) -> None:
+        super().__init__()
+        self._max_entries = validate_pos_int("max_entries", max_entries, allow_none=True)
+        if initial:
+            for key, value in initial.items():
+                self.put(key, value)
+
+    @property
+    def max_entries(self) -> int | None:
+        """Maximum entries retained in LRU order, or None when unbounded."""
+        return self._max_entries
+
+    def touch(self, key: K) -> V | None:
+        """Return value for key (or None if absent) and mark it most-recently used when bounded."""
+        if key not in self:
+            return None
+        if self._max_entries is not None:
+            self.move_to_end(key)
+        return self[key]
+
+    def put(self, key: K, value: V) -> list[tuple[K, V]]:
+        """Insert or update key, returning evicted (key, value) pairs if bounded."""
+        self[key] = value
+        if self._max_entries is None:
+            return []
+        self.move_to_end(key)
+        evicted: list[tuple[K, V]] = []
+        while len(self) > self._max_entries:
+            evicted.append(self.popitem(last=False))
+        return evicted
 
 
 def validate_pos_float(name: str, value: Any, *, allow_none: bool = False) -> float | None:
@@ -277,6 +319,18 @@ def parse_utc_timestamp(ts: datetime | str) -> tuple[str, datetime]:
     """Normalize a timestamp to canonical UTC '...Z' and return both ISO string and datetime."""
     iso_z = normalize_timestamp(ts)
     return iso_z, datetime.fromisoformat(iso_z.replace("Z", "+00:00"))
+
+
+def parse_optional_timestamp(raw: Any) -> datetime | str | None:
+    """Parse an optional datetime or ISO-8601 string, falling back to raw str on ValueError."""
+    if isinstance(raw, datetime):
+        return raw
+    if isinstance(raw, str):
+        try:
+            return datetime.fromisoformat(normalize_timestamp(raw).replace("Z", "+00:00"))
+        except ValueError:
+            return raw
+    return None
 
 
 async def close_resource(obj: Any) -> None:

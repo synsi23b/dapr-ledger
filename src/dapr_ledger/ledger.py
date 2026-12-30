@@ -103,6 +103,7 @@ class Ledger(Generic[TPayload]):
         on_tamper: Literal["halt", "continue"] = "halt",
         outbox: Outbox | None = None,
         on_append: Callable[[str, str], None] | None = None,
+        max_tracked_streams: int | None = None,
     ) -> None:
         schemas = LedgerSchema.compile(schema, schema_version=schema_version)
         self.app_id = validate_identifier(app_id, field_name="app_id")
@@ -152,7 +153,13 @@ class Ledger(Generic[TPayload]):
             schema=lambda: self._schemas,
             allowed_key_ids=self._allowed_key_ids,
             ledger_module_version=ledger_module_version,
+            max_tracked_streams=max_tracked_streams,
         )
+
+    @property
+    def max_tracked_streams(self) -> int | None:
+        """Maximum streams retained in-memory for HWM rollback tracking, or None if unbounded."""
+        return self._verifier.max_tracked_streams
 
     @property
     def allowed_key_ids(self) -> frozenset[str] | None:

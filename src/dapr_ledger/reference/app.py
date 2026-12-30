@@ -268,6 +268,8 @@ def _build_lifespan(
                 policy=resolved_policy,
                 attestation_clock_skew_seconds=cfg.attestation_clock_skew_seconds,
                 gap_timeout_seconds=cfg.gap_timeout_seconds,
+                max_gap_states=cfg.max_gap_states,
+                gap_state_ttl_seconds=cfg.gap_state_ttl_seconds,
             )
             app.state.pubsub_name = pubsub_name or cfg.pubsub_name
             app.state.ledger_topic = ledger_topic or cfg.ledger_topic

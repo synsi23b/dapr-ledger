@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Memory bounds:** Added optional LRU-bounded stream tracking (`max_tracked_streams`) to `StreamVerifier`, `Ledger`, and `LedgerRuntime` via shared `BoundedLRUMap`, and bounded `IncidentTracker._gap_states` with LRU eviction (`max_gap_states` / `MAX_GAP_STATES`, default `10000`) and idle TTL pruning (`gap_state_ttl_seconds` / `GAP_STATE_TTL_SECONDS`, default `3600.0`) on `IncidentTracker`, `CheckpointReceiver`, and `ReferenceConfig`.
+
 ### Changed
 
 - **Benchmark:** Switched the `playground/benchmark` MongoDB micro-phase to the 2-RTT `read_latest_for_append` + `commit_append_entry` path, dropped scratch collections in `_setup()`, and made benchmark MongoDB storage ephemeral in `docker-compose.yml`.

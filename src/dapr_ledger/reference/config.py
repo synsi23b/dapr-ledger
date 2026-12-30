@@ -19,6 +19,7 @@ from dapr_ledger.config import (
 from dapr_ledger.dapr_http import validate_path_segment
 from dapr_ledger.dapr_state import DaprStateCheckpointStorage
 from dapr_ledger.file_storage import FileCheckpointStorage
+from dapr_ledger.incidents import DEFAULT_GAP_STATE_TTL_SECONDS, DEFAULT_MAX_GAP_STATES
 from dapr_ledger.reference.auth import AuthConfig, Authenticator
 from dapr_ledger.signing import KeyResolver, NoopKeyResolver
 from dapr_ledger.storage import CheckpointStorage
@@ -28,6 +29,16 @@ INSECURE_DEV_ENV = "DAPR_LEDGER_INSECURE_DEV"
 PRODUCTION_AUTH_MODES = ("entra", "easyauth")
 # Container listens on all interfaces by default; override via HOST.
 _DEFAULT_HOST = "0.0.0.0"  # noqa: S104
+
+
+def _parse_optional_pos_float(raw: str | None, *, default: float, name: str) -> float | None:
+    cleaned = (raw or "").strip()
+    if cleaned.lower() in ("none", "off", "disabled"):
+        return None
+    val = float(cleaned) if cleaned else default
+    if not math.isfinite(val) or val <= 0:
+        raise ValueError(f"{name} must be > 0 or 'none'")
+    return val
 
 
 def insecure_settings(
@@ -102,6 +113,8 @@ class ReferenceConfig:
     allowed_key_names: tuple[str, ...] = ()
     attestation_clock_skew_seconds: float = 60.0
     gap_timeout_seconds: float | None = 60.0
+    max_gap_states: int = DEFAULT_MAX_GAP_STATES
+    gap_state_ttl_seconds: float | None = DEFAULT_GAP_STATE_TTL_SECONDS
     allowlist_reload_interval_seconds: float | None = 5.0
     local_public_key_reload_interval_seconds: float | None = 5.0
     readyz_fail_on_halted: bool = False
@@ -154,13 +167,20 @@ class ReferenceConfig:
         if not math.isfinite(attestation_clock_skew_seconds) or attestation_clock_skew_seconds < 0:
             raise ValueError("ATTESTATION_CLOCK_SKEW_SECONDS must be >= 0")
 
-        raw_gap_timeout = env.get("GAP_TIMEOUT_SECONDS", "60.0").strip()
-        if raw_gap_timeout.lower() in ("none", "off", "disabled"):
-            gap_timeout_seconds: float | None = None
-        else:
-            gap_timeout_seconds = float(raw_gap_timeout or "60.0")
-            if not math.isfinite(gap_timeout_seconds) or gap_timeout_seconds <= 0:
-                raise ValueError("GAP_TIMEOUT_SECONDS must be > 0 or 'none'")
+        gap_timeout_seconds = _parse_optional_pos_float(
+            env.get("GAP_TIMEOUT_SECONDS"),
+            default=60.0,
+            name="GAP_TIMEOUT_SECONDS",
+        )
+        raw_max_gap_states = env.get("MAX_GAP_STATES", "").strip()
+        max_gap_states = int(raw_max_gap_states) if raw_max_gap_states else DEFAULT_MAX_GAP_STATES
+        if max_gap_states < 1:
+            raise ValueError("MAX_GAP_STATES must be >= 1")
+        gap_state_ttl_seconds = _parse_optional_pos_float(
+            env.get("GAP_STATE_TTL_SECONDS"),
+            default=DEFAULT_GAP_STATE_TTL_SECONDS,
+            name="GAP_STATE_TTL_SECONDS",
+        )
 
         allowlist_reload = parse_reload_interval(
             env.get("ALLOWLIST_RELOAD_INTERVAL_SECONDS"),
@@ -229,6 +249,8 @@ class ReferenceConfig:
             allowed_key_names=split_env_csv(env.get("KEY_VAULT_ALLOWED_KEY_NAMES")),
             attestation_clock_skew_seconds=attestation_clock_skew_seconds,
             gap_timeout_seconds=gap_timeout_seconds,
+            max_gap_states=max_gap_states,
+            gap_state_ttl_seconds=gap_state_ttl_seconds,
             allowlist_reload_interval_seconds=allowlist_reload,
             local_public_key_reload_interval_seconds=local_key_reload,
             readyz_fail_on_halted=parse_env_bool(env.get("READYZ_FAIL_ON_HALTED"), default=False),
