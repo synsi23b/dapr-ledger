@@ -584,7 +584,7 @@ def parse_incident_key_parts(
     if not found or not raw_ts or not inc_id:
         return None
     if _KEY_CANONICAL_TS_RE.fullmatch(raw_ts) is not None:
-        return canonical_incident_timestamp(raw_ts), inc_id, True
+        return canonical_incident_timestamp(raw_ts), inc_id, sep not in inc_id
     return raw_ts, inc_id, False
 
 

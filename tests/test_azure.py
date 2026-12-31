@@ -1750,6 +1750,65 @@ class TestAzureKeyVaultSignerRotation(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(page2.has_more)
         self.assertEqual(len(downloads), 1)
 
+    async def test_cold_separator_ambiguous_key_hydration_and_cursor_pagination(self) -> None:
+        from dapr_ledger._internal import validate_incident_query
+        from dapr_ledger.storage import incident_blob_name
+
+        downloads: list[str] = []
+
+        async def on_download(container: str, name: str) -> None:
+            if container == "incidents":
+                downloads.append(name)
+
+        svc = _FakeBlobServiceClient(on_download=on_download)
+        storage = AzureBlobCheckpointStorage(blob_service_client=svc)
+        await storage.ensure_containers()
+
+        inc_a = SecurityIncident(
+            incident_id="a",
+            detected_at="2026-12-01T12:00:00Z_extra",
+            reason="ambiguous",
+            raw_event={},
+        )
+        inc_z = SecurityIncident(
+            incident_id="z",
+            detected_at="2026-12-01T12:00:00Z",
+            reason="canonical-z",
+            raw_event={},
+        )
+        inc_b = SecurityIncident(
+            incident_id="b",
+            detected_at="2026-12-01T12:00:00Z",
+            reason="canonical-b",
+            raw_event={},
+        )
+        key_a = incident_blob_name(inc_a.detected_at, inc_a.incident_id)
+        key_z = incident_blob_name(inc_z.detected_at, inc_z.incident_id)
+        key_b = incident_blob_name(inc_b.detected_at, inc_b.incident_id)
+        for inc, key in ((inc_a, key_a), (inc_z, key_z), (inc_b, key_b)):
+            svc.containers["incidents"][key] = inc.model_dump_json().encode("utf-8")
+
+        seen: list[str] = []
+        cursor: str | None = None
+        for page_idx in range(3):
+            downloads.clear()
+            page = await storage.query_incidents(validate_incident_query(limit=1, cursor=cursor))
+            self.assertEqual(len(page.items), 1)
+            seen.append(page.items[0].incident_id)
+            if page_idx == 0:
+                self.assertEqual(downloads, [key_a, key_a])
+                self.assertNotIn(key_z, downloads)
+                self.assertNotIn(key_b, downloads)
+            if page_idx < 2:
+                self.assertTrue(page.has_more)
+                self.assertIsNotNone(page.next_cursor)
+            else:
+                self.assertFalse(page.has_more)
+                self.assertIsNone(page.next_cursor)
+            cursor = page.next_cursor
+
+        self.assertEqual(seen, ["a", "z", "b"])
+
 
 if __name__ == "__main__":
     unittest.main()
