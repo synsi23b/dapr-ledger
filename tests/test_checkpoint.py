@@ -1152,8 +1152,10 @@ class TestReceiverListIncidents(unittest.IsolatedAsyncioTestCase):
     async def test_incident_index_helpers_and_fallbacks(self) -> None:
         from dapr_ledger._internal import (
             BoundedLRUMap,
+            IncidentCacheValue,
             IncidentIndexEntry,
             build_cached_incident_index,
+            cache_incident_index_entry,
             decode_incident_metadata,
             parse_incident_key_parts,
         )
@@ -1174,9 +1176,9 @@ class TestReceiverListIncidents(unittest.IsolatedAsyncioTestCase):
             parse_incident_key_parts("inc/nosep.json", prefix="inc/", sep="_", suffix=".json")
         )
 
-        # build_cached_incident_index handles tombstone None and unparseable key
-        cache: BoundedLRUMap[str, IncidentIndexEntry | None] = BoundedLRUMap(max_entries=4)
-        cache.put("inc/tomb.json", None)
+        # build_cached_incident_index handles TTL tombstone and unparseable key
+        cache: BoundedLRUMap[str, IncidentCacheValue] = BoundedLRUMap(max_entries=4)
+        cache_incident_index_entry(cache, "inc/tomb.json", None)
         idx = build_cached_incident_index(
             [("inc/tomb.json", None), ("inc/nosep.json", None)],
             cache,
@@ -1392,7 +1394,7 @@ class TestReceiverListIncidents(unittest.IsolatedAsyncioTestCase):
             cursor = page.next_cursor
         self.assertEqual(seen_dapr, ["i3", "i2", "i1"])
         self.assertIn(bad_key, dstore._inc_meta_cache)
-        self.assertIsNone(dstore._inc_meta_cache[bad_key])
+        self.assertIsInstance(dstore._inc_meta_cache[bad_key], float)
 
         # Raw-injected InMemoryCheckpointStorage with space-separated timestamps + corrupt entry
         mem = InMemoryCheckpointStorage()
@@ -1412,7 +1414,41 @@ class TestReceiverListIncidents(unittest.IsolatedAsyncioTestCase):
             cursor = page.next_cursor
         self.assertEqual(seen_mem, ["i3", "i2", "i1"])
         self.assertIn(bad_mem_key, mem._incident_index)
-        self.assertIsNone(mem._incident_index[bad_mem_key])
+        self.assertIsInstance(mem._incident_index[bad_mem_key], float)
+
+    async def test_build_cached_incident_index_tombstone_ttl_expiry(self) -> None:
+        from dapr_ledger._internal import (
+            INCIDENT_TOMBSTONE_TTL_SECONDS,
+            BoundedLRUMap,
+            IncidentCacheValue,
+            build_cached_incident_index,
+            cache_incident_index_entry,
+        )
+
+        now = [100.0]
+        key = "inc/2026-12-01T00-00-00Z_repaired.json"
+        cache: BoundedLRUMap[str, IncidentCacheValue] = BoundedLRUMap(max_entries=4)
+        with patch("dapr_ledger._internal.time.monotonic", side_effect=lambda: now[0]):
+            cache_incident_index_entry(cache, key, None)
+            self.assertEqual(
+                build_cached_incident_index(
+                    [(key, None)], cache, prefix="inc/", sep="_", suffix=".json"
+                ),
+                [],
+            )
+            now[0] += INCIDENT_TOMBSTONE_TTL_SECONDS - 0.1
+            self.assertEqual(
+                build_cached_incident_index(
+                    [(key, None)], cache, prefix="inc/", sep="_", suffix=".json"
+                ),
+                [],
+            )
+            now[0] += 0.2
+            recovered = build_cached_incident_index(
+                [(key, None)], cache, prefix="inc/", sep="_", suffix=".json"
+            )
+        self.assertEqual([e.incident_id for e in recovered], ["repaired"])
+        self.assertNotIn(key, cache)
 
     async def test_incident_cursor_validation_and_model_bounds(self) -> None:
         from pydantic import ValidationError

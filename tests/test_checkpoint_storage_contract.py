@@ -365,6 +365,31 @@ class _CheckpointStorageContractMixin:
         tc.assertEqual(p1.total, 1)
         tc.assertFalse(p1.has_more)
 
+    async def test_put_incident_first_write_wins(self) -> None:
+        tc: Any = self
+        st = self.storage
+        await st.ensure_containers()
+        from dapr_ledger._internal import validate_incident_query
+
+        first = _make_incident(
+            "inc-worm",
+            detected_at="2026-12-03T00:00:00Z",
+            app_id="app-a",
+        )
+        second = _make_incident(
+            "inc-worm",
+            detected_at="2026-12-03T00:00:00Z",
+            app_id="app-b",
+        )
+        await st.put_incident(first)
+        await st.put_incident(second)
+
+        page_a = await st.query_incidents(validate_incident_query(app_id="app-a"))
+        page_b = await st.query_incidents(validate_incident_query(app_id="app-b"))
+        tc.assertEqual([i.incident_id for i in page_a.items], ["inc-worm"])
+        tc.assertEqual(page_a.items[0].app_id, "app-a")
+        tc.assertEqual(page_b.items, [])
+
     async def test_incident_cursor_constraints_and_oversized_raw_record_skipped(self) -> None:
         tc: Any = self
         st = self.storage

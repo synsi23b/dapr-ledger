@@ -588,21 +588,44 @@ def parse_incident_key_parts(
     return raw_ts, inc_id, False
 
 
+INCIDENT_TOMBSTONE_TTL_SECONDS = 60.0
+IncidentCacheValue = IncidentIndexEntry | float
+
+
+def cache_incident_index_entry(
+    cache: BoundedLRUMap[str, IncidentCacheValue],
+    key: str,
+    entry: IncidentIndexEntry | None,
+    *,
+    tombstone_ttl: float = INCIDENT_TOMBSTONE_TTL_SECONDS,
+) -> None:
+    """Store a hydrated incident entry or a TTL-bounded tombstone in cache."""
+    cache.put(key, entry if entry is not None else time.monotonic() + tombstone_ttl)
+
+
 def build_cached_incident_index(
     items: Iterable[tuple[str, Mapping[str, str] | None]],
-    cache: BoundedLRUMap[str, IncidentIndexEntry | None],
+    cache: BoundedLRUMap[str, IncidentCacheValue],
     *,
     prefix: str,
     sep: str,
     suffix: str = "",
 ) -> list[IncidentIndexEntry]:
     """Build incident index entries from metadata, a hydration cache, or key parsing."""
+    now = time.monotonic()
     entries: list[IncidentIndexEntry] = []
     for key, meta in items:
         if key in cache:
-            if (cached := cache.touch(key)) is not None:
+            cached = cache[key]
+            if isinstance(cached, IncidentIndexEntry):
+                cache.touch(key)
                 entries.append(cached)
-        elif (decoded := decode_incident_metadata(key, meta)) is not None:
+                continue
+            if now < cached:
+                cache.touch(key)
+                continue
+            cache.pop(key, None)
+        if (decoded := decode_incident_metadata(key, meta)) is not None:
             entries.append(decoded)
         elif (
             parts := parse_incident_key_parts(key, prefix=prefix, sep=sep, suffix=suffix)
