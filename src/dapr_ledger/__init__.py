@@ -13,17 +13,37 @@ from dapr_ledger.errors import (
     LedgerPolicyError,
     LedgerRollbackError,
     LedgerTamperedError,
+    PrivacyError,
+    SubjectShreddedError,
 )
 from dapr_ledger.file_storage import FileCheckpointStorage
 from dapr_ledger.jcs import canonicalize
 from dapr_ledger.ledger import Ledger
 from dapr_ledger.models import (
+    MAX_NOTES_LENGTH,
     LedgerEntry,
     LedgerEntryAppendedEvent,
     StreamSnapshot,
     StreamSnapshotData,
 )
 from dapr_ledger.outbox import Outbox
+from dapr_ledger.privacy import (
+    InMemorySubjectStore,
+    KeyWrapper,
+    LocalAesKeyWrapper,
+    NoopKeyWrapper,
+    PrivacyManager,
+    PrivacyPolicy,
+    SubjectRecord,
+    SubjectStore,
+)
+from dapr_ledger.privacy_stores import (
+    DaprStateSubjectStore,
+    MongoSubjectStore,
+    PostgresSubjectStore,
+    create_privacy_manager,
+    create_subject_store,
+)
 from dapr_ledger.publisher import DaprEventPublisher, NullPublisher
 from dapr_ledger.reconcile import (
     EpochCutoverResult,
@@ -85,6 +105,7 @@ __all__ = [
     "DaprEventPublisher",
     "DaprStateCheckpointStorage",
     "DaprStateLedgerStorage",
+    "DaprStateSubjectStore",
     "DaprStateWormReader",
     "DeliveryResult",
     "DropReason",
@@ -92,6 +113,8 @@ __all__ = [
     "EpochCutoverResult",
     "FileCheckpointStorage",
     "FileWormReader",
+    "InMemorySubjectStore",
+    "KeyWrapper",
     "Ledger",
     "LedgerEntry",
     "LedgerEntryAppendedEvent",
@@ -103,13 +126,21 @@ __all__ = [
     "LedgerSchema",
     "LedgerSubscriber",
     "LedgerTamperedError",
+    "LocalAesKeyWrapper",
     "LocalPemKeyResolver",
     "LocalSigner",
+    "MAX_NOTES_LENGTH",
     "MAX_SCHEMA_VERSION",
+    "MongoSubjectStore",
     "NoopKeyResolver",
+    "NoopKeyWrapper",
     "NoopSigner",
     "NullPublisher",
     "Outbox",
+    "PostgresSubjectStore",
+    "PrivacyError",
+    "PrivacyManager",
+    "PrivacyPolicy",
     "ProcessResult",
     "ReconcileReport",
     "Reconciler",
@@ -119,6 +150,9 @@ __all__ = [
     "StreamSnapshot",
     "StreamSnapshotData",
     "StreamVerificationResult",
+    "SubjectRecord",
+    "SubjectShreddedError",
+    "SubjectStore",
     "UnregisteredSchemaVersionError",
     "VersionDiff",
     "WormRecordIssue",
@@ -127,6 +161,8 @@ __all__ = [
     "canonicalize",
     "close",
     "configure",
+    "create_privacy_manager",
+    "create_subject_store",
     "flush",
     "get_background_worker",
     "get_ledger",

@@ -317,6 +317,10 @@ class PostgresLedgerStorage(LedgerStorage):
                 self._pool_opened = True
             return self._pool
 
+    async def get_pool(self) -> Any:
+        """Return the active connection pool, opening it on first use."""
+        return await self._get_pool()
+
     @staticmethod
     async def _execute_write(conn: Any, stmt: Any, params: tuple[Any, ...]) -> Any:
         if getattr(conn, "autocommit", False):

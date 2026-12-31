@@ -16,8 +16,8 @@ REFERENCE_DIR = SRC_DIR / "reference"
 
 # Coarse architectural tier budgets (~10-15% headroom above current size).
 # Re-baseline deliberately on releases rather than bumping on every commit.
-MAX_CORE_SLOC = 8800
-MAX_ADAPTER_SLOC = 11200
+MAX_CORE_SLOC = 10500
+MAX_ADAPTER_SLOC = 12500
 MAX_REFERENCE_SLOC = 2000
 
 # Uniform per-file SLOC ceiling for all modules under src/dapr_ledger/.

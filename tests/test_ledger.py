@@ -30,6 +30,7 @@ from dapr_ledger import (  # noqa: E402
 from dapr_ledger._internal import KeyedAsyncLock  # noqa: E402
 from dapr_ledger.errors import KeyResolutionTransientError, StorageUnavailableError  # noqa: E402
 from dapr_ledger.models import (  # noqa: E402
+    MAX_NOTES_LENGTH,
     LedgerEntryAppendedEvent,
     StoredLedgerEntry,
 )
@@ -811,7 +812,7 @@ class TestLedgerEdgeCasesAndFallbacks(unittest.IsolatedAsyncioTestCase):
         bad_env_store.docs["orders"] = [
             {
                 **storage.docs["orders"][0],
-                "notes": "n" * 501,
+                "notes": "n" * (MAX_NOTES_LENGTH + 1),
             }
         ]
         bad_env_verifier = StreamVerifier(

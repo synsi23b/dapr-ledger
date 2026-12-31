@@ -55,6 +55,7 @@ from dapr_ledger.models import (
 )
 from dapr_ledger.outbox import stored_entry_to_event
 from dapr_ledger.policy import ProducerChainResetInspector, ProducerPolicyStatus
+from dapr_ledger.privacy import resolve_cutover_stream_key
 from dapr_ledger.publisher import EventPublisher
 from dapr_ledger.reconcile_io import (
     GateResourceOpener,
@@ -266,7 +267,7 @@ class StreamInspection:
         self,
         *,
         ledger: Ledger[Any],
-        new_stream_key: str,
+        new_stream_key: str | None = None,
         actor: str,
         notes: str,
         extra_payload: dict[str, Any] | None = None,
@@ -274,18 +275,19 @@ class StreamInspection:
         """Cut over to a fresh epoch Stream anchored to the last verified WORM Checkpoint."""
         rep = self.report
         sk = rep.stream_key
-        new_clean = validate_identifier(new_stream_key, field_name="stream_key")
+        new_clean, base_sid = await resolve_cutover_stream_key(
+            rep.ledger_id, sk, new_stream_key, ledger.privacy, ledger.privacy_policy
+        )
         if sk == new_clean:
             raise ValueError("new_stream_key must differ from old_stream_key")
         worm_by_ver = self._evidence.worm_records_by_version
         if not worm_by_ver:
             raise ValueError("worm_checkpoints must not be empty for epoch cutover")
         if ledger.app_id != rep.app_id or ledger.ledger_id != rep.ledger_id:
-            raise ValueError(
-                f"Ledger ({ledger.app_id}/{ledger.ledger_id}) does not match "
-                f"reconciliation ({rep.app_id}/{rep.ledger_id})"
-            )
-        if await ledger.get_latest_unverified(new_clean) is not None:
+            got, exp = f"{ledger.app_id}/{ledger.ledger_id}", f"{rep.app_id}/{rep.ledger_id}"
+            raise ValueError(f"Ledger ({got}) does not match reconciliation ({exp})")
+        exists = await ledger.get_latest_unverified(new_clean, decrypt=False, by_subject_id=True)
+        if exists is not None:
             raise ValueError(f"Target epoch stream {new_clean!r} already exists")
         if rep.worm_tamper_reasons:
             raise LedgerTamperedError(sk, list(rep.worm_tamper_reasons))
@@ -311,13 +313,11 @@ class StreamInspection:
         }
         _, validated_dict = ledger.validate_payload(payload)
         if validated_dict.get("epoch_cutover") != payload["epoch_cutover"]:
-            raise ValueError(
-                "Ledger schema must retain 'epoch_cutover' metadata on epoch cutover genesis"
-            )
-        genesis = await ledger.append(
-            payload, actor=actor, notes=notes, stream_key=new_clean, require_empty=True
+            msg = "Ledger schema must retain 'epoch_cutover' metadata on epoch cutover genesis"
+            raise ValueError(msg)
+        genesis = await ledger.commit_epoch_cutover(
+            payload, raw_stream_key=new_clean, base_subject_id=base_sid, actor=actor, notes=notes
         )
-        await ledger.flush(stream_keys=[new_clean])
         return EpochCutoverResult(
             old_stream_key=sk,
             new_stream_key=new_clean,

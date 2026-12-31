@@ -20,6 +20,7 @@ from dapr_ledger.allowlist import AllowlistDenialReason, AllowlistPolicy
 from dapr_ledger.errors import KeyNotFoundError
 from dapr_ledger.jcs import canonicalize
 from dapr_ledger.models import (
+    MAX_NOTES_LENGTH,
     UNSIGNED_ALGORITHM,
     UNSIGNED_KEY_ID,
     CheckpointRecord,
@@ -417,7 +418,11 @@ async def verify_chain(
                     reasons.append("schema_violation")
 
         raw_notes = doc.get("notes")
-        if not isinstance(raw_notes, str) or not raw_notes.strip() or len(raw_notes) > 500:
+        if (
+            not isinstance(raw_notes, str)
+            or not raw_notes.strip()
+            or len(raw_notes) > MAX_NOTES_LENGTH
+        ):
             reasons.append("notes_missing_or_invalid")
 
         raw_actor = doc.get("actor")

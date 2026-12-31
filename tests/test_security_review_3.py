@@ -34,6 +34,7 @@ from dapr_ledger import (  # noqa: E402
 from dapr_ledger.azure import AzureBlobCheckpointStorage  # noqa: E402
 from dapr_ledger.dapr_http import DaprHttpClient, resolve_dapr_http_url  # noqa: E402
 from dapr_ledger.models import (  # noqa: E402
+    MAX_NOTES_LENGTH,
     AllowlistConfig,
     AppAllowlistEntry,
     HeadAttestationData,
@@ -285,7 +286,7 @@ class TestSecurityReview3(unittest.IsolatedAsyncioTestCase):
 
         self.storage.docs[LEDGER].append(popped)
         saved_v1 = self.storage.docs[LEDGER][0]
-        self.storage.docs[LEDGER][0] = {**saved_v1, "notes": "n" * 501}
+        self.storage.docs[LEDGER][0] = {**saved_v1, "notes": "n" * (MAX_NOTES_LENGTH + 1)}
         bad_env = await led.verify_stream(STREAM)
         self.storage.docs[LEDGER][0] = saved_v1
         self.assertEqual(bad_env[0].status, "tampered")

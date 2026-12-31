@@ -24,7 +24,7 @@ Checkable roadmap of post-`0.5` improvements deferred after the core library, co
   - Support `OIDC_JWKS_URL`, `OIDC_ISSUER`, and `OIDC_AUDIENCE` in `dapr_ledger.reference.auth.Authenticator`, reusing `_CooldownJWKClient` for non-Azure IdPs (Keycloak, Okta, Auth0, Cognito, Dex).
 - [x] **Support optional zero-restart producer key rotation**
   - Add an optional `refresh_interval` or `reload()` hook on `AzureKeyVaultSigner` so producers can rotate signing keys without a pod restart once the new `key_id` is allowlisted.
-- [ ] **Document PII / GDPR erasure guidance**
+- [x] **Document PII / GDPR erasure guidance**
   - Add a section to `docs/operations-and-failure-modes.md` covering crypto-shredding and pseudonymized payload patterns for immutable WORM ledgers.
 - [ ] **Optional multi-cloud WORM/KMS extras (if targeting beyond Azure)**
   - Add optional `aws` (`S3 Object Lock` + `KMS`) and/or `gcp` (`GCS Bucket Lock` + `Cloud KMS`) extras.

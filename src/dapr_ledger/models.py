@@ -19,6 +19,7 @@ POLICY_OPT_IN_HASH = "policy:chain_reset_opt_in"
 POLICY_SEALED_HASH = "policy:chain_reset_sealed"
 UNSIGNED_ALGORITHM = "none"
 UNSIGNED_KEY_ID = "none"
+MAX_NOTES_LENGTH: Final = 4096
 LedgerPolicyMarker = Literal["opt_in", "sealed"]
 
 
@@ -63,7 +64,7 @@ class LedgerEntryData(BaseModel):
     schema_version: int = Field(default=0, strict=True, ge=0, le=MAX_SCHEMA_VERSION)
     allow_chain_reset: bool = Field(default=False, strict=True)
     actor: str = Field(..., min_length=1, max_length=512)
-    notes: str = Field(..., min_length=1, max_length=500)
+    notes: str = Field(..., min_length=1, max_length=MAX_NOTES_LENGTH)
     timestamp: str = Field(..., min_length=1, max_length=64)
     prev_hash: Annotated[str, Field(min_length=1, max_length=128)] | None
     payload: dict[str, Any]
@@ -176,7 +177,7 @@ class LedgerEntry(BaseModel, Generic[TPayload]):
     schema_version: int = Field(default=0, strict=True, ge=0, le=MAX_SCHEMA_VERSION)
     allow_chain_reset: bool = Field(default=False, strict=True)
     payload: TPayload
-    notes: str = Field(..., min_length=1, max_length=500)
+    notes: str = Field(..., min_length=1, max_length=MAX_NOTES_LENGTH)
     actor: str
     timestamp: datetime
     prev_hash: str | None

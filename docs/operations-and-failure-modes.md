@@ -213,6 +213,64 @@ If a user-facing action for `alice` must never fail and must still leave a WORM 
 4. Alert the security team about the stream halt.
 5. After operators repair or cut over `alice` on the main ledger, replay the quarantined items onto the healthy stream.
 
+## PII, GDPR Erasure & Crypto-Shredding
+
+Immutable **WORM Streams** cannot be edited or erased when a GDPR deletion request arrives. `dapr-ledger` solves this with opt-in **Crypto-Shredding**: **Entries** store pseudonymous **Subject** UUIDs and AES-256-GCM ciphertext while a separate mutable `SubjectStore` holds the `external_id ↔ subject_id` mapping and wrapped per-**Subject** data encryption key (DEK). Destroying that single `SubjectRecord` permanently renders the **Subject**'s personal data unreadable across every **Entry** and **WORM Stream** while preserving valid signatures and hash chains.
+
+### Three data zones
+
+Operate **Crypto-Shredding** across three strictly separated data zones:
+
+| Data zone | Storage | Mutability | What lives there |
+|---|---|---|---|
+| Mutable app + `SubjectStore` zone | `*_subjects` table/collection (`PostgresSubjectStore`, `MongoSubjectStore`, `DaprStateSubjectStore`) | `SELECT`, `INSERT`, `UPDATE`, `DELETE` | `subject_id`, `external_id`, KEK-wrapped DEK, per-**Ledger** `stream_epochs`, and normal mutable app tables |
+| Append-only **Ledger** zone | `ledger_entries` (and snapshots) | `SELECT`, `INSERT` only | Signed **Entries** containing opaque UUIDs, encrypted `notes`/fields/payloads, hashes, and signatures |
+| Immutable **WORM Stream** zone | Locked Azure Blob container, `chattr +a` JSONL, or write-once Dapr state | Write-once (no edits, no deletes) | Authoritative **Checkpoints** (Mode A) or Direct-to-WORM `LedgerEntryAppendedEvent` records (Mode B) with the same UUIDs and ciphertext |
+
+### Config ledgers vs. user ledgers
+
+Choose a `PrivacyPolicy` preset per **Ledger** based on what identifies a **Subject**:
+
+- **Config ledgers (`PrivacyPolicy.config_ledger()`):** Pseudonymizes `actor` to an opaque `subject_id` UUID, encrypts `notes` under the `actor` **Subject**'s DEK, and leaves the configuration payload readable in plaintext. Erasing the operator **Subject** leaves the opaque UUID as `actor`, redacts `notes`, and keeps configuration history intact and verifiable.
+- **User ledgers (`PrivacyPolicy.user_ledger(...)`):** Pseudonymizes both `actor` and `stream_key`, encrypts `notes` and either configured `encrypt_fields` (exact top-level or dotted nested paths) or the entire payload (`encrypt_payload=True`, mutually exclusive with `encrypt_fields`), and rewrites `payload[stream_key]` to the opaque `subject_id` UUID before hashing and signing. When `encrypt_payload=True`, the payload is stored as `{"_enc": "enc:v1j:<subject_id>:<b64url>"}`.
+
+### Single-owner `notes` PII warning
+
+Each encrypted field is encrypted under exactly one **Subject**'s DEK. With the default `notes_subject="auto"` (and `payload_subject="auto"`), ownership resolves to `"stream"` when `pseudonymize_stream_key=True` and to `"actor"` otherwise. Applications must never mix a second party's personal data into `notes` on single-owner **Streams** (for example, do not write an administrator's email or another customer's name into a customer's `notes` field), because erasing the owning **Subject** shreds the entire `notes` string and erasing the other party will not shred it.
+
+### Least-privilege database role grants
+
+Keep the runtime role append-only on **Ledger** storage and grant `DELETE`/`UPDATE` *only* on the mutable `*_subjects` table or collection:
+
+- **PostgreSQL:** Run `PostgresLedgerStorage.grant_append_only_role_sql(role_name, schema=..., table_prefix=...)` for **Ledger** tables (`SELECT`/`INSERT` on entries and snapshots; `UPDATE` without `DELETE` on heads and cursors), and run `PostgresSubjectStore.grant_role_sql(role_name, schema=..., table_prefix=...)` to grant `SELECT, INSERT, UPDATE, DELETE` exclusively on `"{schema}"."{table_prefix}_subjects"`.
+- **MongoDB:** Run `MongoLedgerStorage.grant_append_only_role_js(role_name, database=..., ledger_ids=...)` for **Ledger** collections, and run `MongoSubjectStore.grant_role_js(role_name, database=..., collection=...)` to grant `find, insert, update, remove` exclusively on the subjects collection.
+
+### Backup, WAL, and PITR retention alignment
+
+Destroying a `SubjectRecord` in `SubjectStore` achieves timely GDPR **Crypto-Shredding** only if every backup copy of that record also expires within your erasure SLA. Align `SubjectStore` database backups, WAL archives, and point-in-time recovery (PITR) windows with your erasure SLA. When append-only audit backups must be retained longer than your GDPR erasure window, isolate `SubjectStore` in its own schema, database, or table prefix with a shorter backup retention policy.
+
+### Flat `external_id` namespace
+
+`external_id` values are stripped of leading and trailing whitespace, rejected if empty, and kept **case-sensitive** inside a single flat namespace per `SubjectStore`. Deployments with multiple tenants or overlapping ID spaces (for example, customer ID `42` and operator ID `42`) should either prefix `external_id` (such as `"customer:42"` and `"staff:42"`) or run separate `SubjectStore` instances or table prefixes.
+
+### `LocalAesKeyWrapper` KEK management and rotation
+
+`PrivacyManager` requires an explicit `key_wrapper` so plaintext DEKs are never stored accidentally. In production, use `LocalAesKeyWrapper` and load 32-byte AES-256 key-encryption key(s) (KEKs) from a secret store (Azure Key Vault Secret, Kubernetes Secret, or Dapr Secret Store) at startup:
+
+- **Zero-downtime KEK rotation:** Initialize `LocalAesKeyWrapper(keys={"v1": old_kek, "v2": new_kek}, active_key_id="v2")`. Wrapped DEKs carry `kw:v1:<key_id>:` framing so new DEKs wrap under `v2` while existing records continue unwrapping under `v1`.
+- **Dev/test only:** `NoopKeyWrapper` logs a warning on initialization and stores plaintext DEKs unchanged; never use it in production.
+- **Immediate cross-replica effect:** `PrivacyManager` is stateless and cache-free—it always queries `SubjectStore` before unwrapping a DEK, so **Crypto-Shredding** takes effect immediately across every replica without cache invalidation.
+
+### Epoch Cutover, renaming, and tamper vs. shredding on pseudonymized Streams
+
+- **Epoch Cutover on pseudonymized Streams:** When a halted **Stream** on a `pseudonymize_stream_key=True` **Ledger** requires an **Epoch Cutover**, call `StreamInspection.cutover(...)`. Passing `new_stream_key=None` automatically generates `<subject_id>.e<N>` (starting at `.e2` and incrementing strictly past existing epochs), encrypted under the same `<subject_id>` DEK. When `encrypt_payload=True`, `"epoch_cutover"` stays unencrypted as a top-level sibling alongside `"_enc"` so offline WORM tools can still inspect the anchor. `commit_epoch_cutover(...)` records the active epoch per **Ledger** in `stream_epochs`, so healthy **Streams** for the same **Subject** in other **Ledgers** remain untouched. Calling `erase()` once destroys the `SubjectRecord` and shreds every epoch across every **Ledger**. On `list_streams()` and `verify_all()`, the active epoch displays `external_id` while retired epochs remain visible under their stored `<subject_id>` or `<subject_id>.e<k>` key. Cutting over an erased or unknown **Subject** raises `PrivacyError`.
+- **Store-only renaming:** `PrivacyManager.rename_subject(old_external_id, new_external_id)` updates `external_id` in `SubjectStore` only—it writes no **Entry** and preserves the same `subject_id`, DEK, `stream_epochs`, and continuous **WORM Stream** chain. It returns `None` if `old_external_id` is missing and raises `ValueError` if `new_external_id` already exists.
+- **Distinguishing tampering from Crypto-Shredding:** A *missing* DEK in `SubjectStore` indicates **Crypto-Shredding**: external-ID reads return `None`/`[]`, `by_subject_id=True` reads redact affected fields (or raise `SubjectShreddedError` carrying the verified redacted dict on `.entry` when a typed `Ledger[TModel]` cannot validate the redacted shape), and `verify_stream()` / `verify_all()` keep the **Stream** `"valid"`. An *existing* DEK paired with an AES-GCM authentication failure or AAD mismatch indicates tampering or corruption: safe reads raise `PrivacyError`, and `verify_stream()` / `verify_all()` record `"privacy_decryption_failed"` (`status="tampered"`) without aborting the scan.
+
+### `MAX_NOTES_LENGTH = 4096` rollout order
+
+`MAX_NOTES_LENGTH` is `4096` characters across `LedgerEntryData`, `LedgerEntry`, `Ledger`, and `verify_chain`. Roughly 3,000 UTF-8 plaintext bytes fit comfortably in `notes` after AES-256-GCM encryption, base64url encoding, and the `enc:v1:<subject_id>:` token prefix; post-encryption overflow raises `ValueError` (even through `best_effort_append`). During upgrades, deploy updated `CheckpointReceiver`, `Reconciler`, and WORM verifier tools **before** enabling producers to write `notes` longer than 500 characters so older verifiers do not reject valid **Entries** with `notes_missing_or_invalid`.
+
 ## Failure modes
 
 Every section below describes one failure mode on its own. You do not need to read earlier chapters to diagnose an incident here. Remember only the three parts of the system: producer services write to a working database, one receiver inspects messages, and WORM storage holds permanent receipts.

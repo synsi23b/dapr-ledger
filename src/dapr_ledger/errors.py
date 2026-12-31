@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Any
+
 
 class LedgerError(Exception):
     """Base exception for all dapr-ledger errors."""
@@ -48,3 +50,27 @@ class KeyNotFoundError(LedgerError):
 
 class KeyResolutionTransientError(LedgerError):
     """Raised when a key backend is temporarily unreachable."""
+
+
+class PrivacyError(LedgerError):
+    """Base exception for privacy and crypto-shredding errors."""
+
+
+class SubjectShreddedError(PrivacyError):
+    """Raised when a typed Ledger cannot validate a verified shredded entry."""
+
+    def __init__(
+        self,
+        stream_key: str,
+        version: int | None,
+        shredded_subject_ids: tuple[str, ...],
+        entry: dict[str, Any],
+    ) -> None:
+        self.stream_key = stream_key
+        self.version = version
+        self.shredded_subject_ids = shredded_subject_ids
+        self.entry = entry
+        super().__init__(
+            f"Ledger stream {stream_key!r} (version={version}) contains shredded subjects "
+            f"{list(self.shredded_subject_ids)} incompatible with payload schema"
+        )

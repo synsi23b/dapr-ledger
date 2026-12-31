@@ -499,6 +499,11 @@ class DaprClientMixin:
             )
         )
 
+    @property
+    def http_client(self) -> DaprHttpClient:
+        """Return the underlying DaprHttpClient instance."""
+        return self._http
+
     async def close(self) -> None:
         """Close any internally owned HTTP client."""
         if self._owns_http:
