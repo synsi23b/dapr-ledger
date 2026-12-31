@@ -2463,6 +2463,10 @@ class TestReferenceFastApiApp(unittest.TestCase):
                     "state.incidentsPage",
                     "state.overviewIncidents",
                     "state.overviewIncidentsTotal",
+                    "Invalid /incidents response",
+                    "Invalid /checkpoints response",
+                    "ovIncRes.body.detail",
+                    "ovStreamsRes.body.detail",
                 ):
                     self.assertIn(marker, dash.text)
 
