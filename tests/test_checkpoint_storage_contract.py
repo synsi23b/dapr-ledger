@@ -311,6 +311,27 @@ class _CheckpointStorageContractMixin:
         tc.assertEqual([i.incident_id for i in q_next.items], ["inc-1"])
         tc.assertFalse(q_next.has_more)
 
+    async def test_corrupt_newest_incident_tombstoned_across_offsets(self) -> None:
+        tc: Any = self
+        st = self.storage
+        await st.ensure_containers()
+        from dapr_ledger._internal import validate_incident_query
+
+        valid = _make_incident("inc-valid", detected_at="2026-12-01T00:00:00Z")
+        await st.put_incident(valid)
+        await self.inject_raw_incident("2026-12-02T00:00:00Z", "inc-corrupt-new", b"{bad")
+
+        with tc.assertLogs(self.logger_name, level="WARNING"):
+            p0 = await st.query_incidents(validate_incident_query(limit=1, offset=0))
+        tc.assertEqual([i.incident_id for i in p0.items], ["inc-valid"])
+        tc.assertEqual(p0.total, 1)
+        tc.assertFalse(p0.has_more)
+
+        p1 = await st.query_incidents(validate_incident_query(limit=1, offset=1))
+        tc.assertEqual(p1.items, [])
+        tc.assertEqual(p1.total, 1)
+        tc.assertFalse(p1.has_more)
+
     async def test_halts_identity_first_write_wins_and_canonical_sorting(self) -> None:
         tc: Any = self
         st = self.storage

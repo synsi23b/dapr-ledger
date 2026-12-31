@@ -2655,8 +2655,12 @@
               errMessage = (streamsRes.body && streamsRes.body.detail) || "Failed to load /checkpoints";
             }
 
-            if (ovStreamsRes.ok && ovStreamsRes.body) {
-              state.overviewStreams = ovStreamsRes.body.items || [];
+            if (ovStreamsRes.ok && ovStreamsRes.body && Array.isArray(ovStreamsRes.body.items)) {
+              state.overviewStreams = ovStreamsRes.body.items;
+            } else if (!errMessage) {
+              errMessage =
+                (ovStreamsRes.body && ovStreamsRes.body.detail) ||
+                (ovStreamsRes.ok ? "Invalid /checkpoints response" : "Failed to load /checkpoints");
             }
 
             if (incRes.ok && incRes.body && Array.isArray(incRes.body.items)) {
@@ -2668,6 +2672,10 @@
             if (ovIncRes.ok && ovIncRes.body && Array.isArray(ovIncRes.body.items)) {
               state.overviewIncidents = ovIncRes.body.items;
               state.overviewIncidentsTotal = ovIncRes.body.total || 0;
+            } else if (!errMessage) {
+              errMessage =
+                (ovIncRes.body && ovIncRes.body.detail) ||
+                (ovIncRes.ok ? "Invalid /incidents response" : "Failed to load /incidents");
             }
 
             if (!errMessage) {

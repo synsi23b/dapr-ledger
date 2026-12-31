@@ -253,7 +253,7 @@ class InMemoryCheckpointStorage(BaseCheckpointStorage):
         self.checkpoints: dict[str, str] = {}
         self.cursors: dict[str, tuple[str, str]] = {}
         self.incidents: dict[str, str] = {}
-        self._incident_index: dict[str, IncidentIndexEntry] = {}
+        self._incident_index: dict[str, IncidentIndexEntry | None] = {}
         self.halts: dict[str, str] = {}
         self.policies: dict[str, str] = {}
 
@@ -339,15 +339,23 @@ class InMemoryCheckpointStorage(BaseCheckpointStorage):
             keys = keys[:limit]
         return [(k, self.incidents[k]) for k in keys]
 
+    def _cache_hydrated_incident(self, key: Any, entry: IncidentIndexEntry | None) -> None:
+        self._incident_index[str(key)] = entry
+
     async def _raw_list_incident_index(self) -> list[IncidentIndexEntry]:
         entries: list[IncidentIndexEntry] = []
         for k in self.incidents:
             if k in self._incident_index:
-                entries.append(self._incident_index[k])
+                if (cached := self._incident_index[k]) is not None:
+                    entries.append(cached)
             elif (
                 parts := parse_incident_key_parts(k, prefix="incidents/", sep="_", suffix=".json")
             ) is not None:
-                entries.append(IncidentIndexEntry(k, parts[0], parts[1], has_metadata=False))
+                entries.append(
+                    IncidentIndexEntry(
+                        k, parts[0], parts[1], has_metadata=False, exact_key=parts[2]
+                    )
+                )
         return entries
 
     async def _raw_fetch_incidents(self, keys: Sequence[Any]) -> list[tuple[str, str]]:

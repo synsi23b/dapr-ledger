@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -1251,6 +1252,7 @@ class TestReceiverListIncidents(unittest.IsolatedAsyncioTestCase):
             fstore = FileCheckpointStorage(ftmp)
             await fstore.ensure_containers()
             self.assertEqual(await fstore._raw_fetch_incidents(["missing-id"]), [])
+            fstore._cache_hydrated_incident("inc-noop", IncidentIndexEntry("k", "t", "i"))
 
         # DaprStateCheckpointStorage returns [] when incidents index is empty
         from dapr_ledger.dapr_state import DaprStateCheckpointStorage
@@ -1262,6 +1264,153 @@ class TestReceiverListIncidents(unittest.IsolatedAsyncioTestCase):
         dstore = DaprStateCheckpointStorage("statestore", http=_EmptyHttp())  # type: ignore[arg-type]
         self.assertEqual(await dstore._raw_list_incidents(10), [])
         self.assertEqual(await dstore._raw_list_incident_index(), [])
+
+    async def test_encode_metadata_budget_and_parse_key_parts_exactness(self) -> None:
+        from dapr_ledger._internal import (
+            _MAX_BLOB_METADATA_BYTES,
+            encode_incident_metadata,
+            parse_incident_key_parts,
+        )
+
+        # Oversized UTF-8 metadata (3 x 256 emojis percent-encoded) exceeds 8192-byte budget
+        emoji_256 = "\U0001f680" * 256
+        over_inc = SecurityIncident(
+            incident_id="inc-over",
+            detected_at="2026-12-01T12:00:00Z",
+            reason="over",
+            app_id=emoji_256,
+            ledger_id=emoji_256,
+            stream_key=emoji_256,
+            halted=False,
+            raw_event={},
+        )
+        self.assertIsNone(encode_incident_metadata(over_inc))
+
+        # Exact boundary: <= 8192 returns dict, 8193 returns None
+        base_inc = SecurityIncident(
+            incident_id="x",
+            detected_at="2026-12-01T12:00:00Z",
+            reason="ok",
+            halted=False,
+            raw_event={},
+        )
+        base_meta = encode_incident_metadata(base_inc)
+        assert base_meta is not None
+        base_bytes = sum(14 + len(k) + len(v) for k, v in base_meta.items())
+        exact_id = "x" + "a" * (_MAX_BLOB_METADATA_BYTES - base_bytes)
+        exact_inc = base_inc.model_copy(update={"incident_id": exact_id})
+        exact_meta = encode_incident_metadata(exact_inc)
+        assert exact_meta is not None
+        self.assertEqual(
+            sum(14 + len(k) + len(v) for k, v in exact_meta.items()),
+            _MAX_BLOB_METADATA_BYTES,
+        )
+        over_by_one = base_inc.model_copy(update={"incident_id": exact_id + "a"})
+        self.assertIsNone(encode_incident_metadata(over_by_one))
+
+        # Canonical timestamps return exact=True
+        for raw_key, expected_ts in (
+            ("inc/2026-12-01T12-00-03Z_i1.json", "2026-12-01T12:00:03Z"),
+            ("inc/2026-12-01T12-00-03.123456Z_i1.json", "2026-12-01T12:00:03.123456Z"),
+            ("inc/2026-12-01T12-00-03+02-00_i1.json", "2026-12-01T12:00:03+02:00"),
+            ("inc/2026-12-01T12-00-03-05-00_i1.json", "2026-12-01T12:00:03-05:00"),
+            ("inc/2026-12-01T12-00-03_i1.json", "2026-12-01T12:00:03"),
+        ):
+            self.assertEqual(
+                parse_incident_key_parts(raw_key, prefix="inc/", sep="_", suffix=".json"),
+                (expected_ts, "i1", True),
+            )
+
+        # Non-canonical timestamps return raw_ts and exact=False without corruption
+        for raw_key, expected_raw in (
+            ("inc/2026-12-01 12-00-03Z_i1.json", "2026-12-01 12-00-03Z"),
+            ("inc/2026-12-01_i1.json", "2026-12-01"),
+            ("inc/2026-12-01T12-00Z_i1.json", "2026-12-01T12-00Z"),
+        ):
+            self.assertEqual(
+                parse_incident_key_parts(raw_key, prefix="inc/", sep="_", suffix=".json"),
+                (expected_raw, "i1", False),
+            )
+
+    async def test_inexact_timestamp_pagination_and_tombstone_hydration(self) -> None:
+        from dapr_ledger.dapr_state import DaprStateCheckpointStorage
+
+        i1 = SecurityIncident(
+            incident_id="i1",
+            detected_at="2026-12-01 12:00:01Z",
+            reason="r1",
+            raw_event={},
+        )
+        i2 = SecurityIncident(
+            incident_id="i2",
+            detected_at="2026-12-01 12:00:02Z",
+            reason="r2",
+            raw_event={},
+        )
+        i3 = SecurityIncident(
+            incident_id="i3",
+            detected_at="2026-12-01 12:00:03Z",
+            reason="r3",
+            raw_event={},
+        )
+
+        # Cold DaprStateCheckpointStorage with space-separated timestamps + 1 corrupt record
+        state: dict[str, Any] = {}
+        prefix = "dapr-ledger-cp:incident:"
+        for inc in (i1, i2, i3):
+            k = f"{prefix}{inc.detected_at.replace(':', '-')}:{inc.incident_id}"
+            state[k] = inc.model_dump(mode="json")
+        bad_key = f"{prefix}2026-12-01 12-00-04Z:ibad"
+        state[bad_key] = "{bad"
+        idx_key = "dapr-ledger-cp:incidents:index"
+        state[idx_key] = sorted(state, reverse=True)
+
+        class _DictHttp:
+            async def state_get(self, _store: str, key: str) -> tuple[Any, str | None]:
+                return state.get(key), "1" if key in state else None
+
+            async def state_bulk_get(
+                self, _store: str, keys: list[str], **_kw: Any
+            ) -> dict[str, Any]:
+                return {k: state.get(k) for k in keys if k in state}
+
+        dstore = DaprStateCheckpointStorage("statestore", http=_DictHttp())  # type: ignore[arg-type]
+        seen_dapr: list[str] = []
+        cursor: str | None = None
+        for _ in range(5):
+            with (
+                self.assertLogs("dapr_ledger.dapr_state", level="WARNING")
+                if cursor is None
+                else (unittest.mock.patch("builtins.object"))
+            ):
+                page = await dstore.query_incidents(validate_incident_query(limit=1, cursor=cursor))
+            seen_dapr.extend(i.incident_id for i in page.items)
+            if not page.has_more:
+                break
+            cursor = page.next_cursor
+        self.assertEqual(seen_dapr, ["i3", "i2", "i1"])
+        self.assertIn(bad_key, dstore._inc_meta_cache)
+        self.assertIsNone(dstore._inc_meta_cache[bad_key])
+
+        # Raw-injected InMemoryCheckpointStorage with space-separated timestamps + corrupt entry
+        mem = InMemoryCheckpointStorage()
+        for inc in (i1, i2, i3):
+            k = f"incidents/{inc.detected_at.replace(':', '-')}_{inc.incident_id}.json"
+            mem.incidents[k] = inc.model_dump_json()
+        bad_mem_key = "incidents/2026-12-01 12-00-04Z_ibad.json"
+        mem.incidents[bad_mem_key] = "{bad"
+
+        seen_mem: list[str] = []
+        cursor = None
+        for _ in range(5):
+            page = await mem.query_incidents(validate_incident_query(limit=1, cursor=cursor))
+            seen_mem.extend(i.incident_id for i in page.items)
+            if not page.has_more:
+                break
+            cursor = page.next_cursor
+        self.assertEqual(seen_mem, ["i3", "i2", "i1"])
+        self.assertIn(bad_mem_key, mem._incident_index)
+        self.assertIsNone(mem._incident_index[bad_mem_key])
 
 
 if __name__ == "__main__":
