@@ -21,7 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Breaking:** `CheckpointReceiver.list_incidents()`, `CheckpointReceiverClient.list_incidents()`, and `GET /incidents` now return `SecurityIncidentPage` instead of a bare list (and reject `limit < 1`, including `limit=0`). `op_receiver(action="incidents", ...)` in `dapr-ledger-cli` now returns a `SecurityIncidentPage`-shaped dictionary (replacing `count` with `total` and adding `limit`, `offset`, `cursor`, `next_cursor`, and `has_more`) instead of `{"count": ..., "items": ...}`, and also rejects `limit < 1`. `CheckpointStorage.list_incidents(limit=0)` continues to return `[]`.
+- **Breaking:** `CheckpointReceiver.list_incidents()`, `CheckpointReceiverClient.list_incidents()`, and `GET /incidents` now return `SecurityIncidentPage` instead of a bare list (and reject `limit < 1`, including `limit=0`). On `CheckpointReceiver.list_incidents()`, `limit` is now keyword-only (pass `list_incidents(limit=10)` instead of `list_incidents(10)`). `op_receiver(action="incidents", ...)` in `dapr-ledger-cli` now returns a `SecurityIncidentPage`-shaped dictionary (replacing `count` with `total` and adding `limit`, `offset`, `cursor`, `next_cursor`, and `has_more`) instead of `{"count": ..., "items": ...}`, and also rejects `limit < 1`. `CheckpointStorage.list_incidents(limit=0)` continues to return `[]`.
 
 ## [0.5.2] - 2026-12-30
 
