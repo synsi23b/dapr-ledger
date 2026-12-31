@@ -109,7 +109,11 @@ These environment variables control the FastAPI server:
 | `CHECKPOINT_STORAGE_BACKEND` | `azure`, `file`, or `dapr` (`memory` loses all state on restart) |
 | `CHECKPOINT_DIR` | Directory for `FileCheckpointStorage` state and logs (default `/data/checkpoint-store`) |
 | `CHECKPOINT_WORM_FILE` / `CHECKPOINT_INCIDENTS_FILE` / `CHECKPOINT_POLICIES_FILE` | Separate append-only `.jsonl` paths, such as a `chattr +a` mount |
-| `AUTH_MODE` | `entra` or `easyauth` (`local` uses HS256 with a 32-byte `DEV_JWT_SECRET`, and `insecure-headers` trusts `X-Actor` for development only) |
+| `AUTH_MODE` | `entra`, `oidc`, or `easyauth` (`local` uses HS256 with a 32-byte `DEV_JWT_SECRET`, and `insecure-headers` trusts `X-Actor` for development only) |
+| `OIDC_JWKS_URL` | Required when `AUTH_MODE=oidc`. HTTPS JWKS endpoint URL (no credentials or fragments) |
+| `OIDC_ISSUER` | Required when `AUTH_MODE=oidc`. Expected JWT `iss` claim |
+| `OIDC_AUDIENCE` | Required when `AUTH_MODE=oidc`. Expected JWT `aud` claim |
+| `OIDC_ROLES_CLAIM` | Claim path for extracting roles when `AUTH_MODE=oidc` (default `roles`; supports top-level keys including URL-namespaced claims and dot-separated nested paths such as `realm_access.roles`) |
 | `APP_API_TOKEN` | Required in all modes (including `DAPR_LEDGER_INSECURE_DEV=1`). Dapr must send it as `dapr-api-token` on the event route. On Azure Container Apps with managed Dapr, leave this unset in your container environment configuration. ACA [automatically injects `APP_API_TOKEN` per revision](https://learn.microsoft.com/en-us/azure/container-apps/dapr-authentication-token), and setting it manually causes a mismatch with the sidecar header |
 | `ALLOWLIST_JSON` / `ALLOWLIST_PATH` | Required |
 | `DAPR_PUBSUB_NAME` | Dapr Pub/Sub component name returned by `/dapr/subscribe` (default `pubsub`) |

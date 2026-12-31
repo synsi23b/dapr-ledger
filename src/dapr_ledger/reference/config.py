@@ -26,7 +26,7 @@ from dapr_ledger.storage import CheckpointStorage
 from dapr_ledger.testing import InMemoryCheckpointStorage
 
 INSECURE_DEV_ENV = "DAPR_LEDGER_INSECURE_DEV"
-PRODUCTION_AUTH_MODES = ("entra", "easyauth")
+PRODUCTION_AUTH_MODES = ("entra", "oidc", "easyauth")
 # Container listens on all interfaces by default; override via HOST.
 _DEFAULT_HOST = "0.0.0.0"  # noqa: S104
 
@@ -60,7 +60,7 @@ def insecure_settings(
             "in-memory checkpoint storage (set CHECKPOINT_STORAGE_BACKEND=azure|file|dapr)"
         )
     if auth_mode not in PRODUCTION_AUTH_MODES:
-        problems.append(f"AUTH_MODE={auth_mode} (use entra or easyauth)")
+        problems.append(f"AUTH_MODE={auth_mode} (use entra, oidc, or easyauth)")
     if key_resolver is None and key_resolver_backend == "azure" and not allowed_vault_hosts:
         problems.append("no KEY_VAULT_ALLOWED_HOSTS (required when KEY_RESOLVER_BACKEND=azure)")
     if key_resolver is not None and getattr(key_resolver, "allowed_vault_hosts", "ok") is None:

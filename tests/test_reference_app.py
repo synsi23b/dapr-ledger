@@ -15,7 +15,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import jwt
-from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -37,7 +37,12 @@ from dapr_ledger.reference.app import (  # noqa: E402
     create_app,
 )
 from dapr_ledger.reference.app import main as app_main  # noqa: E402
-from dapr_ledger.reference.auth import AuthenticationError, Authenticator  # noqa: E402
+from dapr_ledger.reference.auth import (  # noqa: E402
+    AuthConfig,
+    AuthenticationError,
+    Authenticator,
+    _CooldownJWKClient,
+)
 from dapr_ledger.reference.config import ReferenceConfig  # noqa: E402
 from dapr_ledger.testing import (  # noqa: E402
     InMemoryCheckpointStorage,
@@ -2516,6 +2521,352 @@ class TestReferenceFastApiApp(unittest.TestCase):
                             client.get("/incidents", params=bad_params, headers=hdrs).status_code,
                             422,
                         )
+
+    def test_oidc_auth_mode_validation_roles_and_production_hardening(self) -> None:
+        # AuthConfig.from_env defaults and custom values
+        jwks_url = "https://idp.example.com:8443/realms/prod/protocol/openid-connect/certs"
+        base_env = {
+            "AUTH_MODE": "oidc",
+            "OIDC_JWKS_URL": f" {jwks_url} ",
+            "OIDC_ISSUER": " https://idp.example.com/realms/prod ",
+            "OIDC_AUDIENCE": " dapr-ledger-api ",
+        }
+        cfg_default_claim = AuthConfig.from_env(base_env)
+        self.assertEqual(cfg_default_claim.mode, "oidc")
+        self.assertEqual(cfg_default_claim.oidc_jwks_url, jwks_url)
+        self.assertEqual(cfg_default_claim.oidc_issuer, "https://idp.example.com/realms/prod")
+        self.assertEqual(cfg_default_claim.oidc_audience, "dapr-ledger-api")
+        self.assertEqual(cfg_default_claim.oidc_roles_claim, "roles")
+
+        cfg_custom_claim = AuthConfig.from_env(
+            {**base_env, "OIDC_ROLES_CLAIM": " realm_access.roles "}
+        )
+        self.assertEqual(cfg_custom_claim.oidc_roles_claim, "realm_access.roles")
+
+        # Missing/blank env vars fail closed with explicit variable names
+        for missing_key, env_override in (
+            ("OIDC_JWKS_URL", {"OIDC_JWKS_URL": "  "}),
+            ("OIDC_ISSUER", {"OIDC_ISSUER": ""}),
+            ("OIDC_AUDIENCE", {"OIDC_AUDIENCE": "   "}),
+        ):
+            with self.subTest(missing_key=missing_key):
+                with self.assertRaisesRegex(ValueError, missing_key):
+                    AuthConfig.from_env({**base_env, **env_override}).build()
+
+        # Direct Authenticator validation
+        with self.assertRaisesRegex(ValueError, "OIDC_AUDIENCE"):
+            Authenticator(
+                mode="oidc",
+                issuer="https://idp.example.com",
+                jwks_url="https://idp.example.com/jwks",
+            )
+        with self.assertRaisesRegex(ValueError, "OIDC_ISSUER"):
+            Authenticator(mode="oidc", audience="aud1", jwks_url="https://idp.example.com/jwks")
+        with self.assertRaisesRegex(ValueError, "OIDC_JWKS_URL"):
+            Authenticator(
+                mode="oidc",
+                audience="aud1",
+                issuer="https://idp.example.com",
+                jwks_url="  ",
+            )
+        with self.assertRaisesRegex(ValueError, "roles_claim"):
+            Authenticator(
+                mode="oidc",
+                audience="aud1",
+                issuer="https://idp.example.com",
+                jwks_url="https://idp.example.com/jwks",
+                roles_claim="   ",
+            )
+        with self.assertRaisesRegex(ValueError, "oidc"):
+            Authenticator(mode="unknown-mode")
+
+        # Strict HTTPS JWKS URL validation
+        bad_urls = (
+            "http://idp.example.com/jwks",
+            "file:///etc/passwd",
+            "https:///jwks",
+            "https://user:pass@idp.example.com/jwks",
+            "https://user@idp.example.com/jwks",
+            "https://idp.example.com/jwks#frag",
+            "https://idp.example.com/jwks#",
+            "https://idp.example.com/jwks keys",
+            "https://idp.example.com\\jwks",
+            "https://idp.example.com/jwks\x00",
+            "https://idp.example.com/jwks\x7f",
+            "https://idp.example.com:0/jwks",
+            "https://idp.example.com:99999/jwks",
+            "https://idp.example.com:abc/jwks",
+            "https://[bad/jwks",
+            "https://idp.example.com/" + "a" * 2048,
+        )
+        for bad_url in bad_urls:
+            with self.subTest(bad_url=bad_url[:60]):
+                with self.assertRaisesRegex(ValueError, "OIDC_JWKS_URL"):
+                    Authenticator(
+                        mode="oidc",
+                        audience="aud1",
+                        issuer="https://idp.example.com",
+                        jwks_url=bad_url,
+                    )
+
+        # Default _CooldownJWKClient wiring (URI, timeout=10, cooldown behavior)
+        rsa_priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        ec_priv = ec.generate_private_key(ec.SECP256R1())
+        now_tick = [100.0]
+        oidc_default = Authenticator(
+            mode="oidc",
+            jwks_url=jwks_url,
+            issuer="https://idp.example.com/realms/prod",
+            audience="dapr-ledger-api",
+            jwks_refresh_cooldown_seconds=60.0,
+            clock=lambda: now_tick[0],
+        )
+        self.assertIsInstance(oidc_default._jwks_client, _CooldownJWKClient)
+        self.assertEqual(oidc_default._jwks_client.uri, jwks_url)
+        self.assertEqual(oidc_default._jwks_client.timeout, 10)
+        jwk_dict = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(rsa_priv.public_key()))
+        jwk_dict["kid"] = "k1"
+        with patch.object(
+            jwt.PyJWKClient,
+            "get_jwk_set",
+            return_value=jwt.PyJWKSet.from_dict({"keys": [jwk_dict]}),
+        ):
+            oidc_default._jwks_client.get_jwk_set(refresh=True)
+            now_tick[0] = 110.0
+            with self.assertRaisesRegex(jwt.PyJWKClientError, "cooldown"):
+                # Clear cache so get_jwk_set(refresh=False) exercises cooldown rejection
+                oidc_default._jwks_client.jwk_set_cache = None
+                oidc_default._jwks_client.get_jwk_set(refresh=False)
+
+        # Missing _jwks_client reports "OIDC JWKS client"
+        oidc_no_jwks = Authenticator(
+            mode="oidc",
+            issuer="https://idp.example.com/realms/prod",
+            audience="dapr-ledger-api",
+            jwks_client=SimpleNamespace(),
+        )
+        oidc_no_jwks._jwks_client = None
+        with self.assertRaisesRegex(AuthenticationError, "OIDC JWKS client"):
+            oidc_no_jwks.authenticate("tok")
+
+        # Algorithm checks (RS256 & ES256 accepted; HS256 & none rejected; Entra rejects ES256)
+        now = datetime.now(UTC)
+
+        class _StaticJwksClient:
+            def __init__(self, key: object) -> None:
+                self._key = key
+
+            def get_signing_key_from_jwt(self, _token: str) -> SimpleNamespace:
+                return SimpleNamespace(key=self._key)
+
+        base_claims = {
+            "sub": "user-123",
+            "preferred_username": "alice@example.com",
+            "aud": "dapr-ledger-api",
+            "iss": "https://keycloak.example.com/realms/prod",
+            "iat": int(now.timestamp()),
+            "exp": int((now + timedelta(minutes=5)).timestamp()),
+        }
+
+        # RS256 with Keycloak nested realm_access.roles
+        kc_auth = Authenticator(
+            mode="oidc",
+            issuer="https://keycloak.example.com/realms/prod",
+            audience="dapr-ledger-api",
+            roles_claim="realm_access.roles",
+            jwks_client=_StaticJwksClient(rsa_priv.public_key()),
+            trust_easy_auth=True,  # must still be ignored in oidc mode
+        )
+        rs_tok = jwt.encode(
+            {**base_claims, "realm_access": {"roles": ["Reader", "  ", "Auditor"]}},
+            rsa_priv,
+            algorithm="RS256",
+        )
+        kc_actor = kc_auth.authenticate_headers({"Authorization": f"Bearer {rs_tok}"})
+        self.assertEqual(kc_actor.actor, "alice@example.com")
+        self.assertEqual(kc_actor.roles, ("Reader", "Auditor"))
+
+        # Missing Bearer token & X-MS-CLIENT-PRINCIPAL ignored even with trust_easy_auth=True
+        principal = _encode_principal(
+            {
+                "claims": [
+                    {"typ": "preferred_username", "val": "spoof@example.com"},
+                    {"typ": "roles", "val": "Reader"},
+                ]
+            }
+        )
+        with self.assertRaises(AuthenticationError) as no_bearer_ctx:
+            kc_auth.authenticate_headers({"X-MS-CLIENT-PRINCIPAL": principal})
+        self.assertEqual(no_bearer_ctx.exception.www_authenticate, "Bearer")
+
+        # ES256 accepted in oidc mode (and rejected in entra mode)
+        es_tok = jwt.encode(
+            {
+                **base_claims,
+                "iss": "https://auth.okta.example.com/oauth2/default",
+                "groups": ["ops"],
+            },
+            ec_priv,
+            algorithm="ES256",
+        )
+        okta_auth = Authenticator(
+            mode="oidc",
+            issuer="https://auth.okta.example.com/oauth2/default",
+            audience="dapr-ledger-api",
+            roles_claim="groups",
+            jwks_client=_StaticJwksClient(ec_priv.public_key()),
+        )
+        self.assertEqual(okta_auth.authenticate(es_tok).roles, ("ops",))
+
+        entra_auth = Authenticator(
+            mode="entra",
+            tenant_id="tenant-1",
+            audience="dapr-ledger-api",
+            jwks_client=_StaticJwksClient(ec_priv.public_key()),
+        )
+        with self.assertRaisesRegex(AuthenticationError, "Unsupported JWT algorithm"):
+            entra_auth.authenticate(es_tok)
+
+        # HS256 and alg=none rejected
+        hs_tok = jwt.encode(base_claims, "shared-secret-value-at-least-32-bytes", algorithm="HS256")
+        with self.assertRaisesRegex(AuthenticationError, "Unsupported JWT algorithm"):
+            kc_auth.authenticate(hs_tok)
+
+        b64_hdr = base64.urlsafe_b64encode(b'{"alg":"none","typ":"JWT"}').rstrip(b"=").decode()
+        b64_pay = base64.urlsafe_b64encode(json.dumps(base_claims).encode()).rstrip(b"=").decode()
+        with self.assertRaisesRegex(AuthenticationError, "Unsupported JWT algorithm"):
+            kc_auth.authenticate(f"{b64_hdr}.{b64_pay}.")
+
+        # Missing exp, wrong audience, wrong issuer rejected
+        no_exp = {k: v for k, v in base_claims.items() if k != "exp"}
+        for bad_claims in (
+            no_exp,
+            {**base_claims, "aud": "other-api"},
+            {**base_claims, "iss": "https://evil.example.com"},
+        ):
+            bad_tok = jwt.encode(bad_claims, rsa_priv, algorithm="RS256")
+            with self.assertRaises(AuthenticationError) as bad_ctx:
+                kc_auth.authenticate(bad_tok)
+            self.assertEqual(bad_ctx.exception.www_authenticate, "Bearer")
+
+        # Role extraction across IdP claim shapes
+        role_cases: list[tuple[str, dict[str, object], tuple[str, ...]]] = [
+            ("roles", {"roles": ["Reader"]}, ("Reader",)),
+            ("groups", {"groups": ["okta-admin", "reader"]}, ("okta-admin", "reader")),
+            ("cognito:groups", {"cognito:groups": ["LedgerReaders"]}, ("LedgerReaders",)),
+            (
+                "https://example.com/roles",
+                {"https://example.com/roles": ["auth0-reader"]},
+                ("auth0-reader",),
+            ),
+            (
+                "realm_access.roles",
+                {"realm_access": {"roles": ["kc-reader"]}},
+                ("kc-reader",),
+            ),
+            (
+                "resource_access.app.roles",
+                {"resource_access": {"app": {"roles": ["app-reader"]}}},
+                ("app-reader",),
+            ),
+            ("realm_access.missing.roles", {"realm_access": {}}, ()),
+            ("realm_access.roles", {"realm_access": "not-a-mapping"}, ()),
+            ("roles", {"roles": "Reader Auditor"}, ("Reader", "Auditor")),
+            ("roles", {"roles": 42}, ()),
+            ("groups", {"roles": ["Reader"]}, ()),
+        ]
+        for claim_path, extra_claims, expected_roles in role_cases:
+            with self.subTest(claim_path=claim_path, extra_claims=extra_claims):
+                auth_case = Authenticator(
+                    mode="oidc",
+                    issuer=base_claims["iss"],
+                    audience=base_claims["aud"],
+                    roles_claim=claim_path,
+                    jwks_client=_StaticJwksClient(rsa_priv.public_key()),
+                )
+                tok = jwt.encode({**base_claims, **extra_claims}, rsa_priv, algorithm="RS256")
+                self.assertEqual(auth_case.authenticate(tok).roles, expected_roles)
+
+        # Production hardening: insecure_settings mentions oidc; create_app accepts AUTH_MODE=oidc
+        with self.assertRaisesRegex(ValueError, r"use entra, oidc, or easyauth"):
+            create_app(config=ReferenceConfig.from_env({"APP_API_TOKEN": "app-secret"}))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pub_path = Path(tmp) / "local.pub.pem"
+            signer = LocalSigner(Path(tmp) / "local.pem", public_key_export_path=pub_path)
+            kc_jwks_url = "https://keycloak.example.com/realms/prod/protocol/openid-connect/certs"
+            prod_env = {
+                "CHECKPOINT_STORAGE_BACKEND": "file",
+                "CHECKPOINT_DIR": str(Path(tmp) / "cp-store"),
+                "AUTH_MODE": "oidc",
+                "OIDC_JWKS_URL": kc_jwks_url,
+                "OIDC_ISSUER": "https://keycloak.example.com/realms/prod",
+                "OIDC_AUDIENCE": "dapr-ledger-api",
+                "OIDC_ROLES_CLAIM": "realm_access.roles",
+                "APP_API_TOKEN": "prod-app-secret",
+                "READ_ROLE": "Checkpoint.Reader",
+                "ALLOWLIST_JSON": json.dumps(
+                    {
+                        "apps": {
+                            "config-ledger": {
+                                "ledgers": ["app_config_ledger"],
+                                "key_ids": [signer.key_id],
+                            }
+                        }
+                    }
+                ),
+            }
+            prod_cfg = ReferenceConfig.from_env(prod_env)
+            built_auth = prod_cfg.build_authenticator()
+            self.assertEqual(built_auth.mode, "oidc")
+            built_auth._jwks_client = _StaticJwksClient(rsa_priv.public_key())
+
+            app = create_app(
+                key_resolver=LocalPemKeyResolver(key_path=pub_path),
+                authenticator=built_auth,
+                config=prod_cfg,
+            )
+            reader_tok = jwt.encode(
+                {**base_claims, "realm_access": {"roles": ["Checkpoint.Reader"]}},
+                rsa_priv,
+                algorithm="RS256",
+            )
+            no_role_tok = jwt.encode(
+                {**base_claims, "realm_access": {"roles": ["Other"]}},
+                rsa_priv,
+                algorithm="RS256",
+            )
+            with TestClient(app) as client:
+                self.assertEqual(
+                    client.get(
+                        "/metrics", headers={"X-MS-CLIENT-PRINCIPAL": principal}
+                    ).status_code,
+                    401,
+                )
+                self.assertEqual(
+                    client.get(
+                        "/metrics", headers={"Authorization": f"Bearer {no_role_tok}"}
+                    ).status_code,
+                    403,
+                )
+                self.assertEqual(
+                    client.get(
+                        "/incidents", headers={"Authorization": f"Bearer {no_role_tok}"}
+                    ).status_code,
+                    403,
+                )
+                self.assertEqual(
+                    client.get(
+                        "/metrics", headers={"Authorization": f"Bearer {reader_tok}"}
+                    ).status_code,
+                    200,
+                )
+                self.assertEqual(
+                    client.get(
+                        "/incidents", headers={"Authorization": f"Bearer {reader_tok}"}
+                    ).status_code,
+                    200,
+                )
 
 
 if __name__ == "__main__":
