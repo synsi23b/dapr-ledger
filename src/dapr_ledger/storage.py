@@ -33,6 +33,7 @@ from dapr_ledger._internal import (
 )
 from dapr_ledger._internal import (
     incident_index_entry,
+    incident_sort_key,
     matches_incident_query,
     next_incident_cursor,
     normalize_timestamp,
@@ -709,7 +710,7 @@ class BaseCheckpointStorage(ABC):
                 await self._raw_list_incidents(limit), SecurityIncident, "incident"
             )
         ]
-        out.sort(key=lambda i: (i.detected_at, i.incident_id), reverse=True)
+        out.sort(key=lambda i: incident_sort_key(i.detected_at, i.incident_id), reverse=True)
         return out[:limit] if limit is not None else out
 
     async def _raw_list_incident_index(self) -> list[IncidentIndexEntry] | None:
@@ -764,10 +765,14 @@ class BaseCheckpointStorage(ABC):
             ]
         else:
             entries = await self._hydrate_incident_index(entries, only_inexact=True)
-        entries.sort(key=lambda e: (e.detected_at, e.incident_id), reverse=True)
+        entries.sort(key=lambda e: incident_sort_key(e.detected_at, e.incident_id), reverse=True)
         total = len(entries)
         window = (
-            [e for e in entries if (e.detected_at, e.incident_id) < query.cursor_key]
+            [
+                e
+                for e in entries
+                if incident_sort_key(e.detected_at, e.incident_id) < query.cursor_key
+            ]
             if query.cursor_key is not None
             else entries[query.offset :]
         )
@@ -784,7 +789,10 @@ class BaseCheckpointStorage(ABC):
                 if e.storage_key not in valid_keys:
                     await self._cache_hydrated_incident(e.storage_key, None)
                     total = max(len(items), total - 1)
-            decoded.sort(key=lambda pair: (pair[1].detected_at, pair[1].incident_id), reverse=True)
+            decoded.sort(
+                key=lambda pair: incident_sort_key(pair[1].detected_at, pair[1].incident_id),
+                reverse=True,
+            )
             items.extend(inc for _, inc in decoded)
         has_more = pos < len(window)
         next_cursor = next_incident_cursor(items, has_more=has_more)

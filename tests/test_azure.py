@@ -1660,6 +1660,55 @@ class TestAzureKeyVaultSignerRotation(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(p1.has_more)
         self.assertEqual(downloads, [])
 
+    async def test_cold_hyphenated_timestamp_pagination_avoids_exact_key_hydration(self) -> None:
+        from dapr_ledger._internal import validate_incident_query
+
+        downloads: list[str] = []
+
+        async def on_download(container: str, name: str) -> None:
+            if container == "incidents":
+                downloads.append(name)
+
+        svc = _FakeBlobServiceClient(on_download=on_download)
+        storage = AzureBlobCheckpointStorage(blob_service_client=svc)
+        await storage.ensure_containers()
+
+        inc_hyphen = SecurityIncident(
+            incident_id="inc-hyphen",
+            detected_at="2026-12-01T12-59-00Z",
+            reason="hyphen",
+            raw_event={},
+        )
+        inc_colon = SecurityIncident(
+            incident_id="inc-colon",
+            detected_at="2026-12-01T12:00:00Z",
+            reason="colon",
+            raw_event={},
+        )
+        for inc in (inc_colon, inc_hyphen):
+            key = f"incidents/{inc.detected_at.replace(':', '-')}_{inc.incident_id}.json"
+            svc.containers["incidents"][key] = inc.model_dump_json().encode("utf-8")
+
+        downloads.clear()
+        page1 = await storage.query_incidents(validate_incident_query(limit=1))
+        self.assertEqual(
+            [(i.incident_id, i.detected_at) for i in page1.items],
+            [("inc-hyphen", "2026-12-01T12-59-00Z")],
+        )
+        self.assertTrue(page1.has_more)
+        self.assertEqual(len(downloads), 1)
+
+        downloads.clear()
+        page2 = await storage.query_incidents(
+            validate_incident_query(limit=1, cursor=page1.next_cursor)
+        )
+        self.assertEqual(
+            [(i.incident_id, i.detected_at) for i in page2.items],
+            [("inc-colon", "2026-12-01T12:00:00Z")],
+        )
+        self.assertFalse(page2.has_more)
+        self.assertEqual(len(downloads), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

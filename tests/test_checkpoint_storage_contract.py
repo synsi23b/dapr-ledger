@@ -311,6 +311,39 @@ class _CheckpointStorageContractMixin:
         tc.assertEqual([i.incident_id for i in q_next.items], ["inc-1"])
         tc.assertFalse(q_next.has_more)
 
+    async def test_incidents_hyphenated_timestamp_ordering_and_cursor_pagination(self) -> None:
+        tc: Any = self
+        st = self.storage
+        await st.ensure_containers()
+        from dapr_ledger._internal import validate_incident_query
+
+        inc_hyphen = _make_incident("inc-hyphen", detected_at="2026-12-01T12-59-00Z")
+        inc_colon = _make_incident("inc-colon", detected_at="2026-12-01T12:00:00Z")
+        await st.put_incident(inc_colon)
+        await st.put_incident(inc_hyphen)
+
+        listed = await st.list_incidents(limit=10)
+        tc.assertEqual(
+            [(i.incident_id, i.detected_at) for i in listed],
+            [
+                ("inc-hyphen", "2026-12-01T12-59-00Z"),
+                ("inc-colon", "2026-12-01T12:00:00Z"),
+            ],
+        )
+
+        page1 = await st.query_incidents(validate_incident_query(limit=1))
+        tc.assertEqual(
+            [(i.incident_id, i.detected_at) for i in page1.items],
+            [("inc-hyphen", "2026-12-01T12-59-00Z")],
+        )
+        tc.assertTrue(page1.has_more)
+        page2 = await st.query_incidents(validate_incident_query(limit=1, cursor=page1.next_cursor))
+        tc.assertEqual(
+            [(i.incident_id, i.detected_at) for i in page2.items],
+            [("inc-colon", "2026-12-01T12:00:00Z")],
+        )
+        tc.assertFalse(page2.has_more)
+
     async def test_corrupt_newest_incident_tombstoned_across_offsets(self) -> None:
         tc: Any = self
         st = self.storage
