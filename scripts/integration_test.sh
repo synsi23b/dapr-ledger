@@ -294,7 +294,7 @@ done
 
 mongo_ready=0
 for _ in $(seq 1 40); do
-  if "${CONTAINER_RUNTIME}" exec "${MONGO_CONTAINER}" mongosh --quiet --eval "db.runCommand({ ping: 1 }).ok" >/dev/null 2>&1; then
+  if "${CONTAINER_RUNTIME}" exec -e HOME=/tmp -e XDG_CONFIG_HOME=/tmp -e XDG_DATA_HOME=/tmp "${MONGO_CONTAINER}" mongosh --norc --quiet --eval "db.runCommand({ ping: 1 }).ok" >/dev/null 2>&1; then
     mongo_ready=1
     break
   fi
