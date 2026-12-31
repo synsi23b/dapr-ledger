@@ -13,7 +13,7 @@ from typing import Any, Generic, TypeVar
 
 from pydantic import ValidationError
 
-from dapr_ledger._internal import IncidentIndexEntry, incident_index_entry
+from dapr_ledger._internal import IncidentIndexEntry, incident_index_entry, incident_sort_key
 from dapr_ledger.errors import (
     BlobAlreadyExistsError,
     PreconditionFailedError,
@@ -497,7 +497,7 @@ class FileCheckpointStorage(BaseCheckpointStorage):
             self._inc_log.sync()
             targets = sorted(
                 self._inc_offsets.values(),
-                key=lambda item: (item[0].detected_at, item[0].incident_id),
+                key=lambda item: incident_sort_key(item[0].detected_at, item[0].incident_id),
                 reverse=True,
             )
             if limit is not None:

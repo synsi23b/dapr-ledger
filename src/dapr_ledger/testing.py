@@ -7,10 +7,13 @@ from collections.abc import Callable, Collection, Sequence
 from typing import Any
 
 from dapr_ledger._internal import (
+    BoundedLRUMap,
+    IncidentCacheValue,
     IncidentIndexEntry,
     KeyedAsyncLock,
+    build_cached_incident_index,
+    cache_incident_index_entry,
     incident_index_entry,
-    parse_incident_key_parts,
     validate_pos_int,
 )
 from dapr_ledger.errors import (
@@ -253,7 +256,7 @@ class InMemoryCheckpointStorage(BaseCheckpointStorage):
         self.checkpoints: dict[str, str] = {}
         self.cursors: dict[str, tuple[str, str]] = {}
         self.incidents: dict[str, str] = {}
-        self._incident_index: dict[str, IncidentIndexEntry | None] = {}
+        self._incident_index: BoundedLRUMap[str, IncidentCacheValue] = BoundedLRUMap()
         self.halts: dict[str, str] = {}
         self.policies: dict[str, str] = {}
 
@@ -322,8 +325,9 @@ class InMemoryCheckpointStorage(BaseCheckpointStorage):
     ) -> None:
         raw = incident.model_dump_json()
         key = incident_blob_name(incident.detected_at, incident.incident_id)
-        self.incidents[key] = raw
-        self._incident_index[key] = incident_index_entry(key, incident)
+        if key not in self.incidents:
+            self.incidents[key] = raw
+            self._incident_index.put(key, incident_index_entry(key, incident))
         if halt_stream is not None:
             self.halts.setdefault(halt_blob_name(*halt_stream), raw)
 
@@ -340,23 +344,16 @@ class InMemoryCheckpointStorage(BaseCheckpointStorage):
         return [(k, self.incidents[k]) for k in keys]
 
     async def _cache_hydrated_incident(self, key: Any, entry: IncidentIndexEntry | None) -> None:
-        self._incident_index[str(key)] = entry
+        cache_incident_index_entry(self._incident_index, str(key), entry)
 
     async def _raw_list_incident_index(self) -> list[IncidentIndexEntry]:
-        entries: list[IncidentIndexEntry] = []
-        for k in self.incidents:
-            if k in self._incident_index:
-                if (cached := self._incident_index[k]) is not None:
-                    entries.append(cached)
-            elif (
-                parts := parse_incident_key_parts(k, prefix="incidents/", sep="_", suffix=".json")
-            ) is not None:
-                entries.append(
-                    IncidentIndexEntry(
-                        k, parts[0], parts[1], has_metadata=False, exact_key=parts[2]
-                    )
-                )
-        return entries
+        return build_cached_incident_index(
+            ((k, None) for k in self.incidents),
+            self._incident_index,
+            prefix="incidents/",
+            sep="_",
+            suffix=".json",
+        )
 
     async def _raw_fetch_incidents(self, keys: Sequence[Any]) -> list[tuple[str, str]]:
         return [(str(k), self.incidents[str(k)]) for k in keys if str(k) in self.incidents]

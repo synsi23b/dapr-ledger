@@ -8,8 +8,10 @@ from typing import Any, Self, cast
 
 from dapr_ledger._internal import (
     BoundedLRUMap,
+    IncidentCacheValue,
     IncidentIndexEntry,
     build_cached_incident_index,
+    cache_incident_index_entry,
     close_resources,
     encode_incident_metadata,
 )
@@ -354,7 +356,7 @@ class AzureBlobCheckpointStorage(BaseCheckpointStorage):
         self._checkpoints_container = checkpoints_container
         self._incidents_container = incidents_container
         self._state_container = state_container
-        self._legacy_inc_meta: BoundedLRUMap[str, IncidentIndexEntry | None] = BoundedLRUMap(
+        self._legacy_inc_meta: BoundedLRUMap[str, IncidentCacheValue] = BoundedLRUMap(
             max_entries=10_000
         )
 
@@ -487,7 +489,7 @@ class AzureBlobCheckpointStorage(BaseCheckpointStorage):
         )
 
     async def _cache_hydrated_incident(self, key: Any, entry: IncidentIndexEntry | None) -> None:
-        self._legacy_inc_meta.put(str(key), entry)
+        cache_incident_index_entry(self._legacy_inc_meta, str(key), entry)
 
     async def _raw_list_incident_index(self) -> list[IncidentIndexEntry]:
         items = await self._blobs.list_blobs_with_metadata(

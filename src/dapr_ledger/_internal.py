@@ -367,9 +367,22 @@ async def close_resources(*objs: Any) -> None:
 _MAX_INCIDENT_CURSOR_LEN = 512
 _INCIDENT_CURSOR_RE = re.compile(r"\A[A-Za-z0-9_-]+\Z")
 _KEY_CANONICAL_TS_RE = re.compile(
-    r"\A(\d{4}-\d{2}-\d{2}T)(\d{2})-(\d{2})-(\d{2})(\.\d+)?(Z|([+-]\d{2})-(\d{2}))?\Z"
+    r"\A(\d{4}-\d{2}-\d{2}T)(\d{2})[-:](\d{2})[-:](\d{2})(\.\d+)?(Z|([+-]\d{2})[-:](\d{2}))?\Z"
 )
 _MAX_BLOB_METADATA_BYTES = 8192
+
+
+def canonical_incident_timestamp(ts: str) -> str:
+    """Normalize hyphenated time/offset separators to colons for canonical ordering."""
+    if (m := _KEY_CANONICAL_TS_RE.fullmatch(ts)) is not None:
+        tz = f"{m.group(7)}:{m.group(8)}" if m.group(7) is not None else (m.group(6) or "")
+        return f"{m.group(1)}{m.group(2)}:{m.group(3)}:{m.group(4)}{m.group(5) or ''}{tz}"
+    return ts
+
+
+def incident_sort_key(detected_at: str, incident_id: str) -> tuple[str, str]:
+    """Return canonical (detected_at, incident_id) ordering key without mutating stored values."""
+    return canonical_incident_timestamp(detected_at), incident_id
 
 
 def encode_incident_cursor(detected_at: str, incident_id: str) -> str:
@@ -389,13 +402,10 @@ def encode_incident_cursor(detected_at: str, incident_id: str) -> str:
 
 
 def next_incident_cursor(items: Sequence[SecurityIncident], *, has_more: bool) -> str | None:
-    """Encode next_cursor for the last item on a page, or None if not representable."""
+    """Encode next_cursor for the last item on a page when more items remain."""
     if not has_more or not items:
         return None
-    try:
-        return encode_incident_cursor(items[-1].detected_at, items[-1].incident_id)
-    except ValueError:
-        return None
+    return encode_incident_cursor(items[-1].detected_at, items[-1].incident_id)
 
 
 def decode_incident_cursor(cursor: str) -> tuple[str, str]:
@@ -471,7 +481,7 @@ def validate_incident_query(
     if cursor is not None:
         if offset > 0:
             raise ValueError("Cannot specify both cursor and offset")
-        cursor_key = decode_incident_cursor(cursor)
+        cursor_key = incident_sort_key(*decode_incident_cursor(cursor))
     return IncidentQuery(
         app_id=clean_app,
         ledger_id=clean_ledger,
@@ -573,28 +583,49 @@ def parse_incident_key_parts(
     raw_ts, found, inc_id = body.partition(sep)
     if not found or not raw_ts or not inc_id:
         return None
-    if (m := _KEY_CANONICAL_TS_RE.fullmatch(raw_ts)) is not None:
-        tz = f"{m.group(7)}:{m.group(8)}" if m.group(7) is not None else (m.group(6) or "")
-        ts = f"{m.group(1)}{m.group(2)}:{m.group(3)}:{m.group(4)}{m.group(5) or ''}{tz}"
-        return ts, inc_id, True
+    if _KEY_CANONICAL_TS_RE.fullmatch(raw_ts) is not None:
+        return canonical_incident_timestamp(raw_ts), inc_id, True
     return raw_ts, inc_id, False
+
+
+INCIDENT_TOMBSTONE_TTL_SECONDS = 60.0
+IncidentCacheValue = IncidentIndexEntry | float
+
+
+def cache_incident_index_entry(
+    cache: BoundedLRUMap[str, IncidentCacheValue],
+    key: str,
+    entry: IncidentIndexEntry | None,
+    *,
+    tombstone_ttl: float = INCIDENT_TOMBSTONE_TTL_SECONDS,
+) -> None:
+    """Store a hydrated incident entry or a TTL-bounded tombstone in cache."""
+    cache.put(key, entry if entry is not None else time.monotonic() + tombstone_ttl)
 
 
 def build_cached_incident_index(
     items: Iterable[tuple[str, Mapping[str, str] | None]],
-    cache: BoundedLRUMap[str, IncidentIndexEntry | None],
+    cache: BoundedLRUMap[str, IncidentCacheValue],
     *,
     prefix: str,
     sep: str,
     suffix: str = "",
 ) -> list[IncidentIndexEntry]:
     """Build incident index entries from metadata, a hydration cache, or key parsing."""
+    now = time.monotonic()
     entries: list[IncidentIndexEntry] = []
     for key, meta in items:
         if key in cache:
-            if (cached := cache.touch(key)) is not None:
+            cached = cache[key]
+            if isinstance(cached, IncidentIndexEntry):
+                cache.touch(key)
                 entries.append(cached)
-        elif (decoded := decode_incident_metadata(key, meta)) is not None:
+                continue
+            if now < cached:
+                cache.touch(key)
+                continue
+            cache.pop(key, None)
+        if (decoded := decode_incident_metadata(key, meta)) is not None:
             entries.append(decoded)
         elif (
             parts := parse_incident_key_parts(key, prefix=prefix, sep=sep, suffix=suffix)
@@ -625,7 +656,9 @@ def paginate_incidents(
     total = len(filtered)
     if query.cursor_key is not None:
         remaining = [
-            inc for inc in filtered if (inc.detected_at, inc.incident_id) < query.cursor_key
+            inc
+            for inc in filtered
+            if incident_sort_key(inc.detected_at, inc.incident_id) < query.cursor_key
         ]
         page = remaining[: query.limit]
         has_more = len(remaining) > len(page)
