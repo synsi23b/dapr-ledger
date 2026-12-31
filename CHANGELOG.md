@@ -22,7 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **Breaking:** `CheckpointReceiver.list_incidents()`, `CheckpointReceiverClient.list_incidents()`, and `GET /incidents` now return `SecurityIncidentPage` instead of a bare list (and reject `limit < 1`, including `limit=0`). On `CheckpointReceiver.list_incidents()`, `limit` is now keyword-only (pass `list_incidents(limit=10)` instead of `list_incidents(10)`). `op_receiver(action="incidents", ...)` in `dapr-ledger-cli` now returns a `SecurityIncidentPage`-shaped dictionary (replacing `count` with `total` and adding `limit`, `offset`, `cursor`, `next_cursor`, and `has_more`) instead of `{"count": ..., "items": ...}`, and also rejects `limit < 1`. `CheckpointStorage.list_incidents(limit=0)` continues to return `[]`.
-- `SecurityIncident` now requires non-empty `incident_id` and `detected_at` whose JSON cursor tuple fits within 384 UTF-8 bytes (`<= 512` cursor chars; oversized legacy records are skipped as invalid), and `DaprStateCheckpointStorage` / `InMemoryCheckpointStorage` enforce first-write-wins immutability on `put_incident()`.
+- `SecurityIncident` now requires non-empty `incident_id` and `detected_at` whose JSON cursor tuple fits within 384 UTF-8 bytes (`<= 512` cursor chars): oversized legacy incident records are skipped as invalid during incident listing, while oversized legacy halt records cause `get_halt()` to raise `StorageUnavailableError` (and receiver processing for that stream to return `RETRY`). `DaprStateCheckpointStorage` and `InMemoryCheckpointStorage` now also enforce first-write-wins immutability on `put_incident()`.
 
 ## [0.5.2] - 2026-12-30
 
