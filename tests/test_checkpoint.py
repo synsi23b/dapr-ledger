@@ -1190,7 +1190,9 @@ class TestReceiverListIncidents(unittest.IsolatedAsyncioTestCase):
         base_store = InMemoryCheckpointStorage()
         self.assertIsNone(await BaseCheckpointStorage._raw_list_incident_index(base_store))
         self.assertEqual(await BaseCheckpointStorage._raw_fetch_incidents(base_store, ["k"]), ())
-        self.assertIsNone(BaseCheckpointStorage._cache_hydrated_incident(base_store, "k", None))
+        self.assertIsNone(
+            await BaseCheckpointStorage._cache_hydrated_incident(base_store, "k", None)
+        )
 
         inc1 = SecurityIncident(
             incident_id="inc-1",
@@ -1252,7 +1254,7 @@ class TestReceiverListIncidents(unittest.IsolatedAsyncioTestCase):
             fstore = FileCheckpointStorage(ftmp)
             await fstore.ensure_containers()
             self.assertEqual(await fstore._raw_fetch_incidents(["missing-id"]), [])
-            fstore._cache_hydrated_incident("inc-noop", IncidentIndexEntry("k", "t", "i"))
+            await fstore._cache_hydrated_incident("inc-noop", IncidentIndexEntry("k", "t", "i"))
 
         # DaprStateCheckpointStorage returns [] when incidents index is empty
         from dapr_ledger.dapr_state import DaprStateCheckpointStorage
@@ -1411,6 +1413,46 @@ class TestReceiverListIncidents(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen_mem, ["i3", "i2", "i1"])
         self.assertIn(bad_mem_key, mem._incident_index)
         self.assertIsNone(mem._incident_index[bad_mem_key])
+
+    async def test_incident_cursor_validation_and_legacy_oversized_degradation(self) -> None:
+        from dapr_ledger._internal import next_incident_cursor, paginate_incidents
+
+        for bad_dt, bad_id in (
+            ("", "inc-1"),
+            ("2026-12-01T00:00:00Z", ""),
+            (None, "inc-1"),
+            ("2026-12-01T00:00:00Z", 123),
+        ):
+            with self.assertRaises(ValueError):
+                encode_incident_cursor(bad_dt, bad_id)  # type: ignore[arg-type]
+
+        with self.assertRaisesRegex(ValueError, "exceeds maximum length"):
+            encode_incident_cursor("2026-12-01T00:00:00Z", "x" * 400)
+
+        legacy = SecurityIncident(
+            incident_id="x" * 400,
+            detected_at="2026-12-02T00:00:00Z",
+            reason="legacy",
+            raw_event={},
+        )
+        normal = SecurityIncident(
+            incident_id="inc-normal",
+            detected_at="2026-12-01T00:00:00Z",
+            reason="ok",
+            raw_event={},
+        )
+        self.assertIsNone(next_incident_cursor([legacy], has_more=True))
+        self.assertIsNone(next_incident_cursor([normal], has_more=False))
+        self.assertIsNone(next_incident_cursor([], has_more=True))
+
+        p0 = paginate_incidents([legacy, normal], validate_incident_query(limit=1, offset=0))
+        self.assertEqual([i.incident_id for i in p0.items], [legacy.incident_id])
+        self.assertTrue(p0.has_more)
+        self.assertIsNone(p0.next_cursor)
+
+        p1 = paginate_incidents([legacy, normal], validate_incident_query(limit=1, offset=1))
+        self.assertEqual([i.incident_id for i in p1.items], ["inc-normal"])
+        self.assertFalse(p1.has_more)
 
 
 if __name__ == "__main__":

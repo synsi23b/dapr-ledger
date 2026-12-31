@@ -34,6 +34,7 @@ from dapr_ledger._internal import (
 from dapr_ledger._internal import (
     incident_index_entry,
     matches_incident_query,
+    next_incident_cursor,
     normalize_timestamp,
     paginate_incidents,
     validate_pos_float,
@@ -696,6 +697,7 @@ class BaseCheckpointStorage(ABC):
         return out
 
     async def put_incident(self, incident: SecurityIncident) -> None:
+        encode_incident_cursor(incident.detected_at, incident.incident_id)
         await self._raw_put_incident(incident, halt_stream_id(incident))
 
     async def list_incidents(self, limit: int | None = 100) -> list[SecurityIncident]:
@@ -716,7 +718,7 @@ class BaseCheckpointStorage(ABC):
     async def _raw_fetch_incidents(self, keys: Sequence[Any]) -> Iterable[tuple[Any, Any]]:
         return ()
 
-    def _cache_hydrated_incident(self, key: Any, entry: IncidentIndexEntry | None) -> None:
+    async def _cache_hydrated_incident(self, key: Any, entry: IncidentIndexEntry | None) -> None:
         return None
 
     async def _hydrate_incident_index(
@@ -735,10 +737,10 @@ class BaseCheckpointStorage(ABC):
         for k, inc in self._iter_models(fetched, SecurityIncident, "incident"):
             idx = incident_index_entry(k, inc)
             hydrated[k] = idx
-            self._cache_hydrated_incident(k, idx)
+            await self._cache_hydrated_incident(k, idx)
         for k in missing_keys:
             if k not in hydrated:
-                self._cache_hydrated_incident(k, None)
+                await self._cache_hydrated_incident(k, None)
         return [
             hydrated[e.storage_key] if e.storage_key in missing_set else e
             for e in entries
@@ -776,16 +778,12 @@ class BaseCheckpointStorage(ABC):
             valid_keys = {k for k, _ in decoded}
             for e in batch:
                 if e.storage_key not in valid_keys:
-                    self._cache_hydrated_incident(e.storage_key, None)
+                    await self._cache_hydrated_incident(e.storage_key, None)
                     total = max(len(items), total - 1)
             decoded.sort(key=lambda pair: (pair[1].detected_at, pair[1].incident_id), reverse=True)
             items.extend(inc for _, inc in decoded)
         has_more = pos < len(window)
-        next_cursor = (
-            encode_incident_cursor(items[-1].detected_at, items[-1].incident_id)
-            if has_more and items
-            else None
-        )
+        next_cursor = next_incident_cursor(items, has_more=has_more)
         return SecurityIncidentPage(
             items=items,
             total=total,

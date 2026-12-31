@@ -147,8 +147,9 @@ class IncidentTracker:
         """Idle TTL in seconds before stale gap entries are evicted, or None.
 
         When gap_timeout_seconds is enabled, TTL pruning evicts idle reported gap
-        states while unreported timers are retained until timeout or max_gap_states
-        LRU eviction.
+        states (with idle TTL measured from completion of the timeout incident
+        write or a subsequent retry) while unreported timers are retained until
+        timeout or max_gap_states LRU eviction.
         """
         return self._gap_state_ttl_seconds
 
@@ -190,8 +191,9 @@ class IncidentTracker:
         """Evict stale gap-state entries idle for at least gap_state_ttl_seconds.
 
         When gap_timeout_seconds is enabled, only idle reported gap states are
-        evicted; unreported timers are retained until timeout or max_gap_states
-        LRU eviction.
+        evicted, with idle TTL measured from completion of the timeout incident
+        write (or a subsequent retry); unreported timers are retained until
+        timeout or max_gap_states LRU eviction.
         """
         return self._prune_stale_gaps(self._clock())
 
@@ -373,8 +375,13 @@ class IncidentTracker:
             event_id=event_id,
         )
         state.incident_recorded = True
-        if self._gap_states.get(stream_id) is state and self._is_ttl_candidate(state):
-            self._track_ttl_candidate(stream_id)
+        if self._gap_states.get(stream_id) is state:
+            # Idle TTL starts when incident reporting completes so _ttl_candidates
+            # stays monotonically ordered by last_seen even across concurrent writes.
+            state.last_seen = max(state.last_seen, self._clock())
+            self._gap_states.touch(stream_id)
+            if self._is_ttl_candidate(state):
+                self._track_ttl_candidate(stream_id)
         self._gap_timeouts += 1
         self.emit_counter("dapr_ledger.gap_timeouts")
         return incident

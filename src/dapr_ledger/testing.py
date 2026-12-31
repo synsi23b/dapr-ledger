@@ -339,7 +339,7 @@ class InMemoryCheckpointStorage(BaseCheckpointStorage):
             keys = keys[:limit]
         return [(k, self.incidents[k]) for k in keys]
 
-    def _cache_hydrated_incident(self, key: Any, entry: IncidentIndexEntry | None) -> None:
+    async def _cache_hydrated_incident(self, key: Any, entry: IncidentIndexEntry | None) -> None:
         self._incident_index[str(key)] = entry
 
     async def _raw_list_incident_index(self) -> list[IncidentIndexEntry]:

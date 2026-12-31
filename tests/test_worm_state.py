@@ -1170,3 +1170,70 @@ class TestWormState(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(no_timeout.prune_stale_gaps(), 1)
         self.assertEqual(no_timeout.pending_gaps, {})
         self.assertEqual(no_timeout._ttl_candidates, {})
+
+    async def test_concurrent_incident_writes_preserve_ttl_candidate_order(self) -> None:
+        import asyncio
+
+        storage = _CountingCpStorage()
+        now_box = [0.0]
+        tracker = IncidentTracker(
+            storage,
+            gap_timeout_seconds=60.0,
+            gap_state_ttl_seconds=30.0,
+            max_gap_states=4,
+            clock=lambda: now_box[0],
+        )
+        s_a = ("app", "ledger", "s_a")
+        s_b = ("app", "ledger", "s_b")
+
+        await tracker.check_gap_timeout(
+            stream_id=s_a, expected_version=1, reason="gap", raw_event={}
+        )
+        await tracker.check_gap_timeout(
+            stream_id=s_b, expected_version=1, reason="gap", raw_event={}
+        )
+        self.assertEqual(tracker._ttl_candidates, {})
+
+        a_started = asyncio.Event()
+        release_a = asyncio.Event()
+        orig_put_incident = storage.put_incident
+
+        async def gated_put_incident(incident: SecurityIncident) -> None:
+            if incident.stream_key == "s_a":
+                a_started.set()
+                await release_a.wait()
+            await orig_put_incident(incident)
+
+        storage.put_incident = gated_put_incident  # type: ignore[method-assign]
+
+        now_box[0] = 60.0
+        task_a = asyncio.create_task(
+            tracker.check_gap_timeout(stream_id=s_a, expected_version=1, reason="gap", raw_event={})
+        )
+        await a_started.wait()
+
+        now_box[0] = 70.0
+        inc_b = await tracker.check_gap_timeout(
+            stream_id=s_b, expected_version=1, reason="gap", raw_event={}
+        )
+        self.assertIsNotNone(inc_b)
+        self.assertEqual(tracker.pending_gaps[s_b].last_seen, 70.0)
+        self.assertEqual(list(tracker._ttl_candidates.keys()), [s_b])
+
+        now_box[0] = 75.0
+        release_a.set()
+        inc_a = await task_a
+        self.assertIsNotNone(inc_a)
+        self.assertEqual(tracker.pending_gaps[s_a].last_seen, 75.0)
+        self.assertEqual(list(tracker._ttl_candidates.keys()), [s_b, s_a])
+        self.assertEqual(list(tracker.pending_gaps.keys()), [s_b, s_a])
+
+        now_box[0] = 100.0
+        self.assertEqual(tracker.prune_stale_gaps(), 1)
+        self.assertNotIn(s_b, tracker.pending_gaps)
+        self.assertIn(s_a, tracker.pending_gaps)
+
+        now_box[0] = 105.0
+        self.assertEqual(tracker.prune_stale_gaps(), 1)
+        self.assertEqual(tracker.pending_gaps, {})
+        self.assertEqual(tracker._ttl_candidates, {})

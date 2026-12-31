@@ -1546,12 +1546,12 @@ class TestAzureKeyVaultSignerRotation(unittest.IsolatedAsyncioTestCase):
             raw_event={},
         )
         inc_halted = SecurityIncident(
-            incident_id="h" * 8200,
+            incident_id="inc-halt-emoji",
             detected_at="2026-12-11T00:00:00Z",
             reason="halt-oversized",
-            app_id="app-h",
-            ledger_id="l1",
-            stream_key="s-h",
+            app_id=emoji_256,
+            ledger_id=emoji_256,
+            stream_key=emoji_256,
             halted=True,
             raw_event={},
         )
@@ -1564,7 +1564,7 @@ class TestAzureKeyVaultSignerRotation(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(("incidents", key), svc.metadata)
 
         # Halt marker written normally
-        halt = await storage.get_halt("app-h", "l1", "s-h")
+        halt = await storage.get_halt(emoji_256, emoji_256, emoji_256)
         self.assertEqual(halt, inc_halted)
 
         # Unfiltered and filtered queries return oversized incidents
@@ -1573,7 +1573,7 @@ class TestAzureKeyVaultSignerRotation(unittest.IsolatedAsyncioTestCase):
             [i.incident_id for i in unfiltered.items],
             [inc_halted.incident_id, "inc-emoji"],
         )
-        filtered = await storage.query_incidents(validate_incident_query(app_id="app-h", limit=10))
+        filtered = await storage.query_incidents(validate_incident_query(halted=True, limit=10))
         self.assertEqual([i.incident_id for i in filtered.items], [inc_halted.incident_id])
 
     async def test_blob_incident_space_separated_legacy_and_metadata_tombstone(self) -> None:
