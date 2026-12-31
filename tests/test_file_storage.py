@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -426,6 +428,51 @@ class TestFileCheckpointStorageErrorPaths(unittest.IsolatedAsyncioTestCase):
             with patch("dapr_ledger.file_storage._read_slice", return_value=b"{corrupt"):
                 with self.assertLogs("dapr_ledger.file_storage", level="WARNING"):
                     self.assertEqual(await storage.list_halts(), [])
+
+    async def test_evict_corrupt_incident_does_not_block_event_loop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = FileCheckpointStorage(Path(tmp) / "cp")
+            await storage.ensure_containers()
+            inc = SecurityIncident(
+                incident_id="inc-bad",
+                detected_at="2026-12-12T12:00:00Z",
+                reason="bad",
+                raw_event={},
+            )
+            await storage.put_incident(inc)
+            self.assertIn("inc-bad", storage._inc_offsets)
+
+            lock_acquired = threading.Event()
+            release_lock = threading.Event()
+
+            def _hold_lock() -> None:
+                with storage._lock:
+                    lock_acquired.set()
+                    release_lock.wait(timeout=5.0)
+
+            holder = threading.Thread(target=_hold_lock)
+            holder.start()
+            try:
+                self.assertTrue(lock_acquired.wait(timeout=2.0))
+                evict_task = asyncio.create_task(storage._cache_hydrated_incident("inc-bad", None))
+
+                # Another coroutine must make progress while storage._lock is held.
+                progressed = False
+
+                async def _heartbeat() -> None:
+                    nonlocal progressed
+                    await asyncio.sleep(0)
+                    progressed = True
+
+                await asyncio.wait_for(_heartbeat(), timeout=1.0)
+                self.assertTrue(progressed)
+                self.assertFalse(evict_task.done())
+            finally:
+                release_lock.set()
+                holder.join(timeout=2.0)
+
+            await asyncio.wait_for(evict_task, timeout=2.0)
+            self.assertNotIn("inc-bad", storage._inc_offsets)
 
 
 if __name__ == "__main__":

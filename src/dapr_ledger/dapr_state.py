@@ -865,7 +865,7 @@ class DaprStateCheckpointStorage(DaprClientMixin, BaseCheckpointStorage):
         keys = sorted((str(k) for k in idx_raw), reverse=True)
         return await self._raw_fetch_incidents(keys[:limit] if limit is not None else keys)
 
-    def _cache_hydrated_incident(self, key: Any, entry: IncidentIndexEntry | None) -> None:
+    async def _cache_hydrated_incident(self, key: Any, entry: IncidentIndexEntry | None) -> None:
         self._inc_meta_cache.put(str(key), entry)
 
     async def _raw_list_incident_index(self) -> list[IncidentIndexEntry]:

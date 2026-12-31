@@ -1190,7 +1190,9 @@ class TestReceiverListIncidents(unittest.IsolatedAsyncioTestCase):
         base_store = InMemoryCheckpointStorage()
         self.assertIsNone(await BaseCheckpointStorage._raw_list_incident_index(base_store))
         self.assertEqual(await BaseCheckpointStorage._raw_fetch_incidents(base_store, ["k"]), ())
-        self.assertIsNone(BaseCheckpointStorage._cache_hydrated_incident(base_store, "k", None))
+        self.assertIsNone(
+            await BaseCheckpointStorage._cache_hydrated_incident(base_store, "k", None)
+        )
 
         inc1 = SecurityIncident(
             incident_id="inc-1",
@@ -1252,7 +1254,7 @@ class TestReceiverListIncidents(unittest.IsolatedAsyncioTestCase):
             fstore = FileCheckpointStorage(ftmp)
             await fstore.ensure_containers()
             self.assertEqual(await fstore._raw_fetch_incidents(["missing-id"]), [])
-            fstore._cache_hydrated_incident("inc-noop", IncidentIndexEntry("k", "t", "i"))
+            await fstore._cache_hydrated_incident("inc-noop", IncidentIndexEntry("k", "t", "i"))
 
         # DaprStateCheckpointStorage returns [] when incidents index is empty
         from dapr_ledger.dapr_state import DaprStateCheckpointStorage

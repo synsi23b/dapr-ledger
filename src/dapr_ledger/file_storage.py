@@ -518,10 +518,13 @@ class FileCheckpointStorage(BaseCheckpointStorage):
     async def _raw_list_incident_index(self) -> list[IncidentIndexEntry]:
         return await self._run_io("listing incident index", self._list_incident_index_sync)
 
-    def _cache_hydrated_incident(self, key: Any, entry: IncidentIndexEntry | None) -> None:
+    def _evict_incident_sync(self, key: str) -> None:
+        with self._lock:
+            self._inc_offsets.pop(key, None)
+
+    async def _cache_hydrated_incident(self, key: Any, entry: IncidentIndexEntry | None) -> None:
         if entry is None:
-            with self._lock:
-                self._inc_offsets.pop(str(key), None)
+            await self._run_io("evicting corrupt incident", self._evict_incident_sync, str(key))
 
     def _fetch_incidents_sync(self, keys: Sequence[Any]) -> list[tuple[str, bytes]]:
         with self._lock:

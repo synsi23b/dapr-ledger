@@ -486,7 +486,7 @@ class AzureBlobCheckpointStorage(BaseCheckpointStorage):
             ignore_missing_blob=True,
         )
 
-    def _cache_hydrated_incident(self, key: Any, entry: IncidentIndexEntry | None) -> None:
+    async def _cache_hydrated_incident(self, key: Any, entry: IncidentIndexEntry | None) -> None:
         self._legacy_inc_meta.put(str(key), entry)
 
     async def _raw_list_incident_index(self) -> list[IncidentIndexEntry]:
