@@ -905,15 +905,16 @@ class TestWormState(unittest.IsolatedAsyncioTestCase):
                 stream_id=s1, expected_version=1, reason="gap", raw_event={}
             )
         )
-        # At t=160.0, s3 (last_seen=115.0) is pruned; active s1 (135.0) times out (160-100 >= 60)
+        # At t=160.0, unreported s3 is preserved; active s1 (135.0) times out (160-100 >= 60)
         now_box[0] = 160.0
         inc = await tracker.check_gap_timeout(
             stream_id=s1, expected_version=1, reason="gap", raw_event={}
         )
         self.assertIsNotNone(inc)
-        self.assertEqual(list(tracker.pending_gaps.keys()), [s1])
+        self.assertEqual(list(tracker.pending_gaps.keys()), [s3, s1])
+        self.assertEqual(list(tracker._ttl_candidates.keys()), [s1])
 
-        # Expected version change resets state via put()
+        # Expected version change resets state via put() and drops s1 from TTL candidates
         now_box[0] = 170.0
         self.assertIsNone(
             await tracker.check_gap_timeout(
@@ -922,25 +923,42 @@ class TestWormState(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(tracker.pending_gaps[s1].expected_version, 2)
         self.assertEqual(tracker.pending_gaps[s1].first_seen, 170.0)
+        self.assertEqual(tracker._ttl_candidates, {})
 
-        # Explicit prune_stale_gaps() stops at first non-stale entry and evicts stale ones
+        # With gap_timeout_seconds=None and finite TTL, all gap entries are TTL candidates
+        ttl_only = IncidentTracker(
+            storage,
+            gap_timeout_seconds=None,
+            max_gap_states=3,
+            gap_state_ttl_seconds=20.0,
+            clock=clock,
+        )
         now_box[0] = 180.0
-        await tracker.check_gap_timeout(
+        await ttl_only.check_gap_timeout(
+            stream_id=s1, expected_version=1, reason="gap", raw_event={}
+        )
+        now_box[0] = 190.0
+        await ttl_only.check_gap_timeout(
             stream_id=s2, expected_version=1, reason="gap", raw_event={}
         )
-        self.assertEqual(tracker.prune_stale_gaps(), 0)
+        self.assertEqual(list(ttl_only._ttl_candidates.keys()), [s1, s2])
+        self.assertEqual(ttl_only.prune_stale_gaps(), 0)
+        # Explicit prune_stale_gaps() stops at first non-stale entry and evicts stale ones
         now_box[0] = 205.0
-        self.assertEqual(tracker.prune_stale_gaps(), 1)
-        self.assertEqual(list(tracker.pending_gaps.keys()), [s2])
+        self.assertEqual(ttl_only.prune_stale_gaps(), 1)
+        self.assertEqual(list(ttl_only.pending_gaps.keys()), [s2])
+        self.assertEqual(list(ttl_only._ttl_candidates.keys()), [s2])
 
-        # record_checkpoint_written reclaims stale gap entries automatically
+        # record_checkpoint_written reclaims stale TTL candidates automatically
         now_box[0] = 215.0
-        tracker.record_checkpoint_written(accepted_at="2026-01-01T00:01:00Z")
-        self.assertEqual(tracker.pending_gaps, {})
+        ttl_only.record_checkpoint_written(accepted_at="2026-01-01T00:01:00Z")
+        self.assertEqual(ttl_only.pending_gaps, {})
+        self.assertEqual(ttl_only._ttl_candidates, {})
 
         # Disabled TTL never expires by age, yet still enforces max_gap_states
         no_ttl = IncidentTracker(
             storage,
+            gap_timeout_seconds=10.0,
             max_gap_states=1,
             gap_state_ttl_seconds=None,
             clock=clock,
@@ -950,6 +968,12 @@ class TestWormState(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(no_ttl.prune_stale_gaps(), 0)
         no_ttl.record_checkpoint_written(accepted_at="2026-01-01T00:02:00Z")
         self.assertIn(s1, no_ttl.pending_gaps)
+        self.assertIsNotNone(
+            await no_ttl.check_gap_timeout(
+                stream_id=s1, expected_version=1, reason="gap", raw_event={}
+            )
+        )
+        self.assertEqual(no_ttl._ttl_candidates, {})
         await no_ttl.check_gap_timeout(stream_id=s2, expected_version=1, reason="gap", raw_event={})
         self.assertEqual(list(no_ttl.pending_gaps.keys()), [s2])
 
@@ -972,3 +996,244 @@ class TestWormState(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(rcv_custom._incidents.max_gap_states, 5)
             self.assertIsNone(rcv_custom._incidents.gap_state_ttl_seconds)
+
+    async def test_incident_tracker_preserves_overdue_unreported_gaps(self) -> None:
+        storage = _CountingCpStorage()
+        now_box = [0.0]
+
+        # CodeRabbit #5 repro: with timeout=60s and ttl=30s, pruning at t=30s right before
+        # s1's retry must preserve s1 so it still emits version_gap_timeout at t=60s.
+        tracker = IncidentTracker(
+            storage,
+            gap_timeout_seconds=60.0,
+            gap_state_ttl_seconds=30.0,
+            max_gap_states=2,
+            clock=lambda: now_box[0],
+        )
+        sid = ("app", "ledger", "s1")
+        other = ("app", "ledger", "other")
+        self.assertIsNone(
+            await tracker.check_gap_timeout(
+                stream_id=sid, expected_version=1, reason="version_gap_timeout", raw_event={}
+            )
+        )
+        now_box[0] = 30.0
+        tracker.record_checkpoint_written(accepted_at="2026-01-01T00:00:30Z")
+        self.assertEqual(tracker.prune_stale_gaps(), 0)
+        self.assertIsNone(
+            await tracker.check_gap_timeout(
+                stream_id=other, expected_version=1, reason="gap", raw_event={}
+            )
+        )
+        self.assertIn(sid, tracker.pending_gaps)
+        self.assertIsNone(
+            await tracker.check_gap_timeout(
+                stream_id=sid, expected_version=1, reason="version_gap_timeout", raw_event={}
+            )
+        )
+        now_box[0] = 60.0
+        inc = await tracker.check_gap_timeout(
+            stream_id=sid, expected_version=1, reason="version_gap_timeout", raw_event={}
+        )
+        self.assertIsNotNone(inc)
+        assert inc is not None
+        self.assertEqual(inc.reason, "version_gap_timeout")
+        # Once reported, a retry on the same stale stream excludes itself from pruning
+        self.assertEqual(list(tracker._ttl_candidates.keys()), [sid])
+        now_box[0] = 95.0
+        self.assertIsNone(
+            await tracker.check_gap_timeout(
+                stream_id=sid, expected_version=1, reason="version_gap_timeout", raw_event={}
+            )
+        )
+        self.assertIn(sid, tracker.pending_gaps)
+        # Idle reported entry is reclaimed once pruned after TTL
+        now_box[0] = 130.0
+        self.assertEqual(tracker.prune_stale_gaps(), 1)
+        self.assertNotIn(sid, tracker.pending_gaps)
+        self.assertEqual(tracker._ttl_candidates, {})
+
+        # Finding #4 O(1) invariant: retained overdue unreported gaps stay out of _ttl_candidates
+        many_tracker = IncidentTracker(
+            storage,
+            gap_timeout_seconds=60.0,
+            gap_state_ttl_seconds=3600.0,
+            max_gap_states=10,
+            clock=lambda: now_box[0],
+        )
+        now_box[0] = 100.0
+        for i in range(10):
+            await many_tracker.check_gap_timeout(
+                stream_id=("app", "ledger", f"overdue-{i}"),
+                expected_version=1,
+                reason="gap",
+                raw_event={},
+            )
+        now_box[0] = 4000.0
+        self.assertEqual(many_tracker._ttl_candidates, {})
+        many_tracker.record_checkpoint_written(accepted_at="2026-01-01T01:00:00Z")
+        self.assertEqual(many_tracker.prune_stale_gaps(), 0)
+        self.assertEqual(len(many_tracker.pending_gaps), 10)
+        # Capacity limit still evicts oldest overdue entry
+        overflow = ("app", "ledger", "overflow")
+        await many_tracker.check_gap_timeout(
+            stream_id=overflow, expected_version=1, reason="gap", raw_event={}
+        )
+        self.assertNotIn(("app", "ledger", "overdue-0"), many_tracker.pending_gaps)
+        self.assertIn(overflow, many_tracker.pending_gaps)
+
+        # Capacity eviction of a reported gap removes it from _ttl_candidates
+        cap_tracker = IncidentTracker(
+            storage,
+            gap_timeout_seconds=10.0,
+            gap_state_ttl_seconds=3600.0,
+            max_gap_states=1,
+            clock=lambda: now_box[0],
+        )
+        now_box[0] = 10.0
+        await cap_tracker.check_gap_timeout(
+            stream_id=sid, expected_version=1, reason="gap", raw_event={}
+        )
+        now_box[0] = 25.0
+        self.assertIsNotNone(
+            await cap_tracker.check_gap_timeout(
+                stream_id=sid, expected_version=1, reason="gap", raw_event={}
+            )
+        )
+        self.assertEqual(list(cap_tracker._ttl_candidates.keys()), [sid])
+        s2 = ("app", "ledger", "s2")
+        await cap_tracker.check_gap_timeout(
+            stream_id=s2, expected_version=1, reason="gap", raw_event={}
+        )
+        self.assertEqual(list(cap_tracker.pending_gaps.keys()), [s2])
+        self.assertEqual(cap_tracker._ttl_candidates, {})
+
+        # Concurrent clear_gap() during await record_incident() does not re-add to _ttl_candidates
+        orig_record = cap_tracker.record_incident
+
+        async def clearing_record_incident(**kwargs: Any) -> Any:
+            result = await orig_record(**kwargs)
+            cap_tracker.clear_gap(s2)
+            return result
+
+        cap_tracker.record_incident = clearing_record_incident  # type: ignore[method-assign]
+        now_box[0] = 40.0
+        self.assertIsNotNone(
+            await cap_tracker.check_gap_timeout(
+                stream_id=s2, expected_version=1, reason="gap", raw_event={}
+            )
+        )
+        self.assertNotIn(s2, cap_tracker.pending_gaps)
+        self.assertEqual(cap_tracker._ttl_candidates, {})
+
+        # Expected-version reset on a reported gap removes it from _ttl_candidates
+        reset_tracker = IncidentTracker(
+            storage,
+            gap_timeout_seconds=10.0,
+            gap_state_ttl_seconds=3600.0,
+            max_gap_states=2,
+            clock=lambda: now_box[0],
+        )
+        now_box[0] = 50.0
+        await reset_tracker.check_gap_timeout(
+            stream_id=sid, expected_version=1, reason="gap", raw_event={}
+        )
+        now_box[0] = 65.0
+        self.assertIsNotNone(
+            await reset_tracker.check_gap_timeout(
+                stream_id=sid, expected_version=1, reason="gap", raw_event={}
+            )
+        )
+        self.assertEqual(list(reset_tracker._ttl_candidates.keys()), [sid])
+        now_box[0] = 70.0
+        self.assertIsNone(
+            await reset_tracker.check_gap_timeout(
+                stream_id=sid, expected_version=2, reason="gap", raw_event={}
+            )
+        )
+        self.assertEqual(reset_tracker._ttl_candidates, {})
+
+        # gap_timeout_seconds=None with finite TTL tracks and prunes via _ttl_candidates
+        no_timeout = IncidentTracker(
+            storage,
+            gap_timeout_seconds=None,
+            gap_state_ttl_seconds=30.0,
+            max_gap_states=2,
+            clock=lambda: now_box[0],
+        )
+        now_box[0] = 100.0
+        await no_timeout.check_gap_timeout(
+            stream_id=sid, expected_version=1, reason="gap", raw_event={}
+        )
+        self.assertEqual(list(no_timeout._ttl_candidates.keys()), [sid])
+        now_box[0] = 135.0
+        self.assertEqual(no_timeout.prune_stale_gaps(), 1)
+        self.assertEqual(no_timeout.pending_gaps, {})
+        self.assertEqual(no_timeout._ttl_candidates, {})
+
+    async def test_concurrent_incident_writes_preserve_ttl_candidate_order(self) -> None:
+        import asyncio
+
+        storage = _CountingCpStorage()
+        now_box = [0.0]
+        tracker = IncidentTracker(
+            storage,
+            gap_timeout_seconds=60.0,
+            gap_state_ttl_seconds=30.0,
+            max_gap_states=4,
+            clock=lambda: now_box[0],
+        )
+        s_a = ("app", "ledger", "s_a")
+        s_b = ("app", "ledger", "s_b")
+
+        await tracker.check_gap_timeout(
+            stream_id=s_a, expected_version=1, reason="gap", raw_event={}
+        )
+        await tracker.check_gap_timeout(
+            stream_id=s_b, expected_version=1, reason="gap", raw_event={}
+        )
+        self.assertEqual(tracker._ttl_candidates, {})
+
+        a_started = asyncio.Event()
+        release_a = asyncio.Event()
+        orig_put_incident = storage.put_incident
+
+        async def gated_put_incident(incident: SecurityIncident) -> None:
+            if incident.stream_key == "s_a":
+                a_started.set()
+                await release_a.wait()
+            await orig_put_incident(incident)
+
+        storage.put_incident = gated_put_incident  # type: ignore[method-assign]
+
+        now_box[0] = 60.0
+        task_a = asyncio.create_task(
+            tracker.check_gap_timeout(stream_id=s_a, expected_version=1, reason="gap", raw_event={})
+        )
+        await a_started.wait()
+
+        now_box[0] = 70.0
+        inc_b = await tracker.check_gap_timeout(
+            stream_id=s_b, expected_version=1, reason="gap", raw_event={}
+        )
+        self.assertIsNotNone(inc_b)
+        self.assertEqual(tracker.pending_gaps[s_b].last_seen, 70.0)
+        self.assertEqual(list(tracker._ttl_candidates.keys()), [s_b])
+
+        now_box[0] = 75.0
+        release_a.set()
+        inc_a = await task_a
+        self.assertIsNotNone(inc_a)
+        self.assertEqual(tracker.pending_gaps[s_a].last_seen, 75.0)
+        self.assertEqual(list(tracker._ttl_candidates.keys()), [s_b, s_a])
+        self.assertEqual(list(tracker.pending_gaps.keys()), [s_b, s_a])
+
+        now_box[0] = 100.0
+        self.assertEqual(tracker.prune_stale_gaps(), 1)
+        self.assertNotIn(s_b, tracker.pending_gaps)
+        self.assertIn(s_a, tracker.pending_gaps)
+
+        now_box[0] = 105.0
+        self.assertEqual(tracker.prune_stale_gaps(), 1)
+        self.assertEqual(tracker.pending_gaps, {})
+        self.assertEqual(tracker._ttl_candidates, {})

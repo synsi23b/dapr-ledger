@@ -1,10 +1,7 @@
 from __future__ import annotations
 
-import base64
-import binascii
 import json
 import logging
-import re
 from abc import ABC, abstractmethod
 from collections.abc import (
     AsyncIterator,
@@ -22,7 +19,31 @@ from urllib.parse import quote
 
 from pydantic import BaseModel, ValidationError
 
-from dapr_ledger._internal import normalize_timestamp, validate_pos_float, validate_pos_int
+from dapr_ledger._internal import (
+    IncidentIndexEntry as IncidentIndexEntry,
+)
+from dapr_ledger._internal import (
+    IncidentQuery as IncidentQuery,
+)
+from dapr_ledger._internal import (
+    decode_incident_cursor as decode_incident_cursor,
+)
+from dapr_ledger._internal import (
+    encode_incident_cursor as encode_incident_cursor,
+)
+from dapr_ledger._internal import (
+    incident_index_entry,
+    incident_sort_key,
+    matches_incident_query,
+    next_incident_cursor,
+    normalize_timestamp,
+    paginate_incidents,
+    validate_pos_float,
+    validate_pos_int,
+)
+from dapr_ledger._internal import (
+    validate_incident_query as validate_incident_query,
+)
 from dapr_ledger.errors import ConcurrentWriteError, LedgerTamperedError, StorageUnavailableError
 from dapr_ledger.models import (
     CheckpointRecord,
@@ -30,6 +51,7 @@ from dapr_ledger.models import (
     LedgerPolicyMarker,
     LedgerPolicyRecord,
     SecurityIncident,
+    SecurityIncidentPage,
     StoredLedgerEntry,
     StreamCursor,
     StreamSnapshot,
@@ -510,96 +532,6 @@ def validate_incident_limit(limit: int) -> int:
     return limit
 
 
-_MAX_INCIDENT_CURSOR_LEN = 512
-_INCIDENT_CURSOR_RE = re.compile(r"\A[A-Za-z0-9_-]+\Z")
-
-
-def encode_incident_cursor(detected_at: str, incident_id: str) -> str:
-    """Encode an incident pagination cursor from (detected_at, incident_id)."""
-    raw = json.dumps([detected_at, incident_id], separators=(",", ":")).encode("utf-8")
-    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
-
-
-def decode_incident_cursor(cursor: str) -> tuple[str, str]:
-    """Decode and validate an incident pagination cursor into (detected_at, incident_id)."""
-    if (
-        not isinstance(cursor, str)
-        or not cursor
-        or len(cursor) > _MAX_INCIDENT_CURSOR_LEN
-        or not _INCIDENT_CURSOR_RE.fullmatch(cursor)
-    ):
-        raise ValueError("Invalid incident pagination cursor")
-    padded = cursor + "=" * (-len(cursor) % 4)
-    try:
-        decoded = base64.urlsafe_b64decode(padded.encode("ascii"))
-        parsed = json.loads(decoded.decode("utf-8"))
-    except (binascii.Error, UnicodeDecodeError, ValueError) as exc:
-        raise ValueError("Invalid incident pagination cursor") from exc
-    if (
-        not isinstance(parsed, list)
-        or len(parsed) != 2
-        or not all(isinstance(part, str) and part for part in parsed)
-    ):
-        raise ValueError("Invalid incident pagination cursor")
-    return parsed[0], parsed[1]
-
-
-@dataclass(frozen=True, slots=True)
-class IncidentQuery:
-    """Validated filter and pagination parameters for listing Security Incidents."""
-
-    app_id: str | None
-    ledger_id: str | None
-    stream_key: str | None
-    halted: bool | None
-    limit: int
-    offset: int
-    cursor: str | None
-    cursor_key: tuple[str, str] | None
-
-
-def validate_incident_query(
-    *,
-    app_id: str | None = None,
-    ledger_id: str | None = None,
-    stream_key: str | None = None,
-    halted: bool | None = None,
-    limit: int = 100,
-    offset: int = 0,
-    cursor: str | None = None,
-) -> IncidentQuery:
-    """Validate incident filters and offset/cursor pagination arguments."""
-    clean_app = validate_identifier(app_id, field_name="app_id") if app_id is not None else None
-    clean_ledger = (
-        validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
-        if ledger_id is not None
-        else None
-    )
-    clean_stream = (
-        validate_identifier(stream_key, field_name="stream_key") if stream_key is not None else None
-    )
-    if halted is not None and not isinstance(halted, bool):
-        raise ValueError("halted must be a boolean")
-    validate_pos_int("limit", limit)
-    if not _is_strict_int(offset) or offset < 0:
-        raise ValueError("offset must be >= 0")
-    cursor_key: tuple[str, str] | None = None
-    if cursor is not None:
-        if offset > 0:
-            raise ValueError("Cannot specify both cursor and offset")
-        cursor_key = decode_incident_cursor(cursor)
-    return IncidentQuery(
-        app_id=clean_app,
-        ledger_id=clean_ledger,
-        stream_key=clean_stream,
-        halted=halted,
-        limit=limit,
-        offset=offset,
-        cursor=cursor,
-        cursor_key=cursor_key,
-    )
-
-
 def halt_stream_id(incident: SecurityIncident) -> tuple[str, str, str] | None:
     """Return (app_id, ledger_id, stream_key) iff incident is a Halt Marker for one Stream."""
     if incident.halted and incident.app_id and incident.ledger_id and incident.stream_key:
@@ -766,6 +698,7 @@ class BaseCheckpointStorage(ABC):
         return out
 
     async def put_incident(self, incident: SecurityIncident) -> None:
+        encode_incident_cursor(incident.detected_at, incident.incident_id)
         await self._raw_put_incident(incident, halt_stream_id(incident))
 
     async def list_incidents(self, limit: int | None = 100) -> list[SecurityIncident]:
@@ -777,8 +710,101 @@ class BaseCheckpointStorage(ABC):
                 await self._raw_list_incidents(limit), SecurityIncident, "incident"
             )
         ]
-        out.sort(key=lambda i: (i.detected_at, i.incident_id), reverse=True)
+        out.sort(key=lambda i: incident_sort_key(i.detected_at, i.incident_id), reverse=True)
         return out[:limit] if limit is not None else out
+
+    async def _raw_list_incident_index(self) -> list[IncidentIndexEntry] | None:
+        return None
+
+    async def _raw_fetch_incidents(self, keys: Sequence[Any]) -> Iterable[tuple[Any, Any]]:
+        return ()
+
+    async def _cache_hydrated_incident(self, key: Any, entry: IncidentIndexEntry | None) -> None:
+        return None
+
+    async def _hydrate_incident_index(
+        self, entries: list[IncidentIndexEntry], *, only_inexact: bool = False
+    ) -> list[IncidentIndexEntry]:
+        missing_keys = [
+            e.storage_key
+            for e in entries
+            if (not e.exact_key if only_inexact else not e.has_metadata)
+        ]
+        if not missing_keys:
+            return entries
+        missing_set = set(missing_keys)
+        fetched = await self._raw_fetch_incidents(missing_keys)
+        hydrated: dict[Any, IncidentIndexEntry] = {}
+        for k, inc in self._iter_models(fetched, SecurityIncident, "incident"):
+            idx = incident_index_entry(k, inc)
+            hydrated[k] = idx
+            await self._cache_hydrated_incident(k, idx)
+        for k in missing_keys:
+            if k not in hydrated:
+                await self._cache_hydrated_incident(k, None)
+        return [
+            hydrated[e.storage_key] if e.storage_key in missing_set else e
+            for e in entries
+            if e.storage_key not in missing_set or e.storage_key in hydrated
+        ]
+
+    async def query_incidents(self, query: IncidentQuery) -> SecurityIncidentPage:
+        """Filter and paginate incidents using lightweight index metadata when supported.
+
+        `total` and `has_more` are index-backed and may count undiscovered corrupt records
+        on cold replicas until those records are fetched (preserving O(limit) reads).
+        """
+        entries = await self._raw_list_incident_index()
+        if entries is None:
+            return paginate_incidents(await self.list_incidents(limit=None), query)
+        if query.has_filters:
+            entries = [
+                e
+                for e in await self._hydrate_incident_index(entries)
+                if matches_incident_query(e, query)
+            ]
+        else:
+            entries = await self._hydrate_incident_index(entries, only_inexact=True)
+        entries.sort(key=lambda e: incident_sort_key(e.detected_at, e.incident_id), reverse=True)
+        total = len(entries)
+        window = (
+            [
+                e
+                for e in entries
+                if incident_sort_key(e.detected_at, e.incident_id) < query.cursor_key
+            ]
+            if query.cursor_key is not None
+            else entries[query.offset :]
+        )
+        items: list[SecurityIncident] = []
+        pos = 0
+        while len(items) < query.limit and pos < len(window):
+            need = query.limit - len(items)
+            batch = window[pos : pos + need]
+            pos += len(batch)
+            raw_batch = await self._raw_fetch_incidents([e.storage_key for e in batch])
+            decoded = list(self._iter_models(raw_batch, SecurityIncident, "incident"))
+            valid_keys = {k for k, _ in decoded}
+            for e in batch:
+                if e.storage_key not in valid_keys:
+                    await self._cache_hydrated_incident(e.storage_key, None)
+                    total = max(len(items), total - 1)
+            decoded.sort(
+                key=lambda pair: incident_sort_key(pair[1].detected_at, pair[1].incident_id),
+                reverse=True,
+            )
+            items.extend(inc for _, inc in decoded)
+        has_more = pos < len(window)
+        next_cursor = next_incident_cursor(items, has_more=has_more)
+        return SecurityIncidentPage(
+            items=items,
+            total=total,
+            limit=query.limit,
+            offset=query.offset,
+            cursor=query.cursor,
+            next_cursor=next_cursor,
+            has_more=has_more,
+        )
 
     async def get_halt(
         self, app_id: str, ledger_id: str, stream_key: str

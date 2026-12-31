@@ -1,47 +1,42 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import logging
 import re
 import threading
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from typing import Any, Self, cast
+from typing import Any
 from urllib.parse import urlparse
 
 from cryptography.hazmat.primitives.asymmetric import ec
 
 from dapr_ledger._internal import close_resource, close_resources, validate_pos_float
-from dapr_ledger.errors import (
-    BlobAlreadyExistsError,
-    KeyNotFoundError,
-    KeyResolutionTransientError,
-    PreconditionFailedError,
-    StorageUnavailableError,
+from dapr_ledger.azure_blob import (
+    DEFAULT_BLOB_CONCURRENCY as DEFAULT_BLOB_CONCURRENCY,
 )
-from dapr_ledger.models import (
-    CheckpointRecord,
-    LedgerPolicyMarker,
-    LedgerPolicyRecord,
-    SecurityIncident,
-    StreamCursor,
+from dapr_ledger.azure_blob import (
+    AzureBlobCheckpointStorage as AzureBlobCheckpointStorage,
 )
-from dapr_ledger.storage import (
-    LEDGER_POLICY_MARKERS,
-    BaseCheckpointStorage,
-    checkpoint_blob_name,
-    cursor_blob_name,
-    halt_blob_name,
-    incident_blob_name,
-    policy_blob_name,
-    select_latest_checkpoint_blob,
-    stream_blob_prefix,
+from dapr_ledger.azure_blob import (
+    AzureBlobClient as AzureBlobClient,
 )
+from dapr_ledger.azure_blob import (
+    _close_on_init_error as _close_on_init_error,
+)
+from dapr_ledger.azure_blob import (
+    if_not_modified_match_condition as if_not_modified_match_condition,
+)
+from dapr_ledger.azure_blob import (
+    is_azure_error as is_azure_error,
+)
+from dapr_ledger.azure_blob import (
+    is_blob_conflict as is_blob_conflict,
+)
+from dapr_ledger.errors import KeyNotFoundError, KeyResolutionTransientError
 
 logger = logging.getLogger(__name__)
-DEFAULT_BLOB_CONCURRENCY = 16
 _KV_SEGMENT_RE = re.compile(r"\A[A-Za-z0-9_-]{1,128}\Z")
 
 
@@ -55,62 +50,6 @@ def _require_azure_keyvault():
             'Azure Key Vault support requires the "azure" extra: pip install "dapr-ledger[azure]"'
         ) from exc
     return DefaultAzureCredential, KeyClient, CryptographyClient, SignatureAlgorithm
-
-
-def is_azure_error(exc: Exception, *names: str) -> bool:
-    """Return True if exc matches any named Azure SDK exception class."""
-    try:
-        from azure.core import exceptions as azure_exceptions
-
-        for name in names:
-            cls = getattr(azure_exceptions, name, None)
-            if isinstance(cls, type) and isinstance(exc, cls):
-                return True
-    except ImportError:
-        pass
-    return any(base.__name__ in names for base in type(exc).__mro__)
-
-
-def is_blob_conflict(exc: Exception) -> bool:
-    """Return True if exc represents an Azure Blob precondition or already-exists conflict."""
-    return (
-        is_azure_error(exc, "ResourceExistsError", "ResourceModifiedError")
-        or (
-            is_azure_error(exc, "HttpResponseError")
-            and getattr(exc, "status_code", None) in (409, 412)
-        )
-        or "BlobAlreadyExists" in str(exc)
-        or "ConditionNotMet" in str(exc)
-    )
-
-
-def _close_on_init_error(*objs: Any) -> None:
-    for obj in objs:
-        if obj is None:
-            continue
-        close_fn = getattr(obj, "close", None)
-        if not callable(close_fn):
-            continue
-        try:
-            res = close_fn()
-            if inspect.isawaitable(res):
-                try:
-                    loop = asyncio.get_running_loop()
-                    loop.create_task(cast(Any, res))
-                except RuntimeError:
-                    asyncio.run(cast(Any, res))
-        except Exception as exc:
-            logger.debug("Ignoring close error during init cleanup: %s", exc)
-
-
-def if_not_modified_match_condition() -> Any:
-    """Return Azure MatchConditions.IfNotModified, or a string fallback without azure-core."""
-    try:
-        from azure.core import MatchConditions
-
-        return MatchConditions.IfNotModified
-    except ImportError:
-        return "IfNotModified"
 
 
 def _jwk_to_ec_public_key(kv_key: Any, key_id: str) -> ec.EllipticCurvePublicKey:
@@ -270,6 +209,16 @@ class AzureKeyVaultSigner:
             and (now - self._last_checked) < self._refresh_interval_seconds
         )
 
+    async def _close_retired_crypto(self, state: _SignerKeyState) -> None:
+        try:
+            await close_resource(state.crypto)
+        except Exception as exc:
+            logger.warning(
+                "Failed closing retired Azure Key Vault crypto client for %s: %s",
+                state.key_id,
+                exc,
+            )
+
     async def reload(self, *, force: bool = False) -> bool:
         """Refresh the active signing key version from Azure Key Vault when changed.
 
@@ -313,7 +262,7 @@ class AzureKeyVaultSigner:
                     self._retired_states.add(old_state)
             logger.info("Rotated AzureKeyVaultSigner key from %s to %s", old_state.key_id, new_kid)
             if close_now:
-                await close_resource(old_state.crypto)
+                await self._close_retired_crypto(old_state)
             return True
 
     async def sign_with_metadata(self, digest: bytes) -> tuple[bytes, str, str]:
@@ -344,7 +293,7 @@ class AzureKeyVaultSigner:
                 if close_retired:
                     self._retired_states.discard(state)
             if close_retired:
-                await close_resource(state.crypto)
+                await self._close_retired_crypto(state)
 
     async def sign(self, digest: bytes) -> bytes:
         sig, _, _ = await self.sign_with_metadata(digest)
@@ -506,381 +455,3 @@ class AzureKeyVaultKeyResolver:
         clients = list(self._clients.values())
         self._clients.clear()
         await close_resources(*clients, self._credential)
-
-
-def _open_blob_service_client(
-    *,
-    connection_string: str | None,
-    account_url: str | None,
-    blob_service_client: Any,
-    caller_name: str,
-) -> tuple[Any, Any, bool]:
-    if blob_service_client is not None:
-        return blob_service_client, None, False
-    try:
-        from azure.storage.blob.aio import BlobServiceClient
-    except ImportError as exc:
-        raise ImportError(
-            f'{caller_name} requires the "azure" extra: pip install "dapr-ledger[azure]"'
-        ) from exc
-    if connection_string:
-        return BlobServiceClient.from_connection_string(connection_string), None, True
-    if account_url:
-        from azure.identity.aio import DefaultAzureCredential
-
-        credential = DefaultAzureCredential()
-        try:
-            service = BlobServiceClient(account_url=account_url, credential=credential)
-        except BaseException:
-            _close_on_init_error(credential)
-            raise
-        return service, credential, True
-    raise ValueError("Either connection_string, account_url, or blob_service_client is required")
-
-
-class AzureBlobClient:
-    """Deep Azure Blob helper owning client lifecycle, concurrency, and error mapping."""
-
-    def __init__(
-        self,
-        *,
-        connection_string: str | None = None,
-        account_url: str | None = None,
-        blob_service_client: Any = None,
-        concurrency: int = DEFAULT_BLOB_CONCURRENCY,
-        caller_name: str = "AzureBlobClient",
-    ) -> None:
-        if concurrency < 1:
-            raise ValueError("concurrency must be >= 1")
-        self._service, self._credential, self._owns_service = _open_blob_service_client(
-            connection_string=connection_string,
-            account_url=account_url,
-            blob_service_client=blob_service_client,
-            caller_name=caller_name,
-        )
-        self.concurrency = concurrency
-
-    @property
-    def service(self) -> Any:
-        """Return the underlying BlobServiceClient for container-level operations."""
-        return self._service
-
-    async def close(self) -> None:
-        """Close owned Azure client/credential resources, leaving injected clients open."""
-        await close_resources(self._service if self._owns_service else None, self._credential)
-
-    async def __aenter__(self) -> Self:
-        return self
-
-    async def __aexit__(self, *_: object) -> None:
-        await self.close()
-
-    async def ensure_container(self, container_name: str) -> None:
-        """Create a container idempotently, mapping unexpected errors to StorageUnavailableError."""
-        container = self._service.get_container_client(container_name)
-        try:
-            await container.create_container()
-        except Exception as exc:
-            if not is_azure_error(exc, "ResourceExistsError"):
-                raise StorageUnavailableError(f"Azure container create failed: {exc}") from exc
-
-    async def download_blob_with_etag(
-        self, container_name: str, blob_name: str, *, label: str = "blob"
-    ) -> tuple[bytes | None, str | None]:
-        """Download a blob's bytes and ETag, returning (None, None) when absent."""
-        blob = self._service.get_blob_client(container_name, blob_name)
-        try:
-            stream = await blob.download_blob()
-            raw = await stream.readall()
-            etag = getattr(getattr(stream, "properties", None), "etag", None)
-            return raw, str(etag) if etag is not None else None
-        except Exception as exc:
-            if is_azure_error(exc, "ResourceNotFoundError"):
-                return None, None
-            raise StorageUnavailableError(f"Failed reading {label}: {exc}") from exc
-
-    async def download_blob(
-        self, container_name: str, blob_name: str, *, label: str = "blob"
-    ) -> bytes | None:
-        """Download a blob's bytes, returning None when absent."""
-        raw, _ = await self.download_blob_with_etag(container_name, blob_name, label=label)
-        return raw
-
-    async def list_blob_names(
-        self,
-        container_name: str,
-        prefix: str,
-        *,
-        label: str = "blobs",
-        ignore_missing_container: bool = False,
-    ) -> list[str]:
-        """List blob names matching `prefix`."""
-        container = self._service.get_container_client(container_name)
-        names: list[str] = []
-        try:
-            async for props in container.list_blobs(name_starts_with=prefix):
-                names.append(props.name)
-        except Exception as exc:
-            if ignore_missing_container and is_azure_error(exc, "ResourceNotFoundError"):
-                return []
-            raise StorageUnavailableError(f"Failed listing {label}: {exc}") from exc
-        return names
-
-    async def download_blobs_with_prefix(
-        self,
-        container_name: str,
-        prefix: str,
-        *,
-        label: str = "blobs",
-        limit: int | None = None,
-        sort: bool = True,
-        reverse: bool = False,
-        ignore_missing_container: bool = False,
-        ignore_missing_blob: bool = False,
-    ) -> list[tuple[str, bytes | None]]:
-        """List blobs under `prefix` and download them concurrently."""
-        names = await self.list_blob_names(
-            container_name,
-            prefix,
-            label=label,
-            ignore_missing_container=ignore_missing_container,
-        )
-        if reverse:
-            names.sort(reverse=True)
-        elif sort:
-            names.sort()
-        target = names[:limit] if limit is not None else names
-        if not target:
-            return []
-        sem = asyncio.Semaphore(self.concurrency)
-
-        async def _download(name: str) -> bytes | None:
-            blob = self._service.get_blob_client(container_name, name)
-            async with sem:
-                try:
-                    stream = await blob.download_blob()
-                    return await stream.readall()
-                except Exception as exc:
-                    if ignore_missing_blob and is_azure_error(exc, "ResourceNotFoundError"):
-                        return None
-                    raise StorageUnavailableError(f"Failed reading blob {name}: {exc}") from exc
-
-        blobs = await asyncio.gather(*(_download(n) for n in target))
-        return list(zip(target, blobs, strict=True))
-
-    async def upload_blob_if_absent(
-        self, container_name: str, blob_name: str, data: bytes, *, label: str = "blob"
-    ) -> None:
-        """Upload a blob only if absent, mapping conflicts to BlobAlreadyExistsError."""
-        blob = self._service.get_blob_client(container_name, blob_name)
-        try:
-            await blob.upload_blob(data, overwrite=False, if_none_match="*")
-        except Exception as exc:
-            if is_blob_conflict(exc):
-                raise BlobAlreadyExistsError(f"{label} already exists: {blob_name}") from exc
-            raise StorageUnavailableError(f"Failed writing {label}: {exc}") from exc
-
-    async def upload_blob_with_etag(
-        self,
-        container_name: str,
-        blob_name: str,
-        data: bytes,
-        etag: str | None,
-        *,
-        label: str = "blob",
-    ) -> None:
-        """Upload a blob conditionally using if-none-match or ETag match."""
-        blob = self._service.get_blob_client(container_name, blob_name)
-        try:
-            if etag is None:
-                await blob.upload_blob(data, overwrite=False, if_none_match="*")
-            else:
-                await blob.upload_blob(
-                    data,
-                    overwrite=True,
-                    etag=etag,
-                    match_condition=if_not_modified_match_condition(),
-                )
-        except Exception as exc:
-            if is_blob_conflict(exc):
-                raise PreconditionFailedError(f"{label} ETag conflict for {blob_name}") from exc
-            raise StorageUnavailableError(f"Failed writing {label}: {exc}") from exc
-
-
-class AzureBlobCheckpointStorage(BaseCheckpointStorage):
-    """Three-container Azure Blob Storage adapter (checkpoints, incidents, mutable state)."""
-
-    def __init__(
-        self,
-        *,
-        connection_string: str | None = None,
-        account_url: str | None = None,
-        checkpoints_container: str = "checkpoints",
-        incidents_container: str = "incidents",
-        state_container: str = "receiver-state",
-        blob_service_client: Any = None,
-    ) -> None:
-        if len({checkpoints_container, incidents_container, state_container}) != 3:
-            raise ValueError(
-                "checkpoints_container, incidents_container, and state_container must be distinct"
-            )
-        self._blobs = AzureBlobClient(
-            connection_string=connection_string,
-            account_url=account_url,
-            blob_service_client=blob_service_client,
-            caller_name="AzureBlobCheckpointStorage",
-        )
-        self._checkpoints_container = checkpoints_container
-        self._incidents_container = incidents_container
-        self._state_container = state_container
-
-    async def close(self) -> None:
-        await self._blobs.close()
-
-    async def __aenter__(self) -> Self:
-        return self
-
-    async def __aexit__(self, *_: object) -> None:
-        await self.close()
-
-    async def ensure_containers(self) -> None:
-        for container_name in (
-            self._checkpoints_container,
-            self._incidents_container,
-            self._state_container,
-        ):
-            await self._blobs.ensure_container(container_name)
-
-    async def _raw_get_checkpoint(
-        self, app_id: str, ledger_id: str, stream_key: str, version: int
-    ) -> bytes | None:
-        return await self._blobs.download_blob(
-            self._checkpoints_container,
-            checkpoint_blob_name(app_id, ledger_id, stream_key, version),
-            label="checkpoint",
-        )
-
-    async def _raw_get_latest_checkpoint(
-        self, app_id: str, ledger_id: str, stream_key: str
-    ) -> tuple[int, bytes | None] | None:
-        prefix = stream_blob_prefix(app_id, ledger_id, stream_key)
-        names = await self._blobs.list_blob_names(
-            self._checkpoints_container, prefix, label="checkpoints"
-        )
-        selected = select_latest_checkpoint_blob(names, app_id, ledger_id, stream_key)
-        if selected is None:
-            return None
-        best_ver, best_name = selected
-        raw = await self._blobs.download_blob(
-            self._checkpoints_container, best_name, label=f"checkpoint {best_name}"
-        )
-        return (best_ver, raw) if raw is not None else None
-
-    async def put_checkpoint_if_absent(self, record: CheckpointRecord) -> None:
-        name = checkpoint_blob_name(
-            record.entry.app_id,
-            record.entry.ledger_id,
-            record.entry.stream_key,
-            record.entry.version,
-        )
-        await self._blobs.upload_blob_if_absent(
-            self._checkpoints_container,
-            name,
-            record.model_dump_json().encode("utf-8"),
-            label="checkpoint",
-        )
-
-    async def _raw_get_cursor(
-        self, app_id: str, ledger_id: str, stream_key: str
-    ) -> tuple[bytes | None, str | None]:
-        return await self._blobs.download_blob_with_etag(
-            self._state_container, cursor_blob_name(app_id, ledger_id, stream_key), label="cursor"
-        )
-
-    async def put_cursor(self, cursor: StreamCursor, etag: str | None) -> None:
-        name = cursor_blob_name(cursor.app_id, cursor.ledger_id, cursor.stream_key)
-        await self._blobs.upload_blob_with_etag(
-            self._state_container,
-            name,
-            cursor.model_dump_json().encode("utf-8"),
-            etag,
-            label="cursor",
-        )
-
-    async def _raw_list_cursors(self) -> list[tuple[str, bytes | None]]:
-        return await self._blobs.download_blobs_with_prefix(
-            self._state_container, "cursors/", label="cursors", sort=False, ignore_missing_blob=True
-        )
-
-    async def _raw_put_incident(
-        self, incident: SecurityIncident, halt_stream: tuple[str, str, str] | None
-    ) -> None:
-        payload = incident.model_dump_json().encode("utf-8")
-        try:
-            await self._blobs.upload_blob_if_absent(
-                self._incidents_container,
-                incident_blob_name(incident.detected_at, incident.incident_id),
-                payload,
-                label="incident",
-            )
-        except BlobAlreadyExistsError:
-            pass
-        if halt_stream is not None:
-            try:
-                await self._blobs.upload_blob_if_absent(
-                    self._incidents_container,
-                    halt_blob_name(*halt_stream),
-                    payload,
-                    label="halt marker",
-                )
-            except BlobAlreadyExistsError:
-                pass
-
-    async def _raw_get_halt(self, app_id: str, ledger_id: str, stream_key: str) -> bytes | None:
-        return await self._blobs.download_blob(
-            self._incidents_container,
-            halt_blob_name(app_id, ledger_id, stream_key),
-            label="halt marker",
-        )
-
-    async def _raw_list_halts(self) -> list[tuple[str, bytes | None]]:
-        return await self._blobs.download_blobs_with_prefix(
-            self._incidents_container, "halts/", label="halts", sort=False, ignore_missing_blob=True
-        )
-
-    async def _raw_list_incidents(self, limit: int | None) -> list[tuple[str, bytes | None]]:
-        return await self._blobs.download_blobs_with_prefix(
-            self._incidents_container,
-            "incidents/",
-            label="incidents",
-            limit=limit,
-            reverse=True,
-            ignore_missing_blob=True,
-        )
-
-    async def put_ledger_policy_if_absent(self, record: LedgerPolicyRecord) -> None:
-        try:
-            await self._blobs.upload_blob_if_absent(
-                self._incidents_container,
-                policy_blob_name(record.app_id, record.ledger_id, record.marker),
-                record.model_dump_json().encode("utf-8"),
-                label="ledger policy",
-            )
-        except BlobAlreadyExistsError:
-            pass
-
-    async def _raw_get_ledger_policy(
-        self, app_id: str, ledger_id: str
-    ) -> dict[LedgerPolicyMarker, bytes | None]:
-        sem = asyncio.Semaphore(len(LEDGER_POLICY_MARKERS))
-
-        async def _get(marker: LedgerPolicyMarker) -> bytes | None:
-            async with sem:
-                return await self._blobs.download_blob(
-                    self._incidents_container,
-                    policy_blob_name(app_id, ledger_id, marker),
-                    label="ledger policy",
-                )
-
-        raws = await asyncio.gather(*(_get(marker) for marker in LEDGER_POLICY_MARKERS))
-        return dict(zip(LEDGER_POLICY_MARKERS, raws, strict=True))

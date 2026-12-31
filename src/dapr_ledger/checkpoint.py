@@ -5,7 +5,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from typing import Any, Literal, cast
 
-from dapr_ledger._internal import KeyedAsyncLock, _cap_str
+from dapr_ledger._internal import KeyedAsyncLock, _cap_str, paginate_incidents
 from dapr_ledger.allowlist import AllowlistPolicy
 from dapr_ledger.attestation import AttestationEvaluator
 from dapr_ledger.errors import (
@@ -32,11 +32,7 @@ from dapr_ledger.models import (
 )
 from dapr_ledger.receiver_policy import ReceiverChainResetSeal
 from dapr_ledger.signing import KeyResolver
-from dapr_ledger.storage import (
-    CheckpointStorage,
-    encode_incident_cursor,
-    validate_incident_query,
-)
+from dapr_ledger.storage import CheckpointStorage, validate_incident_query
 from dapr_ledger.verification import (
     IncomingResult,
     RejectedEvent,
@@ -555,39 +551,10 @@ class CheckpointReceiver:
             offset=offset,
             cursor=cursor,
         )
-        incidents = await self._storage.list_incidents(limit=None)
-        filtered = [
-            inc
-            for inc in incidents
-            if (q.app_id is None or inc.app_id == q.app_id)
-            and (q.ledger_id is None or inc.ledger_id == q.ledger_id)
-            and (q.stream_key is None or inc.stream_key == q.stream_key)
-            and (q.halted is None or inc.halted is q.halted)
-        ]
-        total = len(filtered)
-        if q.cursor_key is not None:
-            remaining = [
-                inc for inc in filtered if (inc.detected_at, inc.incident_id) < q.cursor_key
-            ]
-            page = remaining[: q.limit]
-            has_more = len(remaining) > len(page)
-        else:
-            page = filtered[q.offset : q.offset + q.limit]
-            has_more = (q.offset + len(page)) < total
-        next_cursor = (
-            encode_incident_cursor(page[-1].detected_at, page[-1].incident_id)
-            if has_more and page
-            else None
-        )
-        return SecurityIncidentPage(
-            items=page,
-            total=total,
-            limit=q.limit,
-            offset=q.offset,
-            cursor=q.cursor,
-            next_cursor=next_cursor,
-            has_more=has_more,
-        )
+        query_fn = getattr(self._storage, "query_incidents", None)
+        if callable(query_fn):
+            return await query_fn(q)
+        return paginate_incidents(await self._storage.list_incidents(limit=None), q)
 
     async def get_metrics(self) -> MetricsSummary:
         await self._policy_seal.sync_seals()

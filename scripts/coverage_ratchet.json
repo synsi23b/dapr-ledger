@@ -13,6 +13,7 @@
         "src/dapr_ledger/allowlist.py": 100.0,
         "src/dapr_ledger/attestation.py": 100.0,
         "src/dapr_ledger/azure.py": 100.0,
+        "src/dapr_ledger/azure_blob.py": 100.0,
         "src/dapr_ledger/checkpoint.py": 100.0,
         "src/dapr_ledger/config.py": 100.0,
         "src/dapr_ledger/dapr_http.py": 100.0,

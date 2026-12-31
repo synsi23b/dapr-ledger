@@ -909,6 +909,90 @@ class TestDaprStateEdgeCases(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await storage.list_stream_heads("bulk"), {})
                 self.assertEqual(len(sidecar.requests) - req_empty, 2)
 
+    async def test_incident_tombstone_recovers_after_ttl(self) -> None:
+        from dapr_ledger._internal import INCIDENT_TOMBSTONE_TTL_SECONDS, validate_incident_query
+
+        sidecar = FakeDaprSidecar()
+        async with sidecar.client() as client:
+            st1 = DaprStateCheckpointStorage("statestore", client=client)
+            key = st1._incident_key("2026-12-05T00:00:00Z", "inc-ttl")
+            idx_key = st1._incidents_index_key()
+            sidecar.items[key] = ({"corrupt": True}, 1)
+            sidecar.items[idx_key] = ([key], 1)
+
+            now = [200.0]
+            with patch("dapr_ledger._internal.time.monotonic", side_effect=lambda: now[0]):
+                with self.assertLogs("dapr_ledger.dapr_state", level="WARNING"):
+                    p_bad = await st1.query_incidents(validate_incident_query(limit=10))
+                self.assertEqual(p_bad.items, [])
+
+                repaired = SecurityIncident(
+                    incident_id="inc-ttl",
+                    detected_at="2026-12-05T00:00:00Z",
+                    reason="repaired",
+                    app_id="app-a",
+                    ledger_id="orders",
+                    stream_key="s1",
+                    halted=False,
+                    raw_event={},
+                )
+                sidecar.items[key] = (repaired.model_dump(mode="json"), 2)
+
+                p_cached = await st1.query_incidents(validate_incident_query(limit=10))
+                self.assertEqual(p_cached.items, [])
+
+                now[0] += INCIDENT_TOMBSTONE_TTL_SECONDS + 1.0
+                p_recovered = await st1.query_incidents(validate_incident_query(limit=10))
+            self.assertEqual([i.incident_id for i in p_recovered.items], ["inc-ttl"])
+
+    async def test_put_incident_first_write_wins_two_instances_and_race(self) -> None:
+        from dapr_ledger._internal import validate_incident_query
+
+        sidecar = FakeDaprSidecar()
+        async with sidecar.client() as client:
+            st1 = DaprStateCheckpointStorage("statestore", client=client)
+            st2 = DaprStateCheckpointStorage("statestore", client=client)
+
+            inc_a = SecurityIncident(
+                incident_id="inc-worm-2",
+                detected_at="2026-12-06T00:00:00Z",
+                reason="first",
+                app_id="app-a",
+                ledger_id="orders",
+                stream_key="s1",
+                halted=False,
+                raw_event={},
+            )
+            inc_b = inc_a.model_copy(update={"app_id": "app-b", "reason": "overwrite"})
+
+            await st1.put_incident(inc_a)
+            await st2.put_incident(inc_b)
+
+            key = st1._incident_key(inc_a.detected_at, inc_a.incident_id)
+            stored_val, _ = sidecar.items[key]
+            self.assertEqual(stored_val["app_id"], "app-a")
+
+            for st in (st1, st2):
+                pa = await st.query_incidents(validate_incident_query(app_id="app-a"))
+                pb = await st.query_incidents(validate_incident_query(app_id="app-b"))
+                self.assertEqual([i.incident_id for i in pa.items], ["inc-worm-2"])
+                self.assertEqual(pa.items[0].app_id, "app-a")
+                self.assertEqual(pb.items, [])
+
+            # Concurrent PreconditionFailedError race on incident save returns False cleanly
+            inc_race = inc_a.model_copy(update={"incident_id": "inc-race"})
+            rkey = st1._incident_key(inc_race.detected_at, inc_race.incident_id)
+            orig_save = st1._http.state_save
+
+            async def _race_incident_save(store_name: str, items: list[dict], **kwargs):
+                if items and items[0]["key"] == rkey:
+                    raise PreconditionFailedError("incident race")
+                await orig_save(store_name, items, **kwargs)
+
+            with patch.object(st1._http, "state_save", _race_incident_save):
+                await st1.put_incident(inc_race)
+            self.assertNotIn(rkey, st1._inc_meta_cache)
+
 
 if __name__ == "__main__":
     unittest.main()

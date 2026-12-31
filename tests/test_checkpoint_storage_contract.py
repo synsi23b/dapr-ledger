@@ -300,6 +300,148 @@ class _CheckpointStorageContractMixin:
             all_inc = await st.list_incidents(limit=None)
         tc.assertEqual([i.incident_id for i in all_inc], ["inc-3", "inc-2", "inc-1"])
 
+        from dapr_ledger._internal import validate_incident_query
+
+        q_page = await st.query_incidents(validate_incident_query(limit=2, offset=0))
+        tc.assertEqual([i.incident_id for i in q_page.items], ["inc-3", "inc-2"])
+        tc.assertTrue(q_page.has_more)
+        q_next = await st.query_incidents(
+            validate_incident_query(limit=2, cursor=q_page.next_cursor)
+        )
+        tc.assertEqual([i.incident_id for i in q_next.items], ["inc-1"])
+        tc.assertFalse(q_next.has_more)
+
+    async def test_incidents_hyphenated_timestamp_ordering_and_cursor_pagination(self) -> None:
+        tc: Any = self
+        st = self.storage
+        await st.ensure_containers()
+        from dapr_ledger._internal import validate_incident_query
+
+        inc_hyphen = _make_incident("inc-hyphen", detected_at="2026-12-01T12-59-00Z")
+        inc_colon = _make_incident("inc-colon", detected_at="2026-12-01T12:00:00Z")
+        await st.put_incident(inc_colon)
+        await st.put_incident(inc_hyphen)
+
+        listed = await st.list_incidents(limit=10)
+        tc.assertEqual(
+            [(i.incident_id, i.detected_at) for i in listed],
+            [
+                ("inc-hyphen", "2026-12-01T12-59-00Z"),
+                ("inc-colon", "2026-12-01T12:00:00Z"),
+            ],
+        )
+
+        page1 = await st.query_incidents(validate_incident_query(limit=1))
+        tc.assertEqual(
+            [(i.incident_id, i.detected_at) for i in page1.items],
+            [("inc-hyphen", "2026-12-01T12-59-00Z")],
+        )
+        tc.assertTrue(page1.has_more)
+        page2 = await st.query_incidents(validate_incident_query(limit=1, cursor=page1.next_cursor))
+        tc.assertEqual(
+            [(i.incident_id, i.detected_at) for i in page2.items],
+            [("inc-colon", "2026-12-01T12:00:00Z")],
+        )
+        tc.assertFalse(page2.has_more)
+
+    async def test_corrupt_newest_incident_tombstoned_across_offsets(self) -> None:
+        tc: Any = self
+        st = self.storage
+        await st.ensure_containers()
+        from dapr_ledger._internal import validate_incident_query
+
+        valid = _make_incident("inc-valid", detected_at="2026-12-01T00:00:00Z")
+        await st.put_incident(valid)
+        await self.inject_raw_incident("2026-12-02T00:00:00Z", "inc-corrupt-new", b"{bad")
+
+        with tc.assertLogs(self.logger_name, level="WARNING"):
+            p0 = await st.query_incidents(validate_incident_query(limit=1, offset=0))
+        tc.assertEqual([i.incident_id for i in p0.items], ["inc-valid"])
+        tc.assertEqual(p0.total, 1)
+        tc.assertFalse(p0.has_more)
+
+        p1 = await st.query_incidents(validate_incident_query(limit=1, offset=1))
+        tc.assertEqual(p1.items, [])
+        tc.assertEqual(p1.total, 1)
+        tc.assertFalse(p1.has_more)
+
+    async def test_put_incident_first_write_wins(self) -> None:
+        tc: Any = self
+        st = self.storage
+        await st.ensure_containers()
+        from dapr_ledger._internal import validate_incident_query
+
+        first = _make_incident(
+            "inc-worm",
+            detected_at="2026-12-03T00:00:00Z",
+            app_id="app-a",
+        )
+        second = _make_incident(
+            "inc-worm",
+            detected_at="2026-12-03T00:00:00Z",
+            app_id="app-b",
+        )
+        await st.put_incident(first)
+        await st.put_incident(second)
+
+        page_a = await st.query_incidents(validate_incident_query(app_id="app-a"))
+        page_b = await st.query_incidents(validate_incident_query(app_id="app-b"))
+        tc.assertEqual([i.incident_id for i in page_a.items], ["inc-worm"])
+        tc.assertEqual(page_a.items[0].app_id, "app-a")
+        tc.assertEqual(page_b.items, [])
+
+    async def test_incident_cursor_constraints_and_oversized_raw_record_skipped(self) -> None:
+        tc: Any = self
+        st = self.storage
+        await st.ensure_containers()
+        from pydantic import ValidationError
+
+        from dapr_ledger._internal import validate_incident_query
+
+        for bad_id, bad_dt in (
+            ("x" * 400, "2026-12-02T00:00:00Z"),
+            ("", "2026-12-02T00:00:00Z"),
+            ("inc-empty-dt", ""),
+        ):
+            with tc.assertRaises(ValidationError):
+                _make_incident(bad_id, detected_at=bad_dt)
+
+        mutated = _make_incident("inc-mutated", detected_at="2026-12-02T00:00:00Z")
+        mutated.incident_id = "x" * 400
+        with tc.assertRaises(ValueError):
+            await st.put_incident(mutated)
+        tc.assertEqual(await st.list_incidents(limit=10), [])
+
+        normal = _make_incident("inc-normal", detected_at="2026-12-01T00:00:00Z")
+        await st.put_incident(normal)
+
+        oversized_id = "x" * 400
+        oversized_dt = "2026-12-02T00:00:00Z"
+        oversized_raw = json.dumps(
+            {
+                "incident_id": oversized_id,
+                "detected_at": oversized_dt,
+                "reason": "legacy",
+                "app_id": "app1",
+                "ledger_id": "orders",
+                "stream_key": "s1",
+                "halted": False,
+                "raw_event": {},
+            }
+        ).encode("utf-8")
+        await self.inject_raw_incident(oversized_dt, oversized_id, oversized_raw)
+
+        with tc.assertLogs(self.logger_name, level="WARNING"):
+            listed = await st.list_incidents(limit=10)
+        tc.assertEqual([i.incident_id for i in listed], ["inc-normal"])
+
+        with tc.assertLogs(self.logger_name, level="WARNING"):
+            q_page = await st.query_incidents(validate_incident_query(limit=1, offset=0))
+        tc.assertEqual([i.incident_id for i in q_page.items], ["inc-normal"])
+        tc.assertEqual(q_page.total, 1)
+        tc.assertFalse(q_page.has_more)
+        tc.assertIsNone(q_page.next_cursor)
+
     async def test_halts_identity_first_write_wins_and_canonical_sorting(self) -> None:
         tc: Any = self
         st = self.storage
@@ -464,7 +606,13 @@ class TestFileCheckpointStorageContract(
         st = self.storage.incidents_path.stat()
         self.storage._inc_log._indexed_size = st.st_size
         self.storage._inc_log._inode = st.st_ino
-        self.storage._inc_offsets[incident_id] = (f"{detected_at}_{incident_id}", off, length)
+        from dapr_ledger._internal import IncidentIndexEntry
+
+        self.storage._inc_offsets[incident_id] = (
+            IncidentIndexEntry(incident_id, detected_at, incident_id, has_metadata=False),
+            off,
+            length,
+        )
 
     async def inject_raw_policy(
         self, app_id: str, ledger_id: str, marker: LedgerPolicyMarker, raw: bytes

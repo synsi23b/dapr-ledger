@@ -1953,6 +1953,344 @@ class TestBestEffortAppend(unittest.IsolatedAsyncioTestCase):
                 [("s1", 2), ("s2", 1)],
             )
 
+    async def test_max_tracked_streams_preserves_verify_all_and_inflight_anchors(self) -> None:
+        from dapr_ledger import NullPublisher
+        from dapr_ledger.errors import LedgerRollbackError
+        from dapr_ledger.stream_verifier import StreamVerifier
+
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = InMemoryLedgerStorage()
+            signer = LocalSigner(Path(tmp) / "k.pem")
+            resolver = LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
+            writer = Ledger(
+                app_id="app",
+                ledger_id="orders",
+                stream_key="sk",
+                storage=storage,
+                signer=signer,
+                publisher=NullPublisher(),
+            )
+            await writer.append({"sk": "a", "n": 1}, actor="alice", notes="a1")
+            await writer.append({"sk": "z", "n": 1}, actor="alice", notes="z1")
+            z2 = await writer.append({"sk": "z", "n": 2}, actor="alice", notes="z2")
+            z_docs = list(storage.docs["orders"])
+            # Truncate z back to v1 in storage
+            storage.docs["orders"] = [
+                d for d in z_docs if not (d["stream_key"] == "z" and d["version"] == 2)
+            ]
+
+            verifier = StreamVerifier(
+                storage,
+                app_id="app",
+                ledger_id="orders",
+                key_resolver=resolver,
+                known_heads={"z": (2, z2.entry_hash)},
+                max_tracked_streams=1,
+            )
+            summaries = {s.stream_key: s for s in await verifier.verify_all()}
+            self.assertEqual(summaries["a"].status, "valid")
+            self.assertEqual(summaries["z"].status, "tampered")
+            self.assertTrue(any("rollback:" in r for r in summaries["z"].tamper_reasons))
+
+            # Disappeared stream remembered at audit start is still reported tampered
+            storage.docs["orders"] = [d for d in storage.docs["orders"] if d["stream_key"] != "z"]
+            verifier_gone = StreamVerifier(
+                storage,
+                app_id="app",
+                ledger_id="orders",
+                key_resolver=resolver,
+                known_heads={"z": (2, z2.entry_hash)},
+                max_tracked_streams=1,
+            )
+            gone_summaries = {s.stream_key: s for s in await verifier_gone.verify_all()}
+            self.assertEqual(gone_summaries["z"].status, "tampered")
+            self.assertTrue(any("rollback:" in r for r in gone_summaries["z"].tamper_reasons))
+
+            # In-flight get_history retains captured known_before anchor across LRU eviction
+            storage.docs["orders"] = [
+                d for d in z_docs if not (d["stream_key"] == "z" and d["version"] == 2)
+            ]
+            inflight = StreamVerifier(
+                storage,
+                app_id="app",
+                ledger_id="orders",
+                key_resolver=resolver,
+                known_heads={"z": (2, z2.entry_hash)},
+                max_tracked_streams=1,
+            )
+            orig_get_history = storage.get_history
+
+            def _make_evict_during_read(target: StreamVerifier):
+                async def _evict(ledger_id: str, stream_key: str, **kw: Any):
+                    res = await orig_get_history(ledger_id, stream_key, **kw)
+                    if stream_key == "z":
+                        target._remember_head("a", (1, "a" * 64))
+                    return res
+
+                return _evict
+
+            with patch.object(
+                storage, "get_history", side_effect=_make_evict_during_read(inflight)
+            ):
+                with self.assertRaises(LedgerRollbackError):
+                    await inflight.get_history("z")
+            self.assertNotIn("z", inflight.known_heads)
+
+            # Empty-history path also retains captured known_before anchor across eviction
+            storage.docs["orders"] = [d for d in storage.docs["orders"] if d["stream_key"] != "z"]
+            inflight_empty = StreamVerifier(
+                storage,
+                app_id="app",
+                ledger_id="orders",
+                key_resolver=resolver,
+                known_heads={"z": (2, z2.entry_hash)},
+                max_tracked_streams=1,
+            )
+            with patch.object(
+                storage, "get_history", side_effect=_make_evict_during_read(inflight_empty)
+            ):
+                with self.assertRaises(LedgerRollbackError):
+                    await inflight_empty.get_latest("z")
+            self.assertNotIn("z", inflight_empty.known_heads)
+
+    async def test_anchor_violations_and_fork_after_eviction(self) -> None:
+        from dapr_ledger import NullPublisher
+        from dapr_ledger._internal import anchor_violations
+        from dapr_ledger.errors import LedgerRollbackError
+        from dapr_ledger.stream_verifier import StreamVerifier
+
+        h_a, h_b, h_c = "a" * 64, "b" * 64, "c" * 64
+        self.assertEqual(anchor_violations((), head=None), [])
+        self.assertEqual(
+            anchor_violations(((2, h_a), (2, h_b)), head=(2, h_b)),
+            ["fork:known_v2_hash_changed"],
+        )
+        self.assertEqual(
+            anchor_violations(((3, h_c), (2, h_a)), head=(2, h_b)),
+            ["fork:known_v2_hash_changed", "rollback:known_v3_got_v2"],
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            signer = LocalSigner(Path(tmp) / "k.pem")
+            resolver = LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
+
+            async def _build_chain(notes_suffix: str, count: int):
+                store = InMemoryLedgerStorage()
+                w = Ledger(
+                    app_id="app",
+                    ledger_id="orders",
+                    stream_key="sk",
+                    storage=store,
+                    signer=signer,
+                    publisher=NullPublisher(),
+                )
+                entries = [
+                    await w.append({"sk": "z", "n": i}, actor="alice", notes=f"{notes_suffix}{i}")
+                    for i in range(1, count + 1)
+                ]
+                return store, entries
+
+            orig_store, orig_entries = await _build_chain("orig-", 2)
+            eq_store, eq_entries = await _build_chain("fork-", 2)
+            hi_store, hi_entries = await _build_chain("hifork-", 3)
+            orig_v2 = (2, orig_entries[1].entry_hash)
+
+            def _make_verifier(
+                store: InMemoryLedgerStorage,
+                *,
+                known: dict[str, tuple[int, str]] | None = None,
+            ) -> StreamVerifier:
+                return StreamVerifier(
+                    store,
+                    app_id="app",
+                    ledger_id="orders",
+                    key_resolver=resolver,
+                    known_heads=known if known is not None else {"z": orig_v2},
+                    max_tracked_streams=1,
+                )
+
+            def _make_evict_and_seed(
+                target: StreamVerifier,
+                store: InMemoryLedgerStorage,
+                seed_head: tuple[int, str],
+                *,
+                seed_verified: bool = False,
+            ):
+                orig = store.get_history
+                done = False
+
+                async def _hook(ledger_id: str, stream_key: str, **kw: Any):
+                    nonlocal done
+                    res = await orig(ledger_id, stream_key, **kw)
+                    if stream_key == "z" and not done:
+                        done = True
+                        target._remember_head("a", (1, "a" * 64))
+                        target._remember_head("z", seed_head)
+                        if seed_verified:
+                            target._remember_verified_head("z", seed_head)
+                    return res
+
+                return _hook
+
+            # Equal-version fork after LRU eviction + cold read: (2, A) -> evict -> (2, B)
+            eq_head = (2, eq_entries[1].entry_hash)
+            for method_name in ("get_history", "get_latest"):
+                v = _make_verifier(eq_store)
+                with patch.object(
+                    eq_store, "get_history", side_effect=_make_evict_and_seed(v, eq_store, eq_head)
+                ):
+                    with self.assertRaises(LedgerRollbackError) as ctx:
+                        await getattr(v, method_name)("z")
+                self.assertIn("fork:known_v2_hash_changed", ctx.exception.reasons)
+
+            v_stream_eq = _make_verifier(eq_store)
+            with patch.object(
+                eq_store,
+                "get_history",
+                side_effect=_make_evict_and_seed(v_stream_eq, eq_store, eq_head),
+            ):
+                res_eq = await v_stream_eq.verify_stream("z")
+            self.assertEqual(res_eq[1].status, "tampered")
+            self.assertEqual(res_eq[1].tamper_reasons.count("fork:known_v2_hash_changed"), 1)
+
+            # Two distinct conflicting v2 anchors against a third v2 hash deduplicate the reason
+            v_stream_dup = _make_verifier(eq_store)
+            with patch.object(
+                eq_store,
+                "get_history",
+                side_effect=_make_evict_and_seed(v_stream_dup, eq_store, (2, "c" * 64)),
+            ):
+                res_dup = await v_stream_dup.verify_stream("z")
+            self.assertEqual(res_dup[1].status, "tampered")
+            self.assertEqual(res_dup[1].tamper_reasons.count("fork:known_v2_hash_changed"), 1)
+
+            v_all_eq = _make_verifier(eq_store)
+            with patch.object(
+                eq_store,
+                "get_history",
+                side_effect=_make_evict_and_seed(v_all_eq, eq_store, eq_head),
+            ):
+                sums_eq = {s.stream_key: s for s in await v_all_eq.verify_all()}
+            self.assertEqual(sums_eq["z"].status, "tampered")
+            self.assertIn("fork:known_v2_hash_changed", sums_eq["z"].tamper_reasons)
+
+            v_guard_eq = _make_verifier(eq_store)
+            with self.assertRaises(LedgerRollbackError) as ctx:
+                await v_guard_eq.guard_heads({"z": eq_head})
+            self.assertTrue(any("fork:known_v2_hash_changed" in r for r in ctx.exception.reasons))
+
+            # Higher-version fork after LRU eviction + cold read: (2, A) -> [(1,X),(2,B),(3,C)]
+            hi_head = (3, hi_entries[2].entry_hash)
+            for method_name, seed_ver in (
+                ("get_history", False),
+                ("get_latest", False),
+                ("get_latest", True),
+            ):
+                v = _make_verifier(hi_store)
+                with patch.object(
+                    hi_store,
+                    "get_history",
+                    side_effect=_make_evict_and_seed(v, hi_store, hi_head, seed_verified=seed_ver),
+                ):
+                    with self.assertRaises(LedgerRollbackError) as ctx:
+                        await getattr(v, method_name)("z")
+                self.assertIn("fork:known_v2_hash_changed", ctx.exception.reasons)
+
+            v_stream_hi = _make_verifier(hi_store)
+            with patch.object(
+                hi_store,
+                "get_history",
+                side_effect=_make_evict_and_seed(v_stream_hi, hi_store, hi_head),
+            ):
+                res_hi = await v_stream_hi.verify_stream("z")
+            self.assertEqual(res_hi[1].status, "tampered")
+            self.assertIn("fork:known_v2_hash_changed", res_hi[1].tamper_reasons)
+
+            v_all_hi = _make_verifier(hi_store)
+            with patch.object(
+                hi_store,
+                "get_history",
+                side_effect=_make_evict_and_seed(v_all_hi, hi_store, hi_head),
+            ):
+                sums_hi = {s.stream_key: s for s in await v_all_hi.verify_all()}
+            self.assertEqual(sums_hi["z"].status, "tampered")
+            self.assertIn("fork:known_v2_hash_changed", sums_hi["z"].tamper_reasons)
+
+            # guard_heads observing forked v2 or stale v1 detects fork:known_v2_hash_changed
+            for observed_head in ((2, hi_entries[1].entry_hash), (1, hi_entries[0].entry_hash)):
+                v_guard_hi = _make_verifier(hi_store)
+                with self.assertRaises(LedgerRollbackError) as ctx:
+                    await v_guard_hi.guard_heads({"z": observed_head})
+                self.assertTrue(
+                    any("fork:known_v2_hash_changed" in r for r in ctx.exception.reasons)
+                )
+
+            # guard_heads with direct conflicting anchors at v2 while observing v3
+            v_guard_conflict = _make_verifier(orig_store, known={"z": orig_v2})
+            orig_confirm = v_guard_conflict._confirm_or_raise
+
+            async def _confirm_with_conflict(sk: str, head: Any, **kw: Any) -> None:
+                v_guard_conflict._remember_head("a", (1, "a" * 64))
+                v_guard_conflict._remember_head("z", (2, hi_entries[1].entry_hash))
+                await orig_confirm(sk, head, **kw)
+
+            with patch.object(
+                v_guard_conflict, "_confirm_or_raise", side_effect=_confirm_with_conflict
+            ):
+                with self.assertRaises(LedgerRollbackError) as ctx:
+                    await v_guard_conflict.guard_heads({"z": hi_head})
+            self.assertTrue(any("fork:known_v2_hash_changed" in r for r in ctx.exception.reasons))
+
+    async def test_snapshot_anchor_retained_across_eviction_on_empty_history(self) -> None:
+        from dapr_ledger import NullPublisher
+        from dapr_ledger.errors import LedgerRollbackError
+        from dapr_ledger.stream_verifier import StreamVerifier
+
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = InMemoryLedgerStorage()
+            signer = LocalSigner(Path(tmp) / "k.pem")
+            resolver = LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
+            writer = Ledger(
+                app_id="app",
+                ledger_id="orders",
+                stream_key="sk",
+                storage=storage,
+                signer=signer,
+                publisher=NullPublisher(),
+            )
+            await writer.append({"sk": "z", "n": 1}, actor="alice", notes="z1")
+            await writer.append({"sk": "z", "n": 2}, actor="alice", notes="z2")
+            await writer.create_snapshot("z")
+            # Wipe entry history while keeping the valid signed v2 snapshot
+            storage.docs["orders"] = []
+
+            for max_attempts in (4, 1):
+                verifier = StreamVerifier(
+                    storage,
+                    app_id="app",
+                    ledger_id="orders",
+                    key_resolver=resolver,
+                    max_tracked_streams=1,
+                    max_read_attempts=max_attempts,
+                )
+                orig_get_history = storage.get_history
+
+                def _make_evict_every_read(
+                    orig: Any = orig_get_history, target: StreamVerifier = verifier
+                ):
+                    async def _evict(ledger_id: str, stream_key: str, **kw: Any):
+                        res = await orig(ledger_id, stream_key, **kw)
+                        if stream_key == "z":
+                            target._remember_head("a", (1, "a" * 64))
+                        return res
+
+                    return _evict
+
+                with patch.object(storage, "get_history", side_effect=_make_evict_every_read()):
+                    with self.assertRaises(LedgerRollbackError) as ctx:
+                        await verifier.get_latest("z")
+                self.assertIn("rollback:known_v2_got_empty", ctx.exception.reasons)
+
 
 if __name__ == "__main__":
     unittest.main()
