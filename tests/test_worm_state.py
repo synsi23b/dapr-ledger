@@ -1038,9 +1038,17 @@ class TestWormState(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(inc)
         assert inc is not None
         self.assertEqual(inc.reason, "version_gap_timeout")
-        # Once reported, TTL eviction can reclaim the stale entry
+        # Once reported, a retry on the same stale stream excludes itself from pruning
         self.assertEqual(list(tracker._ttl_candidates.keys()), [sid])
         now_box[0] = 95.0
+        self.assertIsNone(
+            await tracker.check_gap_timeout(
+                stream_id=sid, expected_version=1, reason="version_gap_timeout", raw_event={}
+            )
+        )
+        self.assertIn(sid, tracker.pending_gaps)
+        # Idle reported entry is reclaimed once pruned after TTL
+        now_box[0] = 130.0
         self.assertEqual(tracker.prune_stale_gaps(), 1)
         self.assertNotIn(sid, tracker.pending_gaps)
         self.assertEqual(tracker._ttl_candidates, {})

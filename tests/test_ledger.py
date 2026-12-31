@@ -2151,7 +2151,18 @@ class TestBestEffortAppend(unittest.IsolatedAsyncioTestCase):
             ):
                 res_eq = await v_stream_eq.verify_stream("z")
             self.assertEqual(res_eq[1].status, "tampered")
-            self.assertIn("fork:known_v2_hash_changed", res_eq[1].tamper_reasons)
+            self.assertEqual(res_eq[1].tamper_reasons.count("fork:known_v2_hash_changed"), 1)
+
+            # Two distinct conflicting v2 anchors against a third v2 hash deduplicate the reason
+            v_stream_dup = _make_verifier(eq_store)
+            with patch.object(
+                eq_store,
+                "get_history",
+                side_effect=_make_evict_and_seed(v_stream_dup, eq_store, (2, "c" * 64)),
+            ):
+                res_dup = await v_stream_dup.verify_stream("z")
+            self.assertEqual(res_dup[1].status, "tampered")
+            self.assertEqual(res_dup[1].tamper_reasons.count("fork:known_v2_hash_changed"), 1)
 
             v_all_eq = _make_verifier(eq_store)
             with patch.object(

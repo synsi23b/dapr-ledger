@@ -594,7 +594,7 @@ class StreamVerifier(Generic[TPayload]):
             if anchor is None:
                 anchor, snap_anchor = await self._resolve_snapshot_anchor(stream_key, known_before)
                 known_before = collect_anchors(known_before, snap_anchor)
-            elif known_before:
+            else:
                 anchor = min((*known_before, anchor), key=lambda a: a[0])
             entries: list[LedgerEntry[TPayload]] | None = None
             if anchor is not None:
