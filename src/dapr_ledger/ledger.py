@@ -42,7 +42,14 @@ from dapr_ledger.outbox import (
 from dapr_ledger.policy import ProducerChainResetSeal
 from dapr_ledger.publisher import EventPublisher
 from dapr_ledger.schema import LedgerSchema, SchemaSpec
-from dapr_ledger.signing import KeyResolver, NoopKeyResolver, NoopSigner, Signer, SignerKeyResolver
+from dapr_ledger.signing import (
+    KeyResolver,
+    NoopKeyResolver,
+    NoopSigner,
+    Signer,
+    SignerKeyResolver,
+    sign_digest,
+)
 from dapr_ledger.storage import LedgerStorage, extract_stored_head
 from dapr_ledger.stream_verifier import StreamHeadRef as StreamHeadRef
 from dapr_ledger.stream_verifier import StreamVerifier
@@ -398,7 +405,7 @@ class Ledger(Generic[TPayload]):
                         "payload": payload_dict,
                     }
                 )
-                sig_bytes = await self._signer.sign(digest)
+                sig_bytes, key_id, algorithm = await sign_digest(self._signer, digest)
                 record = StoredLedgerEntry(
                     app_id=self.app_id,
                     ledger_id=self.ledger_id,
@@ -413,8 +420,8 @@ class Ledger(Generic[TPayload]):
                     timestamp=timestamp_iso,
                     prev_hash=prev_hash,
                     entry_hash=digest.hex(),
-                    key_id=self._signer.key_id,
-                    algorithm=self._signer.algorithm,
+                    key_id=key_id,
+                    algorithm=algorithm,
                     signature=base64.b64encode(sig_bytes).decode("ascii"),
                 )
                 return await self._storage.commit_append_entry(self.ledger_id, record, append_token)
@@ -553,13 +560,13 @@ class Ledger(Generic[TPayload]):
             total_chunks=total_chunks,
         )
         digest = canonical_attestation_digest(data)
-        sig_bytes = await self._signer.sign(digest)
+        sig_bytes, key_id, algorithm = await sign_digest(self._signer, digest)
         return HeadAttestationEvent(
             event_id=digest.hex(),
             attestation=data,
             attestation_hash=digest.hex(),
-            key_id=self._signer.key_id,
-            algorithm=self._signer.algorithm,
+            key_id=key_id,
+            algorithm=algorithm,
             signature=base64.b64encode(sig_bytes).decode("ascii"),
         )
 

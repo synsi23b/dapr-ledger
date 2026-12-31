@@ -5,6 +5,7 @@ import base64
 import hashlib
 import sys
 import tempfile
+import threading
 import unittest
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,6 +30,7 @@ from _fake_azure import (  # noqa: E402
 )
 
 from dapr_ledger._internal import close_resource, close_resources  # noqa: E402
+from dapr_ledger.allowlist import AllowlistPolicy  # noqa: E402
 from dapr_ledger.azure import (  # noqa: E402
     AzureBlobCheckpointStorage,
     AzureBlobClient,
@@ -41,6 +43,7 @@ from dapr_ledger.azure import (  # noqa: E402
     is_azure_error,
     is_blob_conflict,
 )
+from dapr_ledger.checkpoint import CheckpointReceiver  # noqa: E402
 from dapr_ledger.errors import (  # noqa: E402
     BlobAlreadyExistsError,
     KeyNotFoundError,
@@ -48,13 +51,21 @@ from dapr_ledger.errors import (  # noqa: E402
     PreconditionFailedError,
     StorageUnavailableError,
 )
+from dapr_ledger.ledger import Ledger  # noqa: E402
 from dapr_ledger.models import (  # noqa: E402
+    AllowlistConfig,
+    AppAllowlistEntry,
     CheckpointRecord,
     LedgerEntryData,
     SecurityIncident,
     StreamCursor,
 )
-from dapr_ledger.verification import verify_es256_signature  # noqa: E402
+from dapr_ledger.testing import (  # noqa: E402
+    InMemoryCheckpointStorage,
+    InMemoryEventPublisher,
+    InMemoryLedgerStorage,
+)
+from dapr_ledger.verification import verify_es256_signature, verify_stream_snapshot  # noqa: E402
 
 
 class HttpResponseError(Exception):
@@ -824,6 +835,559 @@ class TestAzureBlobStorageProductionAndErrorPaths(unittest.IsolatedAsyncioTestCa
         svc.containers["incidents"][halt_blob_key] = (b"{bad", '"1"')
         with self.assertRaisesRegex(StorageUnavailableError, "Corrupted halt record"):
             await storage.get_halt("orders", "orders_ledger", "ord-1")
+
+
+class _TrackingCryptoClient(_FakeCryptoClient):
+    def __init__(
+        self,
+        priv_key: ec.EllipticCurvePrivateKey,
+        *,
+        on_sign_entered: threading.Event | None = None,
+        release_sign: threading.Event | None = None,
+        entered_count_lock: threading.Lock | None = None,
+        entered_counter: list[int] | None = None,
+    ) -> None:
+        super().__init__(priv_key)
+        self.close_count = 0
+        self._on_sign_entered = on_sign_entered
+        self._release_sign = release_sign
+        self._entered_count_lock = entered_count_lock
+        self._entered_counter = entered_counter
+
+    def sign(self, _algorithm: Any, digest: bytes) -> Any:
+        if self._entered_count_lock is not None and self._entered_counter is not None:
+            with self._entered_count_lock:
+                self._entered_counter[0] += 1
+        if self._on_sign_entered is not None:
+            self._on_sign_entered.set()
+        if self._release_sign is not None:
+            self._release_sign.wait(timeout=5.0)
+        return super().sign(_algorithm, digest)
+
+    def close(self) -> None:
+        self.close_count += 1
+
+
+class _RotatableKeyClient:
+    def __init__(self, active_key: Any, by_version: dict[str, Any] | None = None) -> None:
+        self.active_key = active_key
+        self.by_version: dict[str, Any] = dict(by_version or {})
+        self.calls: list[tuple[str, str | None]] = []
+        self.error: Exception | None = None
+
+    def get_key(self, name: str, *, version: str | None = None) -> Any:
+        self.calls.append((name, version))
+        if version is not None:
+            item = self.by_version.get(version)
+            if item is None:
+                raise ResourceNotFoundError(f"missing {name}/{version}")
+            return item
+        if self.error is not None:
+            raise self.error
+        return self.active_key
+
+
+def _make_kv_key(version: str) -> tuple[str, ec.EllipticCurvePrivateKey, SimpleNamespace]:
+    priv = ec.generate_private_key(ec.SECP256R1())
+    nums = priv.public_key().public_numbers()
+    jwk = _FakeJwk(x=nums.x.to_bytes(32, "big"), y=nums.y.to_bytes(32, "big"))
+    kid = f"https://my-vault.vault.azure.net/keys/signing/{version}"
+    return kid, priv, SimpleNamespace(id=kid, key=jwk)
+
+
+class TestAzureKeyVaultSignerRotation(unittest.IsolatedAsyncioTestCase):
+    async def test_rotation_validation_errors(self) -> None:
+        kid, priv, key_obj = _make_kv_key("v1")
+        kc = _RotatableKeyClient(key_obj)
+
+        for bad_interval in (0, -1.0, True, float("nan"), float("inf")):
+            with self.assertRaisesRegex(ValueError, "refresh_interval_seconds"):
+                AzureKeyVaultSigner(
+                    key_name="signing",
+                    key_client=kc,
+                    crypto_client_factory=lambda _k: _FakeCryptoClient(priv),
+                    refresh_interval_seconds=bad_interval,  # type: ignore[arg-type]
+                )
+
+        with self.assertRaisesRegex(ValueError, "not both"):
+            AzureKeyVaultSigner(
+                key_name="signing",
+                key_client=kc,
+                crypto_client=_FakeCryptoClient(priv),
+                crypto_client_factory=lambda _k: _FakeCryptoClient(priv),
+            )
+
+        with self.assertRaisesRegex(ValueError, "refresh_interval_seconds requires"):
+            AzureKeyVaultSigner(
+                crypto_client=_FakeCryptoClient(priv),
+                key_id=kid,
+                public_key=priv.public_key(),
+                refresh_interval_seconds=5.0,
+            )
+
+        with self.assertRaisesRegex(ValueError, "Injected crypto_client_factory requires"):
+            AzureKeyVaultSigner(
+                key_name="signing",
+                crypto_client_factory=lambda _k: _FakeCryptoClient(priv),
+            )
+
+        with self.assertRaisesRegex(ValueError, "Injected crypto_client_factory requires"):
+            AzureKeyVaultSigner(
+                key_client=kc,
+                crypto_client_factory=lambda _k: _FakeCryptoClient(priv),
+            )
+
+    async def test_static_signer_reload_returns_false(self) -> None:
+        kid, priv, key_obj = _make_kv_key("v1")
+        crypto1 = _TrackingCryptoClient(priv)
+        s1 = AzureKeyVaultSigner(
+            crypto_client=crypto1,
+            key_id=kid,
+            public_key=priv.public_key(),
+        )
+        self.assertIsNone(s1.refresh_interval_seconds)
+        self.assertFalse(await s1.reload())
+        self.assertFalse(await s1.reload(force=True))
+        await s1.close()
+        self.assertEqual(crypto1.close_count, 0)
+
+        kc = _RotatableKeyClient(key_obj)
+        crypto2 = _TrackingCryptoClient(priv)
+        s2 = AzureKeyVaultSigner(key_name="signing", key_client=kc, crypto_client=crypto2)
+        self.assertFalse(await s2.reload())
+        self.assertFalse(await s2.reload(force=True))
+        self.assertEqual(len(kc.calls), 1)
+        await s2.close()
+        self.assertEqual(crypto2.close_count, 0)
+
+    async def test_explicit_reload_rotates_and_closes_idle_client(self) -> None:
+        kid1, priv1, key1 = _make_kv_key("v1")
+        kid2, priv2, key2 = _make_kv_key("v2")
+        keys_by_id = {kid1: priv1, kid2: priv2}
+        created: dict[str, _TrackingCryptoClient] = {}
+
+        def factory(kv_key: Any) -> _TrackingCryptoClient:
+            client = _TrackingCryptoClient(keys_by_id[str(kv_key.id)])
+            created[str(kv_key.id)] = client
+            return client
+
+        kc = _RotatableKeyClient(key1)
+        signer = AzureKeyVaultSigner(
+            key_name="signing",
+            key_client=kc,
+            crypto_client_factory=factory,
+        )
+        self.assertEqual(signer.key_id, kid1)
+        digest = hashlib.sha256(b"entry").digest()
+        sig1, ret_kid1, ret_alg1 = await signer.sign_with_metadata(digest)
+        self.assertEqual((ret_kid1, ret_alg1), (kid1, "ES256"))
+        self.assertTrue(
+            verify_es256_signature(
+                priv1.public_key(), digest, base64.b64encode(sig1).decode("ascii")
+            )
+        )
+
+        # Unchanged key version returns False and leaves active client open
+        self.assertFalse(await signer.reload())
+        self.assertEqual(created[kid1].close_count, 0)
+        self.assertNotIn(kid2, created)
+
+        # Rotate to v2 -> closes idle v1 client immediately
+        kc.active_key = key2
+        self.assertTrue(await signer.reload())
+        self.assertEqual(signer.key_id, kid2)
+        self.assertEqual(signer.public_key.public_numbers(), priv2.public_key().public_numbers())
+        self.assertEqual(created[kid1].close_count, 1)
+        self.assertEqual(created[kid2].close_count, 0)
+
+        sig2, ret_kid2, ret_alg2 = await signer.sign_with_metadata(digest)
+        self.assertEqual((ret_kid2, ret_alg2), (kid2, "ES256"))
+        self.assertTrue(
+            verify_es256_signature(
+                priv2.public_key(), digest, base64.b64encode(sig2).decode("ascii")
+            )
+        )
+        await signer.close()
+        self.assertEqual(created[kid2].close_count, 1)
+
+    async def test_periodic_refresh_throttle_force_and_coalescing(self) -> None:
+        kid1, priv1, key1 = _make_kv_key("v1")
+        kid2, priv2, key2 = _make_kv_key("v2")
+        kid3, priv3, key3 = _make_kv_key("v3")
+        kid4, priv4, key4 = _make_kv_key("v4")
+        keys_by_id = {kid1: priv1, kid2: priv2, kid3: priv3, kid4: priv4}
+        created: dict[str, _TrackingCryptoClient] = {}
+        now = [0.0]
+
+        def factory(kv_key: Any) -> _TrackingCryptoClient:
+            client = _TrackingCryptoClient(keys_by_id[str(kv_key.id)])
+            created[str(kv_key.id)] = client
+            return client
+
+        kc = _RotatableKeyClient(key1)
+        signer = AzureKeyVaultSigner(
+            key_name="signing",
+            key_client=kc,
+            crypto_client_factory=factory,
+            refresh_interval_seconds=10.0,
+            clock=lambda: now[0],
+        )
+        self.assertEqual(signer.refresh_interval_seconds, 10.0)
+        self.assertEqual(len(kc.calls), 1)
+        digest = hashlib.sha256(b"periodic").digest()
+
+        # Before interval elapses, sign does not poll Key Vault
+        now[0] = 5.0
+        kc.active_key = key2
+        sig1 = await signer.sign(digest)
+        self.assertEqual(len(kc.calls), 1)
+        self.assertEqual(signer.key_id, kid1)
+        self.assertTrue(
+            verify_es256_signature(
+                priv1.public_key(), digest, base64.b64encode(sig1).decode("ascii")
+            )
+        )
+
+        # At interval boundary, sign auto-rotates to v2
+        now[0] = 10.0
+        sig2 = await signer.sign(digest)
+        self.assertEqual(len(kc.calls), 2)
+        self.assertEqual(signer.key_id, kid2)
+        self.assertEqual(created[kid1].close_count, 1)
+        self.assertTrue(
+            verify_es256_signature(
+                priv2.public_key(), digest, base64.b64encode(sig2).decode("ascii")
+            )
+        )
+
+        # Throttled reload skips polling; force=True bypasses throttle
+        kc.active_key = key3
+        now[0] = 12.0
+        self.assertFalse(await signer.reload(force=False))
+        self.assertEqual(len(kc.calls), 2)
+        self.assertTrue(await signer.reload(force=True))
+        self.assertEqual(len(kc.calls), 3)
+        self.assertEqual(signer.key_id, kid3)
+        self.assertEqual(created[kid2].close_count, 1)
+
+        # Concurrent reloads after interval coalesce under _refresh_lock
+        kc.active_key = key4
+        now[0] = 25.0
+
+        async with signer._refresh_lock:
+            t1 = asyncio.create_task(signer.reload(force=False))
+            t2 = asyncio.create_task(signer.reload(force=False))
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+        r1, r2 = await asyncio.gather(t1, t2)
+        self.assertEqual(sorted([r1, r2]), [False, True])
+        self.assertEqual(len(kc.calls), 4)
+        self.assertEqual(signer.key_id, kid4)
+        await signer.close()
+        self.assertEqual(created[kid4].close_count, 1)
+
+    async def test_reload_fail_safe_keeps_active_key(self) -> None:
+        kid1, priv1, key1 = _make_kv_key("v1")
+        created: list[_TrackingCryptoClient] = []
+
+        def factory(kv_key: Any) -> _TrackingCryptoClient:
+            client = _TrackingCryptoClient(priv1)
+            created.append(client)
+            return client
+
+        kc = _RotatableKeyClient(key1)
+        signer = AzureKeyVaultSigner(
+            key_name="signing",
+            key_client=kc,
+            crypto_client_factory=factory,
+        )
+
+        # Outage during reload logs warning and retains active v1
+        kc.error = RuntimeError("kv unavailable")
+        with self.assertLogs("dapr_ledger.azure", level="WARNING") as cm:
+            self.assertFalse(await signer.reload(force=True))
+        self.assertIn("Failed refreshing Azure Key Vault signing key", cm.output[0])
+        self.assertEqual(signer.key_id, kid1)
+        self.assertEqual(created[0].close_count, 0)
+
+        # Invalid non-P-256 key logs warning and retains active v1
+        kc.error = None
+        kc.active_key = SimpleNamespace(
+            id="https://my-vault.vault.azure.net/keys/signing/bad",
+            key=SimpleNamespace(kty="RSA"),
+        )
+        with self.assertLogs("dapr_ledger.azure", level="WARNING") as cm:
+            self.assertFalse(await signer.reload(force=True))
+        self.assertIn("Failed refreshing Azure Key Vault signing key", cm.output[0])
+        self.assertEqual(signer.key_id, kid1)
+        self.assertEqual(len(created), 1)
+        self.assertEqual(created[0].close_count, 0)
+
+        digest = hashlib.sha256(b"still-works").digest()
+        sig, ret_kid, _ = await signer.sign_with_metadata(digest)
+        self.assertEqual(ret_kid, kid1)
+        self.assertTrue(
+            verify_es256_signature(
+                priv1.public_key(), digest, base64.b64encode(sig).decode("ascii")
+            )
+        )
+        await signer.close()
+
+    async def test_concurrent_rotation_no_tearing_and_deferred_close(self) -> None:
+        kid1, priv1, key1 = _make_kv_key("v1")
+        kid2, priv2, key2 = _make_kv_key("v2")
+        kid3, priv3, key3 = _make_kv_key("v3")
+        keys_by_id = {kid1: priv1, kid2: priv2, kid3: priv3}
+        created: dict[str, _TrackingCryptoClient] = {}
+        entered1 = threading.Event()
+        release1 = threading.Event()
+        lock1 = threading.Lock()
+        count1 = [0]
+        entered2 = threading.Event()
+        release2 = threading.Event()
+
+        def factory(kv_key: Any) -> _TrackingCryptoClient:
+            kid = str(kv_key.id)
+            if kid == kid1:
+                client = _TrackingCryptoClient(
+                    keys_by_id[kid],
+                    on_sign_entered=entered1,
+                    release_sign=release1,
+                    entered_count_lock=lock1,
+                    entered_counter=count1,
+                )
+            elif kid == kid2:
+                client = _TrackingCryptoClient(
+                    keys_by_id[kid],
+                    on_sign_entered=entered2,
+                    release_sign=release2,
+                )
+            else:
+                client = _TrackingCryptoClient(keys_by_id[kid])
+            created[kid] = client
+            return client
+
+        kc = _RotatableKeyClient(key1)
+        signer = AzureKeyVaultSigner(
+            key_name="signing",
+            key_client=kc,
+            crypto_client_factory=factory,
+        )
+        digest = hashlib.sha256(b"race").digest()
+
+        # Start two in-flight signs on v1, rotate to v2 while both are blocked
+        s1a = asyncio.create_task(signer.sign_with_metadata(digest))
+        s1b = asyncio.create_task(signer.sign_with_metadata(digest))
+        self.assertTrue(await asyncio.to_thread(entered1.wait, 5.0))
+        while True:
+            with lock1:
+                if count1[0] >= 2:
+                    break
+            await asyncio.sleep(0.005)
+
+        kc.active_key = key2
+        self.assertTrue(await signer.reload(force=True))
+        self.assertEqual(signer.key_id, kid2)
+        self.assertEqual(created[kid1].close_count, 0)
+
+        release1.set()
+        (sig_a, ret_kid_a, alg_a), (sig_b, ret_kid_b, alg_b) = await asyncio.gather(s1a, s1b)
+        for sig, ret_kid, alg in ((sig_a, ret_kid_a, alg_a), (sig_b, ret_kid_b, alg_b)):
+            self.assertEqual((ret_kid, alg), (kid1, "ES256"))
+            b64 = base64.b64encode(sig).decode("ascii")
+            self.assertTrue(verify_es256_signature(priv1.public_key(), digest, b64))
+            self.assertFalse(verify_es256_signature(priv2.public_key(), digest, b64))
+        self.assertEqual(created[kid1].close_count, 1)
+
+        # close() while retired state v2 is still in flight closes it once without double-close
+        s2 = asyncio.create_task(signer.sign_with_metadata(digest))
+        self.assertTrue(await asyncio.to_thread(entered2.wait, 5.0))
+        kc.active_key = key3
+        self.assertTrue(await signer.reload(force=True))
+        self.assertEqual(created[kid2].close_count, 0)
+
+        await signer.close()
+        self.assertEqual(created[kid2].close_count, 1)
+        self.assertEqual(created[kid3].close_count, 1)
+
+        release2.set()
+        sig2, ret_kid2, _ = await s2
+        self.assertEqual(ret_kid2, kid2)
+        self.assertTrue(
+            verify_es256_signature(
+                priv2.public_key(), digest, base64.b64encode(sig2).decode("ascii")
+            )
+        )
+        self.assertEqual(created[kid2].close_count, 1)
+
+    async def test_production_signer_reload_path(self) -> None:
+        kid1, priv1, key1 = _make_kv_key("v1")
+        kid2, priv2, key2 = _make_kv_key("v2")
+        keys_by_id = {kid1: priv1, kid2: priv2}
+        events: list[str] = []
+        active = [key1]
+        now = [0.0]
+
+        class _OwnedCred:
+            def close(self) -> None:
+                events.append("cred")
+
+        class _OwnedKC:
+            def __init__(self, *, vault_url: str, credential: Any) -> None:
+                self.vault_url = vault_url
+
+            def get_key(self, _name: str) -> Any:
+                return active[0]
+
+            def close(self) -> None:
+                events.append("key_client")
+
+        class _OwnedCC(_FakeCryptoClient):
+            def __init__(self, key: Any, *, credential: Any) -> None:
+                super().__init__(keys_by_id[str(key.id)])
+                self.version = str(key.id).rsplit("/", 1)[-1]
+
+            def close(self) -> None:
+                events.append(f"crypto:{self.version}")
+
+        fake_tuple = (_OwnedCred, _OwnedKC, _OwnedCC, SimpleNamespace())
+        with patch("dapr_ledger.azure._require_azure_keyvault", return_value=fake_tuple):
+            signer = AzureKeyVaultSigner(
+                "https://my-vault.vault.azure.net",
+                "signing",
+                refresh_interval_seconds=5.0,
+                clock=lambda: now[0],
+            )
+            self.assertEqual(signer.key_id, kid1)
+            digest = hashlib.sha256(b"prod").digest()
+            active[0] = key2
+            now[0] = 5.0
+            sig2, ret_kid2, ret_alg2 = await signer.sign_with_metadata(digest)
+            self.assertEqual((ret_kid2, ret_alg2), (kid2, "ES256"))
+            self.assertTrue(
+                verify_es256_signature(
+                    priv2.public_key(), digest, base64.b64encode(sig2).decode("ascii")
+                )
+            )
+            self.assertEqual(events, ["crypto:v1"])
+            await signer.close()
+            self.assertEqual(events, ["crypto:v1", "crypto:v2", "key_client", "cred"])
+
+    async def test_end_to_end_zero_restart_rotation_with_ledger_and_receiver(self) -> None:
+        kid1, priv1, key1 = _make_kv_key("v1")
+        kid2, priv2, key2 = _make_kv_key("v2")
+        keys_by_id = {kid1: priv1, kid2: priv2}
+        kc = _RotatableKeyClient(key1, by_version={"v1": key1, "v2": key2})
+        entered_v2_append = threading.Event()
+        release_v2_append = threading.Event()
+        created: dict[str, _TrackingCryptoClient] = {}
+        arm_block = [False]
+
+        def factory(kv_key: Any) -> _TrackingCryptoClient:
+            kid = str(kv_key.id)
+
+            class _GatedCrypto(_TrackingCryptoClient):
+                def sign(self, algorithm: Any, digest: bytes) -> Any:
+                    if kid == kid1 and arm_block[0]:
+                        entered_v2_append.set()
+                        release_v2_append.wait(timeout=5.0)
+                    return _FakeCryptoClient.sign(self, algorithm, digest)
+
+            client = _GatedCrypto(keys_by_id[kid])
+            created[kid] = client
+            return client
+
+        signer = AzureKeyVaultSigner(
+            key_name="signing",
+            key_client=kc,
+            crypto_client_factory=factory,
+        )
+        resolver = AzureKeyVaultKeyResolver(
+            allowed_vault_hosts=["my-vault.vault.azure.net"],
+            allowed_key_names=["signing"],
+            key_client_factory=lambda _url: kc,
+        )
+        policy = AllowlistPolicy(
+            AllowlistConfig(
+                apps={
+                    "orders": AppAllowlistEntry(
+                        ledgers=["orders_ledger"],
+                        key_ids=[kid1, kid2],
+                    )
+                }
+            )
+        )
+        pub = InMemoryEventPublisher()
+        ledger = Ledger(
+            app_id="orders",
+            ledger_id="orders_ledger",
+            stream_key="order_id",
+            storage=InMemoryLedgerStorage(),
+            signer=signer,
+            publisher=pub,
+            key_resolver=resolver,
+            allowed_key_ids=[kid1, kid2],
+        )
+        receiver = CheckpointReceiver(
+            storage=InMemoryCheckpointStorage(),
+            key_resolver=resolver,
+            policy=policy,
+        )
+
+        # v1 signed with key v1
+        e1 = await ledger.append({"order_id": "ord-1", "step": 1}, actor="svc", notes="one")
+        self.assertEqual(e1.key_id, kid1)
+
+        # v2 starts signing on v1 while signer rotates in-place to v2 (must not tear key_id)
+        arm_block[0] = True
+        append_task = asyncio.create_task(
+            ledger.append({"order_id": "ord-1", "step": 2}, actor="svc", notes="two")
+        )
+        self.assertTrue(await asyncio.to_thread(entered_v2_append.wait, 5.0))
+        kc.active_key = key2
+        self.assertTrue(await signer.reload(force=True))
+        self.assertEqual(created[kid1].close_count, 0)
+        release_v2_append.set()
+        e2 = await append_task
+        self.assertEqual(e2.key_id, kid1)
+        self.assertEqual(created[kid1].close_count, 1)
+
+        # v3 signed with key v2 on the exact same Ledger instance
+        e3 = await ledger.append({"order_id": "ord-1", "step": 3}, actor="svc", notes="three")
+        self.assertEqual(e3.key_id, kid2)
+
+        self.assertTrue(await ledger.flush())
+        self.assertEqual(len(pub.events), 3)
+        for ev in pub.events:
+            res = await receiver.process_raw_event(ev.model_dump(mode="json"))
+            self.assertEqual(res.action, "SUCCESS", res.detail)
+
+        history = await ledger.get_history("ord-1")
+        self.assertEqual([e.key_id for e in history], [kid1, kid1, kid2])
+
+        snap = await ledger.create_snapshot("ord-1")
+        assert snap is not None
+        self.assertEqual(snap.key_id, kid2)
+        snap_check = await verify_stream_snapshot(
+            snap,
+            key_resolver=resolver,
+            expected_app_id="orders",
+            expected_ledger_id="orders_ledger",
+            expected_stream_key="ord-1",
+            allowed_key_ids=[kid1, kid2],
+        )
+        self.assertTrue(snap_check.is_valid)
+
+        await ledger.publish_head_attestation()
+        self.assertEqual(len(pub.attestations), 1)
+        self.assertEqual(pub.attestations[0].key_id, kid2)
+        att_res = await receiver.process_head_attestation(
+            pub.attestations[0].model_dump(mode="json")
+        )
+        self.assertEqual(att_res.action, "SUCCESS", att_res.detail)
+
+        await signer.close()
+        await resolver.close()
 
 
 if __name__ == "__main__":

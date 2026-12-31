@@ -125,6 +125,8 @@ In Mode B, follow these steps in order:
 3. Deploy the producer pods configured to sign new entries with the new key version.
 4. Set retired Key Vault key versions to disabled rather than deleted so that historical public keys remain readable.
 
+For optional zero-restart producer rotation with Azure Key Vault, construct `AzureKeyVaultSigner(..., refresh_interval_seconds=...)` for periodic background-free refresh before signing, or call `await signer.reload()` explicitly after the new `key_id` is allowlisted on the receiver/verifier and in producer `allowed_key_ids`. Pair rotating signers with `AzureKeyVaultKeyResolver` (not the default `SignerKeyResolver`) so older key versions stay verifiable. Failed refreshes keep the last known-good signing key, and in-flight signatures finish on their original key version before its client closes.
+
 In Mode B, you can also omit signing keys and Key Vault when Azure RBAC strictly controls write access to each WORM container. Pass `signer=NoopSigner()` or `signer=None` on producers, set `KEY_RESOLVER_BACKEND=none` on the cron job, and set `allow_unsigned: true` in the allowlist. This keeps hash-chain tamper detection without cryptographic signatures. Do not use unsigned mode in Mode A Pub/Sub.
 
 ### Database roles, WORM permissions, and daily monitoring

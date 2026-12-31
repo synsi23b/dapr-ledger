@@ -37,7 +37,7 @@ from dapr_ledger.schema import (
     UnregisteredSchemaVersionError,
     extract_schema_version,
 )
-from dapr_ledger.signing import KeyResolver, Signer, is_supported_algorithm
+from dapr_ledger.signing import KeyResolver, Signer, is_supported_algorithm, sign_digest
 from dapr_ledger.storage import stored_entry_to_dict
 from dapr_ledger.version import __version__
 
@@ -241,12 +241,12 @@ async def sign_stream_snapshot(
         created_at=utc_now_iso(),
     )
     digest = canonical_snapshot_digest(data)
-    sig_bytes = await signer.sign(digest)
+    sig_bytes, key_id, algorithm = await sign_digest(signer, digest)
     return StreamSnapshot(
         snapshot=data,
         snapshot_hash=digest.hex(),
-        key_id=signer.key_id,
-        algorithm=signer.algorithm,
+        key_id=key_id,
+        algorithm=algorithm,
         signature=base64.b64encode(sig_bytes).decode("ascii"),
     )
 

@@ -4,13 +4,16 @@ import asyncio
 import inspect
 import logging
 import re
+import threading
+import time
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from typing import Any, Self, cast
 from urllib.parse import urlparse
 
 from cryptography.hazmat.primitives.asymmetric import ec
 
-from dapr_ledger._internal import close_resources
+from dapr_ledger._internal import close_resource, close_resources, validate_pos_float
 from dapr_ledger.errors import (
     BlobAlreadyExistsError,
     KeyNotFoundError,
@@ -136,6 +139,16 @@ def _jwk_to_ec_public_key(kv_key: Any, key_id: str) -> ec.EllipticCurvePublicKey
         raise KeyNotFoundError(f"Invalid P-256 public key {key_id}: {exc}") from exc
 
 
+@dataclass(slots=True, eq=False)
+class _SignerKeyState:
+    key_id: str
+    public_key: ec.EllipticCurvePublicKey
+    crypto: Any
+    owns_crypto: bool
+    inflight: int = 0
+    retired: bool = False
+
+
 class AzureKeyVaultSigner:
     """ECDSA P-256 (ES256) signer backed by Azure Key Vault CryptographyClient."""
 
@@ -148,34 +161,73 @@ class AzureKeyVaultSigner:
         *,
         key_client: Any = None,
         crypto_client: Any = None,
+        crypto_client_factory: Callable[[Any], Any] | None = None,
         key_id: str | None = None,
         public_key: ec.EllipticCurvePublicKey | None = None,
+        refresh_interval_seconds: float | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        self._refresh_interval_seconds = validate_pos_float(
+            "refresh_interval_seconds", refresh_interval_seconds, allow_none=True
+        )
+        self._clock = clock
         self._credential: Any = None
         self._owned_key_client: Any = None
-        self._owns_crypto = crypto_client is None
+        self._key_client: Any = key_client
+        self._key_name: str | None = key_name
+        self._crypto_client_factory: Callable[[Any], Any] | None = None
+        self._state_lock = threading.Lock()
+        self._refresh_lock = asyncio.Lock()
+        self._retired_states: set[_SignerKeyState] = set()
+
+        if crypto_client is not None and crypto_client_factory is not None:
+            raise ValueError("Pass either crypto_client or crypto_client_factory, not both")
         if crypto_client is not None:
-            if key_id is not None and public_key is not None:
-                if not isinstance(public_key, ec.EllipticCurvePublicKey) or not isinstance(
-                    public_key.curve, ec.SECP256R1
-                ):
-                    raise ValueError("Expected EC P-256 public_key")
-                self.key_id = key_id
-                self.public_key = public_key
-            elif key_client is not None and key_name:
-                key = key_client.get_key(key_name)
-                self.key_id = str(key.id)
-                self.public_key = _jwk_to_ec_public_key(key, self.key_id)
-            else:
+            if self._refresh_interval_seconds is not None:
                 raise ValueError(
-                    "Injected crypto_client requires (key_id, public_key) or (key_client, key_name)"
+                    "refresh_interval_seconds requires vault_url/key_name or crypto_client_factory"
                 )
-            self._crypto = crypto_client
-            return
+            kid, pub = self._resolve_static_key(key_client, key_name, key_id, public_key)
+            self._state = _SignerKeyState(kid, pub, crypto_client, owns_crypto=False)
+        elif crypto_client_factory is not None:
+            if key_client is None or not key_name:
+                raise ValueError("Injected crypto_client_factory requires key_client and key_name")
+            self._crypto_client_factory = crypto_client_factory
+            kv_key = key_client.get_key(key_name)
+            kid = str(kv_key.id)
+            pub = _jwk_to_ec_public_key(kv_key, kid)
+            self._state = _SignerKeyState(kid, pub, crypto_client_factory(kv_key), owns_crypto=True)
+        else:
+            if not vault_url or not key_name:
+                raise ValueError("vault_url and key_name are required")
+            self._state = self._init_production_client(vault_url, key_name, key_client)
 
-        if not vault_url or not key_name:
-            raise ValueError("vault_url and key_name are required")
+        self._last_checked = clock()
 
+    @staticmethod
+    def _resolve_static_key(
+        key_client: Any,
+        key_name: str | None,
+        key_id: str | None,
+        public_key: ec.EllipticCurvePublicKey | None,
+    ) -> tuple[str, ec.EllipticCurvePublicKey]:
+        if key_id is not None and public_key is not None:
+            if not isinstance(public_key, ec.EllipticCurvePublicKey) or not isinstance(
+                public_key.curve, ec.SECP256R1
+            ):
+                raise ValueError("Expected EC P-256 public_key")
+            return key_id, public_key
+        if key_client is not None and key_name:
+            kv_key = key_client.get_key(key_name)
+            kid = str(kv_key.id)
+            return kid, _jwk_to_ec_public_key(kv_key, kid)
+        raise ValueError(
+            "Injected crypto_client requires (key_id, public_key) or (key_client, key_name)"
+        )
+
+    def _init_production_client(
+        self, vault_url: str, key_name: str, key_client: Any
+    ) -> _SignerKeyState:
         DefaultAzureCredential, KeyClient, CryptographyClient, _ = _require_azure_keyvault()
         self._credential = DefaultAzureCredential()
         try:
@@ -184,30 +236,126 @@ class AzureKeyVaultSigner:
                 self._owned_key_client = resolved_key_client
             else:
                 resolved_key_client = key_client
-            key = resolved_key_client.get_key(key_name)
-            self.key_id = str(key.id)
-            self.public_key = _jwk_to_ec_public_key(key, self.key_id)
-            self._crypto = CryptographyClient(key, credential=self._credential)
+            kv_key = resolved_key_client.get_key(key_name)
+            kid = str(kv_key.id)
+            pub = _jwk_to_ec_public_key(kv_key, kid)
+            self._key_client = resolved_key_client
+            self._crypto_client_factory = lambda kv: CryptographyClient(
+                kv, credential=self._credential
+            )
+            return _SignerKeyState(kid, pub, self._crypto_client_factory(kv_key), owns_crypto=True)
         except BaseException:
             _close_on_init_error(self._owned_key_client, self._credential)
             raise
 
-    async def sign(self, digest: bytes) -> bytes:
+    @property
+    def key_id(self) -> str:
+        """Active versioned Azure Key Vault key URL."""
+        return self._state.key_id
+
+    @property
+    def public_key(self) -> ec.EllipticCurvePublicKey:
+        """Active EC P-256 public key retrieved from Azure Key Vault."""
+        return self._state.public_key
+
+    @property
+    def refresh_interval_seconds(self) -> float | None:
+        """Optional automatic refresh interval in seconds, or None when manual-only."""
+        return self._refresh_interval_seconds
+
+    def _is_throttled(self, now: float, *, force: bool) -> bool:
+        return (
+            not force
+            and self._refresh_interval_seconds is not None
+            and (now - self._last_checked) < self._refresh_interval_seconds
+        )
+
+    async def reload(self, *, force: bool = False) -> bool:
+        """Refresh the active signing key version from Azure Key Vault when changed.
+
+        Returns True when rotated to a new versioned key_id, or False when
+        non-refreshable, throttled, unchanged, or when refresh fails (keeping
+        the last known-good key).
+        """
+        key_client = self._key_client
+        key_name = self._key_name
+        factory = self._crypto_client_factory
+        if key_client is None or not key_name or factory is None:
+            return False
+        if self._is_throttled(self._clock(), force=force):
+            return False
+        async with self._refresh_lock:
+            now = self._clock()
+            if self._is_throttled(now, force=force):
+                return False
+            self._last_checked = now
+            try:
+                kv_key = await asyncio.to_thread(key_client.get_key, key_name)
+                new_kid = str(kv_key.id)
+                if new_kid == self._state.key_id:
+                    return False
+                new_pub = _jwk_to_ec_public_key(kv_key, new_kid)
+                new_crypto = factory(kv_key)
+            except Exception as exc:
+                logger.warning(
+                    "Failed refreshing Azure Key Vault signing key %s; keeping active key %s: %s",
+                    key_name,
+                    self._state.key_id,
+                    exc,
+                )
+                return False
+            with self._state_lock:
+                old_state = self._state
+                old_state.retired = True
+                self._state = _SignerKeyState(new_kid, new_pub, new_crypto, owns_crypto=True)
+                close_now = old_state.inflight == 0
+                if not close_now:
+                    self._retired_states.add(old_state)
+            logger.info("Rotated AzureKeyVaultSigner key from %s to %s", old_state.key_id, new_kid)
+            if close_now:
+                await close_resource(old_state.crypto)
+            return True
+
+    async def sign_with_metadata(self, digest: bytes) -> tuple[bytes, str, str]:
+        """Sign digest and atomically return (signature_bytes, key_id, algorithm)."""
+        if self._refresh_interval_seconds is not None:
+            await self.reload(force=False)
         try:
             from azure.keyvault.keys.crypto import SignatureAlgorithm
 
             alg: Any = SignatureAlgorithm.es256
         except ImportError:
             alg = "ES256"
-        result = await asyncio.to_thread(self._crypto.sign, alg, digest)
-        sig = bytes(result.signature)
-        if len(sig) != 64:
-            raise ValueError(f"Expected 64-byte ES256 signature, got {len(sig)} bytes")
+        with self._state_lock:
+            state = self._state
+            state.inflight += 1
+        try:
+            result = await asyncio.to_thread(state.crypto.sign, alg, digest)
+            sig = bytes(result.signature)
+            if len(sig) != 64:
+                raise ValueError(f"Expected 64-byte ES256 signature, got {len(sig)} bytes")
+            return sig, state.key_id, self.algorithm
+        finally:
+            with self._state_lock:
+                state.inflight -= 1
+                close_retired = (
+                    state.retired and state.inflight == 0 and state in self._retired_states
+                )
+                if close_retired:
+                    self._retired_states.discard(state)
+            if close_retired:
+                await close_resource(state.crypto)
+
+    async def sign(self, digest: bytes) -> bytes:
+        sig, _, _ = await self.sign_with_metadata(digest)
         return sig
 
     async def close(self) -> None:
-        crypto = self._crypto if self._owns_crypto else None
-        await close_resources(crypto, self._owned_key_client, self._credential)
+        with self._state_lock:
+            cryptos = [self._state.crypto] if self._state.owns_crypto else []
+            cryptos.extend(s.crypto for s in self._retired_states)
+            self._retired_states.clear()
+        await close_resources(*cryptos, self._owned_key_client, self._credential)
 
 
 class AzureKeyVaultKeyResolver:

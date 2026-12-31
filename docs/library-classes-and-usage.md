@@ -159,10 +159,13 @@ Signers implement the `Signer` protocol to produce 64-byte ES256 (`IEEE P1363`) 
 | `LocalPemKeyResolver` | `reload(*, force=False)` | Reload PEM files from disk and fail closed on errors. |
 | `SignerKeyResolver` | `get_public_key(key_id)` | Return the active key of one `Signer` if `key_id` matches. |
 | `AzureKeyVaultSigner` | `sign(digest)` | Sign a 32-byte SHA-256 digest via Azure Key Vault. |
+| `AzureKeyVaultSigner` | `sign_with_metadata(digest)` | Sign a digest and atomically return `(signature_bytes, key_id, algorithm)`. |
+| `AzureKeyVaultSigner` | `reload(*, force=False)` | Refresh the active Key Vault key version when changed, keeping the last known-good key on failure. |
 | `AzureKeyVaultSigner` | `close()` | Close owned Azure Key Vault clients and credentials. |
 | `AzureKeyVaultSigner` | `key_id` | Full versioned Azure Key Vault key URL. |
 | `AzureKeyVaultSigner` | `algorithm` | Signature algorithm string (`"ES256"`). |
 | `AzureKeyVaultSigner` | `public_key` | Public P-256 key retrieved from Azure Key Vault. |
+| `AzureKeyVaultSigner` | `refresh_interval_seconds` | Optional automatic refresh interval in seconds, or `None` when manual-only. |
 | `AzureKeyVaultKeyResolver` | `get_public_key(key_id)` | Fetch and cache a P-256 public key from an allowlisted vault. |
 | `AzureKeyVaultKeyResolver` | `create_unsafe(*, key_client_factory=None, allowed_key_names=None)` | Build a resolver that accepts any HTTPS host (tests only). |
 | `AzureKeyVaultKeyResolver` | `close()` | Close cached Key Vault clients and credentials. |
@@ -600,6 +603,8 @@ print("key_id:", signer.key_id, "reloaded:", reloaded, "curve:", pub_key.curve.n
 
 Install `dapr-ledger[azure]` to sign and resolve keys through Azure Key Vault. `AzureKeyVaultSigner` reads the active key version at startup and calls `CryptographyClient.sign` in a worker thread. `AzureKeyVaultKeyResolver` resolves versioned key URLs and caches public keys in memory.
 
+For optional zero-restart key rotation, pass `refresh_interval_seconds=...` to check Key Vault automatically before signing (throttled and coalesced across concurrent callers), or call `await signer.reload(*, force=False)` explicitly. Always add the new versioned `key_id` to the receiver/verifier allowlist (and producer `allowed_key_ids`) before rotating, and configure `AzureKeyVaultKeyResolver` alongside rotating signers so historical key versions remain readable. `sign_with_metadata(digest)` (used automatically by `Ledger` and `sign_stream_snapshot`) returns `(signature_bytes, key_id, algorithm)` atomically so concurrent rotation cannot tear a signature from its stamped `key_id`. On refresh failure, `AzureKeyVaultSigner` logs a warning and keeps the last known-good key; retired `CryptographyClient` instances close only after in-flight signatures finish.
+
 Pass `allowed_vault_hosts` (hostnames without `https://`) and `allowed_key_names` to `AzureKeyVaultKeyResolver` so untrusted events cannot redirect key lookups to arbitrary hosts. Use `create_unsafe()` only in local tests. Always disable retired key versions in Key Vault rather than deleting them so old entries remain readable, and call `await signer.close()` and `await resolver.close()` on shutdown.
 
 ```python
@@ -608,6 +613,7 @@ from dapr_ledger.azure import AzureKeyVaultKeyResolver, AzureKeyVaultSigner
 signer = AzureKeyVaultSigner(
     vault_url="https://my-vault.vault.azure.net/",
     key_name="time-tracker-signing",
+    refresh_interval_seconds=60.0,
 )
 resolver = AzureKeyVaultKeyResolver(
     allowed_vault_hosts=["my-vault.vault.azure.net"],
@@ -615,7 +621,8 @@ resolver = AzureKeyVaultKeyResolver(
 )
 
 pub_key = await resolver.get_public_key(signer.key_id)
-print("resolved Key Vault key:", signer.key_id, pub_key.curve.name)
+rotated = await signer.reload()
+print("resolved Key Vault key:", signer.key_id, pub_key.curve.name, "rotated:", rotated)
 
 await signer.close()
 await resolver.close()
