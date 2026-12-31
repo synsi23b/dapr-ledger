@@ -34,6 +34,7 @@ from dapr_ledger._internal import (
 from dapr_ledger._internal import (
     incident_index_entry,
     matches_incident_query,
+    next_incident_cursor,
     normalize_timestamp,
     paginate_incidents,
     validate_pos_float,
@@ -696,6 +697,7 @@ class BaseCheckpointStorage(ABC):
         return out
 
     async def put_incident(self, incident: SecurityIncident) -> None:
+        encode_incident_cursor(incident.detected_at, incident.incident_id)
         await self._raw_put_incident(incident, halt_stream_id(incident))
 
     async def list_incidents(self, limit: int | None = 100) -> list[SecurityIncident]:
@@ -781,11 +783,7 @@ class BaseCheckpointStorage(ABC):
             decoded.sort(key=lambda pair: (pair[1].detected_at, pair[1].incident_id), reverse=True)
             items.extend(inc for _, inc in decoded)
         has_more = pos < len(window)
-        next_cursor = (
-            encode_incident_cursor(items[-1].detected_at, items[-1].incident_id)
-            if has_more and items
-            else None
-        )
+        next_cursor = next_incident_cursor(items, has_more=has_more)
         return SecurityIncidentPage(
             items=items,
             total=total,

@@ -374,8 +374,28 @@ _MAX_BLOB_METADATA_BYTES = 8192
 
 def encode_incident_cursor(detected_at: str, incident_id: str) -> str:
     """Encode an incident pagination cursor from (detected_at, incident_id)."""
+    if (
+        not isinstance(detected_at, str)
+        or not detected_at
+        or not isinstance(incident_id, str)
+        or not incident_id
+    ):
+        raise ValueError("Incident detected_at and incident_id must be non-empty strings")
     raw = json.dumps([detected_at, incident_id], separators=(",", ":")).encode("utf-8")
-    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+    token = base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+    if len(token) > _MAX_INCIDENT_CURSOR_LEN:
+        raise ValueError("Encoded incident pagination cursor exceeds maximum length")
+    return token
+
+
+def next_incident_cursor(items: Sequence[SecurityIncident], *, has_more: bool) -> str | None:
+    """Encode next_cursor for the last item on a page, or None if not representable."""
+    if not has_more or not items:
+        return None
+    try:
+        return encode_incident_cursor(items[-1].detected_at, items[-1].incident_id)
+    except ValueError:
+        return None
 
 
 def decode_incident_cursor(cursor: str) -> tuple[str, str]:
@@ -612,11 +632,7 @@ def paginate_incidents(
     else:
         page = filtered[query.offset : query.offset + query.limit]
         has_more = (query.offset + len(page)) < total
-    next_cursor = (
-        encode_incident_cursor(page[-1].detected_at, page[-1].incident_id)
-        if has_more and page
-        else None
-    )
+    next_cursor = next_incident_cursor(page, has_more=has_more)
     return SecurityIncidentPage(
         items=page,
         total=total,
