@@ -5,7 +5,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from typing import Any, Literal, cast
 
-from dapr_ledger._internal import KeyedAsyncLock, _cap_str
+from dapr_ledger._internal import KeyedAsyncLock, _cap_str, paginate_incidents
 from dapr_ledger.allowlist import AllowlistPolicy
 from dapr_ledger.attestation import AttestationEvaluator
 from dapr_ledger.errors import (
@@ -13,20 +13,26 @@ from dapr_ledger.errors import (
     PreconditionFailedError,
     StorageUnavailableError,
 )
-from dapr_ledger.incidents import IncidentTracker, StreamId
+from dapr_ledger.incidents import (
+    DEFAULT_GAP_STATE_TTL_SECONDS,
+    DEFAULT_MAX_GAP_STATES,
+    IncidentTracker,
+    StreamId,
+)
 from dapr_ledger.models import (
     CheckpointRecord,
     HeadAttestationEvent,
     LedgerEntryAppendedEvent,
     MetricsSummary,
     SecurityIncident,
+    SecurityIncidentPage,
     StreamCursor,
     StreamCursorPage,
     validate_identifier,
 )
 from dapr_ledger.receiver_policy import ReceiverChainResetSeal
 from dapr_ledger.signing import KeyResolver
-from dapr_ledger.storage import CheckpointStorage, validate_incident_limit
+from dapr_ledger.storage import CheckpointStorage, validate_incident_query
 from dapr_ledger.verification import (
     IncomingResult,
     RejectedEvent,
@@ -95,6 +101,8 @@ class CheckpointReceiver:
         policy: AllowlistPolicy,
         attestation_clock_skew_seconds: float = 60.0,
         gap_timeout_seconds: float | None = 60.0,
+        max_gap_states: int = DEFAULT_MAX_GAP_STATES,
+        gap_state_ttl_seconds: float | None = DEFAULT_GAP_STATE_TTL_SECONDS,
         clock: Callable[[], float] = time.monotonic,
         meter: Any = None,
     ) -> None:
@@ -107,6 +115,8 @@ class CheckpointReceiver:
         self._incidents = IncidentTracker(
             storage,
             gap_timeout_seconds=gap_timeout_seconds,
+            max_gap_states=max_gap_states,
+            gap_state_ttl_seconds=gap_state_ttl_seconds,
             clock=clock,
             meter=meter,
         )
@@ -520,10 +530,31 @@ class CheckpointReceiver:
     ) -> CheckpointRecord | None:
         return await self._storage.get_checkpoint(app_id, ledger_id, stream_key, version)
 
-    async def list_incidents(self, limit: int = 100) -> list[SecurityIncident]:
-        if validate_incident_limit(limit) == 0:
-            return []
-        return await self._storage.list_incidents(limit=limit)
+    async def list_incidents(
+        self,
+        *,
+        app_id: str | None = None,
+        ledger_id: str | None = None,
+        stream_key: str | None = None,
+        halted: bool | None = None,
+        limit: int = 100,
+        offset: int = 0,
+        cursor: str | None = None,
+    ) -> SecurityIncidentPage:
+        """List security incidents with optional filters and offset or cursor pagination."""
+        q = validate_incident_query(
+            app_id=app_id,
+            ledger_id=ledger_id,
+            stream_key=stream_key,
+            halted=halted,
+            limit=limit,
+            offset=offset,
+            cursor=cursor,
+        )
+        query_fn = getattr(self._storage, "query_incidents", None)
+        if callable(query_fn):
+            return await query_fn(q)
+        return paginate_incidents(await self._storage.list_incidents(limit=None), q)
 
     async def get_metrics(self) -> MetricsSummary:
         await self._policy_seal.sync_seals()

@@ -205,9 +205,19 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 return httpx2.Response(200, json=page.model_dump(mode="json"))
 
             if path == "/incidents":
-                limit = int(request.url.params.get("limit", "100"))
-                incs = await self.receiver.list_incidents(limit=limit)
-                return httpx2.Response(200, json=[i.model_dump(mode="json") for i in incs])
+                params = request.url.params
+                halted_raw = params.get("halted")
+                halted = None if halted_raw is None else halted_raw == "true"
+                inc_page = await self.receiver.list_incidents(
+                    app_id=params.get("app_id"),
+                    ledger_id=params.get("ledger_id"),
+                    stream_key=params.get("stream_key"),
+                    halted=halted,
+                    limit=int(params.get("limit", "100")),
+                    offset=int(params.get("offset", "0")),
+                    cursor=params.get("cursor"),
+                )
+                return httpx2.Response(200, json=inc_page.model_dump(mode="json"))
 
             parts = [p for p in path.split("/") if p]
             if len(parts) == 4 and parts[0] == "checkpoints":
@@ -1584,7 +1594,20 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                     },
                 )
             if req.url.path == "/incidents":
-                return httpx2.Response(200, json=[halt_only.model_dump(mode="json")])
+                params = req.url.params
+                seen_inc_params.append(dict(params))
+                return httpx2.Response(
+                    200,
+                    json={
+                        "items": [halt_only.model_dump(mode="json")],
+                        "total": 1,
+                        "limit": int(params.get("limit", "100")),
+                        "offset": int(params.get("offset", "0")),
+                        "cursor": params.get("cursor"),
+                        "next_cursor": None,
+                        "has_more": False,
+                    },
+                )
             if req.url.path == "/checkpoints":
                 return httpx2.Response(
                     200,
@@ -1592,14 +1615,53 @@ class TestReconcileGate(unittest.IsolatedAsyncioTestCase):
                 )
             return httpx2.Response(404)
 
+        seen_inc_params: list[dict[str, str]] = []
         async with CheckpointReceiverClient(
             "http://receiver.local", transport=httpx2.MockTransport(_ops_handler)
         ) as cli:
+            from dapr_ledger.storage import encode_incident_cursor
+
             self.assertEqual((await cli.get_metrics()).total_streams, 1)
-            self.assertEqual(await cli.list_incidents(limit=0), [])
-            self.assertEqual(len(await cli.list_incidents(limit=5)), 1)
+            with self.assertRaises(ValueError):
+                await cli.list_incidents(limit=0)
+            inc_page = await cli.list_incidents(limit=5)
+            self.assertEqual(len(inc_page.items), 1)
+            self.assertEqual(inc_page.total, 1)
+            cur_tok = encode_incident_cursor("2026-12-17T00:00:00Z", "inc-1")
+            await cli.list_incidents(
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="s1",
+                halted=True,
+                limit=2,
+                cursor=cur_tok,
+            )
+            await cli.list_incidents(halted=False, limit=3, offset=1)
+            await cli.get_halt("app1", "orders", "missing")
+            self.assertEqual(
+                seen_inc_params[-3],
+                {
+                    "app_id": "app1",
+                    "ledger_id": "orders",
+                    "stream_key": "s1",
+                    "halted": "true",
+                    "limit": "2",
+                    "offset": "0",
+                    "cursor": cur_tok,
+                },
+            )
+            self.assertEqual(seen_inc_params[-2], {"halted": "false", "limit": "3", "offset": "1"})
+            self.assertEqual(seen_inc_params[-1], {"halted": "true", "limit": "1000"})
             with self.assertRaises(ValueError):
                 await cli.list_incidents(limit=-1)
+            with self.assertRaises(ValueError):
+                await cli.list_incidents(offset=-1)
+            with self.assertRaises(ValueError):
+                await cli.list_incidents(halted="true")  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                await cli.list_incidents(cursor=cur_tok, offset=1)
+            with self.assertRaises(ValueError):
+                await cli.list_incidents(cursor="bad!")
             with self.assertRaises(ValueError):
                 await cli.list_cursors(limit=0)
             with self.assertRaises(ValueError):

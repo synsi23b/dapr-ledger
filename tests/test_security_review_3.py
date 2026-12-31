@@ -341,7 +341,13 @@ class TestSecurityReview3(unittest.IsolatedAsyncioTestCase):
         bad_cur = fst.cursors_dir / APP / LEDGER / "corrupt.json"
         bad_cur.write_text("{bad-json", encoding="utf-8")
         # Direct partial corruption in _inc_offsets simulated alongside good record
-        fst._inc_offsets["inc-bad"] = ("2026-12-12T11:00:00Z_bad", 0, 1)
+        from dapr_ledger._internal import IncidentIndexEntry
+
+        fst._inc_offsets["inc-bad"] = (
+            IncidentIndexEntry("inc-bad", "2026-12-12T11:00:00Z", "inc-bad", has_metadata=False),
+            0,
+            1,
+        )
         self.assertEqual([c.stream_key for c in await fst.list_cursors()], [STREAM])
         self.assertEqual([i.incident_id for i in await fst.list_incidents()], ["inc-1"])
 

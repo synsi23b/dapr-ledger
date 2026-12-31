@@ -97,6 +97,7 @@ Use this table as a table of contents for the library classes. Each row links to
 | `Ledger` | `schema_version` | Integer schema version stamped onto newly appended entries. |
 | `Ledger` | `schema_for_version(schema_version)` | Return the registered payload model class for `schema_version`. |
 | `Ledger` | `allowed_key_ids` | Frozenset of accepted signing key IDs, or `None`. |
+| `Ledger` | `max_tracked_streams` | Maximum streams retained in-memory for HWM rollback tracking, or `None` if unbounded. |
 | `Ledger` | `on_tamper` | Policy on tampering or rollback (`"halt"` or `"continue"`, new ledgers only). |
 | `BackgroundWorker` | `start()` | Start the configured outbox and attestation asyncio tasks. |
 | `BackgroundWorker` | `stop()` | Stop the loops and await clean task termination. |
@@ -126,6 +127,7 @@ Every producer storage adapter implements the `LedgerStorage` protocol. `DaprSta
 | `LedgerStorage` | `put_snapshot(ledger_id, snapshot)` | Persist a signed `StreamSnapshot` for cold-start reads. |
 | `LedgerStorage` | `get_latest_snapshot(ledger_id, stream_key)` | Return the newest `StreamSnapshot` for one stream, or `None`. |
 | `LedgerStorage` | `list_stream_keys(ledger_id)` | Return sorted stream keys stored in `ledger_id`. |
+| `LedgerStorage` | `list_stream_heads(ledger_id)` | Return a mapping of sorted stream keys to their latest stored entry, using bulk head reads where supported. |
 | `DaprStateLedgerStorage` | `close()` | Close the internally owned `httpx2.AsyncClient`. |
 | `DaprStateLedgerStorage` | `close_nowait()` | Schedule client closure without awaiting. |
 | `MongoLedgerStorage` | `grant_append_only_role_js(role_name, *, database, ledger_ids, ...)` | Return a `mongosh` script for a `find` and `insert` role. |
@@ -157,10 +159,13 @@ Signers implement the `Signer` protocol to produce 64-byte ES256 (`IEEE P1363`) 
 | `LocalPemKeyResolver` | `reload(*, force=False)` | Reload PEM files from disk and fail closed on errors. |
 | `SignerKeyResolver` | `get_public_key(key_id)` | Return the active key of one `Signer` if `key_id` matches. |
 | `AzureKeyVaultSigner` | `sign(digest)` | Sign a 32-byte SHA-256 digest via Azure Key Vault. |
+| `AzureKeyVaultSigner` | `sign_with_metadata(digest)` | Sign a digest and atomically return `(signature_bytes, key_id, algorithm)`. |
+| `AzureKeyVaultSigner` | `reload(*, force=False)` | Refresh the active Key Vault key version when changed, keeping the last known-good key on failure. |
 | `AzureKeyVaultSigner` | `close()` | Close owned Azure Key Vault clients and credentials. |
 | `AzureKeyVaultSigner` | `key_id` | Full versioned Azure Key Vault key URL. |
 | `AzureKeyVaultSigner` | `algorithm` | Signature algorithm string (`"ES256"`). |
 | `AzureKeyVaultSigner` | `public_key` | Public P-256 key retrieved from Azure Key Vault. |
+| `AzureKeyVaultSigner` | `refresh_interval_seconds` | Optional automatic refresh interval in seconds, or `None` when manual-only. |
 | `AzureKeyVaultKeyResolver` | `get_public_key(key_id)` | Fetch and cache a P-256 public key from an allowlisted vault. |
 | `AzureKeyVaultKeyResolver` | `create_unsafe(*, key_client_factory=None, allowed_key_names=None)` | Build a resolver that accepts any HTTPS host (tests only). |
 | `AzureKeyVaultKeyResolver` | `close()` | Close cached Key Vault clients and credentials. |
@@ -197,7 +202,7 @@ Signers implement the `Signer` protocol to produce 64-byte ES256 (`IEEE P1363`) 
 | `CheckpointReceiver` | `get_checkpoint(app_id, ledger_id, stream_key, version)` | Return one `CheckpointRecord` from WORM storage, or `None`. |
 | `CheckpointReceiver` | `get_cursor(app_id, ledger_id, stream_key)` | Return the `StreamCursor` with WORM halt markers applied. |
 | `CheckpointReceiver` | `list_cursors(*, app_id=None, ledger_id=None, status=None, limit=100, offset=0)` | Return a paginated `StreamCursorPage` of stream cursors. |
-| `CheckpointReceiver` | `list_incidents(limit=100)` | Return recent `SecurityIncident` records. |
+| `CheckpointReceiver` | `list_incidents(*, app_id=None, ledger_id=None, stream_key=None, halted=None, limit=100, offset=0, cursor=None)` | Return a filtered, paginated `SecurityIncidentPage` of `SecurityIncident` records. |
 | `CheckpointReceiver` | `get_metrics()` | Return a `MetricsSummary` snapshot of stream and event counters. |
 
 ### Checkpoint storage, testing, audit, and reconciliation methods
@@ -214,7 +219,7 @@ Every checkpoint storage adapter implements the `CheckpointStorage` protocol. In
 | `CheckpointStorage` | `put_cursor(cursor, etag)` | Write or update a `StreamCursor` using conditional ETag comparisons. |
 | `CheckpointStorage` | `list_cursors()` | Return all stored `StreamCursor` records. |
 | `CheckpointStorage` | `put_incident(incident)` | Persist a `SecurityIncident` and a halt marker when `halted=True`. |
-| `CheckpointStorage` | `list_incidents(limit=100)` | Return newest `SecurityIncident` records up to `limit`. |
+| `CheckpointStorage` | `list_incidents(limit=100)` | Return newest `SecurityIncident` records up to `limit` (or all when `limit=None`). |
 | `CheckpointStorage` | `get_halt(app_id, ledger_id, stream_key)` | Return the WORM halt `SecurityIncident` for a stream, or `None`. |
 | `CheckpointStorage` | `list_halts()` | Return all WORM halt `SecurityIncident` records. |
 | `CheckpointStorage` | `put_ledger_policy_if_absent(record)` | Persist an immutable `LedgerPolicyRecord` marker for a ledger. |
@@ -243,7 +248,7 @@ Each section below matches one row or group in the class directory above. Read e
 
 ### LedgerRuntime and module functions
 
-`LedgerRuntime` owns producer configuration, registered `Ledger` instances, and the `BackgroundWorker`. Call `dapr_ledger.configure(...)` once at startup to configure the global default runtime, or call `LedgerRuntime.create(...)` for an isolated runtime per test or tenant. Both support `app_id` (falling back to `DAPR_APP_ID` or `APP_ID`), `storage`, `signer`, `key_resolver`, `allowed_key_ids`, `pubsub`, `topic`, `snapshot_interval`, and `on_tamper` (which can also be overridden per ledger on `get_ledger(..., on_tamper=...)`).
+`LedgerRuntime` owns producer configuration, registered `Ledger` instances, and the `BackgroundWorker`. Call `dapr_ledger.configure(...)` once at startup to configure the global default runtime, or call `LedgerRuntime.create(...)` for an isolated runtime per test or tenant. Both support `app_id` (falling back to `DAPR_APP_ID` or `APP_ID`), `storage`, `signer`, `key_resolver`, `allowed_key_ids`, `pubsub`, `topic`, `snapshot_interval`, `max_tracked_streams`, and `on_tamper` (which can also be overridden per ledger on `get_ledger(..., on_tamper=...)`).
 
 Call `await runtime.close()` (or `await dapr_ledger.close()`) during shutdown to stop the background worker and close runtime-owned publishers. Calling `configure()` again also cancels the previous background worker and closes the previous owned publisher.
 
@@ -292,7 +297,7 @@ await dapr_ledger.close()
 
 `Ledger` appends entries signed with ES256 (an elliptic-curve digital signature algorithm). It signs digests built with RFC 8785 JCS (a formatter that turns JSON into one exact byte sequence). Pass `schema=MyModel` for a single schema, `schema=[(5, ModelV2), (0, ModelV1)]` (plus optional `schema_version=N`) for versioned schema evolution, or omit `schema` to use raw dictionaries. Pass `stream_key` when registering the ledger so `append()` extracts the stream key from each payload automatically.
 
-Safe reads (`get_latest()`, `get_history()`, `iter_history()`) replay the hash chain and raise `LedgerTamperedError` or `LedgerRollbackError` on tampering. A high-water mark is the newest version and hash that a process remembers in memory. Fast reads (`get_latest_unverified()`, `get_history_unverified()`, `iter_history_unverified()`) return stored entries without chain replay. A stream snapshot is a signed anchor at one stream version that speeds up cold-start reads. Use `best_effort_append()` when audit failures must not block business requests, and use `verify_stream()` or `verify_all()` to inspect streams without raising.
+Safe reads (`get_latest()`, `get_history()`, `iter_history()`) replay the hash chain and raise `LedgerTamperedError` or `LedgerRollbackError` on tampering. A high-water mark is the newest version and hash that a process remembers in memory. Pass `max_tracked_streams` on `Ledger` or `LedgerRuntime` to cap the in-memory high-water-mark maps (`_known_heads` and `_verified_heads`) with LRU eviction (`None` leaves them unbounded). Evicted streams lose their in-process rollback anchor until seen again (so rollbacks or truncations occurring while evicted are not caught locally by that verifier) and re-verify on the next `get_latest()` from the latest signed snapshot anchor (or `v1` if no snapshot exists). Pair `max_tracked_streams` with `snapshot_interval` in high-cardinality workloads. Fast reads (`get_latest_unverified()`, `get_history_unverified()`, `iter_history_unverified()`) return stored entries without chain replay. A stream snapshot is a signed anchor at one stream version that speeds up cold-start reads. Use `best_effort_append()` when audit failures must not block business requests, and use `verify_stream()` or `verify_all()` to inspect streams without raising.
 
 ```python
 from dapr_ledger import LedgerRuntime, LocalPemKeyResolver, LocalSigner
@@ -598,6 +603,8 @@ print("key_id:", signer.key_id, "reloaded:", reloaded, "curve:", pub_key.curve.n
 
 Install `dapr-ledger[azure]` to sign and resolve keys through Azure Key Vault. `AzureKeyVaultSigner` reads the active key version at startup and calls `CryptographyClient.sign` in a worker thread. `AzureKeyVaultKeyResolver` resolves versioned key URLs and caches public keys in memory.
 
+For optional zero-restart key rotation, pass `refresh_interval_seconds=...` to check Key Vault automatically before signing (throttled and coalesced across concurrent callers), or call `await signer.reload(*, force=False)` explicitly. Always add the new versioned `key_id` to the receiver/verifier allowlist (and producer `allowed_key_ids`) before rotating, and configure `AzureKeyVaultKeyResolver` alongside rotating signers so historical key versions remain readable. `sign_with_metadata(digest)` (used automatically by `Ledger` and `sign_stream_snapshot`) returns `(signature_bytes, key_id, algorithm)` atomically so concurrent rotation cannot tear a signature from its stamped `key_id`. On refresh failure, `AzureKeyVaultSigner` logs a warning and keeps the last known-good key; retired `CryptographyClient` instances close only after in-flight signatures finish.
+
 Pass `allowed_vault_hosts` (hostnames without `https://`) and `allowed_key_names` to `AzureKeyVaultKeyResolver` so untrusted events cannot redirect key lookups to arbitrary hosts. Use `create_unsafe()` only in local tests. Always disable retired key versions in Key Vault rather than deleting them so old entries remain readable, and call `await signer.close()` and `await resolver.close()` on shutdown.
 
 ```python
@@ -606,6 +613,7 @@ from dapr_ledger.azure import AzureKeyVaultKeyResolver, AzureKeyVaultSigner
 signer = AzureKeyVaultSigner(
     vault_url="https://my-vault.vault.azure.net/",
     key_name="time-tracker-signing",
+    refresh_interval_seconds=60.0,
 )
 resolver = AzureKeyVaultKeyResolver(
     allowed_vault_hosts=["my-vault.vault.azure.net"],
@@ -613,7 +621,8 @@ resolver = AzureKeyVaultKeyResolver(
 )
 
 pub_key = await resolver.get_public_key(signer.key_id)
-print("resolved Key Vault key:", signer.key_id, pub_key.curve.name)
+rotated = await signer.reload()
+print("resolved Key Vault key:", signer.key_id, pub_key.curve.name, "rotated:", rotated)
 
 await signer.close()
 await resolver.close()
@@ -717,7 +726,7 @@ print("allowed:", decision.allowed, "start_pin:", start_pin)
 
 `CheckpointReceiver` inspects incoming entry events and head attestations against `AllowlistPolicy` and `KeyResolver`, then writes immutable checkpoints to `CheckpointStorage`. A stream cursor is the mutable receiver record of the newest accepted version for one stream. A fork is two different entries that share one version. A rollback is deleting the newest entries from producer storage.
 
-Pass `handle_bytes(raw)` or `handle_event(payload)` to receive a `ProcessResult` with `action` (`"SUCCESS"`, `"RETRY"`, or `"DROP"`), `detail`, and an optional `SecurityIncident`. Query receiver state with `get_checkpoint`, `get_cursor`, `list_cursors` (returning a paginated `StreamCursorPage`), `list_incidents`, and `get_metrics` (returning `MetricsSummary`).
+Pass `handle_bytes(raw)` or `handle_event(payload)` to receive a `ProcessResult` with `action` (`"SUCCESS"`, `"RETRY"`, or `"DROP"`), `detail`, and an optional `SecurityIncident`. Pending version-gap tracking is bounded in memory by `max_gap_states` (default `10000`, LRU eviction) and idle TTL `gap_state_ttl_seconds` (default `3600.0`, or `None` to disable TTL pruning). When `gap_timeout_seconds` is enabled, idle TTL pruning reclaims reported gap states while unreported timers stay bounded by `max_gap_states`. Query receiver state with `get_checkpoint`, `get_cursor`, `list_cursors` (returning a paginated `StreamCursorPage`), `list_incidents` (returning a filtered, paginated `SecurityIncidentPage`), and `get_metrics` (returning `MetricsSummary`).
 
 ```python
 from dapr_ledger import (
@@ -733,6 +742,8 @@ receiver = CheckpointReceiver(
     policy=AllowlistPolicy.from_env(),
     attestation_clock_skew_seconds=60.0,
     gap_timeout_seconds=60.0,
+    max_gap_states=10_000,
+    gap_state_ttl_seconds=3600.0,
 )
 
 # Pass a Dapr CloudEvent or unwrapped event dict (entry or head attestation)
@@ -740,7 +751,12 @@ result = await receiver.handle_event(cloudevent_body)
 print(result.action, result.detail)
 
 page = await receiver.list_cursors(app_id="time-tracker", status="active", limit=50, offset=0)
-incidents = await receiver.list_incidents(limit=20)
+incidents_page = await receiver.list_incidents(app_id="time-tracker", halted=True, limit=20)
+next_page = (
+    await receiver.list_incidents(app_id="time-tracker", halted=True, limit=20, cursor=incidents_page.next_cursor)
+    if incidents_page.next_cursor
+    else None
+)
 metrics = await receiver.get_metrics()
 print("streams:", metrics.total_streams, "halted:", metrics.halted_streams)
 ```

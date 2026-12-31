@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import math
@@ -642,3 +643,21 @@ class MongoLedgerStorage(LedgerStorage):
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
         keys = await self._collection(ledger_id).distinct("sk")
         return sorted({str(k) for k in keys})
+
+    async def list_stream_heads(self, ledger_id: str) -> dict[str, StoredEntry]:
+        ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
+        pipeline = [
+            {"$sort": {"sk": -1, "v": -1}},
+            {"$group": {"_id": "$sk", "doc": {"$first": "$$ROOT"}}},
+        ]
+        cursor = self._collection(ledger_id).aggregate(pipeline)
+        if inspect.isawaitable(cursor):
+            cursor = await cursor
+        rows = await cursor.to_list(length=None)
+        heads: dict[str, StoredEntry] = {}
+        for row in rows:
+            sk = row.get("_id")
+            doc = row.get("doc")
+            if isinstance(sk, str) and isinstance(doc, dict):
+                heads[sk] = deserialize_stored_entry(doc)
+        return {sk: heads[sk] for sk in sorted(heads)}

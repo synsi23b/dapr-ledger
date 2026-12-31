@@ -75,6 +75,7 @@ class FakeAsyncCollection:
         self.inject_duplicate_on_next_update = False
         self.read_preferences_used: list[Any] = []
         self.find_filters: list[dict[str, Any]] = []
+        self.aggregate_pipelines: list[list[dict[str, Any]]] = []
         self.find_one_calls = 0
         self.limits_seen: list[int] = []
 
@@ -273,6 +274,43 @@ class FakeAsyncCollection:
 
     async def distinct(self, field: str) -> list[Any]:
         return list({d[field] for d in self.docs if field in d})
+
+    def aggregate(self, pipeline: list[dict[str, Any]]) -> FakeAsyncCursor:
+        self.aggregate_pipelines.append(copy.deepcopy(pipeline))
+        docs = [copy.deepcopy(d) for d in self.docs]
+        for stage in pipeline:
+            if "$sort" in stage:
+                for field, direction in reversed(list(stage["$sort"].items())):
+                    docs.sort(
+                        key=lambda d: (
+                            self._get_field(d, field) is not None,
+                            self._get_field(d, field),
+                        ),
+                        reverse=(direction < 0),
+                    )
+            elif "$group" in stage:
+                spec = stage["$group"]
+                id_expr = spec["_id"]
+                id_field = (
+                    id_expr[1:] if isinstance(id_expr, str) and id_expr.startswith("$") else None
+                )
+                grouped: dict[Any, list[dict[str, Any]]] = {}
+                for d in docs:
+                    gid = self._get_field(d, id_field) if id_field is not None else id_expr
+                    grouped.setdefault(gid, []).append(d)
+                out: list[dict[str, Any]] = []
+                for gid, items in grouped.items():
+                    row: dict[str, Any] = {"_id": gid}
+                    for out_key, acc in spec.items():
+                        if out_key == "_id" or not isinstance(acc, dict):
+                            continue
+                        if "$first" in acc and acc["$first"] == "$$ROOT":
+                            row[out_key] = items[0]
+                        elif "$last" in acc and acc["$last"] == "$$ROOT":
+                            row[out_key] = items[-1]
+                    out.append(row)
+                docs = out
+        return FakeAsyncCursor(docs)
 
 
 class FakeAsyncClient:

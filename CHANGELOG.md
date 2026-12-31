@@ -9,8 +9,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-31
+
+### Added
+
+- **Memory bounds:** Added optional LRU-bounded stream tracking (`max_tracked_streams`) to `StreamVerifier`, `Ledger`, and `LedgerRuntime` via shared `BoundedLRUMap`, and bounded `IncidentTracker._gap_states` with LRU eviction (`max_gap_states` / `MAX_GAP_STATES`, default `10000`) and idle TTL pruning (`gap_state_ttl_seconds` / `GAP_STATE_TTL_SECONDS`, default `3600.0`) on `IncidentTracker`, `CheckpointReceiver`, and `ReferenceConfig`.
+- **Bulk stream-head reads:** Added `LedgerStorage.list_stream_heads()` with bulk/single-query overrides in `PostgresLedgerStorage`, `MongoLedgerStorage`, `DaprStateLedgerStorage`, and `InMemoryLedgerStorage`, and updated `Ledger.publish_head_attestation()` and `Ledger.list_streams()` to use it instead of N+1 `get_latest()` loops. Added `@overload` signatures to `extract_stored_head()`.
+- **Incident filtering & pagination:** Added `SecurityIncidentPage`, `encode_incident_cursor()`, `decode_incident_cursor()`, and `validate_incident_query()`, added `app_id`/`ledger_id`/`stream_key`/`halted` filters plus offset and keyset cursor pagination to `CheckpointReceiver.list_incidents()`, `GET /incidents`, `CheckpointReceiverClient.list_incidents()`, the dashboard Incidents view, and `dapr-ledger-cli receiver incidents` (`--filter-app-id`, `--filter-ledger-id`, `--stream`, `--halted`, `--offset`, `--cursor`). Updated `CheckpointStorage.list_incidents(limit=None)` across all 4 adapters to allow unbounded reads for filtering/pagination, and updated `CheckpointReceiverClient.get_halt()` to request `halted=true`.
+- **Generic OIDC auth mode:** Added `AUTH_MODE=oidc` (`OIDC_JWKS_URL`, `OIDC_ISSUER`, `OIDC_AUDIENCE`, `OIDC_ROLES_CLAIM`) to `AuthConfig`, `Authenticator`, and `PRODUCTION_AUTH_MODES`, reusing `_CooldownJWKClient` with strict HTTPS JWKS URL validation, asymmetric-only algorithm allowlist (`RS*`, `ES*`, `PS*`, `EdDSA`), top-level/namespaced and dot-separated nested role claim extraction, and Bearer-only header authentication (ignoring `X-MS-CLIENT-PRINCIPAL`).
+- **Zero-restart producer key rotation:** Added `AzureKeyVaultSigner.reload(*, force=False)`, `refresh_interval_seconds`, `crypto_client_factory`, and `sign_with_metadata(digest)` with fail-safe retention of the last known-good key and deferred close of in-flight retired `CryptographyClient` instances. Added `sign_digest()` in `dapr_ledger.signing` and switched `Ledger._append_prepared()`, `Ledger._build_attestation()`, and `sign_stream_snapshot()` to use it so concurrent key rotation cannot tear a signature from its stamped `key_id`.
+
 ### Changed
 
+- **Breaking:** `CheckpointReceiver.list_incidents()`, `CheckpointReceiverClient.list_incidents()`, and `GET /incidents` now return `SecurityIncidentPage` instead of a bare list (and reject `limit < 1`, including `limit=0`). On `CheckpointReceiver.list_incidents()`, `limit` is now keyword-only (pass `list_incidents(limit=10)` instead of `list_incidents(10)`). `op_receiver(action="incidents", ...)` in `dapr-ledger-cli` now returns a `SecurityIncidentPage`-shaped dictionary (replacing `count` with `total` and adding `limit`, `offset`, `cursor`, `next_cursor`, and `has_more`) instead of `{"count": ..., "items": ...}`, and also rejects `limit < 1`. `CheckpointStorage.list_incidents(limit=0)` continues to return `[]`.
+- `SecurityIncident` now requires non-empty `incident_id` and `detected_at` whose JSON cursor tuple fits within 384 UTF-8 bytes (`<= 512` cursor chars): oversized legacy incident records are skipped as invalid during incident listing, while oversized legacy halt records cause `get_halt()` to raise `StorageUnavailableError` (and receiver processing for that stream to return `RETRY`). `DaprStateCheckpointStorage` and `InMemoryCheckpointStorage` now also enforce first-write-wins immutability on `put_incident()`.
+
+## [0.5.2] - 2026-12-30
+
+### Added
+
+- **CLI:** Added `--dapr-worm-statestore`, `--worm-key-prefix`, and repeatable `--stream` to `dapr-ledger-cli verify-worm` for direct-to-WORM Dapr state store parity with `dapr-ledger-reconcile`, and added `timeout_seconds` to `verify_worm_dapr_state`.
+
+### Changed
+
+- **Packaging:** Updated `pyproject.toml` classifier from `Development Status :: 3 - Alpha` to `Development Status :: 4 - Beta` (matching `README.md`), and included `CHANGELOG.md` in sdist builds.
+- **CI:** Added `mypy` static type checking (`dev` extra, `[tool.mypy]`, `Dockerfile.test`, `.github/workflows/ci.yml`, and `scripts/check.sh typecheck`) and added `'mypy'` to distroless image forbidden-package checks.
+- **Typing:** Made `Signer` protocol attributes (`key_id`, `algorithm`, `public_key`) covariant read-only properties and typed `Reconciler.__init__`'s `worm_reader` as `WormReader | WormStreamReader | None`.
 - **Benchmark:** Switched the `playground/benchmark` MongoDB micro-phase to the 2-RTT `read_latest_for_append` + `commit_append_entry` path, dropped scratch collections in `_setup()`, and made benchmark MongoDB storage ephemeral in `docker-compose.yml`.
 
 ### Documentation
@@ -19,16 +43,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.5.1] - 2026-12-30
 
-### Added
-
-- **CLI:** Added `--dapr-worm-statestore`, `--worm-key-prefix`, and repeatable `--stream` to `dapr-ledger-cli verify-worm` for direct-to-WORM Dapr state store parity with `dapr-ledger-reconcile`, and added `timeout_seconds` to `verify_worm_dapr_state`.
-
 ### Changed
 
 - **Performance:** Keep multi-replica `Ledger.append()` at 2 RTTs via bounded tail reads (`LedgerStorage.read_tail_for_append`, implemented in `DaprStateLedgerStorage`, `MongoLedgerStorage`, and `StreamVerifier`), falling back to a full tail read only when a replica lags by more than 64 versions.
-- **Packaging:** Updated `pyproject.toml` classifier from `Development Status :: 3 - Alpha` to `Development Status :: 4 - Beta` (matching `README.md`), and included `CHANGELOG.md` in sdist builds.
-- **CI:** Added `mypy` static type checking (`dev` extra, `[tool.mypy]`, `Dockerfile.test`, `.github/workflows/ci.yml`, and `scripts/check.sh typecheck`) and added `'mypy'` to distroless image forbidden-package checks.
-- **Typing:** Made `Signer` protocol attributes (`key_id`, `algorithm`, `public_key`) covariant read-only properties and typed `Reconciler.__init__`'s `worm_reader` as `WormReader | WormStreamReader | None`.
 
 ### Documentation
 

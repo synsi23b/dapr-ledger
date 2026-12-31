@@ -14,12 +14,36 @@ from collections.abc import (
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import zip_longest
-from typing import Any, Protocol, TypeGuard, TypeVar, cast
+from typing import Any, Protocol, TypeGuard, TypeVar, cast, overload
 from urllib.parse import quote
 
 from pydantic import BaseModel, ValidationError
 
-from dapr_ledger._internal import normalize_timestamp, validate_pos_float, validate_pos_int
+from dapr_ledger._internal import (
+    IncidentIndexEntry as IncidentIndexEntry,
+)
+from dapr_ledger._internal import (
+    IncidentQuery as IncidentQuery,
+)
+from dapr_ledger._internal import (
+    decode_incident_cursor as decode_incident_cursor,
+)
+from dapr_ledger._internal import (
+    encode_incident_cursor as encode_incident_cursor,
+)
+from dapr_ledger._internal import (
+    incident_index_entry,
+    incident_sort_key,
+    matches_incident_query,
+    next_incident_cursor,
+    normalize_timestamp,
+    paginate_incidents,
+    validate_pos_float,
+    validate_pos_int,
+)
+from dapr_ledger._internal import (
+    validate_incident_query as validate_incident_query,
+)
 from dapr_ledger.errors import ConcurrentWriteError, LedgerTamperedError, StorageUnavailableError
 from dapr_ledger.models import (
     CheckpointRecord,
@@ -27,6 +51,7 @@ from dapr_ledger.models import (
     LedgerPolicyMarker,
     LedgerPolicyRecord,
     SecurityIncident,
+    SecurityIncidentPage,
     StoredLedgerEntry,
     StreamCursor,
     StreamSnapshot,
@@ -87,6 +112,14 @@ def stored_entry_to_dict(raw: StoredEntry | LedgerEntryData | Mapping[str, Any])
     if isinstance(raw, (StoredLedgerEntry, LedgerEntryData)):
         return raw.model_dump(mode="json")
     return dict(raw)
+
+
+@overload
+def extract_stored_head(raw: StoredEntry | Mapping[str, Any]) -> tuple[int, str]: ...
+
+
+@overload
+def extract_stored_head(raw: None) -> None: ...
 
 
 def extract_stored_head(raw: StoredEntry | Mapping[str, Any] | None) -> tuple[int, str] | None:
@@ -366,6 +399,19 @@ class LedgerStorage(ABC):
     @abstractmethod
     async def list_stream_keys(self, ledger_id: str) -> list[str]: ...
 
+    async def list_stream_heads(self, ledger_id: str) -> dict[str, StoredEntry]:
+        """Return the latest StoredEntry per stream in sorted stream_key order.
+
+        Backends with dedicated stream-head tables/collections override this to
+        eliminate N+1 ``get_latest()`` loops.
+        """
+        heads: dict[str, StoredEntry] = {}
+        for stream_key in await self.list_stream_keys(ledger_id):
+            raw = await self.get_latest(ledger_id, stream_key)
+            if raw is not None:
+                heads[stream_key] = raw
+        return heads
+
 
 class WormStreamReader(Protocol):
     """Read-only seam for loading Checkpoints, Stream Cursor, and Halt Marker of one WORM Stream."""
@@ -393,7 +439,7 @@ class CheckpointStorage(WormStreamReader, Protocol):
     async def put_cursor(self, cursor: StreamCursor, etag: str | None) -> None: ...
     async def list_cursors(self) -> list[StreamCursor]: ...
     async def put_incident(self, incident: SecurityIncident) -> None: ...
-    async def list_incidents(self, limit: int = 100) -> list[SecurityIncident]: ...
+    async def list_incidents(self, limit: int | None = 100) -> list[SecurityIncident]: ...
     async def list_halts(self) -> list[SecurityIncident]: ...
     async def put_ledger_policy_if_absent(self, record: LedgerPolicyRecord) -> None: ...
     async def get_ledger_policy(
@@ -570,7 +616,7 @@ class BaseCheckpointStorage(ABC):
     ) -> None: ...
 
     @abstractmethod
-    async def _raw_list_incidents(self, limit: int) -> Iterable[tuple[Any, Any]]: ...
+    async def _raw_list_incidents(self, limit: int | None) -> Iterable[tuple[Any, Any]]: ...
 
     @abstractmethod
     async def _raw_get_halt(self, app_id: str, ledger_id: str, stream_key: str) -> Any: ...
@@ -652,10 +698,11 @@ class BaseCheckpointStorage(ABC):
         return out
 
     async def put_incident(self, incident: SecurityIncident) -> None:
+        encode_incident_cursor(incident.detected_at, incident.incident_id)
         await self._raw_put_incident(incident, halt_stream_id(incident))
 
-    async def list_incidents(self, limit: int = 100) -> list[SecurityIncident]:
-        if validate_incident_limit(limit) == 0:
+    async def list_incidents(self, limit: int | None = 100) -> list[SecurityIncident]:
+        if limit is not None and validate_incident_limit(limit) == 0:
             return []
         out = [
             inc
@@ -663,8 +710,101 @@ class BaseCheckpointStorage(ABC):
                 await self._raw_list_incidents(limit), SecurityIncident, "incident"
             )
         ]
-        out.sort(key=lambda i: (i.detected_at, i.incident_id), reverse=True)
-        return out[:limit]
+        out.sort(key=lambda i: incident_sort_key(i.detected_at, i.incident_id), reverse=True)
+        return out[:limit] if limit is not None else out
+
+    async def _raw_list_incident_index(self) -> list[IncidentIndexEntry] | None:
+        return None
+
+    async def _raw_fetch_incidents(self, keys: Sequence[Any]) -> Iterable[tuple[Any, Any]]:
+        return ()
+
+    async def _cache_hydrated_incident(self, key: Any, entry: IncidentIndexEntry | None) -> None:
+        return None
+
+    async def _hydrate_incident_index(
+        self, entries: list[IncidentIndexEntry], *, only_inexact: bool = False
+    ) -> list[IncidentIndexEntry]:
+        missing_keys = [
+            e.storage_key
+            for e in entries
+            if (not e.exact_key if only_inexact else not e.has_metadata)
+        ]
+        if not missing_keys:
+            return entries
+        missing_set = set(missing_keys)
+        fetched = await self._raw_fetch_incidents(missing_keys)
+        hydrated: dict[Any, IncidentIndexEntry] = {}
+        for k, inc in self._iter_models(fetched, SecurityIncident, "incident"):
+            idx = incident_index_entry(k, inc)
+            hydrated[k] = idx
+            await self._cache_hydrated_incident(k, idx)
+        for k in missing_keys:
+            if k not in hydrated:
+                await self._cache_hydrated_incident(k, None)
+        return [
+            hydrated[e.storage_key] if e.storage_key in missing_set else e
+            for e in entries
+            if e.storage_key not in missing_set or e.storage_key in hydrated
+        ]
+
+    async def query_incidents(self, query: IncidentQuery) -> SecurityIncidentPage:
+        """Filter and paginate incidents using lightweight index metadata when supported.
+
+        `total` and `has_more` are index-backed and may count undiscovered corrupt records
+        on cold replicas until those records are fetched (preserving O(limit) reads).
+        """
+        entries = await self._raw_list_incident_index()
+        if entries is None:
+            return paginate_incidents(await self.list_incidents(limit=None), query)
+        if query.has_filters:
+            entries = [
+                e
+                for e in await self._hydrate_incident_index(entries)
+                if matches_incident_query(e, query)
+            ]
+        else:
+            entries = await self._hydrate_incident_index(entries, only_inexact=True)
+        entries.sort(key=lambda e: incident_sort_key(e.detected_at, e.incident_id), reverse=True)
+        total = len(entries)
+        window = (
+            [
+                e
+                for e in entries
+                if incident_sort_key(e.detected_at, e.incident_id) < query.cursor_key
+            ]
+            if query.cursor_key is not None
+            else entries[query.offset :]
+        )
+        items: list[SecurityIncident] = []
+        pos = 0
+        while len(items) < query.limit and pos < len(window):
+            need = query.limit - len(items)
+            batch = window[pos : pos + need]
+            pos += len(batch)
+            raw_batch = await self._raw_fetch_incidents([e.storage_key for e in batch])
+            decoded = list(self._iter_models(raw_batch, SecurityIncident, "incident"))
+            valid_keys = {k for k, _ in decoded}
+            for e in batch:
+                if e.storage_key not in valid_keys:
+                    await self._cache_hydrated_incident(e.storage_key, None)
+                    total = max(len(items), total - 1)
+            decoded.sort(
+                key=lambda pair: incident_sort_key(pair[1].detected_at, pair[1].incident_id),
+                reverse=True,
+            )
+            items.extend(inc for _, inc in decoded)
+        has_more = pos < len(window)
+        next_cursor = next_incident_cursor(items, has_more=has_more)
+        return SecurityIncidentPage(
+            items=items,
+            total=total,
+            limit=query.limit,
+            offset=query.offset,
+            cursor=query.cursor,
+            next_cursor=next_cursor,
+            has_more=has_more,
+        )
 
     async def get_halt(
         self, app_id: str, ledger_id: str, stream_key: str

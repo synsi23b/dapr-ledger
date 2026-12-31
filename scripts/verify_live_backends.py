@@ -273,7 +273,7 @@ async def _verify_dapr_state_checkpoint(
         _expect(fork_res.action == "DROP", f"expected fork DROP, got {fork_res}")
         halt = await cp_storage.get_halt("it-cp-app", "cp_ledger", "cp-stream")
         _expect(halt is not None and halt.halted, "expected halt record in Dapr state")
-        incidents = await receiver.list_incidents(limit=10)
+        incidents = (await receiver.list_incidents(limit=10)).items
         _expect(
             any(inc.reason == "fork_detected:v2" for inc in incidents),
             f"expected fork_detected:v2 in incidents: {incidents}",

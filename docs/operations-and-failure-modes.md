@@ -70,6 +70,8 @@ The system also has four explicit limits that operators and product owners must 
 
 In Mode B, rollback and tamper alarms fire on the next cron run instead of within seconds. Each producer identity also holds create permission on its own locked WORM container instead of sending messages through a separate receiver process. The locked WORM retention policy still blocks edits or deletes after a write.
 
+For high-cardinality deployments, configure `max_tracked_streams` on `Ledger` or `LedgerRuntime` to bound producer in-memory high-water-mark maps (`_known_heads` and `_verified_heads`) with LRU eviction. Evicted streams lose their local in-process rollback anchor until seen again (relying on receiver/reconciler checks for rollbacks occurring while evicted) and re-verify on the next `get_latest()` from the latest signed snapshot anchor (or `v1` if none exists), so pair `max_tracked_streams` with `snapshot_interval`. On `CheckpointReceiver`, pending version-gap tracking (`_gap_states`) is bounded by `max_gap_states` (`MAX_GAP_STATES`, default `10000`) and idle TTL `gap_state_ttl_seconds` (`GAP_STATE_TTL_SECONDS`, default `3600.0`). When `gap_timeout_seconds` is enabled, idle TTL pruning reclaims reported gap states while unreported timers stay bounded by `max_gap_states`.
+
 ## Day-to-day operations
 
 Daily operation of `dapr-ledger` requires no manual database edits or receiver maintenance. Teams handle business corrections with new entries, run an automated pre-start gate on each deploy, and keep historical public keys readable during key rotation. Database permissions and two health metrics protect the system between deployments.
@@ -122,6 +124,13 @@ In Mode B, follow these steps in order:
 2. Add the new key identifier to the cron job allowlist file or `ALLOWED_KEY_IDS`.
 3. Deploy the producer pods configured to sign new entries with the new key version.
 4. Set retired Key Vault key versions to disabled rather than deleted so that historical public keys remain readable.
+
+For optional zero-restart producer rotation with Azure Key Vault, note that allowlists (`AllowlistPolicy` / `allowed_key_ids`) pin exact versioned `key_id` URLs. Enabling automatic `refresh_interval_seconds` on live producers while creating a new Key Vault key version can switch signing before the receiver or verifier allowlist reloads, causing valid events to `DROP`. Use one of two safe sequences:
+
+- **Manual-only reload (recommended for zero-downtime zero-restart rotation):** Leave `refresh_interval_seconds=None`, create the new key version, add its versioned `key_id` to the receiver/verifier allowlist (and producer `allowed_key_ids` if set), wait for propagation (5 seconds for receiver hot-reload, or restart), and then call `await signer.reload(force=True)` so signing switches only after authorization is ready.
+- **Automatic periodic refresh (`refresh_interval_seconds=...`):** Pause producer signing before creating the new key version, propagate the new versioned `key_id` to the receiver/verifier allowlist (and producer `allowed_key_ids` if set), wait for propagation, and only then resume producer signing.
+
+Pair rotating signers with `AzureKeyVaultKeyResolver` (not the default `SignerKeyResolver`) so older key versions stay verifiable. Failed refreshes keep the last known-good signing key, and in-flight signatures finish on their original key version before its client closes.
 
 In Mode B, you can also omit signing keys and Key Vault when Azure RBAC strictly controls write access to each WORM container. Pass `signer=NoopSigner()` or `signer=None` on producers, set `KEY_RESOLVER_BACKEND=none` on the cron job, and set `allow_unsigned: true` in the allowlist. This keeps hash-chain tamper detection without cryptographic signatures. Do not use unsigned mode in Mode A Pub/Sub.
 

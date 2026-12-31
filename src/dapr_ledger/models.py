@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 from datetime import datetime
 from typing import Annotated, Any, Final, Generic, Literal, TypeVar
@@ -240,9 +241,12 @@ class StreamCursorPage(BaseModel):
     has_more: bool
 
 
+MAX_INCIDENT_CURSOR_JSON_BYTES: Final[int] = 384
+
+
 class SecurityIncident(BaseModel):
-    incident_id: str
-    detected_at: str
+    incident_id: str = Field(..., min_length=1)
+    detected_at: str = Field(..., min_length=1)
     reason: str = Field(..., max_length=512)
     app_id: str | None = Field(default=None, max_length=256)
     ledger_id: str | None = Field(default=None, max_length=256)
@@ -252,6 +256,25 @@ class SecurityIncident(BaseModel):
     key_id: str | None = Field(default=None, max_length=512)
     event_id: str | None = Field(default=None, max_length=512)
     raw_event: dict[str, Any]
+
+    @model_validator(mode="after")
+    def _validate_cursor_bounds(self) -> SecurityIncident:
+        raw = json.dumps([self.detected_at, self.incident_id], separators=(",", ":")).encode(
+            "utf-8"
+        )
+        if len(raw) > MAX_INCIDENT_CURSOR_JSON_BYTES:
+            raise ValueError("Incident detected_at and incident_id exceed cursor size limit")
+        return self
+
+
+class SecurityIncidentPage(BaseModel):
+    items: list[SecurityIncident]
+    total: int
+    limit: int
+    offset: int = 0
+    cursor: str | None = None
+    next_cursor: str | None = None
+    has_more: bool
 
 
 class LedgerPolicyRecord(BaseModel):

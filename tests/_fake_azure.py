@@ -70,6 +70,7 @@ class FakeBlobClient:
         if_none_match: str | None = None,
         etag: str | None = None,
         match_condition: Any = None,
+        metadata: dict[str, str] | None = None,
     ) -> dict[str, str]:
         if self._service.fail_next is not None:
             err = self._service.fail_next
@@ -86,6 +87,8 @@ class FakeBlobClient:
         next_ver = (int(existing[1]) + 1) if existing else 1
         new_etag = str(next_ver)
         bucket[self._name] = (data, new_etag)
+        if metadata is not None:
+            self._service.metadata[(self._container, self._name)] = dict(metadata)
         return {"etag": new_etag}
 
 
@@ -103,11 +106,18 @@ class FakeContainerClient:
             raise ResourceExistsError(self._name)
         self._service.containers[self._name] = {}
 
-    async def list_blobs(self, *, name_starts_with: str = ""):
+    async def list_blobs(self, *, name_starts_with: str = "", include: list[str] | None = None):
         bucket = self._service.containers.get(self._name, {})
+        with_meta = bool(include and "metadata" in include)
         for blob_name in sorted(bucket):
             if blob_name.startswith(name_starts_with):
-                yield SimpleNamespace(name=blob_name)
+                if with_meta:
+                    yield SimpleNamespace(
+                        name=blob_name,
+                        metadata=self._service.metadata.get((self._name, blob_name)),
+                    )
+                else:
+                    yield SimpleNamespace(name=blob_name)
 
     async def walk_blobs(self, *, name_starts_with: str = "", delimiter: str = "/"):
         bucket = self._service.containers.get(self._name, {})
@@ -139,6 +149,7 @@ class FakeBlobServiceClient:
         self.containers: dict[str, dict[str, bytes | tuple[bytes, str]]] = (
             {k: dict(v) for k, v in containers.items()} if containers is not None else {}
         )
+        self.metadata: dict[tuple[str, str], dict[str, str]] = {}
         self.closed = False
         self.fail_next: Exception | None = None
         self.on_create_container = on_create_container

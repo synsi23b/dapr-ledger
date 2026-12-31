@@ -399,7 +399,7 @@ class TestLedgerScopedOneWayChainReset(unittest.IsolatedAsyncioTestCase):
         cp6 = await cp_store.get_checkpoint("app1", "orders", "alice", 6)
         assert cp6 is not None
         self.assertTrue(cp6.chain_reset)
-        incidents = await rx.list_incidents(limit=10)
+        incidents = (await rx.list_incidents(limit=10)).items
         self.assertTrue(
             any(i.reason == "chain_reset_detected:v6_after_v5" and not i.halted for i in incidents)
         )

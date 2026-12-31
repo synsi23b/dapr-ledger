@@ -336,6 +336,7 @@ class _ConfigureOptions(TypedDict, total=False):
     key_resolver: KeyResolver | None
     allowed_key_ids: Iterable[str] | None
     snapshot_interval: int | None
+    max_tracked_streams: int | None
     on_tamper: Literal["halt", "continue"]
     background_worker: bool
     outbox_interval: float | None
@@ -357,6 +358,7 @@ class _RuntimeConfig:
     key_resolver: KeyResolver | None = None
     allowed_key_ids: frozenset[str] | None = None
     snapshot_interval: int | None = None
+    max_tracked_streams: int | None = None
     on_tamper: Literal["halt", "continue"] = "halt"
     owns_publisher: bool = False
     background_worker: bool = True
@@ -455,6 +457,7 @@ class LedgerRuntime:
         key_resolver: KeyResolver | None = None,
         allowed_key_ids: Iterable[str] | None = None,
         snapshot_interval: int | None = None,
+        max_tracked_streams: int | None = None,
         on_tamper: Literal["halt", "continue"] = "halt",
         background_worker: bool = True,
         outbox_interval: float | None = 5.0,
@@ -467,6 +470,9 @@ class LedgerRuntime:
         """Configure this runtime."""
         resolved_snapshot_interval = validate_pos_int(
             "snapshot_interval", snapshot_interval, allow_none=True
+        )
+        resolved_max_tracked_streams = validate_pos_int(
+            "max_tracked_streams", max_tracked_streams, allow_none=True
         )
         resolved_on_tamper = validate_on_tamper(on_tamper)
         resolved_outbox_interval = validate_pos_float(
@@ -503,6 +509,7 @@ class LedgerRuntime:
             key_resolver=key_resolver,
             allowed_key_ids=allowed_set,
             snapshot_interval=resolved_snapshot_interval,
+            max_tracked_streams=resolved_max_tracked_streams,
             on_tamper=resolved_on_tamper,
             owns_publisher=owns_publisher,
             background_worker=background_worker,
@@ -665,6 +672,7 @@ class LedgerRuntime:
             key_resolver=self._config.key_resolver,
             allowed_key_ids=self._config.allowed_key_ids,
             snapshot_interval=self._config.snapshot_interval,
+            max_tracked_streams=self._config.max_tracked_streams,
             on_tamper=on_tamper or self._config.on_tamper,
             outbox=self._outbox,
             on_append=self._on_entry_appended,

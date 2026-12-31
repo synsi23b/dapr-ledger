@@ -17,11 +17,12 @@ from dapr_ledger.models import (
     CheckpointRecord,
     MetricsSummary,
     SecurityIncident,
+    SecurityIncidentPage,
     StreamCursor,
     StreamCursorPage,
     validate_identifier,
 )
-from dapr_ledger.storage import halt_stream_id, validate_incident_limit
+from dapr_ledger.storage import halt_stream_id, validate_incident_query
 from dapr_ledger.worm import CursorTipWormReader, DiscoveredStreams
 from dapr_ledger.worm_state import WormStreamView
 
@@ -224,14 +225,43 @@ class CheckpointReceiverClient(CursorTipWormReader):
         """Fetch receiver operational metrics from GET /metrics."""
         return _validate_model(MetricsSummary, await self._get_json("/metrics"), "metrics")
 
-    async def list_incidents(self, *, limit: int = 100) -> list[SecurityIncident]:
-        """Fetch recent Security Incidents from GET /incidents."""
-        if validate_incident_limit(limit) == 0:
-            return []
-        data = await self._get_json("/incidents", params={"limit": limit})
-        if not isinstance(data, list):
-            raise StorageUnavailableError("Malformed receiver incidents response: expected list")
-        return [_validate_model(SecurityIncident, item, "incident") for item in data]
+    async def list_incidents(
+        self,
+        *,
+        app_id: str | None = None,
+        ledger_id: str | None = None,
+        stream_key: str | None = None,
+        halted: bool | None = None,
+        limit: int = 100,
+        offset: int = 0,
+        cursor: str | None = None,
+    ) -> SecurityIncidentPage:
+        """Fetch a filtered, paginated page of Security Incidents from GET /incidents."""
+        q = validate_incident_query(
+            app_id=app_id,
+            ledger_id=ledger_id,
+            stream_key=stream_key,
+            halted=halted,
+            limit=limit,
+            offset=offset,
+            cursor=cursor,
+        )
+        params: dict[str, Any] = {"limit": q.limit, "offset": q.offset}
+        if q.app_id is not None:
+            params["app_id"] = q.app_id
+        if q.ledger_id is not None:
+            params["ledger_id"] = q.ledger_id
+        if q.stream_key is not None:
+            params["stream_key"] = q.stream_key
+        if q.halted is not None:
+            params["halted"] = "true" if q.halted else "false"
+        if q.cursor is not None:
+            params["cursor"] = q.cursor
+        return _validate_model(
+            SecurityIncidentPage,
+            await self._get_json("/incidents", params=params),
+            "incident page",
+        )
 
     async def list_cursors(
         self,
@@ -300,13 +330,15 @@ class CheckpointReceiverClient(CursorTipWormReader):
         self, app_id: str, ledger_id: str, stream_key: str
     ) -> SecurityIncident | None:
         if self._halted_incidents_cache is None:
-            raw_list = await self._get_json(
-                "/incidents", params={"limit": self._incidents_limit}, allow_404=True
+            raw_page = await self._get_json(
+                "/incidents",
+                params={"halted": "true", "limit": self._incidents_limit},
+                allow_404=True,
             )
             cache: dict[tuple[str, str, str], SecurityIncident] = {}
-            if isinstance(raw_list, list):
-                for item in raw_list:
-                    inc = _validate_model(SecurityIncident, item, "incident")
+            if raw_page is not None:
+                page = _validate_model(SecurityIncidentPage, raw_page, "incident page")
+                for inc in page.items:
                     if sid := halt_stream_id(inc):
                         cache.setdefault(sid, inc)
             self._halted_incidents_cache = cache

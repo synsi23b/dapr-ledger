@@ -7,7 +7,15 @@ from typing import Any, TypeGuard
 
 import httpx2
 
-from dapr_ledger._internal import validate_pos_int
+from dapr_ledger._internal import (
+    BoundedLRUMap,
+    IncidentCacheValue,
+    IncidentIndexEntry,
+    build_cached_incident_index,
+    cache_incident_index_entry,
+    incident_index_entry,
+    validate_pos_int,
+)
 from dapr_ledger.dapr_http import (
     ENV_API_TOKEN,
     ApiTokenArg,
@@ -604,6 +612,45 @@ class DaprStateLedgerStorage(DaprClientMixin, LedgerStorage):
             return []
         return sorted({str(s) for s in streams_raw})
 
+    async def list_stream_heads(self, ledger_id: str) -> dict[str, StoredEntry]:
+        streams = await self.list_stream_keys(ledger_id)
+        if not streams:
+            return {}
+        meta = state_ledger_metadata(ledger_id)
+        head_keys = [self.head_key(ledger_id, sk) for sk in streams]
+        fetched_heads = await self._http.state_bulk_get(
+            self.store_name, head_keys, metadata=meta, chunk_size=_SCAN_WAVE_SIZE
+        )
+        heads: dict[str, StoredEntry] = {}
+        entry_reqs: list[tuple[str, int, str]] = []
+        for sk, hkey in zip(streams, head_keys, strict=True):
+            head = fetched_heads.get(hkey)
+            if head is None:
+                continue
+            ver = _parse_head_version(head)
+            if ver is None:
+                heads[sk] = {
+                    "version": head.get("version") if isinstance(head, dict) else None,
+                    "corrupted_head": head,
+                }
+            else:
+                entry_reqs.append((sk, ver, self.entry_key(ledger_id, sk, ver)))
+        if entry_reqs:
+            fetched_entries = await self._http.state_bulk_get(
+                self.store_name,
+                [ekey for _, _, ekey in entry_reqs],
+                metadata=meta,
+                chunk_size=_SCAN_WAVE_SIZE,
+            )
+            for sk, ver, ekey in entry_reqs:
+                doc = fetched_entries.get(ekey)
+                heads[sk] = (
+                    deserialize_stored_entry(doc)
+                    if isinstance(doc, dict)
+                    else {"version": ver, "missing_head_entry": True}
+                )
+        return {sk: heads[sk] for sk in streams if sk in heads}
+
 
 class DaprStateCheckpointStorage(DaprClientMixin, BaseCheckpointStorage):
     """CheckpointStorage backed by a Dapr State Store.
@@ -631,6 +678,9 @@ class DaprStateCheckpointStorage(DaprClientMixin, BaseCheckpointStorage):
         self.store_name = store_name
         self.key_prefix = key_prefix
         self.max_indexed_incidents = max_indexed_incidents
+        self._inc_meta_cache: BoundedLRUMap[str, IncidentCacheValue] = BoundedLRUMap(
+            max_entries=max_indexed_incidents
+        )
         self._init_dapr_client(
             dapr_http_url=dapr_http_url,
             api_token=api_token,
@@ -758,22 +808,25 @@ class DaprStateCheckpointStorage(DaprClientMixin, BaseCheckpointStorage):
         )
         return list(fetched.items())
 
+    async def _save_if_absent(self, key: str, value: Any) -> bool:
+        existing, _ = await self._http.state_get(self.store_name, key)
+        if existing is not None:
+            return False
+        try:
+            await self._http.state_save(self.store_name, [first_write_item(key, value, None)])
+            return True
+        except PreconditionFailedError:
+            return False
+
     async def _raw_put_incident(
         self, incident: SecurityIncident, halt_stream: tuple[str, str, str] | None
     ) -> None:
         key = self._incident_key(incident.detected_at, incident.incident_id)
         payload = incident.model_dump(mode="json")
-        await self._http.state_save(self.store_name, [{"key": key, "value": payload}])
+        written = await self._save_if_absent(key, payload)
         if halt_stream is not None:
             hkey = self._halt_key(*halt_stream)
-            existing, _ = await self._http.state_get(self.store_name, hkey)
-            if existing is None:
-                try:
-                    await self._http.state_save(
-                        self.store_name, [first_write_item(hkey, payload, None)]
-                    )
-                except PreconditionFailedError:
-                    pass
+            await self._save_if_absent(hkey, payload)
 
             def _add_halt(idx: Any) -> list[str] | None:
                 current = list(idx) if isinstance(idx, list) else []
@@ -793,6 +846,8 @@ class DaprStateCheckpointStorage(DaprClientMixin, BaseCheckpointStorage):
         await self._http.state_update_cas(
             self.store_name, self._incidents_index_key(), _add_incident
         )
+        if written:
+            self._inc_meta_cache.put(key, incident_index_entry(key, incident))
 
     async def _raw_get_halt(self, app_id: str, ledger_id: str, stream_key: str) -> Any:
         data, _ = await self._http.state_get(
@@ -809,26 +864,37 @@ class DaprStateCheckpointStorage(DaprClientMixin, BaseCheckpointStorage):
         )
         return list(fetched.items())
 
-    async def _raw_list_incidents(self, limit: int) -> list[tuple[str, Any]]:
+    async def _raw_list_incidents(self, limit: int | None) -> list[tuple[str, Any]]:
         idx_raw, _ = await self._http.state_get(self.store_name, self._incidents_index_key())
         if not isinstance(idx_raw, list) or not idx_raw:
             return []
-        keys = sorted((str(k) for k in idx_raw), reverse=True)[:limit]
-        fetched = await self._http.state_bulk_get(self.store_name, keys, chunk_size=_SCAN_WAVE_SIZE)
-        return [(k, fetched.get(k)) for k in keys]
+        keys = sorted((str(k) for k in idx_raw), reverse=True)
+        return await self._raw_fetch_incidents(keys[:limit] if limit is not None else keys)
+
+    async def _cache_hydrated_incident(self, key: Any, entry: IncidentIndexEntry | None) -> None:
+        cache_incident_index_entry(self._inc_meta_cache, str(key), entry)
+
+    async def _raw_list_incident_index(self) -> list[IncidentIndexEntry]:
+        idx_raw, _ = await self._http.state_get(self.store_name, self._incidents_index_key())
+        if not isinstance(idx_raw, list) or not idx_raw:
+            return []
+        return build_cached_incident_index(
+            [(str(k), None) for k in idx_raw],
+            self._inc_meta_cache,
+            prefix=f"{self.key_prefix}:incident:",
+            sep=":",
+        )
+
+    async def _raw_fetch_incidents(self, keys: Sequence[Any]) -> list[tuple[str, Any]]:
+        ks = [str(k) for k in keys]
+        got = await self._http.state_bulk_get(self.store_name, ks, chunk_size=_SCAN_WAVE_SIZE)
+        return [(k, got.get(k)) for k in ks]
 
     async def put_ledger_policy_if_absent(self, record: LedgerPolicyRecord) -> None:
-        key = self._policy_key(record.app_id, record.ledger_id, record.marker)
-        existing, _ = await self._http.state_get(self.store_name, key)
-        if existing is not None:
-            return
-        try:
-            await self._http.state_save(
-                self.store_name,
-                [first_write_item(key, record.model_dump(mode="json"), None)],
-            )
-        except PreconditionFailedError:
-            pass
+        await self._save_if_absent(
+            self._policy_key(record.app_id, record.ledger_id, record.marker),
+            record.model_dump(mode="json"),
+        )
 
     async def _raw_get_ledger_policy(
         self, app_id: str, ledger_id: str

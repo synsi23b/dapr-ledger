@@ -31,6 +31,19 @@ class Signer(Protocol):
     async def sign(self, digest: bytes) -> bytes: ...
 
 
+async def sign_digest(signer: Signer, digest: bytes) -> tuple[bytes, str, str]:
+    """Sign digest and atomically return (signature_bytes, key_id, algorithm).
+
+    Delegates to ``signer.sign_with_metadata(digest)`` when implemented so
+    rotating signers cannot tear between the signing key and stamped key_id.
+    """
+    sign_with_meta = getattr(signer, "sign_with_metadata", None)
+    if callable(sign_with_meta):
+        return await sign_with_meta(digest)
+    sig = await signer.sign(digest)
+    return sig, signer.key_id, signer.algorithm
+
+
 class KeyResolver(Protocol):
     async def get_public_key(self, key_id: str) -> ec.EllipticCurvePublicKey: ...
 

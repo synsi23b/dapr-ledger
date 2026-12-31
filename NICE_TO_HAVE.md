@@ -11,18 +11,18 @@ Checkable roadmap of post-`0.5` improvements deferred after the core library, co
 
 ## High-Cardinality Scaling & Memory Bounds
 
-- [ ] **Bound in-memory stream maps (`StreamVerifier` and `IncidentTracker`)**
+- [x] **Bound in-memory stream maps (`StreamVerifier` and `IncidentTracker`)**
   - Add an optional LRU cap to `StreamVerifier._known_heads` and `_verified_heads` (documenting rollback-detection trade-offs for evicted streams), and bound/evict stale entries in `IncidentTracker._gap_states`.
-- [ ] **Add bulk `list_stream_heads()` on `LedgerStorage`**
+- [x] **Add bulk `list_stream_heads()` on `LedgerStorage`**
   - Expose a bulk read backed by the `stream_heads` tables/collections (PostgreSQL, MongoDB, etc.) to eliminate N+1 `get_latest()` loops in `Ledger.publish_head_attestation()` and `Ledger.list_streams()`.
-- [ ] **Add filtering and pagination to `GET /incidents`**
+- [x] **Add filtering and pagination to `GET /incidents`**
   - Support `app_id`, `ledger_id`, `stream_key`, and `halted` filters plus offset/cursor pagination on the reference `CheckpointReceiver` API.
 
 ## Operational Ergonomics
 
-- [ ] **Add generic `AUTH_MODE=oidc` authentication mode**
+- [x] **Add generic `AUTH_MODE=oidc` authentication mode**
   - Support `OIDC_JWKS_URL`, `OIDC_ISSUER`, and `OIDC_AUDIENCE` in `dapr_ledger.reference.auth.Authenticator`, reusing `_CooldownJWKClient` for non-Azure IdPs (Keycloak, Okta, Auth0, Cognito, Dex).
-- [ ] **Support optional zero-restart producer key rotation**
+- [x] **Support optional zero-restart producer key rotation**
   - Add an optional `refresh_interval` or `reload()` hook on `AzureKeyVaultSigner` so producers can rotate signing keys without a pod restart once the new `key_id` is allowlisted.
 - [ ] **Document PII / GDPR erasure guidance**
   - Add a section to `docs/operations-and-failure-modes.md` covering crypto-shredding and pseudonymized payload patterns for immutable WORM ledgers.

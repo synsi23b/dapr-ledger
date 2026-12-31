@@ -452,7 +452,16 @@ class TestFinding4ReceiverClientValidation(unittest.IsolatedAsyncioTestCase):
 
     async def test_get_halt_wraps_malformed_incident_item(self) -> None:
         def _handler(request: httpx2.Request) -> httpx2.Response:
-            return httpx2.Response(200, json=[{"bad": "incident"}])
+            return httpx2.Response(
+                200,
+                json={
+                    "items": [{"bad": "incident"}],
+                    "total": 1,
+                    "limit": 1000,
+                    "offset": 0,
+                    "has_more": False,
+                },
+            )
 
         async with CheckpointReceiverClient(
             "http://rx.local", transport=httpx2.MockTransport(_handler)

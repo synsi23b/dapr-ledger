@@ -267,7 +267,13 @@ def build_parser() -> argparse.ArgumentParser:
     recv_sub = p_recv.add_subparsers(dest="receiver_cmd", required=True)
     recv_sub.add_parser("metrics", help="Fetch GET /metrics")
     p_inc = recv_sub.add_parser("incidents", help="Fetch GET /incidents")
+    p_inc.add_argument("--filter-app-id", help="Optional app_id filter")
+    p_inc.add_argument("--filter-ledger-id", help="Optional ledger_id filter")
+    p_inc.add_argument("--stream", help="Optional stream_key filter")
+    p_inc.add_argument("--halted", choices=("true", "false"), help="Optional halted filter")
     p_inc.add_argument("--limit", type=int, default=20, help="Max incidents (default: 20)")
+    p_inc.add_argument("--offset", type=int, default=0, help="Page offset (default: 0)")
+    p_inc.add_argument("--cursor", help="Opaque pagination cursor from next_cursor")
     p_cps = recv_sub.add_parser("checkpoints", help="Fetch GET /checkpoints")
     p_cps.add_argument("--filter-app-id", help="Optional app_id filter")
     p_cps.add_argument("--filter-ledger-id", help="Optional ledger_id filter")
@@ -540,7 +546,18 @@ async def _dispatch(args: argparse.Namespace, cfg: CliConfig) -> tuple[int, Any]
         if args.receiver_cmd == "metrics":
             return 0, await op_receiver(cfg, action="metrics")
         if args.receiver_cmd == "incidents":
-            return 0, await op_receiver(cfg, action="incidents", limit=args.limit)
+            halted = None if args.halted is None else args.halted == "true"
+            return 0, await op_receiver(
+                cfg,
+                action="incidents",
+                app_id=args.filter_app_id,
+                ledger_id=args.filter_ledger_id,
+                stream=args.stream,
+                halted=halted,
+                limit=args.limit,
+                offset=args.offset,
+                cursor=args.cursor,
+            )
         if args.receiver_cmd == "checkpoints":
             return 0, await op_receiver(
                 cfg,

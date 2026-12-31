@@ -42,7 +42,14 @@ from dapr_ledger.outbox import (
 from dapr_ledger.policy import ProducerChainResetSeal
 from dapr_ledger.publisher import EventPublisher
 from dapr_ledger.schema import LedgerSchema, SchemaSpec
-from dapr_ledger.signing import KeyResolver, NoopKeyResolver, NoopSigner, Signer, SignerKeyResolver
+from dapr_ledger.signing import (
+    KeyResolver,
+    NoopKeyResolver,
+    NoopSigner,
+    Signer,
+    SignerKeyResolver,
+    sign_digest,
+)
 from dapr_ledger.storage import LedgerStorage, extract_stored_head
 from dapr_ledger.stream_verifier import StreamHeadRef as StreamHeadRef
 from dapr_ledger.stream_verifier import StreamVerifier
@@ -103,6 +110,7 @@ class Ledger(Generic[TPayload]):
         on_tamper: Literal["halt", "continue"] = "halt",
         outbox: Outbox | None = None,
         on_append: Callable[[str, str], None] | None = None,
+        max_tracked_streams: int | None = None,
     ) -> None:
         schemas = LedgerSchema.compile(schema, schema_version=schema_version)
         self.app_id = validate_identifier(app_id, field_name="app_id")
@@ -152,7 +160,13 @@ class Ledger(Generic[TPayload]):
             schema=lambda: self._schemas,
             allowed_key_ids=self._allowed_key_ids,
             ledger_module_version=ledger_module_version,
+            max_tracked_streams=max_tracked_streams,
         )
+
+    @property
+    def max_tracked_streams(self) -> int | None:
+        """Maximum streams retained in-memory for HWM rollback tracking, or None if unbounded."""
+        return self._verifier.max_tracked_streams
 
     @property
     def allowed_key_ids(self) -> frozenset[str] | None:
@@ -391,7 +405,7 @@ class Ledger(Generic[TPayload]):
                         "payload": payload_dict,
                     }
                 )
-                sig_bytes = await self._signer.sign(digest)
+                sig_bytes, key_id, algorithm = await sign_digest(self._signer, digest)
                 record = StoredLedgerEntry(
                     app_id=self.app_id,
                     ledger_id=self.ledger_id,
@@ -406,8 +420,8 @@ class Ledger(Generic[TPayload]):
                     timestamp=timestamp_iso,
                     prev_hash=prev_hash,
                     entry_hash=digest.hex(),
-                    key_id=self._signer.key_id,
-                    algorithm=self._signer.algorithm,
+                    key_id=key_id,
+                    algorithm=algorithm,
                     signature=base64.b64encode(sig_bytes).decode("ascii"),
                 )
                 return await self._storage.commit_append_entry(self.ledger_id, record, append_token)
@@ -498,14 +512,10 @@ class Ledger(Generic[TPayload]):
         attested_at = utc_now_iso()
         batch_id = uuid.uuid4().hex
         heads: list[StreamHead] = []
-        for stream_key in await self._storage.list_stream_keys(self.ledger_id):
-            raw = await self._storage.get_latest(self.ledger_id, stream_key)
+        for stream_key, raw in (await self._storage.list_stream_heads(self.ledger_id)).items():
             try:
-                head = extract_stored_head(raw)
-                if head is not None:
-                    heads.append(
-                        StreamHead(stream_key=stream_key, version=head[0], entry_hash=head[1])
-                    )
+                ver, entry_hash = extract_stored_head(raw)
+                heads.append(StreamHead(stream_key=stream_key, version=ver, entry_hash=entry_hash))
             except (KeyError, TypeError, ValueError):
                 logger.warning("Skipping unreadable head for %s in attestation", stream_key)
 
@@ -550,13 +560,13 @@ class Ledger(Generic[TPayload]):
             total_chunks=total_chunks,
         )
         digest = canonical_attestation_digest(data)
-        sig_bytes = await self._signer.sign(digest)
+        sig_bytes, key_id, algorithm = await sign_digest(self._signer, digest)
         return HeadAttestationEvent(
             event_id=digest.hex(),
             attestation=data,
             attestation_hash=digest.hex(),
-            key_id=self._signer.key_id,
-            algorithm=self._signer.algorithm,
+            key_id=key_id,
+            algorithm=algorithm,
             signature=base64.b64encode(sig_bytes).decode("ascii"),
         )
 
@@ -642,14 +652,11 @@ class Ledger(Generic[TPayload]):
         return await self._verifier.verify_stream(self._clean_stream_key(stream_key))
 
     async def list_streams(self) -> list[StreamSummary[TPayload]]:
-        keys = await self._storage.list_stream_keys(self.ledger_id)
-        summaries: list[StreamSummary[TPayload]] = []
-        for stream_key in keys:
-            raw = await self._storage.get_latest(self.ledger_id, stream_key)
-            if raw is None:
-                continue
-            summaries.append(self._verifier.summarize_unverified(stream_key, raw))
-        return summaries
+        heads = await self._storage.list_stream_heads(self.ledger_id)
+        return [
+            self._verifier.summarize_unverified(stream_key, raw)
+            for stream_key, raw in heads.items()
+        ]
 
     async def verify_all(self) -> list[StreamSummary[TPayload]]:
         await self._policy_seal.enforce()

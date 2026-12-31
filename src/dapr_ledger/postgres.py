@@ -636,3 +636,19 @@ class PostgresLedgerStorage(LedgerStorage):
             cur = await conn.execute(query, (ledger_id,))
             rows = await cur.fetchall()
         return [str(r[0]) for r in rows]
+
+    async def list_stream_heads(self, ledger_id: str) -> dict[str, StoredEntry]:
+        ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
+        sql, _, _ = _require_psycopg()
+        cols = sql.SQL(", ").join(sql.Identifier("e", c) for c in _ENTRY_COLUMNS)
+        query = sql.SQL(
+            "SELECT DISTINCT ON (e.stream_key) e.stream_key, {cols} "
+            "FROM {entries} e "
+            "WHERE e.ledger_id = %s "
+            "ORDER BY e.stream_key ASC, e.version DESC"
+        ).format(cols=cols, entries=self._tbl(sql, self.entries_table))
+        pool = await self._get_pool()
+        async with pool.connection() as conn:
+            cur = await conn.execute(query, (ledger_id,))
+            rows = await cur.fetchall()
+        return {str(row[0]): _row_to_stored_entry(row[1:]) for row in rows}

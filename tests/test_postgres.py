@@ -238,6 +238,18 @@ class _FakeConn:
             )
             return _FakeCursor([(k,) for k in keys])
 
+        if sql_text.startswith("SELECT DISTINCT ON (e.stream_key)"):
+            ledger_id = params[0]
+            latest: dict[str, dict[str, Any]] = {}
+            for r in self._pool.entries:
+                if r["ledger_id"] != ledger_id:
+                    continue
+                sk = str(r["stream_key"])
+                prev = latest.get(sk)
+                if prev is None or r["version"] > prev["version"]:
+                    latest[sk] = r
+            return _FakeCursor([(sk, *self._entry_row(latest[sk])) for sk in sorted(latest)])
+
         if "WITH behind AS (" in sql_text and "_stream_heads" in sql_text:
             ledger_id = params[0]
             idx = 1
@@ -978,6 +990,47 @@ class TestPostgresLedgerStorage(unittest.IsolatedAsyncioTestCase):
             stale_reset = reset_v3.model_copy(update={"version": 2, "entry_hash": "9" * 64})
             with self.assertRaises(ConcurrentWriteError):
                 await storage.append_entry("orders", stale_reset)
+
+    async def test_list_stream_heads_single_query_and_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pool = _FakePool()
+            storage = PostgresLedgerStorage(pool=pool, auto_create_tables=False)
+            signer = LocalSigner(Path(tmp) / "k.pem")
+            ledger = Ledger(
+                app_id="pg-app",
+                ledger_id="orders",
+                stream_key="stream_key",
+                storage=storage,
+                signer=signer,
+                publisher=NullPublisher(),
+            )
+            await ledger.append({"seq": 1}, actor="a", notes="v1", stream_key="s-c")
+            await ledger.append({"seq": 1}, actor="a", notes="v1", stream_key="s-a")
+            await ledger.append({"seq": 2}, actor="a", notes="v2", stream_key="s-a")
+            await ledger.append({"seq": 1}, actor="a", notes="v1", stream_key="s-b")
+
+            # Healthy multi-stream ledger executes exactly 1 entry-derived SQL query
+            stmt_start = len(pool.statements)
+            heads = await storage.list_stream_heads("orders")
+            self.assertEqual(len(pool.statements) - stmt_start, 1)
+            self.assertIn("DISTINCT ON (e.stream_key)", pool.statements[stmt_start][0])
+            self.assertEqual(list(heads), ["s-a", "s-b", "s-c"])
+            self.assertEqual(heads["s-a"].version, 2)  # type: ignore[union-attr]
+            self.assertEqual(heads["s-b"].version, 1)  # type: ignore[union-attr]
+            self.assertEqual(heads["s-c"].version, 1)  # type: ignore[union-attr]
+
+            # Stale, missing, ahead, and genesis-absent head rows do not affect entry-derived heads
+            pool.heads[("orders", "s-a")] = (1, "stale")
+            del pool.heads[("orders", "s-b")]
+            pool.heads[("orders", "s-c")] = (9, "ahead")
+            pool.heads[("orders", "s-ghost")] = (1, "g" * 64)
+            stmt_fb = len(pool.statements)
+            heads_fb = await storage.list_stream_heads("orders")
+            self.assertEqual(len(pool.statements) - stmt_fb, 1)
+            self.assertEqual(list(heads_fb), ["s-a", "s-b", "s-c"])
+            self.assertEqual(heads_fb["s-a"].version, 2)  # type: ignore[union-attr]
+            self.assertEqual(heads_fb["s-b"].version, 1)  # type: ignore[union-attr]
+            self.assertEqual(heads_fb["s-c"].version, 1)  # type: ignore[union-attr]
 
 
 if __name__ == "__main__":

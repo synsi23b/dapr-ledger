@@ -1066,7 +1066,9 @@ class TestSecurityReview5Medium(unittest.IsolatedAsyncioTestCase):
                 await rcv.list_incidents(limit=-1)
             with self.assertRaises(ValueError):
                 await rcv.list_incidents(limit=True)  # type: ignore[arg-type]
-            self.assertEqual(await rcv.list_incidents(limit=0), [])
+            with self.assertRaises(ValueError):
+                await rcv.list_incidents(limit=0)
+            self.assertEqual(await ev_rec_cp.list_incidents(limit=0), [])
 
             fcp = FileCheckpointStorage(root / "file-ws")
             await fcp.ensure_containers()

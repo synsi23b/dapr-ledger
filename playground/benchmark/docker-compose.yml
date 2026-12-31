@@ -12,7 +12,7 @@ services:
     ports:
       - "127.0.0.1:${BENCH_MONGO_PORT:-27018}:27017"
     healthcheck:
-      test: ["CMD", "mongosh", "--quiet", "--eval", "db.runCommand({ ping: 1 }).ok"]
+      test: ["CMD", "env", "HOME=/tmp", "XDG_CONFIG_HOME=/tmp", "XDG_DATA_HOME=/tmp", "mongosh", "--norc", "--quiet", "--eval", "db.runCommand({ ping: 1 }).ok"]
       interval: 3s
       timeout: 3s
       retries: 20
