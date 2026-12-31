@@ -720,11 +720,16 @@ class BaseCheckpointStorage(ABC):
         return None
 
     async def _hydrate_incident_index(
-        self, entries: list[IncidentIndexEntry]
+        self, entries: list[IncidentIndexEntry], *, only_inexact: bool = False
     ) -> list[IncidentIndexEntry]:
-        missing_keys = [e.storage_key for e in entries if not e.has_metadata]
+        missing_keys = [
+            e.storage_key
+            for e in entries
+            if (not e.exact_key if only_inexact else not e.has_metadata)
+        ]
         if not missing_keys:
             return entries
+        missing_set = set(missing_keys)
         fetched = await self._raw_fetch_incidents(missing_keys)
         hydrated: dict[Any, IncidentIndexEntry] = {}
         for k, inc in self._iter_models(fetched, SecurityIncident, "incident"):
@@ -735,9 +740,9 @@ class BaseCheckpointStorage(ABC):
             if k not in hydrated:
                 self._cache_hydrated_incident(k, None)
         return [
-            e if e.has_metadata else hydrated[e.storage_key]
+            hydrated[e.storage_key] if e.storage_key in missing_set else e
             for e in entries
-            if e.has_metadata or e.storage_key in hydrated
+            if e.storage_key not in missing_set or e.storage_key in hydrated
         ]
 
     async def query_incidents(self, query: IncidentQuery) -> SecurityIncidentPage:
@@ -751,6 +756,8 @@ class BaseCheckpointStorage(ABC):
                 for e in await self._hydrate_incident_index(entries)
                 if matches_incident_query(e, query)
             ]
+        else:
+            entries = await self._hydrate_incident_index(entries, only_inexact=True)
         entries.sort(key=lambda e: (e.detected_at, e.incident_id), reverse=True)
         total = len(entries)
         window = (

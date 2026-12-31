@@ -366,8 +366,10 @@ async def close_resources(*objs: Any) -> None:
 
 _MAX_INCIDENT_CURSOR_LEN = 512
 _INCIDENT_CURSOR_RE = re.compile(r"\A[A-Za-z0-9_-]+\Z")
-_KEY_TIME_COLON_RE = re.compile(r"T(\d{2})-(\d{2})-(\d{2})")
-_KEY_OFFSET_COLON_RE = re.compile(r"([+-]\d{2})-(\d{2})$")
+_KEY_CANONICAL_TS_RE = re.compile(
+    r"\A(\d{4}-\d{2}-\d{2}T)(\d{2})-(\d{2})-(\d{2})(\.\d+)?(Z|([+-]\d{2})-(\d{2}))?\Z"
+)
+_MAX_BLOB_METADATA_BYTES = 8192
 
 
 def encode_incident_cursor(detected_at: str, incident_id: str) -> str:
@@ -474,6 +476,7 @@ class IncidentIndexEntry:
     stream_key: str | None = None
     halted: bool = False
     has_metadata: bool = True
+    exact_key: bool = True
 
 
 def incident_index_entry(storage_key: Any, incident: SecurityIncident) -> IncidentIndexEntry:
@@ -490,7 +493,7 @@ def incident_index_entry(storage_key: Any, incident: SecurityIncident) -> Incide
     )
 
 
-def encode_incident_metadata(incident: SecurityIncident) -> dict[str, str]:
+def encode_incident_metadata(incident: SecurityIncident) -> dict[str, str] | None:
     """Encode ASCII-safe Azure Blob metadata values for index-only incident filtering."""
     meta = {
         "inc_v": "1",
@@ -505,6 +508,8 @@ def encode_incident_metadata(incident: SecurityIncident) -> dict[str, str]:
     ):
         if val is not None:
             meta[key] = quote(val, safe="-_.~")
+    if sum(14 + len(k) + len(v) for k, v in meta.items()) > _MAX_BLOB_METADATA_BYTES:
+        return None
     return meta
 
 
@@ -539,8 +544,8 @@ def decode_incident_metadata(
 
 def parse_incident_key_parts(
     storage_key: str, *, prefix: str, sep: str, suffix: str = ""
-) -> tuple[str, str] | None:
-    """Extract (detected_at, incident_id) from a sorted incident storage key."""
+) -> tuple[str, str, bool] | None:
+    """Extract (detected_at, incident_id, exact_key) from a sorted incident storage key."""
     if not storage_key.startswith(prefix) or (suffix and not storage_key.endswith(suffix)):
         return None
     end = -len(suffix) if suffix else None
@@ -548,9 +553,11 @@ def parse_incident_key_parts(
     raw_ts, found, inc_id = body.partition(sep)
     if not found or not raw_ts or not inc_id:
         return None
-    ts = _KEY_TIME_COLON_RE.sub(r"T\1:\2:\3", raw_ts, count=1)
-    ts = _KEY_OFFSET_COLON_RE.sub(r"\1:\2", ts)
-    return ts, inc_id
+    if (m := _KEY_CANONICAL_TS_RE.fullmatch(raw_ts)) is not None:
+        tz = f"{m.group(7)}:{m.group(8)}" if m.group(7) is not None else (m.group(6) or "")
+        ts = f"{m.group(1)}{m.group(2)}:{m.group(3)}:{m.group(4)}{m.group(5) or ''}{tz}"
+        return ts, inc_id, True
+    return raw_ts, inc_id, False
 
 
 def build_cached_incident_index(
@@ -564,15 +571,17 @@ def build_cached_incident_index(
     """Build incident index entries from metadata, a hydration cache, or key parsing."""
     entries: list[IncidentIndexEntry] = []
     for key, meta in items:
-        if (decoded := decode_incident_metadata(key, meta)) is not None:
-            entries.append(decoded)
-        elif key in cache:
-            if (cached := cache.get(key)) is not None:
+        if key in cache:
+            if (cached := cache.touch(key)) is not None:
                 entries.append(cached)
+        elif (decoded := decode_incident_metadata(key, meta)) is not None:
+            entries.append(decoded)
         elif (
             parts := parse_incident_key_parts(key, prefix=prefix, sep=sep, suffix=suffix)
         ) is not None:
-            entries.append(IncidentIndexEntry(key, parts[0], parts[1], has_metadata=False))
+            entries.append(
+                IncidentIndexEntry(key, parts[0], parts[1], has_metadata=False, exact_key=parts[2])
+            )
     return entries
 
 

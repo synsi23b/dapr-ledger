@@ -1527,6 +1527,139 @@ class TestAzureKeyVaultSignerRotation(unittest.IsolatedAsyncioTestCase):
         ):
             await storage.query_incidents(validate_incident_query(limit=2))
 
+    async def test_blob_incident_oversized_metadata_omits_headers_and_writes_halt(self) -> None:
+        from dapr_ledger._internal import validate_incident_query
+
+        svc = _FakeBlobServiceClient()
+        storage = AzureBlobCheckpointStorage(blob_service_client=svc)
+        await storage.ensure_containers()
+
+        emoji_256 = "\U0001f680" * 256
+        inc_emoji = SecurityIncident(
+            incident_id="inc-emoji",
+            detected_at="2026-12-10T00:00:00Z",
+            reason="emoji",
+            app_id=emoji_256,
+            ledger_id=emoji_256,
+            stream_key=emoji_256,
+            halted=False,
+            raw_event={},
+        )
+        inc_halted = SecurityIncident(
+            incident_id="h" * 8200,
+            detected_at="2026-12-11T00:00:00Z",
+            reason="halt-oversized",
+            app_id="app-h",
+            ledger_id="l1",
+            stream_key="s-h",
+            halted=True,
+            raw_event={},
+        )
+        await storage.put_incident(inc_emoji)
+        await storage.put_incident(inc_halted)
+
+        # Oversized blobs stored without metadata
+        for inc in (inc_emoji, inc_halted):
+            key = f"incidents/{inc.detected_at.replace(':', '-')}_{inc.incident_id}.json"
+            self.assertNotIn(("incidents", key), svc.metadata)
+
+        # Halt marker written normally
+        halt = await storage.get_halt("app-h", "l1", "s-h")
+        self.assertEqual(halt, inc_halted)
+
+        # Unfiltered and filtered queries return oversized incidents
+        unfiltered = await storage.query_incidents(validate_incident_query(limit=10))
+        self.assertEqual(
+            [i.incident_id for i in unfiltered.items],
+            [inc_halted.incident_id, "inc-emoji"],
+        )
+        filtered = await storage.query_incidents(validate_incident_query(app_id="app-h", limit=10))
+        self.assertEqual([i.incident_id for i in filtered.items], [inc_halted.incident_id])
+
+    async def test_blob_incident_space_separated_legacy_and_metadata_tombstone(self) -> None:
+        from dapr_ledger._internal import validate_incident_query
+
+        downloads: list[str] = []
+
+        async def on_download(container: str, name: str) -> None:
+            if container == "incidents":
+                downloads.append(name)
+
+        svc = _FakeBlobServiceClient(on_download=on_download)
+        storage = AzureBlobCheckpointStorage(blob_service_client=svc)
+        await storage.ensure_containers()
+
+        # Legacy space-separated metadata-less blobs + mixed metadata-bearing entry
+        leg1 = SecurityIncident(
+            incident_id="leg-1", detected_at="2026-12-01 12:00:01Z", reason="l1", raw_event={}
+        )
+        leg2 = SecurityIncident(
+            incident_id="leg-2", detected_at="2026-12-03 12:00:03Z", reason="l2", raw_event={}
+        )
+        mid = SecurityIncident(
+            incident_id="mid-meta",
+            detected_at="2026-12-02T12:00:02Z",
+            reason="mid",
+            app_id="app-m",
+            ledger_id="l1",
+            stream_key="s1",
+            halted=False,
+            raw_event={},
+        )
+        for inc in (leg1, leg2):
+            svc.containers["incidents"][
+                f"incidents/{inc.detected_at.replace(':', '-')}_{inc.incident_id}.json"
+            ] = inc.model_dump_json().encode("utf-8")
+        await storage.put_incident(mid)
+
+        seen: list[str] = []
+        cursor: str | None = None
+        for _ in range(5):
+            page = await storage.query_incidents(validate_incident_query(limit=1, cursor=cursor))
+            seen.extend(i.incident_id for i in page.items)
+            if not page.has_more:
+                break
+            cursor = page.next_cursor
+        self.assertEqual(seen, ["leg-2", "mid-meta", "leg-1"])
+
+        # Corrupt blob WITH valid inc_v=1 metadata is tombstoned on page 1 and omitted on page 2
+        svc2 = _FakeBlobServiceClient(on_download=on_download)
+        st2 = AzureBlobCheckpointStorage(blob_service_client=svc2)
+        await st2.ensure_containers()
+        good = SecurityIncident(
+            incident_id="good",
+            detected_at="2026-12-01T00:00:00Z",
+            reason="ok",
+            app_id="app-1",
+            ledger_id="l1",
+            stream_key="s1",
+            halted=False,
+            raw_event={},
+        )
+        await st2.put_incident(good)
+        bad_key = "incidents/2026-12-02T00-00-00Z_bad-meta.json"
+        svc2.containers["incidents"][bad_key] = b"{corrupt"
+        svc2.metadata[("incidents", bad_key)] = {
+            "inc_v": "1",
+            "inc_dt": "2026-12-02T00:00:00Z",
+            "inc_id": "bad-meta",
+            "inc_h": "0",
+        }
+        downloads.clear()
+        with self.assertLogs("dapr_ledger.azure", level="WARNING"):
+            p0 = await st2.query_incidents(validate_incident_query(limit=1, offset=0))
+        self.assertEqual([i.incident_id for i in p0.items], ["good"])
+        self.assertEqual(p0.total, 1)
+        self.assertFalse(p0.has_more)
+        self.assertEqual(len(downloads), 2)
+
+        downloads.clear()
+        p1 = await st2.query_incidents(validate_incident_query(limit=1, offset=1))
+        self.assertEqual(p1.items, [])
+        self.assertEqual(p1.total, 1)
+        self.assertFalse(p1.has_more)
+        self.assertEqual(downloads, [])
+
 
 if __name__ == "__main__":
     unittest.main()
