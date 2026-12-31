@@ -626,3 +626,36 @@ def paginate_incidents(
         next_cursor=next_cursor,
         has_more=has_more,
     )
+
+
+def collect_anchors(
+    base: Sequence[tuple[int, str]] = (),
+    *extras: tuple[int, str] | None,
+) -> tuple[tuple[int, str], ...]:
+    """Deduplicate non-None (version, entry_hash) anchors while keeping all distinct hashes."""
+    return tuple(dict.fromkeys([*base, *(a for a in extras if a is not None)]))
+
+
+def anchor_violations(
+    anchors: Sequence[tuple[int, str]],
+    *,
+    head: tuple[int, str] | None,
+    entries: Sequence[tuple[int, str]] = (),
+) -> list[str]:
+    """Check observed head and entries against all retained (version, entry_hash) anchors."""
+    seen: dict[int, str] = {}
+    forks: list[str] = []
+    rollbacks: list[str] = []
+    for anchor_ver, anchor_hash in anchors:
+        if seen.setdefault(anchor_ver, anchor_hash) != anchor_hash:
+            forks.append(f"fork:known_v{anchor_ver}_hash_changed")
+            continue
+        if any(ver == anchor_ver and eh != anchor_hash for ver, eh in entries):
+            forks.append(f"fork:known_v{anchor_ver}_hash_changed")
+        elif head is None:
+            rollbacks.append(f"rollback:known_v{anchor_ver}_got_empty")
+        elif head[0] == anchor_ver and head[1] != anchor_hash:
+            forks.append(f"fork:known_v{anchor_ver}_hash_changed")
+        elif head[0] < anchor_ver:
+            rollbacks.append(f"rollback:known_v{anchor_ver}_got_v{head[0]}")
+    return list(dict.fromkeys([*forks, *rollbacks]))
