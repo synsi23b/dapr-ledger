@@ -748,7 +748,11 @@ class BaseCheckpointStorage(ABC):
         ]
 
     async def query_incidents(self, query: IncidentQuery) -> SecurityIncidentPage:
-        """Filter and paginate incidents using lightweight index metadata when supported."""
+        """Filter and paginate incidents using lightweight index metadata when supported.
+
+        `total` and `has_more` are index-backed and may count undiscovered corrupt records
+        on cold replicas until those records are fetched (preserving O(limit) reads).
+        """
         entries = await self._raw_list_incident_index()
         if entries is None:
             return paginate_incidents(await self.list_incidents(limit=None), query)

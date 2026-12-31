@@ -332,43 +332,57 @@ class _CheckpointStorageContractMixin:
         tc.assertEqual(p1.total, 1)
         tc.assertFalse(p1.has_more)
 
-    async def test_incident_cursor_constraints_and_legacy_oversized_readability(self) -> None:
+    async def test_incident_cursor_constraints_and_oversized_raw_record_skipped(self) -> None:
         tc: Any = self
         st = self.storage
         await st.ensure_containers()
+        from pydantic import ValidationError
+
         from dapr_ledger._internal import validate_incident_query
 
-        bad_incidents = (
-            _make_incident("x" * 400, detected_at="2026-12-02T00:00:00Z"),
-            _make_incident("", detected_at="2026-12-02T00:00:00Z"),
-            _make_incident("inc-empty-dt", detected_at=""),
-        )
-        for bad in bad_incidents:
-            with tc.assertRaises(ValueError):
-                await st.put_incident(bad)
+        for bad_id, bad_dt in (
+            ("x" * 400, "2026-12-02T00:00:00Z"),
+            ("", "2026-12-02T00:00:00Z"),
+            ("inc-empty-dt", ""),
+        ):
+            with tc.assertRaises(ValidationError):
+                _make_incident(bad_id, detected_at=bad_dt)
+
+        mutated = _make_incident("inc-mutated", detected_at="2026-12-02T00:00:00Z")
+        mutated.incident_id = "x" * 400
+        with tc.assertRaises(ValueError):
+            await st.put_incident(mutated)
         tc.assertEqual(await st.list_incidents(limit=10), [])
 
         normal = _make_incident("inc-normal", detected_at="2026-12-01T00:00:00Z")
         await st.put_incident(normal)
 
-        legacy = _make_incident("x" * 400, detected_at="2026-12-02T00:00:00Z")
-        await self.inject_raw_incident(
-            legacy.detected_at,
-            legacy.incident_id,
-            legacy.model_dump_json().encode("utf-8"),
-        )
+        oversized_id = "x" * 400
+        oversized_dt = "2026-12-02T00:00:00Z"
+        oversized_raw = json.dumps(
+            {
+                "incident_id": oversized_id,
+                "detected_at": oversized_dt,
+                "reason": "legacy",
+                "app_id": "app1",
+                "ledger_id": "orders",
+                "stream_key": "s1",
+                "halted": False,
+                "raw_event": {},
+            }
+        ).encode("utf-8")
+        await self.inject_raw_incident(oversized_dt, oversized_id, oversized_raw)
 
-        listed = await st.list_incidents(limit=10)
-        tc.assertEqual([i.incident_id for i in listed], [legacy.incident_id, "inc-normal"])
+        with tc.assertLogs(self.logger_name, level="WARNING"):
+            listed = await st.list_incidents(limit=10)
+        tc.assertEqual([i.incident_id for i in listed], ["inc-normal"])
 
-        p0 = await st.query_incidents(validate_incident_query(limit=1, offset=0))
-        tc.assertEqual([i.incident_id for i in p0.items], [legacy.incident_id])
-        tc.assertTrue(p0.has_more)
-        tc.assertIsNone(p0.next_cursor)
-
-        p1 = await st.query_incidents(validate_incident_query(limit=1, offset=1))
-        tc.assertEqual([i.incident_id for i in p1.items], ["inc-normal"])
-        tc.assertFalse(p1.has_more)
+        with tc.assertLogs(self.logger_name, level="WARNING"):
+            q_page = await st.query_incidents(validate_incident_query(limit=1, offset=0))
+        tc.assertEqual([i.incident_id for i in q_page.items], ["inc-normal"])
+        tc.assertEqual(q_page.total, 1)
+        tc.assertFalse(q_page.has_more)
+        tc.assertIsNone(q_page.next_cursor)
 
     async def test_halts_identity_first_write_wins_and_canonical_sorting(self) -> None:
         tc: Any = self

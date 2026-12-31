@@ -389,13 +389,10 @@ def encode_incident_cursor(detected_at: str, incident_id: str) -> str:
 
 
 def next_incident_cursor(items: Sequence[SecurityIncident], *, has_more: bool) -> str | None:
-    """Encode next_cursor for the last item on a page, or None if not representable."""
+    """Encode next_cursor for the last item on a page when more items remain."""
     if not has_more or not items:
         return None
-    try:
-        return encode_incident_cursor(items[-1].detected_at, items[-1].incident_id)
-    except ValueError:
-        return None
+    return encode_incident_cursor(items[-1].detected_at, items[-1].incident_id)
 
 
 def decode_incident_cursor(cursor: str) -> tuple[str, str]:
