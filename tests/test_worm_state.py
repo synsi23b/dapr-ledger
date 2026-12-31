@@ -972,3 +972,64 @@ class TestWormState(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(rcv_custom._incidents.max_gap_states, 5)
             self.assertIsNone(rcv_custom._incidents.gap_state_ttl_seconds)
+
+    async def test_incident_tracker_preserves_overdue_unreported_gaps(self) -> None:
+        storage = _CountingCpStorage()
+        now_box = [0.0]
+
+        # Retries every 30s with timeout=60s and ttl=30s still trigger at 60s
+        tracker = IncidentTracker(
+            storage,
+            gap_timeout_seconds=60.0,
+            gap_state_ttl_seconds=30.0,
+            max_gap_states=2,
+            clock=lambda: now_box[0],
+        )
+        sid = ("app", "ledger", "s1")
+        self.assertIsNone(
+            await tracker.check_gap_timeout(
+                stream_id=sid, expected_version=1, reason="gap", raw_event={}
+            )
+        )
+        now_box[0] = 30.0
+        self.assertIsNone(
+            await tracker.check_gap_timeout(
+                stream_id=sid, expected_version=1, reason="gap", raw_event={}
+            )
+        )
+        now_box[0] = 60.0
+        inc = await tracker.check_gap_timeout(
+            stream_id=sid, expected_version=1, reason="gap", raw_event={}
+        )
+        self.assertIsNotNone(inc)
+        # Once reported, TTL eviction can reclaim the stale entry
+        now_box[0] = 95.0
+        self.assertEqual(tracker.prune_stale_gaps(), 1)
+        self.assertEqual(tracker.pending_gaps, {})
+
+        # Default-like TTL (3600s) preserves overdue unreported gap across pruning until retried
+        long_tracker = IncidentTracker(
+            storage,
+            gap_timeout_seconds=60.0,
+            gap_state_ttl_seconds=3600.0,
+            max_gap_states=1,
+            clock=lambda: now_box[0],
+        )
+        now_box[0] = 100.0
+        await long_tracker.check_gap_timeout(
+            stream_id=sid, expected_version=1, reason="gap", raw_event={}
+        )
+        now_box[0] = 4000.0
+        long_tracker.record_checkpoint_written(accepted_at="2026-01-01T00:00:00Z")
+        self.assertEqual(long_tracker.prune_stale_gaps(), 0)
+        self.assertIn(sid, long_tracker.pending_gaps)
+        inc_late = await long_tracker.check_gap_timeout(
+            stream_id=sid, expected_version=1, reason="gap", raw_event={}
+        )
+        self.assertIsNotNone(inc_late)
+        # Capacity limit still evicts LRU even if overdue
+        s2 = ("app", "ledger", "s2")
+        await long_tracker.check_gap_timeout(
+            stream_id=s2, expected_version=1, reason="gap", raw_event={}
+        )
+        self.assertEqual(list(long_tracker.pending_gaps.keys()), [s2])

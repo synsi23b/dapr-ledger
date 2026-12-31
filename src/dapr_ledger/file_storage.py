@@ -6,13 +6,14 @@ import logging
 import os
 import threading
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Generic, TypeVar
 
 from pydantic import ValidationError
 
+from dapr_ledger._internal import IncidentIndexEntry, incident_index_entry
 from dapr_ledger.errors import (
     BlobAlreadyExistsError,
     PreconditionFailedError,
@@ -272,7 +273,7 @@ class FileCheckpointStorage(BaseCheckpointStorage):
         self._lock = threading.Lock()
 
         self._cp_offsets: dict[tuple[str, str, str, int], tuple[int, int]] = {}
-        self._inc_offsets: dict[str, tuple[str, int, int]] = {}
+        self._inc_offsets: dict[str, tuple[IncidentIndexEntry, int, int]] = {}
         self._halt_offsets: dict[tuple[str, str, str], tuple[int, int]] = {}
         self._policy_offsets: dict[tuple[str, str, LedgerPolicyMarker], tuple[int, int]] = {}
 
@@ -309,8 +310,9 @@ class FileCheckpointStorage(BaseCheckpointStorage):
         self._cp_offsets.setdefault(key, (pos, length))
 
     def _on_inc_record(self, rec: SecurityIncident, pos: int, length: int) -> None:
-        sort_key = f"{rec.detected_at}_{rec.incident_id}"
-        self._inc_offsets.setdefault(rec.incident_id, (sort_key, pos, length))
+        self._inc_offsets.setdefault(
+            rec.incident_id, (incident_index_entry(rec.incident_id, rec), pos, length)
+        )
         if sid := halt_stream_id(rec):
             self._halt_offsets.setdefault(sid, (pos, length))
 
@@ -476,10 +478,12 @@ class FileCheckpointStorage(BaseCheckpointStorage):
         self, incident: SecurityIncident, halt_stream: tuple[str, str, str] | None
     ) -> None:
         body = incident.model_dump_json().encode("utf-8")
-        sort_key = f"{incident.detected_at}_{incident.incident_id}"
         with self._lock:
             offset, length = self._inc_log.append(body)
-            self._inc_offsets.setdefault(incident.incident_id, (sort_key, offset, length))
+            self._inc_offsets.setdefault(
+                incident.incident_id,
+                (incident_index_entry(incident.incident_id, incident), offset, length),
+            )
             if halt_stream is not None:
                 self._halt_offsets.setdefault(halt_stream, (offset, length))
 
@@ -493,18 +497,39 @@ class FileCheckpointStorage(BaseCheckpointStorage):
             self._inc_log.sync()
             targets = sorted(
                 self._inc_offsets.values(),
-                key=lambda item: item[0],
+                key=lambda item: (item[0].detected_at, item[0].incident_id),
                 reverse=True,
             )
             if limit is not None:
                 targets = targets[:limit]
             return [
-                (sort_key, self._inc_log.read_slice(off, length))
-                for sort_key, off, length in targets
+                (entry.incident_id, self._inc_log.read_slice(off, length))
+                for entry, off, length in targets
             ]
 
     async def _raw_list_incidents(self, limit: int | None) -> list[tuple[str, bytes]]:
         return await self._run_io("listing incidents", self._list_incidents_sync, limit)
+
+    def _list_incident_index_sync(self) -> list[IncidentIndexEntry]:
+        with self._lock:
+            self._inc_log.sync()
+            return [entry for entry, _, _ in self._inc_offsets.values()]
+
+    async def _raw_list_incident_index(self) -> list[IncidentIndexEntry]:
+        return await self._run_io("listing incident index", self._list_incident_index_sync)
+
+    def _fetch_incidents_sync(self, keys: Sequence[Any]) -> list[tuple[str, bytes]]:
+        with self._lock:
+            self._inc_log.sync()
+            out: list[tuple[str, bytes]] = []
+            for key in keys:
+                loc = self._inc_offsets.get(str(key))
+                if loc is not None:
+                    out.append((str(key), self._inc_log.read_slice(loc[1], loc[2])))
+            return out
+
+    async def _raw_fetch_incidents(self, keys: Sequence[Any]) -> list[tuple[str, bytes]]:
+        return await self._run_io("fetching incidents", self._fetch_incidents_sync, keys)
 
     def _get_halt_sync(self, app_id: str, ledger_id: str, stream_key: str) -> bytes | None:
         with self._lock:

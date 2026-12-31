@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import math
@@ -645,30 +646,18 @@ class MongoLedgerStorage(LedgerStorage):
 
     async def list_stream_heads(self, ledger_id: str) -> dict[str, StoredEntry]:
         ledger_id = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
-        heads_col = self._collection(self.heads_collection)
-        entries_col = self._collection(ledger_id)
-        result: dict[str, StoredEntry] = {}
-        page: list[tuple[str, int]] = []
-
-        async def _flush_page() -> None:
-            docs = await entries_col.find(
-                {"$or": [{"sk": sk, "v": ver} for sk, ver in page]}
-            ).to_list()
-            by_key = {(d["sk"], d["v"]): d for d in docs}
-            for sk, ver in page:
-                doc = by_key.get((sk, ver))
-                if doc is not None:
-                    result[sk] = deserialize_stored_entry(doc)
-                else:
-                    fallback = await self.get_latest(ledger_id, sk)
-                    if fallback is not None:
-                        result[sk] = fallback
-            page.clear()
-
-        async for head in _stream_heads(heads_col, ledger_id, None):
-            page.append((head["stream_key"], head["head_version"]))
-            if len(page) >= _HEAD_PAGE_SIZE:
-                await _flush_page()
-        if page:
-            await _flush_page()
-        return result
+        pipeline = [
+            {"$sort": {"sk": -1, "v": -1}},
+            {"$group": {"_id": "$sk", "doc": {"$first": "$$ROOT"}}},
+        ]
+        cursor = self._collection(ledger_id).aggregate(pipeline)
+        if inspect.isawaitable(cursor):
+            cursor = await cursor
+        rows = await cursor.to_list(length=None)
+        heads: dict[str, StoredEntry] = {}
+        for row in rows:
+            sk = row.get("_id")
+            doc = row.get("doc")
+            if isinstance(sk, str) and isinstance(doc, dict):
+                heads[sk] = deserialize_stored_entry(doc)
+        return {sk: heads[sk] for sk in sorted(heads)}

@@ -2461,6 +2461,8 @@ class TestReferenceFastApiApp(unittest.TestCase):
                     "incidents-prev-btn",
                     "incidents-next-btn",
                     "state.incidentsPage",
+                    "state.overviewIncidents",
+                    "state.overviewIncidentsTotal",
                 ):
                     self.assertIn(marker, dash.text)
 
@@ -2726,6 +2728,64 @@ class TestReferenceFastApiApp(unittest.TestCase):
         )
         with self.assertRaisesRegex(AuthenticationError, "Unsupported JWT algorithm"):
             entra_auth.authenticate(es_tok)
+
+        # Incompatible token alg vs JWKS key type returns 401 (never HTTP 500)
+        from cryptography.hazmat.primitives.asymmetric import ed25519
+
+        ed_priv = ed25519.Ed25519PrivateKey.generate()
+        ed_tok = jwt.encode(
+            {**base_claims, "iss": "https://auth.okta.example.com/oauth2/default"},
+            ed_priv,
+            algorithm="EdDSA",
+        )
+        for mismatch_auth, mismatch_tok in (
+            (
+                Authenticator(
+                    mode="oidc",
+                    issuer="https://auth.okta.example.com/oauth2/default",
+                    audience="dapr-ledger-api",
+                    jwks_client=_StaticJwksClient(rsa_priv.public_key()),
+                ),
+                es_tok,
+            ),
+            (
+                Authenticator(
+                    mode="oidc",
+                    issuer="https://auth.okta.example.com/oauth2/default",
+                    audience="dapr-ledger-api",
+                    jwks_client=_StaticJwksClient(ec_priv.public_key()),
+                ),
+                rs_tok,
+            ),
+            (
+                Authenticator(
+                    mode="oidc",
+                    issuer="https://auth.okta.example.com/oauth2/default",
+                    audience="dapr-ledger-api",
+                    jwks_client=_StaticJwksClient(rsa_priv.public_key()),
+                ),
+                ed_tok,
+            ),
+        ):
+            with self.assertRaisesRegex(AuthenticationError, "does not match signing key type"):
+                mismatch_auth.authenticate(mismatch_tok)
+
+        with patch.dict(os.environ, {"DAPR_LEDGER_INSECURE_DEV": "1"}):
+            mismatch_app = create_app(
+                storage=InMemoryCheckpointStorage(),
+                key_resolver=LocalPemKeyResolver(inline_pems={}),
+                policy=AllowlistPolicy(AllowlistConfig(allow_all_local=True)),
+                app_api_token="test-oidc-token",
+                authenticator=Authenticator(
+                    mode="oidc",
+                    issuer="https://auth.okta.example.com/oauth2/default",
+                    audience="dapr-ledger-api",
+                    jwks_client=_StaticJwksClient(rsa_priv.public_key()),
+                ),
+            )
+        with TestClient(mismatch_app) as mclient:
+            mresp = mclient.get("/metrics", headers={"Authorization": f"Bearer {es_tok}"})
+            self.assertEqual(mresp.status_code, 401)
 
         # HS256 and alg=none rejected
         hs_tok = jwt.encode(base_claims, "shared-secret-value-at-least-32-bytes", algorithm="HS256")

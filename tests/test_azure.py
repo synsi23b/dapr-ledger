@@ -1178,47 +1178,58 @@ class TestAzureKeyVaultSignerRotation(unittest.IsolatedAsyncioTestCase):
         # Start two in-flight signs on v1, rotate to v2 while both are blocked
         s1a = asyncio.create_task(signer.sign_with_metadata(digest))
         s1b = asyncio.create_task(signer.sign_with_metadata(digest))
-        self.assertTrue(await asyncio.to_thread(entered1.wait, 5.0))
-        while True:
-            with lock1:
-                if count1[0] >= 2:
-                    break
-            await asyncio.sleep(0.005)
+        s2: asyncio.Task[tuple[bytes, str, str]] | None = None
+        try:
+            async with asyncio.timeout(5.0):
+                while True:
+                    with lock1:
+                        if count1[0] >= 2:
+                            break
+                    for task in (s1a, s1b):
+                        if task.done():
+                            await task
+                    await asyncio.sleep(0.005)
 
-        kc.active_key = key2
-        self.assertTrue(await signer.reload(force=True))
-        self.assertEqual(signer.key_id, kid2)
-        self.assertEqual(created[kid1].close_count, 0)
+            kc.active_key = key2
+            self.assertTrue(await signer.reload(force=True))
+            self.assertEqual(signer.key_id, kid2)
+            self.assertEqual(created[kid1].close_count, 0)
 
-        release1.set()
-        (sig_a, ret_kid_a, alg_a), (sig_b, ret_kid_b, alg_b) = await asyncio.gather(s1a, s1b)
-        for sig, ret_kid, alg in ((sig_a, ret_kid_a, alg_a), (sig_b, ret_kid_b, alg_b)):
-            self.assertEqual((ret_kid, alg), (kid1, "ES256"))
-            b64 = base64.b64encode(sig).decode("ascii")
-            self.assertTrue(verify_es256_signature(priv1.public_key(), digest, b64))
-            self.assertFalse(verify_es256_signature(priv2.public_key(), digest, b64))
-        self.assertEqual(created[kid1].close_count, 1)
+            release1.set()
+            (sig_a, ret_kid_a, alg_a), (sig_b, ret_kid_b, alg_b) = await asyncio.gather(s1a, s1b)
+            for sig, ret_kid, alg in ((sig_a, ret_kid_a, alg_a), (sig_b, ret_kid_b, alg_b)):
+                self.assertEqual((ret_kid, alg), (kid1, "ES256"))
+                b64 = base64.b64encode(sig).decode("ascii")
+                self.assertTrue(verify_es256_signature(priv1.public_key(), digest, b64))
+                self.assertFalse(verify_es256_signature(priv2.public_key(), digest, b64))
+            self.assertEqual(created[kid1].close_count, 1)
 
-        # close() while retired state v2 is still in flight closes it once without double-close
-        s2 = asyncio.create_task(signer.sign_with_metadata(digest))
-        self.assertTrue(await asyncio.to_thread(entered2.wait, 5.0))
-        kc.active_key = key3
-        self.assertTrue(await signer.reload(force=True))
-        self.assertEqual(created[kid2].close_count, 0)
+            # close() while retired state v2 is still in flight closes it once without double-close
+            s2 = asyncio.create_task(signer.sign_with_metadata(digest))
+            self.assertTrue(await asyncio.to_thread(entered2.wait, 5.0))
+            kc.active_key = key3
+            self.assertTrue(await signer.reload(force=True))
+            self.assertEqual(created[kid2].close_count, 0)
 
-        await signer.close()
-        self.assertEqual(created[kid2].close_count, 1)
-        self.assertEqual(created[kid3].close_count, 1)
+            await signer.close()
+            self.assertEqual(created[kid2].close_count, 1)
+            self.assertEqual(created[kid3].close_count, 1)
 
-        release2.set()
-        sig2, ret_kid2, _ = await s2
-        self.assertEqual(ret_kid2, kid2)
-        self.assertTrue(
-            verify_es256_signature(
-                priv2.public_key(), digest, base64.b64encode(sig2).decode("ascii")
+            release2.set()
+            sig2, ret_kid2, _ = await s2
+            self.assertEqual(ret_kid2, kid2)
+            self.assertTrue(
+                verify_es256_signature(
+                    priv2.public_key(), digest, base64.b64encode(sig2).decode("ascii")
+                )
             )
-        )
-        self.assertEqual(created[kid2].close_count, 1)
+            self.assertEqual(created[kid2].close_count, 1)
+        finally:
+            release1.set()
+            release2.set()
+            await asyncio.gather(
+                s1a, s1b, *([s2] if s2 is not None else []), return_exceptions=True
+            )
 
     async def test_production_signer_reload_path(self) -> None:
         kid1, priv1, key1 = _make_kv_key("v1")
@@ -1388,6 +1399,133 @@ class TestAzureKeyVaultSignerRotation(unittest.IsolatedAsyncioTestCase):
 
         await signer.close()
         await resolver.close()
+
+    async def test_retired_crypto_close_errors_are_logged_not_raised(self) -> None:
+        kid1, priv1, key1 = _make_kv_key("v1")
+        kid2, priv2, key2 = _make_kv_key("v2")
+        kid3, priv3, key3 = _make_kv_key("v3")
+        keys_by_id = {kid1: priv1, kid2: priv2, kid3: priv3}
+        entered = threading.Event()
+        release = threading.Event()
+
+        class _FailingCloseCrypto(_TrackingCryptoClient):
+            def close(self) -> None:
+                self.close_count += 1
+                raise OSError(f"close boom {self.close_count}")
+
+        def factory(kv_key: Any) -> _FailingCloseCrypto:
+            kid = str(kv_key.id)
+            if kid == kid2:
+                return _FailingCloseCrypto(
+                    keys_by_id[kid], on_sign_entered=entered, release_sign=release
+                )
+            return _FailingCloseCrypto(keys_by_id[kid])
+
+        kc = _RotatableKeyClient(key1)
+        signer = AzureKeyVaultSigner(
+            key_name="signing", key_client=kc, crypto_client_factory=factory
+        )
+
+        # reload() logs retired-client close error and still returns True
+        kc.active_key = key2
+        with self.assertLogs("dapr_ledger.azure", level="WARNING") as cm:
+            self.assertTrue(await signer.reload(force=True))
+        self.assertEqual(signer.key_id, kid2)
+        self.assertTrue(any("close boom" in msg for msg in cm.output))
+
+        # In-flight sign_with_metadata() logs retired-client close error and returns valid signature
+        digest = hashlib.sha256(b"keep-sig").digest()
+        task = asyncio.create_task(signer.sign_with_metadata(digest))
+        try:
+            self.assertTrue(await asyncio.to_thread(entered.wait, 5.0))
+            kc.active_key = key3
+            self.assertTrue(await signer.reload(force=True))
+            release.set()
+            with self.assertLogs("dapr_ledger.azure", level="WARNING") as cm2:
+                sig, ret_kid, alg = await task
+            self.assertEqual((ret_kid, alg), (kid2, "ES256"))
+            self.assertTrue(
+                verify_es256_signature(
+                    priv2.public_key(), digest, base64.b64encode(sig).decode("ascii")
+                )
+            )
+            self.assertTrue(any("close boom" in msg for msg in cm2.output))
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def test_blob_incident_pagination_downloads_only_requested_page(self) -> None:
+        downloads: list[str] = []
+
+        async def on_download(container: str, name: str) -> None:
+            if container == "incidents":
+                downloads.append(name)
+
+        svc = _FakeBlobServiceClient(on_download=on_download)
+        storage = AzureBlobCheckpointStorage(blob_service_client=svc)
+        await storage.ensure_containers()
+        for i in range(6):
+            await storage.put_incident(
+                SecurityIncident(
+                    incident_id=f"inc-{i:02d}",
+                    detected_at=f"2026-12-0{i + 1}T00:00:00Z",
+                    reason=f"r-{i}",
+                    app_id="app-a" if i % 2 == 0 else "app-b",
+                    ledger_id="l1",
+                    stream_key=f"s{i % 3}",
+                    halted=(i % 2 == 0),
+                    raw_event={},
+                )
+            )
+        # Legacy incident without metadata is hydrated once and cached
+        legacy_inc = SecurityIncident(
+            incident_id="inc-legacy",
+            detected_at="2026-12-09T00:00:00Z",
+            reason="legacy",
+            app_id="app-a",
+            ledger_id="l1",
+            stream_key="s0",
+            halted=True,
+            raw_event={},
+        )
+        svc.containers["incidents"]["incidents/2026-12-09T00-00-00Z_inc-legacy.json"] = (
+            legacy_inc.model_dump_json().encode("utf-8")
+        )
+        svc.containers["incidents"]["incidents/2026-12-08T00-00-00Z_inc-bad.json"] = b"{bad"
+        svc.containers["incidents"]["incidents/2026-12-00T00-00-00Z_inc-bad-old.json"] = b"{bad"
+        # Unfiltered page fetches only limit=2 blobs
+        from dapr_ledger._internal import validate_incident_query
+
+        downloads.clear()
+        page1 = await storage.query_incidents(validate_incident_query(limit=2, offset=0))
+        self.assertEqual([i.incident_id for i in page1.items], ["inc-legacy", "inc-05"])
+        self.assertEqual(page1.total, 8)
+        self.assertEqual(len(downloads), 3)  # inc-bad skipped, next blob fetched to fill page
+
+        # Filtered query hydrates inc-legacy + inc-bad-old (inc-bad is already tombstoned)
+        downloads.clear()
+        filtered = await storage.query_incidents(validate_incident_query(app_id="app-a", limit=2))
+        self.assertEqual([i.incident_id for i in filtered.items], ["inc-legacy", "inc-04"])
+        self.assertEqual(filtered.total, 4)
+        self.assertEqual(len(downloads), 4)  # 2 legacy hydrates + 2 page blobs
+
+        # Repeat filtered query hits legacy cache (downloads only the 2 page blobs)
+        downloads.clear()
+        filtered2 = await storage.query_incidents(validate_incident_query(app_id="app-a", limit=2))
+        self.assertEqual([i.incident_id for i in filtered2.items], ["inc-legacy", "inc-04"])
+        self.assertEqual(len(downloads), 2)
+
+        # list_blobs_with_metadata wraps unexpected errors into StorageUnavailableError
+        class _BrokenMetaContainer:
+            async def list_blobs(self, **_kw: Any):
+                raise RuntimeError("meta boom")
+                yield  # pragma: no cover
+
+        with (
+            patch.object(svc, "get_container_client", return_value=_BrokenMetaContainer()),
+            self.assertRaisesRegex(StorageUnavailableError, "Failed listing incidents: meta boom"),
+        ):
+            await storage.query_incidents(validate_incident_query(limit=2))
 
 
 if __name__ == "__main__":

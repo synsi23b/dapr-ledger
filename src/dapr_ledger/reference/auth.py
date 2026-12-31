@@ -54,6 +54,23 @@ def _validate_oidc_jwks_url(url: str) -> str:
     return cleaned
 
 
+def _validate_jwt_key_algorithm(alg: str, key: Any) -> None:
+    from cryptography.hazmat.primitives.asymmetric import ec, ed448, ed25519, rsa
+
+    expected: type[Any] | tuple[type[Any], ...] | None = None
+    if alg.startswith(("RS", "PS")):
+        expected = rsa.RSAPublicKey
+    elif alg.startswith("ES"):
+        expected = ec.EllipticCurvePublicKey
+    elif alg == "EdDSA":
+        expected = (ed25519.Ed25519PublicKey, ed448.Ed448PublicKey)
+    if expected is not None and not isinstance(key, expected):
+        raise AuthenticationError(
+            "JWT algorithm does not match signing key type",
+            www_authenticate="Bearer",
+        )
+
+
 def _extract_roles(claims: Mapping[str, Any], roles_claim: str) -> tuple[str, ...]:
     raw_roles: Any
     if roles_claim in claims:
@@ -398,6 +415,7 @@ class Authenticator:
                     raise AuthenticationError("Invalid JWT kid header", www_authenticate="Bearer")
                 with self._jwks_lock:
                     signing_key = self._jwks_client.get_signing_key_from_jwt(token)
+                _validate_jwt_key_algorithm(alg, signing_key.key)
                 claims = jwt.decode(
                     token,
                     signing_key.key,
@@ -406,7 +424,7 @@ class Authenticator:
                     issuer=self.issuer,
                     options={"require": ["exp"]},
                 )
-        except jwt.PyJWTError as exc:
+        except (jwt.PyJWTError, TypeError, ValueError) as exc:
             raise AuthenticationError(
                 f"Invalid bearer token: {exc}",
                 www_authenticate="Bearer",

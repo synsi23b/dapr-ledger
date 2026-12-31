@@ -48,6 +48,7 @@ ADAPTER_MODULES: frozenset[str] = frozenset(
     {
         "_reconcile_eval.py",
         "azure.py",
+        "azure_blob.py",
         "config.py",
         "dapr_state.py",
         "fastapi.py",

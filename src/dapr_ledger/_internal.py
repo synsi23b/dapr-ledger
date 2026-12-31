@@ -1,20 +1,25 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import inspect
+import json
 import math
 import os
+import re
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Callable, Hashable, Iterable, Mapping
+from collections.abc import AsyncIterator, Callable, Hashable, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Generic, Literal, TypeVar, cast
+from urllib.parse import quote, unquote
 
-from dapr_ledger.models import validate_identifier
+from dapr_ledger.models import SecurityIncident, SecurityIncidentPage, validate_identifier
 
 K = TypeVar("K", bound=Hashable)
 T = TypeVar("T")
@@ -357,3 +362,258 @@ async def close_resources(*objs: Any) -> None:
                 first_exc = exc
     if first_exc is not None:
         raise first_exc
+
+
+_MAX_INCIDENT_CURSOR_LEN = 512
+_INCIDENT_CURSOR_RE = re.compile(r"\A[A-Za-z0-9_-]+\Z")
+_KEY_TIME_COLON_RE = re.compile(r"T(\d{2})-(\d{2})-(\d{2})")
+_KEY_OFFSET_COLON_RE = re.compile(r"([+-]\d{2})-(\d{2})$")
+
+
+def encode_incident_cursor(detected_at: str, incident_id: str) -> str:
+    """Encode an incident pagination cursor from (detected_at, incident_id)."""
+    raw = json.dumps([detected_at, incident_id], separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def decode_incident_cursor(cursor: str) -> tuple[str, str]:
+    """Decode and validate an incident pagination cursor into (detected_at, incident_id)."""
+    if (
+        not isinstance(cursor, str)
+        or not cursor
+        or len(cursor) > _MAX_INCIDENT_CURSOR_LEN
+        or not _INCIDENT_CURSOR_RE.fullmatch(cursor)
+    ):
+        raise ValueError("Invalid incident pagination cursor")
+    padded = cursor + "=" * (-len(cursor) % 4)
+    try:
+        decoded = base64.urlsafe_b64decode(padded.encode("ascii"))
+        parsed = json.loads(decoded.decode("utf-8"))
+    except (binascii.Error, UnicodeDecodeError, ValueError) as exc:
+        raise ValueError("Invalid incident pagination cursor") from exc
+    if (
+        not isinstance(parsed, list)
+        or len(parsed) != 2
+        or not all(isinstance(part, str) and part for part in parsed)
+    ):
+        raise ValueError("Invalid incident pagination cursor")
+    return parsed[0], parsed[1]
+
+
+@dataclass(frozen=True, slots=True)
+class IncidentQuery:
+    """Validated filter and pagination parameters for listing Security Incidents."""
+
+    app_id: str | None
+    ledger_id: str | None
+    stream_key: str | None
+    halted: bool | None
+    limit: int
+    offset: int
+    cursor: str | None
+    cursor_key: tuple[str, str] | None
+
+    @property
+    def has_filters(self) -> bool:
+        return any(
+            v is not None for v in (self.app_id, self.ledger_id, self.stream_key, self.halted)
+        )
+
+
+def validate_incident_query(
+    *,
+    app_id: str | None = None,
+    ledger_id: str | None = None,
+    stream_key: str | None = None,
+    halted: bool | None = None,
+    limit: int = 100,
+    offset: int = 0,
+    cursor: str | None = None,
+) -> IncidentQuery:
+    """Validate incident filters and offset/cursor pagination arguments."""
+    clean_app = validate_identifier(app_id, field_name="app_id") if app_id is not None else None
+    clean_ledger = (
+        validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
+        if ledger_id is not None
+        else None
+    )
+    clean_stream = (
+        validate_identifier(stream_key, field_name="stream_key") if stream_key is not None else None
+    )
+    if halted is not None and not isinstance(halted, bool):
+        raise ValueError("halted must be a boolean")
+    validate_pos_int("limit", limit)
+    if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+        raise ValueError("offset must be >= 0")
+    cursor_key: tuple[str, str] | None = None
+    if cursor is not None:
+        if offset > 0:
+            raise ValueError("Cannot specify both cursor and offset")
+        cursor_key = decode_incident_cursor(cursor)
+    return IncidentQuery(
+        app_id=clean_app,
+        ledger_id=clean_ledger,
+        stream_key=clean_stream,
+        halted=halted,
+        limit=limit,
+        offset=offset,
+        cursor=cursor,
+        cursor_key=cursor_key,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class IncidentIndexEntry:
+    """Lightweight filter/sort metadata for one persisted SecurityIncident."""
+
+    storage_key: Any
+    detected_at: str
+    incident_id: str
+    app_id: str | None = None
+    ledger_id: str | None = None
+    stream_key: str | None = None
+    halted: bool = False
+    has_metadata: bool = True
+
+
+def incident_index_entry(storage_key: Any, incident: SecurityIncident) -> IncidentIndexEntry:
+    """Build an IncidentIndexEntry from a decoded SecurityIncident."""
+    return IncidentIndexEntry(
+        storage_key=storage_key,
+        detected_at=incident.detected_at,
+        incident_id=incident.incident_id,
+        app_id=incident.app_id,
+        ledger_id=incident.ledger_id,
+        stream_key=incident.stream_key,
+        halted=incident.halted,
+        has_metadata=True,
+    )
+
+
+def encode_incident_metadata(incident: SecurityIncident) -> dict[str, str]:
+    """Encode ASCII-safe Azure Blob metadata values for index-only incident filtering."""
+    meta = {
+        "inc_v": "1",
+        "inc_dt": quote(incident.detected_at, safe="-_.~:+"),
+        "inc_id": quote(incident.incident_id, safe="-_.~"),
+        "inc_h": "1" if incident.halted else "0",
+    }
+    for key, val in (
+        ("inc_app", incident.app_id),
+        ("inc_ldg", incident.ledger_id),
+        ("inc_sk", incident.stream_key),
+    ):
+        if val is not None:
+            meta[key] = quote(val, safe="-_.~")
+    return meta
+
+
+def decode_incident_metadata(
+    storage_key: Any, metadata: Mapping[str, str] | None
+) -> IncidentIndexEntry | None:
+    """Decode Azure Blob incident metadata into an IncidentIndexEntry, or None if absent/invalid."""
+    if not metadata or metadata.get("inc_v") != "1":
+        return None
+    raw_dt = metadata.get("inc_dt")
+    raw_id = metadata.get("inc_id")
+    raw_h = metadata.get("inc_h")
+    if (
+        not isinstance(raw_dt, str)
+        or not raw_dt
+        or not isinstance(raw_id, str)
+        or not raw_id
+        or raw_h not in ("0", "1")
+    ):
+        return None
+    return IncidentIndexEntry(
+        storage_key=storage_key,
+        detected_at=unquote(raw_dt),
+        incident_id=unquote(raw_id),
+        app_id=unquote(v) if isinstance(v := metadata.get("inc_app"), str) else None,
+        ledger_id=unquote(v) if isinstance(v := metadata.get("inc_ldg"), str) else None,
+        stream_key=unquote(v) if isinstance(v := metadata.get("inc_sk"), str) else None,
+        halted=(raw_h == "1"),
+        has_metadata=True,
+    )
+
+
+def parse_incident_key_parts(
+    storage_key: str, *, prefix: str, sep: str, suffix: str = ""
+) -> tuple[str, str] | None:
+    """Extract (detected_at, incident_id) from a sorted incident storage key."""
+    if not storage_key.startswith(prefix) or (suffix and not storage_key.endswith(suffix)):
+        return None
+    end = -len(suffix) if suffix else None
+    body = storage_key[len(prefix) : end]
+    raw_ts, found, inc_id = body.partition(sep)
+    if not found or not raw_ts or not inc_id:
+        return None
+    ts = _KEY_TIME_COLON_RE.sub(r"T\1:\2:\3", raw_ts, count=1)
+    ts = _KEY_OFFSET_COLON_RE.sub(r"\1:\2", ts)
+    return ts, inc_id
+
+
+def build_cached_incident_index(
+    items: Iterable[tuple[str, Mapping[str, str] | None]],
+    cache: BoundedLRUMap[str, IncidentIndexEntry | None],
+    *,
+    prefix: str,
+    sep: str,
+    suffix: str = "",
+) -> list[IncidentIndexEntry]:
+    """Build incident index entries from metadata, a hydration cache, or key parsing."""
+    entries: list[IncidentIndexEntry] = []
+    for key, meta in items:
+        if (decoded := decode_incident_metadata(key, meta)) is not None:
+            entries.append(decoded)
+        elif key in cache:
+            if (cached := cache.get(key)) is not None:
+                entries.append(cached)
+        elif (
+            parts := parse_incident_key_parts(key, prefix=prefix, sep=sep, suffix=suffix)
+        ) is not None:
+            entries.append(IncidentIndexEntry(key, parts[0], parts[1], has_metadata=False))
+    return entries
+
+
+def matches_incident_query(
+    item: SecurityIncident | IncidentIndexEntry, query: IncidentQuery
+) -> bool:
+    """Return True if an incident or index entry matches all filters in query."""
+    return (
+        (query.app_id is None or item.app_id == query.app_id)
+        and (query.ledger_id is None or item.ledger_id == query.ledger_id)
+        and (query.stream_key is None or item.stream_key == query.stream_key)
+        and (query.halted is None or item.halted is query.halted)
+    )
+
+
+def paginate_incidents(
+    incidents: Sequence[SecurityIncident], query: IncidentQuery
+) -> SecurityIncidentPage:
+    """Filter and paginate an in-memory sequence of SecurityIncidents."""
+    filtered = [inc for inc in incidents if matches_incident_query(inc, query)]
+    total = len(filtered)
+    if query.cursor_key is not None:
+        remaining = [
+            inc for inc in filtered if (inc.detected_at, inc.incident_id) < query.cursor_key
+        ]
+        page = remaining[: query.limit]
+        has_more = len(remaining) > len(page)
+    else:
+        page = filtered[query.offset : query.offset + query.limit]
+        has_more = (query.offset + len(page)) < total
+    next_cursor = (
+        encode_incident_cursor(page[-1].detected_at, page[-1].incident_id)
+        if has_more and page
+        else None
+    )
+    return SecurityIncidentPage(
+        items=page,
+        total=total,
+        limit=query.limit,
+        offset=query.offset,
+        cursor=query.cursor,
+        next_cursor=next_cursor,
+        has_more=has_more,
+    )

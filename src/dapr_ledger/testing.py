@@ -6,7 +6,13 @@ import uuid
 from collections.abc import Callable, Collection, Sequence
 from typing import Any
 
-from dapr_ledger._internal import KeyedAsyncLock, validate_pos_int
+from dapr_ledger._internal import (
+    IncidentIndexEntry,
+    KeyedAsyncLock,
+    incident_index_entry,
+    parse_incident_key_parts,
+    validate_pos_int,
+)
 from dapr_ledger.errors import (
     BlobAlreadyExistsError,
     PreconditionFailedError,
@@ -247,6 +253,7 @@ class InMemoryCheckpointStorage(BaseCheckpointStorage):
         self.checkpoints: dict[str, str] = {}
         self.cursors: dict[str, tuple[str, str]] = {}
         self.incidents: dict[str, str] = {}
+        self._incident_index: dict[str, IncidentIndexEntry] = {}
         self.halts: dict[str, str] = {}
         self.policies: dict[str, str] = {}
 
@@ -314,7 +321,9 @@ class InMemoryCheckpointStorage(BaseCheckpointStorage):
         self, incident: SecurityIncident, halt_stream: tuple[str, str, str] | None
     ) -> None:
         raw = incident.model_dump_json()
-        self.incidents[incident_blob_name(incident.detected_at, incident.incident_id)] = raw
+        key = incident_blob_name(incident.detected_at, incident.incident_id)
+        self.incidents[key] = raw
+        self._incident_index[key] = incident_index_entry(key, incident)
         if halt_stream is not None:
             self.halts.setdefault(halt_blob_name(*halt_stream), raw)
 
@@ -329,3 +338,17 @@ class InMemoryCheckpointStorage(BaseCheckpointStorage):
         if limit is not None:
             keys = keys[:limit]
         return [(k, self.incidents[k]) for k in keys]
+
+    async def _raw_list_incident_index(self) -> list[IncidentIndexEntry]:
+        entries: list[IncidentIndexEntry] = []
+        for k in self.incidents:
+            if k in self._incident_index:
+                entries.append(self._incident_index[k])
+            elif (
+                parts := parse_incident_key_parts(k, prefix="incidents/", sep="_", suffix=".json")
+            ) is not None:
+                entries.append(IncidentIndexEntry(k, parts[0], parts[1], has_metadata=False))
+        return entries
+
+    async def _raw_fetch_incidents(self, keys: Sequence[Any]) -> list[tuple[str, str]]:
+        return [(str(k), self.incidents[str(k)]) for k in keys if str(k) in self.incidents]

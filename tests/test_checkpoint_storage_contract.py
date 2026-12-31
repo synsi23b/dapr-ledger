@@ -300,6 +300,17 @@ class _CheckpointStorageContractMixin:
             all_inc = await st.list_incidents(limit=None)
         tc.assertEqual([i.incident_id for i in all_inc], ["inc-3", "inc-2", "inc-1"])
 
+        from dapr_ledger._internal import validate_incident_query
+
+        q_page = await st.query_incidents(validate_incident_query(limit=2, offset=0))
+        tc.assertEqual([i.incident_id for i in q_page.items], ["inc-3", "inc-2"])
+        tc.assertTrue(q_page.has_more)
+        q_next = await st.query_incidents(
+            validate_incident_query(limit=2, cursor=q_page.next_cursor)
+        )
+        tc.assertEqual([i.incident_id for i in q_next.items], ["inc-1"])
+        tc.assertFalse(q_next.has_more)
+
     async def test_halts_identity_first_write_wins_and_canonical_sorting(self) -> None:
         tc: Any = self
         st = self.storage
@@ -464,7 +475,13 @@ class TestFileCheckpointStorageContract(
         st = self.storage.incidents_path.stat()
         self.storage._inc_log._indexed_size = st.st_size
         self.storage._inc_log._inode = st.st_ino
-        self.storage._inc_offsets[incident_id] = (f"{detected_at}_{incident_id}", off, length)
+        from dapr_ledger._internal import IncidentIndexEntry
+
+        self.storage._inc_offsets[incident_id] = (
+            IncidentIndexEntry(incident_id, detected_at, incident_id, has_metadata=False),
+            off,
+            length,
+        )
 
     async def inject_raw_policy(
         self, app_id: str, ledger_id: str, marker: LedgerPolicyMarker, raw: bytes

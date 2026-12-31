@@ -1953,6 +1953,97 @@ class TestBestEffortAppend(unittest.IsolatedAsyncioTestCase):
                 [("s1", 2), ("s2", 1)],
             )
 
+    async def test_max_tracked_streams_preserves_verify_all_and_inflight_anchors(self) -> None:
+        from dapr_ledger import NullPublisher
+        from dapr_ledger.errors import LedgerRollbackError
+        from dapr_ledger.stream_verifier import StreamVerifier
+
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = InMemoryLedgerStorage()
+            signer = LocalSigner(Path(tmp) / "k.pem")
+            resolver = LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
+            writer = Ledger(
+                app_id="app",
+                ledger_id="orders",
+                stream_key="sk",
+                storage=storage,
+                signer=signer,
+                publisher=NullPublisher(),
+            )
+            await writer.append({"sk": "a", "n": 1}, actor="alice", notes="a1")
+            await writer.append({"sk": "z", "n": 1}, actor="alice", notes="z1")
+            z2 = await writer.append({"sk": "z", "n": 2}, actor="alice", notes="z2")
+            z_docs = list(storage.docs["orders"])
+            # Truncate z back to v1 in storage
+            storage.docs["orders"] = [
+                d for d in z_docs if not (d["stream_key"] == "z" and d["version"] == 2)
+            ]
+
+            verifier = StreamVerifier(
+                storage,
+                app_id="app",
+                ledger_id="orders",
+                key_resolver=resolver,
+                known_heads={"z": (2, z2.entry_hash)},
+                max_tracked_streams=1,
+            )
+            summaries = {s.stream_key: s for s in await verifier.verify_all()}
+            self.assertEqual(summaries["a"].status, "valid")
+            self.assertEqual(summaries["z"].status, "tampered")
+            self.assertTrue(any("rollback:" in r for r in summaries["z"].tamper_reasons))
+
+            # Disappeared stream remembered at audit start is still reported tampered
+            storage.docs["orders"] = [d for d in storage.docs["orders"] if d["stream_key"] != "z"]
+            verifier_gone = StreamVerifier(
+                storage,
+                app_id="app",
+                ledger_id="orders",
+                key_resolver=resolver,
+                known_heads={"z": (2, z2.entry_hash)},
+                max_tracked_streams=1,
+            )
+            gone_summaries = {s.stream_key: s for s in await verifier_gone.verify_all()}
+            self.assertEqual(gone_summaries["z"].status, "tampered")
+            self.assertTrue(any("rollback:" in r for r in gone_summaries["z"].tamper_reasons))
+
+            # In-flight get_history retains captured known_before anchor across LRU eviction
+            storage.docs["orders"] = [
+                d for d in z_docs if not (d["stream_key"] == "z" and d["version"] == 2)
+            ]
+            inflight = StreamVerifier(
+                storage,
+                app_id="app",
+                ledger_id="orders",
+                key_resolver=resolver,
+                known_heads={"z": (2, z2.entry_hash)},
+                max_tracked_streams=1,
+            )
+            orig_get_history = storage.get_history
+
+            async def _evict_during_read(ledger_id: str, stream_key: str, **kw: Any):
+                res = await orig_get_history(ledger_id, stream_key, **kw)
+                if stream_key == "z":
+                    inflight._remember_head("a", (1, "a" * 64))
+                return res
+
+            with patch.object(storage, "get_history", side_effect=_evict_during_read):
+                with self.assertRaises(LedgerRollbackError):
+                    await inflight.get_history("z")
+
+            # Empty-history path also retains captured known_before anchor across eviction
+            storage.docs["orders"] = [d for d in storage.docs["orders"] if d["stream_key"] != "z"]
+            inflight_empty = StreamVerifier(
+                storage,
+                app_id="app",
+                ledger_id="orders",
+                key_resolver=resolver,
+                known_heads={"z": (2, z2.entry_hash)},
+                max_tracked_streams=1,
+            )
+            with patch.object(storage, "get_history", side_effect=_evict_during_read):
+                with self.assertRaises(LedgerRollbackError):
+                    await inflight_empty.get_latest("z")
+
 
 if __name__ == "__main__":
     unittest.main()

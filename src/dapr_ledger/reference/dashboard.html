@@ -1530,6 +1530,8 @@
         },
         overviewStatus: "",
         overviewStreams: [],
+        overviewIncidents: [],
+        overviewIncidentsTotal: 0,
         streamsFilter: {
           status: "",
           app_id: "",
@@ -2107,7 +2109,7 @@
         document.getElementById("kpi-gaps").textContent = m ? String(m.gaps_deferred) : "--";
         const gapTimeouts = m ? m.gap_timeouts : (state.readyz ? state.readyz.gap_timeouts : null);
         document.getElementById("kpi-gap-timeouts").textContent = gapTimeouts !== null && gapTimeouts !== undefined ? String(gapTimeouts) : "--";
-        document.getElementById("tab-incidents-count").textContent = m ? String(m.incidents_recorded) : String(state.incidentsPage.total);
+        document.getElementById("tab-incidents-count").textContent = m ? String(m.incidents_recorded) : String(state.overviewIncidentsTotal);
 
         document.getElementById("kpi-attestations").textContent = m ? String(m.attestations_verified) : "--";
         const lastAtt = document.getElementById("kpi-last-attestation");
@@ -2254,7 +2256,7 @@
 
       function renderTables() {
         renderStreamsRows(document.getElementById("ov-streams-body"), state.overviewStreams);
-        renderIncidentsRows(document.getElementById("ov-incidents-body"), state.incidentsPage.items.slice(0, 10));
+        renderIncidentsRows(document.getElementById("ov-incidents-body"), state.overviewIncidents);
 
         const search = state.streamsFilter.search.trim().toLowerCase();
         const pageItems = search
@@ -2596,6 +2598,10 @@
         incParams.set("limit", String(state.incidentsFilter.limit));
         incParams.set("offset", String(state.incidentsFilter.offset));
 
+        const ovIncParams = new URLSearchParams();
+        ovIncParams.set("limit", "10");
+        ovIncParams.set("offset", "0");
+
         let errMessage = "";
         let coreSucceeded = false;
         try {
@@ -2604,7 +2610,8 @@
             apiGet("/metrics", signal),
             apiGet("/checkpoints?" + cpParams.toString(), signal),
             apiGet("/checkpoints?" + ovParams.toString(), signal),
-            apiGet("/incidents?" + incParams.toString(), signal)
+            apiGet("/incidents?" + incParams.toString(), signal),
+            apiGet("/incidents?" + ovIncParams.toString(), signal)
           ]);
 
           if (signal.aborted) {
@@ -2616,12 +2623,13 @@
           const streamsRes = results[2];
           const ovStreamsRes = results[3];
           const incRes = results[4];
+          const ovIncRes = results[5];
 
           if (readyzRes.body) {
             state.readyz = readyzRes.body;
           }
 
-          const authBlocked = [metricsRes, streamsRes, ovStreamsRes, incRes].find(function (r) {
+          const authBlocked = [metricsRes, streamsRes, ovStreamsRes, incRes, ovIncRes].find(function (r) {
             return r.status === 401 || r.status === 403;
           });
 
@@ -2655,6 +2663,11 @@
               state.incidentsPage = incRes.body;
             } else if (!incRes.ok && !errMessage) {
               errMessage = (incRes.body && incRes.body.detail) || "Failed to load /incidents";
+            }
+
+            if (ovIncRes.ok && ovIncRes.body && Array.isArray(ovIncRes.body.items)) {
+              state.overviewIncidents = ovIncRes.body.items;
+              state.overviewIncidentsTotal = ovIncRes.body.total || 0;
             }
 
             if (!errMessage) {

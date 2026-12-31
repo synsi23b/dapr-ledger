@@ -1037,6 +1037,8 @@ class TestCheckpointStorageHelpers(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Cannot specify both cursor and offset"):
             validate_incident_query(cursor=tok, offset=1)
 
+
+class TestReceiverListIncidents(unittest.IsolatedAsyncioTestCase):
     async def test_receiver_list_incidents_filters_and_pagination(self) -> None:
         cp_store = InMemoryCheckpointStorage()
         with tempfile.TemporaryDirectory() as tmp:
@@ -1145,6 +1147,121 @@ class TestCheckpointStorageHelpers(unittest.TestCase):
             self.assertEqual([i.incident_id for i in p3.items], ["inc-1"])
             self.assertFalse(p3.has_more)
             self.assertIsNone(p3.next_cursor)
+
+    async def test_incident_index_helpers_and_fallbacks(self) -> None:
+        from dapr_ledger._internal import (
+            BoundedLRUMap,
+            IncidentIndexEntry,
+            build_cached_incident_index,
+            decode_incident_metadata,
+            parse_incident_key_parts,
+        )
+        from dapr_ledger.storage import BaseCheckpointStorage
+
+        # decode_incident_metadata rejects missing/non-v1/incomplete metadata
+        self.assertIsNone(decode_incident_metadata("k", None))
+        self.assertIsNone(decode_incident_metadata("k", {"inc_v": "2"}))
+        self.assertIsNone(
+            decode_incident_metadata("k", {"inc_v": "1", "inc_dt": "t", "inc_id": ""})
+        )
+
+        # parse_incident_key_parts rejects wrong prefix/suffix and missing separator
+        self.assertIsNone(
+            parse_incident_key_parts("other/a_b.json", prefix="inc/", sep="_", suffix=".json")
+        )
+        self.assertIsNone(
+            parse_incident_key_parts("inc/nosep.json", prefix="inc/", sep="_", suffix=".json")
+        )
+
+        # build_cached_incident_index handles tombstone None and unparseable key
+        cache: BoundedLRUMap[str, IncidentIndexEntry | None] = BoundedLRUMap(max_entries=4)
+        cache.put("inc/tomb.json", None)
+        idx = build_cached_incident_index(
+            [("inc/tomb.json", None), ("inc/nosep.json", None)],
+            cache,
+            prefix="inc/",
+            sep="_",
+            suffix=".json",
+        )
+        self.assertEqual(idx, [])
+
+        # BaseCheckpointStorage default stubs and fallback query_incidents()
+        base_store = InMemoryCheckpointStorage()
+        self.assertIsNone(await BaseCheckpointStorage._raw_list_incident_index(base_store))
+        self.assertEqual(await BaseCheckpointStorage._raw_fetch_incidents(base_store, ["k"]), ())
+        self.assertIsNone(BaseCheckpointStorage._cache_hydrated_incident(base_store, "k", None))
+
+        inc1 = SecurityIncident(
+            incident_id="inc-1",
+            detected_at="2026-12-01T00:00:00Z",
+            reason="r1",
+            app_id="app-a",
+            ledger_id="l1",
+            stream_key="s1",
+            halted=True,
+            raw_event={},
+        )
+        inc2 = SecurityIncident(
+            incident_id="inc-2",
+            detected_at="2026-12-02T00:00:00Z",
+            reason="r2",
+            app_id="app-a",
+            ledger_id="l1",
+            stream_key="s1",
+            halted=False,
+            raw_event={},
+        )
+        await base_store.put_incident(inc1)
+        await base_store.put_incident(inc2)
+        with patch.object(base_store, "_raw_list_incident_index", return_value=None):
+            p = await base_store.query_incidents(validate_incident_query(limit=1))
+            self.assertEqual([i.incident_id for i in p.items], ["inc-2"])
+            self.assertTrue(p.has_more)
+            p_cur = await base_store.query_incidents(
+                validate_incident_query(limit=1, cursor=p.next_cursor)
+            )
+            self.assertEqual([i.incident_id for i in p_cur.items], ["inc-1"])
+            self.assertFalse(p_cur.has_more)
+
+        # CheckpointReceiver.list_incidents() falls back when storage lacks query_incidents
+        class _LegacyStore:
+            async def list_incidents(self, limit: int | None = 100) -> list[SecurityIncident]:
+                return [inc2, inc1]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            signer = LocalSigner(Path(tmp) / "k.pem")
+            rcv = CheckpointReceiver(
+                storage=_LegacyStore(),  # type: ignore[arg-type]
+                key_resolver=LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem}),
+                policy=AllowlistPolicy(AllowlistConfig(allow_all_local=True)),
+            )
+            lp = await rcv.list_incidents(halted=True, limit=1)
+            self.assertEqual([i.incident_id for i in lp.items], ["inc-1"])
+            self.assertEqual(lp.total, 1)
+
+        # InMemory ignores unparseable directly injected incident keys
+        base_store.incidents["bad-key"] = "{bad"
+        idx_keys = [e.storage_key for e in await base_store._raw_list_incident_index()]
+        self.assertNotIn("bad-key", idx_keys)
+
+        # FileCheckpointStorage skips missing keys in _raw_fetch_incidents
+        from dapr_ledger.file_storage import FileCheckpointStorage
+
+        with tempfile.TemporaryDirectory() as ftmp:
+            fstore = FileCheckpointStorage(ftmp)
+            await fstore.ensure_containers()
+            self.assertEqual(await fstore._raw_fetch_incidents(["missing-id"]), [])
+
+        # DaprStateCheckpointStorage returns [] when incidents index is empty
+        from dapr_ledger.dapr_state import DaprStateCheckpointStorage
+
+        class _EmptyHttp:
+            async def state_get(self, _store: str, _key: str) -> tuple[None, None]:
+                return None, None
+
+        dstore = DaprStateCheckpointStorage("statestore", http=_EmptyHttp())  # type: ignore[arg-type]
+        self.assertEqual(await dstore._raw_list_incidents(10), [])
+        self.assertEqual(await dstore._raw_list_incident_index(), [])
 
 
 if __name__ == "__main__":

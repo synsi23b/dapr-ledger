@@ -7,7 +7,13 @@ from typing import Any, TypeGuard
 
 import httpx2
 
-from dapr_ledger._internal import validate_pos_int
+from dapr_ledger._internal import (
+    BoundedLRUMap,
+    IncidentIndexEntry,
+    build_cached_incident_index,
+    incident_index_entry,
+    validate_pos_int,
+)
 from dapr_ledger.dapr_http import (
     ENV_API_TOKEN,
     ApiTokenArg,
@@ -670,6 +676,9 @@ class DaprStateCheckpointStorage(DaprClientMixin, BaseCheckpointStorage):
         self.store_name = store_name
         self.key_prefix = key_prefix
         self.max_indexed_incidents = max_indexed_incidents
+        self._inc_meta_cache: BoundedLRUMap[str, IncidentIndexEntry | None] = BoundedLRUMap(
+            max_entries=max_indexed_incidents
+        )
         self._init_dapr_client(
             dapr_http_url=dapr_http_url,
             api_token=api_token,
@@ -832,6 +841,7 @@ class DaprStateCheckpointStorage(DaprClientMixin, BaseCheckpointStorage):
         await self._http.state_update_cas(
             self.store_name, self._incidents_index_key(), _add_incident
         )
+        self._inc_meta_cache.put(key, incident_index_entry(key, incident))
 
     async def _raw_get_halt(self, app_id: str, ledger_id: str, stream_key: str) -> Any:
         data, _ = await self._http.state_get(
@@ -853,10 +863,26 @@ class DaprStateCheckpointStorage(DaprClientMixin, BaseCheckpointStorage):
         if not isinstance(idx_raw, list) or not idx_raw:
             return []
         keys = sorted((str(k) for k in idx_raw), reverse=True)
-        if limit is not None:
-            keys = keys[:limit]
-        fetched = await self._http.state_bulk_get(self.store_name, keys, chunk_size=_SCAN_WAVE_SIZE)
-        return [(k, fetched.get(k)) for k in keys]
+        return await self._raw_fetch_incidents(keys[:limit] if limit is not None else keys)
+
+    def _cache_hydrated_incident(self, key: Any, entry: IncidentIndexEntry | None) -> None:
+        self._inc_meta_cache.put(str(key), entry)
+
+    async def _raw_list_incident_index(self) -> list[IncidentIndexEntry]:
+        idx_raw, _ = await self._http.state_get(self.store_name, self._incidents_index_key())
+        if not isinstance(idx_raw, list) or not idx_raw:
+            return []
+        return build_cached_incident_index(
+            [(str(k), None) for k in idx_raw],
+            self._inc_meta_cache,
+            prefix=f"{self.key_prefix}:incident:",
+            sep=":",
+        )
+
+    async def _raw_fetch_incidents(self, keys: Sequence[Any]) -> list[tuple[str, Any]]:
+        ks = [str(k) for k in keys]
+        got = await self._http.state_bulk_get(self.store_name, ks, chunk_size=_SCAN_WAVE_SIZE)
+        return [(k, got.get(k)) for k in ks]
 
     async def put_ledger_policy_if_absent(self, record: LedgerPolicyRecord) -> None:
         key = self._policy_key(record.app_id, record.ledger_id, record.marker)

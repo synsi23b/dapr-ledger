@@ -238,21 +238,17 @@ class _FakeConn:
             )
             return _FakeCursor([(k,) for k in keys])
 
-        if sql_text.startswith("SELECT h.stream_key,") and "LEFT JOIN" in sql_text:
+        if sql_text.startswith("SELECT DISTINCT ON (e.stream_key)"):
             ledger_id = params[0]
-            by_key = {
-                (r["ledger_id"], r["stream_key"], r["version"]): r for r in self._pool.entries
-            }
-            rows_out: list[tuple[Any, ...]] = []
-            for (lid, sk), (head_ver, _hash) in sorted(self._pool.heads.items()):
-                if lid != ledger_id:
+            latest: dict[str, dict[str, Any]] = {}
+            for r in self._pool.entries:
+                if r["ledger_id"] != ledger_id:
                     continue
-                matched = by_key.get((lid, sk, head_ver))
-                if matched is not None:
-                    rows_out.append((sk, *self._entry_row(matched)))
-                else:
-                    rows_out.append((sk, *([None] * 16)))
-            return _FakeCursor(rows_out)
+                sk = str(r["stream_key"])
+                prev = latest.get(sk)
+                if prev is None or r["version"] > prev["version"]:
+                    latest[sk] = r
+            return _FakeCursor([(sk, *self._entry_row(latest[sk])) for sk in sorted(latest)])
 
         if "WITH behind AS (" in sql_text and "_stream_heads" in sql_text:
             ledger_id = params[0]
@@ -1013,24 +1009,28 @@ class TestPostgresLedgerStorage(unittest.IsolatedAsyncioTestCase):
             await ledger.append({"seq": 2}, actor="a", notes="v2", stream_key="s-a")
             await ledger.append({"seq": 1}, actor="a", notes="v1", stream_key="s-b")
 
-            # Healthy multi-stream ledger executes exactly 1 SQL query
+            # Healthy multi-stream ledger executes exactly 1 entry-derived SQL query
             stmt_start = len(pool.statements)
             heads = await storage.list_stream_heads("orders")
             self.assertEqual(len(pool.statements) - stmt_start, 1)
-            self.assertIn("LEFT JOIN", pool.statements[stmt_start][0])
+            self.assertIn("DISTINCT ON (e.stream_key)", pool.statements[stmt_start][0])
             self.assertEqual(list(heads), ["s-a", "s-b", "s-c"])
             self.assertEqual(heads["s-a"].version, 2)  # type: ignore[union-attr]
             self.assertEqual(heads["s-b"].version, 1)  # type: ignore[union-attr]
             self.assertEqual(heads["s-c"].version, 1)  # type: ignore[union-attr]
 
-            # Orphan head ahead of entries falls back to get_latest(); genesis-absent head skips
-            pool.heads[("orders", "s-a")] = (3, "f" * 64)
+            # Stale, missing, ahead, and genesis-absent head rows do not affect entry-derived heads
+            pool.heads[("orders", "s-a")] = (1, "stale")
+            del pool.heads[("orders", "s-b")]
+            pool.heads[("orders", "s-c")] = (9, "ahead")
             pool.heads[("orders", "s-ghost")] = (1, "g" * 64)
             stmt_fb = len(pool.statements)
             heads_fb = await storage.list_stream_heads("orders")
-            self.assertEqual(len(pool.statements) - stmt_fb, 3)
+            self.assertEqual(len(pool.statements) - stmt_fb, 1)
             self.assertEqual(list(heads_fb), ["s-a", "s-b", "s-c"])
             self.assertEqual(heads_fb["s-a"].version, 2)  # type: ignore[union-attr]
+            self.assertEqual(heads_fb["s-b"].version, 1)  # type: ignore[union-attr]
+            self.assertEqual(heads_fb["s-c"].version, 1)  # type: ignore[union-attr]
 
 
 if __name__ == "__main__":

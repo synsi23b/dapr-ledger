@@ -151,18 +151,27 @@ class IncidentTracker:
         """Return a snapshot copy of currently tracked version-gap states."""
         return dict(self._gap_states)
 
-    def _prune_stale_gaps(self, now: float) -> int:
+    def _is_overdue_unreported(self, state: GapState, now: float) -> bool:
+        return (
+            self._gap_timeout_seconds is not None
+            and not state.incident_recorded
+            and (now - state.first_seen) >= self._gap_timeout_seconds
+        )
+
+    def _prune_stale_gaps(self, now: float, *, exclude: StreamId | None = None) -> int:
         ttl = self._gap_state_ttl_seconds
         if ttl is None or not self._gap_states:
             return 0
-        evicted = 0
-        while self._gap_states:
-            oldest = next(iter(self._gap_states.values()))
-            if (now - oldest.last_seen) < ttl:
+        to_evict: list[StreamId] = []
+        for sid, state in self._gap_states.items():
+            if (now - state.last_seen) < ttl:
                 break
-            self._gap_states.popitem(last=False)
-            evicted += 1
-        return evicted
+            if sid == exclude or self._is_overdue_unreported(state, now):
+                continue
+            to_evict.append(sid)
+        for sid in to_evict:
+            self._gap_states.pop(sid, None)
+        return len(to_evict)
 
     def prune_stale_gaps(self) -> int:
         """Evict pending gap-state entries idle for at least gap_state_ttl_seconds."""
@@ -315,7 +324,7 @@ class IncidentTracker:
         event_id: str | None = None,
     ) -> SecurityIncident | None:
         now = self._clock()
-        self._prune_stale_gaps(now)
+        self._prune_stale_gaps(now, exclude=stream_id)
         state = self._gap_states.get(stream_id)
         if state is None or state.expected_version != expected_version:
             state = GapState(expected_version=expected_version, first_seen=now, last_seen=now)

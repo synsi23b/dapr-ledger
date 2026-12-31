@@ -642,30 +642,13 @@ class PostgresLedgerStorage(LedgerStorage):
         sql, _, _ = _require_psycopg()
         cols = sql.SQL(", ").join(sql.Identifier("e", c) for c in _ENTRY_COLUMNS)
         query = sql.SQL(
-            "SELECT h.stream_key, {cols} "
-            "FROM {heads} h "
-            "LEFT JOIN {entries} e "
-            "ON e.ledger_id = h.ledger_id "
-            "AND e.stream_key = h.stream_key "
-            "AND e.version = h.head_version "
-            "WHERE h.ledger_id = %s "
-            "ORDER BY h.stream_key ASC"
-        ).format(
-            cols=cols,
-            heads=self._tbl(sql, self.heads_table),
-            entries=self._tbl(sql, self.entries_table),
-        )
+            "SELECT DISTINCT ON (e.stream_key) e.stream_key, {cols} "
+            "FROM {entries} e "
+            "WHERE e.ledger_id = %s "
+            "ORDER BY e.stream_key ASC, e.version DESC"
+        ).format(cols=cols, entries=self._tbl(sql, self.entries_table))
         pool = await self._get_pool()
         async with pool.connection() as conn:
             cur = await conn.execute(query, (ledger_id,))
             rows = await cur.fetchall()
-        heads: dict[str, StoredEntry] = {}
-        for row in rows:
-            sk = str(row[0])
-            if row[1] is not None:
-                heads[sk] = _row_to_stored_entry(row[1:])
-            else:
-                fallback = await self.get_latest(ledger_id, sk)
-                if fallback is not None:
-                    heads[sk] = fallback
-        return heads
+        return {str(row[0]): _row_to_stored_entry(row[1:]) for row in rows}
