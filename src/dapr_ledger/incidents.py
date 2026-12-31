@@ -127,6 +127,7 @@ class IncidentTracker:
         self._gap_states: BoundedLRUMap[StreamId, GapState] = BoundedLRUMap(
             max_entries=max_gap_states
         )
+        self._ttl_candidates: dict[StreamId, None] = {}
         self._checkpoints_written = 0
         self._duplicates_accepted = 0
         self._gaps_deferred = 0
@@ -143,7 +144,12 @@ class IncidentTracker:
 
     @property
     def gap_state_ttl_seconds(self) -> float | None:
-        """Idle TTL in seconds before stale version-gap entries are evicted, or None."""
+        """Idle TTL in seconds before stale gap entries are evicted, or None.
+
+        When gap_timeout_seconds is enabled, TTL pruning evicts idle reported gap
+        states while unreported timers are retained until timeout or max_gap_states
+        LRU eviction.
+        """
         return self._gap_state_ttl_seconds
 
     @property
@@ -151,30 +157,42 @@ class IncidentTracker:
         """Return a snapshot copy of currently tracked version-gap states."""
         return dict(self._gap_states)
 
-    def _is_overdue_unreported(self, state: GapState, now: float) -> bool:
-        return (
-            self._gap_timeout_seconds is not None
-            and not state.incident_recorded
-            and (now - state.first_seen) >= self._gap_timeout_seconds
+    def _is_ttl_candidate(self, state: GapState) -> bool:
+        return self._gap_state_ttl_seconds is not None and (
+            self._gap_timeout_seconds is None or state.incident_recorded
         )
+
+    def _track_ttl_candidate(self, stream_id: StreamId) -> None:
+        self._ttl_candidates.pop(stream_id, None)
+        self._ttl_candidates[stream_id] = None
+
+    def _remove_gap_state(self, stream_id: StreamId) -> None:
+        self._gap_states.pop(stream_id, None)
+        self._ttl_candidates.pop(stream_id, None)
 
     def _prune_stale_gaps(self, now: float, *, exclude: StreamId | None = None) -> int:
         ttl = self._gap_state_ttl_seconds
-        if ttl is None or not self._gap_states:
+        if ttl is None or not self._ttl_candidates:
             return 0
         to_evict: list[StreamId] = []
-        for sid, state in self._gap_states.items():
+        for sid in self._ttl_candidates:
+            state = self._gap_states[sid]
             if (now - state.last_seen) < ttl:
                 break
-            if sid == exclude or self._is_overdue_unreported(state, now):
+            if sid == exclude:
                 continue
             to_evict.append(sid)
         for sid in to_evict:
-            self._gap_states.pop(sid, None)
+            self._remove_gap_state(sid)
         return len(to_evict)
 
     def prune_stale_gaps(self) -> int:
-        """Evict pending gap-state entries idle for at least gap_state_ttl_seconds."""
+        """Evict stale gap-state entries idle for at least gap_state_ttl_seconds.
+
+        When gap_timeout_seconds is enabled, only idle reported gap states are
+        evicted; unreported timers are retained until timeout or max_gap_states
+        LRU eviction.
+        """
         return self._prune_stale_gaps(self._clock())
 
     def emit_counter(
@@ -308,7 +326,7 @@ class IncidentTracker:
         try:
             await on_halted(incident)
         finally:
-            self._gap_states.pop((entry.app_id, entry.ledger_id, entry.stream_key), None)
+            self._remove_gap_state((entry.app_id, entry.ledger_id, entry.stream_key))
         return incident
 
     async def check_gap_timeout(
@@ -328,10 +346,15 @@ class IncidentTracker:
         state = self._gap_states.get(stream_id)
         if state is None or state.expected_version != expected_version:
             state = GapState(expected_version=expected_version, first_seen=now, last_seen=now)
-            self._gap_states.put(stream_id, state)
+            for evicted_sid, _ in self._gap_states.put(stream_id, state):
+                self._ttl_candidates.pop(evicted_sid, None)
         else:
             state.last_seen = now
             self._gap_states.touch(stream_id)
+        if self._is_ttl_candidate(state):
+            self._track_ttl_candidate(stream_id)
+        else:
+            self._ttl_candidates.pop(stream_id, None)
         if (
             self._gap_timeout_seconds is None
             or state.incident_recorded
@@ -350,6 +373,8 @@ class IncidentTracker:
             event_id=event_id,
         )
         state.incident_recorded = True
+        if self._gap_states.get(stream_id) is state and self._is_ttl_candidate(state):
+            self._track_ttl_candidate(stream_id)
         self._gap_timeouts += 1
         self.emit_counter("dapr_ledger.gap_timeouts")
         return incident
@@ -375,13 +400,13 @@ class IncidentTracker:
         )
 
     def clear_gap(self, stream_id: StreamId) -> None:
-        self._gap_states.pop(stream_id, None)
+        self._remove_gap_state(stream_id)
 
     def record_checkpoint_written(self, *, accepted_at: str) -> None:
         self._checkpoints_written += 1
         self.emit_counter("dapr_ledger.checkpoints_written")
         self._last_accepted_at = accepted_at
-        if self._gap_states and self._gap_state_ttl_seconds is not None:
+        if self._ttl_candidates and self._gap_state_ttl_seconds is not None:
             self._prune_stale_gaps(self._clock())
 
     def record_duplicate_accepted(self) -> None:
