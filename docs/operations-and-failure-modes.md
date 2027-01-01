@@ -190,7 +190,7 @@ In Mode B, follow these steps:
 3. Clear or replace the verification watermark container, prefix, or file.
 4. If the replacement database is a non-empty backup, set `expected_start_versions` to `"any"` in the cron job allowlist.
 5. Update producer and cron job configuration to use the new WORM location.
-6. For a non-empty backup, keep producers stopped and run a one-off verify job for all ledgers with `RECONCILE_REPLAY_AHEAD=true`, `--full-verify`, and the matching `--publisher-backend` (`azure-blob`, `dapr-state`, or `file`). Omit `--no-replay-ahead` and `--dry-run`. Use an identity that can read producer history, update publication cursors, read and create WORM records, and access the verification keys and watermark store. Changing start pins does not queue entries already marked published, so idle streams need this replay.
+6. For a non-empty backup, keep producers stopped and run a one-off audit job for all ledgers with `RECONCILE_REPLAY_AHEAD=true`, `--full-verify`, and the matching `--publisher-backend` (`azure-blob`, `dapr-state`, or `file`). Omit `--no-replay-ahead` and `--dry-run`. Use an identity that can read producer history, update publication cursors, read and create WORM records, and access the signing keys and watermark store. Changing start pins does not queue entries already marked published, so idle streams need this replay.
 7. Run verification with `--full-verify --no-replay-ahead --fail-on-ahead` and make sure that all streams are in sync before you restart producers and resume the normal cron schedule.
 
 ## Keeping critical writes open during tampering
