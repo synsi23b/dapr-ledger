@@ -9,12 +9,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2027-01-02
+
+### Added
+
+- Added `CachingSubjectStore` (opt-in bounded LRU + finite load-time TTL wrapper with no negative caching, immediate local eviction/update on mutations, generation guard against stale in-flight reads, and sync `clear_cache()`) and opt-in `cache_ttl_seconds` (default `None`) / `cache_max_entries` arguments on `create_subject_store()` and `create_privacy_manager()`.
+- Added direct DB query and bulk-decryption helpers: `SubjectRecord.epoch_stream_keys()`, `Ledger.lookup_stream_keys()`, `Ledger.decrypt_raw_entries()`, `normalize_raw_entry()`, and `normalize_stored_entry_mapping()`.
+- Added privacy benchmark playground in `playground/benchmark_privacy/` (Docker Compose + MongoDB 8.0 comparing raw, uncached private, and cached private ledgers across `--policy fields` and `--policy payload`, with offline unit tests in `tests/test_playground_benchmark_privacy.py`).
+
+### Changed
+
+- Reused a single `SubjectRecord` lookup across single-stream `Ledger` reads (`PrivacyManager.unprotect_entries()`), reducing warm uncached private reads from 3 to 2 DB round-trips (and cached warm reads to 1).
+- Extracted internal privacy codec helpers into `dapr_ledger._privacy_codec` and updated ADR 0006, `docs/privacy-and-crypto-shredding.md`, `docs/operations-and-failure-modes.md`, and `docs/library-classes-and-usage.md`.
+
 ## [0.7.0] - 2027-01-01
 
 ### Added
 
-- Added personal data and GDPR crypto-shredding classes: `PrivacyManager`, `PrivacyPolicy` (`.config_ledger()`, `.user_ledger(...)`), `KeyWrapper`, `LocalAesKeyWrapper` (RFC 3394 AES-256-KW with `kw:v1:<key_id>:` rotation), `NoopKeyWrapper`, `SubjectRecord`, `SubjectStore`, `InMemorySubjectStore`, `CachingSubjectStore`, `PostgresSubjectStore`, `MongoSubjectStore`, `DaprStateSubjectStore`, `create_subject_store()`, `create_privacy_manager()`, `PrivacyError`, and `SubjectShreddedError` (exported from `dapr_ledger`).
-- Added opt-in `cache_ttl_seconds` and `cache_max_entries` arguments on `create_subject_store()` and `create_privacy_manager()`, single-call `SubjectRecord` reuse on `Ledger` reads, `SubjectRecord.epoch_stream_keys()`, `normalize_raw_entry()`, `normalize_stored_entry_mapping()`, `Ledger.lookup_stream_keys()`, and `Ledger.decrypt_raw_entries()`.
+- Added personal data and GDPR crypto-shredding classes: `PrivacyManager`, `PrivacyPolicy` (`.config_ledger()`, `.user_ledger(...)`), `KeyWrapper`, `LocalAesKeyWrapper` (RFC 3394 AES-256-KW with `kw:v1:<key_id>:` rotation), `NoopKeyWrapper`, `SubjectRecord`, `SubjectStore`, `InMemorySubjectStore`, `PostgresSubjectStore`, `MongoSubjectStore`, `DaprStateSubjectStore`, `create_subject_store()`, `create_privacy_manager()`, `PrivacyError`, and `SubjectShreddedError` (exported from `dapr_ledger`).
 - Added `Ledger` and `LedgerRuntime` privacy integration: `privacy` on `LedgerRuntime.configure()`, `.create()`, and `LedgerRuntime.privacy`, `privacy` (`PrivacyPolicy | None`) on `LedgerRuntime.get_ledger()`, `privacy` and `privacy_policy` on `Ledger`, and `decrypt: bool = True` and `by_subject_id: bool = False` keyword arguments across read, snapshot, flush, and inspect methods.
 - Added scoped policy-only decryption, store-only `rename_subject()`, `commit_epoch_cutover()`, `BackgroundWorker` wake-flush support for pseudonymized stream keys, and per-ledger `stream_epochs` epoch cutover in `StreamInspection.cutover(new_stream_key=None)`.
 - Added `PostgresLedgerStorage.get_pool()`, `MongoLedgerStorage.database`, and `DaprClientMixin.http_client` so `SubjectStore` adapters reuse shared resources.

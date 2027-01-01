@@ -139,7 +139,7 @@ Producers emit `LedgerEntryAppendedEvent` as plain JSON. The `entry_hash` field 
   "entry": {
     "app_id": "time-tracker",
     "ledger_id": "verified_days",
-    "ledger_module_version": "0.7.0",
+    "ledger_module_version": "0.8.0",
     "stream_key": "alice",
     "version": 1,
     "schema_version": 0,
