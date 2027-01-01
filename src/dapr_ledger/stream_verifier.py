@@ -590,21 +590,21 @@ class StreamVerifier(Generic[TPayload]):
         return entries[-1] if entries else None
 
     async def _scan_latest(
-        self, stream_key: str, *, remember_verified: bool = True
+        self, stream_key: str, *, remember_verified: bool = True, anchor: Any = False
     ) -> list[LedgerEntry[TPayload]]:
         self._schema()
         known_before: tuple[StreamHeadRef, ...] = ()
         for attempt in range(self._max_read_attempts):
             known_before = collect_anchors(known_before, self._known_heads.get(stream_key))
-            anchor = self._verified_heads.get(stream_key)
-            if anchor is None:
-                anchor, snap_anchor = await self._resolve_snapshot_anchor(stream_key, known_before)
+            cur = self._verified_heads.get(stream_key) if anchor is False else anchor
+            if cur is None:
+                cur, snap_anchor = await self._resolve_snapshot_anchor(stream_key, known_before)
                 known_before = collect_anchors(known_before, snap_anchor)
             else:
-                anchor = min((*known_before, anchor), key=lambda a: a[0])
+                cur = min((*known_before, cur), key=lambda a: a[0])
             entries: list[LedgerEntry[TPayload]] | None = None
-            if anchor is not None:
-                anchor_ver, anchor_hash = anchor
+            if cur is not None:
+                anchor_ver, anchor_hash = cur
                 tail_docs = await self._storage.get_history(
                     self._ledger_id, stream_key, min_version=anchor_ver
                 )

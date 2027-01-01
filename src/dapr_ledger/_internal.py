@@ -768,6 +768,60 @@ def epoch_cutover_genesis_matches(history: Sequence[Any], expected_cutover: Any)
     return getattr(payload, "epoch_cutover", None) == expected_cutover
 
 
+CALLER_ERRORS = (
+    ValueError,
+    TypeError,
+    LookupError,
+    AttributeError,
+    ArithmeticError,
+    AssertionError,
+)
+_IO_DRIVER_PREFIXES = (
+    "aiohttp",
+    "asyncpg",
+    "azure.",
+    "botocore",
+    "bson",
+    "grpc",
+    "httpcore",
+    "httpx",
+    "motor",
+    "psycopg",
+    "pymongo",
+    "redis",
+    "sqlalchemy",
+    "sqlite3",
+    "urllib3",
+)
+
+
+def is_driver_io_error(exc: Exception) -> bool:
+    """Return True if exc comes from a known database or HTTP driver module."""
+    mod = type(exc).__module__
+    return any(mod == p.rstrip(".") or mod.startswith(p) for p in _IO_DRIVER_PREFIXES)
+
+
+async def resolve_epoch_activation(
+    privacy: Any,
+    ledger_id: str,
+    base_subject_id: str,
+    target_stream_key: str,
+    epoch_cutover: Any,
+) -> bool:
+    """Return True if target_stream_key should be activated; raise on stale epoch."""
+    rec = await privacy.store.get_by_subject_id(base_subject_id)
+    active = None if rec is None else rec.active_stream_key(ledger_id)
+    if active == target_stream_key:
+        return False
+    prev = epoch_cutover.get("previous_stream_key") if isinstance(epoch_cutover, Mapping) else None
+    if prev is not None and active != prev:
+        raise ValueError(
+            f"Cannot activate epoch {target_stream_key!r}: "
+            f"active stream is {active!r}, expected {prev!r}"
+        )
+    return True
+
+
 def _normalize_error_loc(loc: tuple[Any, ...], schema: Mapping[str, Any]) -> tuple[Any, ...]:
     """Strip Pydantic tagged-union branch labels from an error loc using core schema."""
     defs = {d["ref"]: d for d in schema.get("definitions", ())}
