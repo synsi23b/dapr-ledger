@@ -2097,6 +2097,89 @@ class TestPrivacyLedgerEndToEnd(unittest.IsolatedAsyncioTestCase):
             await resolve_epoch_activation(self.pm, "users", sid, f"{sid}.e4", "not-a-mapping")
         )
 
+    async def test_epoch_cutover_raw_head_and_monotonic_targets(self) -> None:
+        u_pol = PrivacyPolicy.user_ledger(encrypt_payload=True)
+        led = self._ledger("users", stream_key="user_id", schema=_EpochSchema, policy=u_pol)
+        await led.append(
+            {"user_id": "henry@example.com", "email": "henry@example.com"},
+            actor="admin",
+            notes="v1",
+        )
+        await self._flush_to_receiver(led)
+        sid = await self.pm.lookup_subject_id("henry@example.com")
+        assert sid is not None
+
+        # Raw dict head (simulating undecodable stored entry) raises ValueError, not AttributeError.
+        target = f"{sid}.e2"
+        with patch.object(
+            led,
+            "get_latest_unverified",
+            return_value={"stream_key": target, "version": 1},
+        ):
+            with self.assertRaisesRegex(
+                ValueError, f"Target epoch stream {target!r} already exists"
+            ):
+                await led.commit_epoch_cutover(
+                    {
+                        "user_id": target,
+                        "email": "henry@example.com",
+                        "epoch_cutover": {"anchored_version": 1},
+                    },
+                    raw_stream_key=target,
+                    base_subject_id=sid,
+                    actor="admin",
+                    notes="raw head",
+                )
+
+        # Forward jump base -> .e4 -> .e6 succeeds, and backward/non-advancing targets fail.
+        reconciler = Reconciler(
+            app_id="app1",
+            producer_storage=self.storage,
+            worm_reader=self.cp_storage,
+            key_resolver=self.resolver,
+            policy=self.allowlist,
+        )
+        insp_base = await reconciler.inspect("users", sid)
+        await insp_base.cutover(
+            ledger=led,
+            new_stream_key=f"{sid}.e4",
+            actor="admin",
+            notes="jump e4",
+            extra_payload={"user_id": f"{sid}.e4", "email": "henry@example.com"},
+        )
+        await self._flush_to_receiver(led, start=len(self.pub.events) - 1)
+        insp_e4 = await reconciler.inspect("users", f"{sid}.e4")
+
+        with self.assertRaisesRegex(ValueError, "Cannot activate epoch"):
+            await insp_e4.cutover(
+                ledger=led,
+                new_stream_key=f"{sid}.e2",
+                actor="admin",
+                notes="backward e2",
+                extra_payload={"user_id": f"{sid}.e2", "email": "henry@example.com"},
+            )
+        with self.assertRaisesRegex(ValueError, "Cannot activate epoch"):
+            await insp_e4.cutover(
+                ledger=led,
+                new_stream_key=f"{sid}.e4",
+                actor="admin",
+                notes="same e4",
+                extra_payload={"user_id": f"{sid}.e4", "email": "henry@example.com"},
+            )
+
+        res_e6 = await insp_e4.cutover(
+            ledger=led,
+            new_stream_key=f"{sid}.e6",
+            actor="admin",
+            notes="jump e6",
+            extra_payload={"user_id": f"{sid}.e6", "email": "henry@example.com"},
+        )
+        self.assertEqual(res_e6.new_stream_key, f"{sid}.e6")
+        rec = await self.pm.lookup_subject("henry@example.com")
+        assert rec is not None
+        self.assertIn(f"{sid}.e4", rec.epoch_stream_keys("users"))
+        self.assertEqual(rec.active_stream_key("users"), f"{sid}.e6")
+
     async def test_epoch_cutover_concurrent_race_prevents_overwrite(self) -> None:
         u_pol = PrivacyPolicy.user_ledger(encrypt_payload=True)
         led = self._ledger("users", stream_key="user_id", schema=_EpochSchema, policy=u_pol)
