@@ -284,7 +284,12 @@ class SubjectStore(Protocol):
         self, subject_ids: Collection[str]
     ) -> dict[str, SubjectRecord]: ...
     async def set_stream_epoch(
-        self, subject_id: str, ledger_id: str, stream_key: str
+        self,
+        subject_id: str,
+        ledger_id: str,
+        stream_key: str,
+        *,
+        expected_stream_key: str | None = None,
     ) -> SubjectRecord: ...
     async def rename_external_id(
         self, old_external_id: str, new_external_id: str
@@ -340,11 +345,24 @@ class InMemorySubjectStore:
             return {s: self._by_sid[s] for s in subject_ids if s in self._by_sid}
 
     async def set_stream_epoch(
-        self, subject_id: str, ledger_id: str, stream_key: str
+        self,
+        subject_id: str,
+        ledger_id: str,
+        stream_key: str,
+        *,
+        expected_stream_key: str | None = None,
     ) -> SubjectRecord:
         async with self._lock:
             if (r := self._by_sid.get(subject_id)) is None:
                 raise PrivacyError(f"Subject {subject_id!r} not found or erased")
+            if (
+                expected_stream_key is not None
+                and (active := r.active_stream_key(ledger_id)) != expected_stream_key
+            ):
+                raise ValueError(
+                    f"Cannot activate epoch {stream_key!r}: "
+                    f"active stream is {active!r}, expected {expected_stream_key!r}"
+                )
             upd = SubjectRecord(
                 r.subject_id,
                 r.external_id,
@@ -566,9 +584,16 @@ class PrivacyManager:
         return None if rec is None else rec.external_id
 
     async def set_stream_epoch(
-        self, subject_id: str, ledger_id: str, stream_key: str
+        self,
+        subject_id: str,
+        ledger_id: str,
+        stream_key: str,
+        *,
+        expected_stream_key: str | None = None,
     ) -> SubjectRecord:
-        return await self._store.set_stream_epoch(subject_id, ledger_id, stream_key)
+        return await self._store.set_stream_epoch(
+            subject_id, ledger_id, stream_key, expected_stream_key=expected_stream_key
+        )
 
     async def erase(self, external_id: str) -> bool:
         return (

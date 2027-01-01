@@ -64,6 +64,12 @@ _PG_SET_EPOCH = (
     "SET stream_epochs = jsonb_set(stream_epochs, ARRAY[%s], to_jsonb(%s::text), true) "
     "WHERE subject_id = %s RETURNING subject_id, external_id, wrapped_dek, stream_epochs"
 )
+_PG_SET_EPOCH_CAS = (
+    "UPDATE {tbl} "
+    "SET stream_epochs = jsonb_set(stream_epochs, ARRAY[%s], to_jsonb(%s::text), true) "
+    "WHERE subject_id = %s AND COALESCE(stream_epochs ->> %s, subject_id) = %s "
+    "RETURNING subject_id, external_id, wrapped_dek, stream_epochs"
+)
 _PG_RENAME = (
     "UPDATE {tbl} SET external_id = %s WHERE external_id = %s "
     "RETURNING subject_id, external_id, wrapped_dek, stream_epochs"
@@ -334,10 +340,33 @@ class PostgresSubjectStore:
         return {r.subject_id: r for r in recs}
 
     async def set_stream_epoch(
-        self, subject_id: str, ledger_id: str, stream_key: str
+        self,
+        subject_id: str,
+        ledger_id: str,
+        stream_key: str,
+        *,
+        expected_stream_key: str | None = None,
     ) -> SubjectRecord:
-        row = await self._query_one(_PG_SET_EPOCH, (ledger_id, stream_key, subject_id), write=True)
+        if expected_stream_key is None:
+            row = await self._query_one(
+                _PG_SET_EPOCH, (ledger_id, stream_key, subject_id), write=True
+            )
+        else:
+            row = await self._query_one(
+                _PG_SET_EPOCH_CAS,
+                (ledger_id, stream_key, subject_id, ledger_id, expected_stream_key),
+                write=True,
+            )
         if row is None:
+            if (
+                expected_stream_key is not None
+                and (cur := await self.get_by_subject_id(subject_id)) is not None
+            ):
+                raise ValueError(
+                    f"Cannot activate epoch {stream_key!r}: "
+                    f"active stream is {cur.active_stream_key(ledger_id)!r}, "
+                    f"expected {expected_stream_key!r}"
+                )
             raise PrivacyError(f"Subject {subject_id!r} not found or erased")
         return _pg_row(row)
 
@@ -500,22 +529,59 @@ class MongoSubjectStore:
         return {r.subject_id: r for r in recs}
 
     async def set_stream_epoch(
-        self, subject_id: str, ledger_id: str, stream_key: str
+        self,
+        subject_id: str,
+        ledger_id: str,
+        stream_key: str,
+        *,
+        expected_stream_key: str | None = None,
     ) -> SubjectRecord:
         col = await self._ready_col()
         _, after = _dup_err_and_after()
-        filt = {"subject_id": subject_id, "stream_epochs.ledger_id": ledger_id}
         upd = {"$set": {"stream_epochs.$.stream_key": stream_key}}
-        doc = await col.find_one_and_update(filt, upd, return_document=after)
-        if doc is None:
-            doc = await col.find_one_and_update(
-                {"subject_id": subject_id, "stream_epochs.ledger_id": {"$ne": ledger_id}},
-                {"$push": {"stream_epochs": {"ledger_id": ledger_id, "stream_key": stream_key}}},
-                return_document=after,
-            )
-        if doc is None:
+        if expected_stream_key is None:
+            filt = {"subject_id": subject_id, "stream_epochs.ledger_id": ledger_id}
             doc = await col.find_one_and_update(filt, upd, return_document=after)
+            if doc is None:
+                doc = await col.find_one_and_update(
+                    {"subject_id": subject_id, "stream_epochs.ledger_id": {"$ne": ledger_id}},
+                    {
+                        "$push": {
+                            "stream_epochs": {"ledger_id": ledger_id, "stream_key": stream_key}
+                        }
+                    },
+                    return_document=after,
+                )
+            if doc is None:
+                doc = await col.find_one_and_update(filt, upd, return_document=after)
+        else:
+            filt = {
+                "subject_id": subject_id,
+                "stream_epochs": {
+                    "$elemMatch": {"ledger_id": ledger_id, "stream_key": expected_stream_key}
+                },
+            }
+            doc = await col.find_one_and_update(filt, upd, return_document=after)
+            if doc is None and expected_stream_key == subject_id:
+                doc = await col.find_one_and_update(
+                    {"subject_id": subject_id, "stream_epochs.ledger_id": {"$ne": ledger_id}},
+                    {
+                        "$push": {
+                            "stream_epochs": {"ledger_id": ledger_id, "stream_key": stream_key}
+                        }
+                    },
+                    return_document=after,
+                )
         if doc is None:
+            if (
+                expected_stream_key is not None
+                and (cur := await self.get_by_subject_id(subject_id)) is not None
+            ):
+                raise ValueError(
+                    f"Cannot activate epoch {stream_key!r}: "
+                    f"active stream is {cur.active_stream_key(ledger_id)!r}, "
+                    f"expected {expected_stream_key!r}"
+                )
             raise PrivacyError(f"Subject {subject_id!r} not found or erased")
         return _mongo_rec(doc)
 
@@ -639,13 +705,24 @@ class DaprStateSubjectStore(DaprClientMixin):
         }
 
     async def set_stream_epoch(
-        self, subject_id: str, ledger_id: str, stream_key: str
+        self,
+        subject_id: str,
+        ledger_id: str,
+        stream_key: str,
+        *,
+        expected_stream_key: str | None = None,
     ) -> SubjectRecord:
         id_key = self._id_key(subject_id)
         for attempt in range(_MAX_CAS_ATTEMPTS):
             raw, etag = await self._get(id_key)
             if raw is None:
                 raise PrivacyError(f"Subject {subject_id!r} not found or erased")
+            active = (raw.get("stream_epochs") or {}).get(ledger_id, subject_id)
+            if expected_stream_key is not None and active != expected_stream_key:
+                raise ValueError(
+                    f"Cannot activate epoch {stream_key!r}: "
+                    f"active stream is {active!r}, expected {expected_stream_key!r}"
+                )
             updated = {
                 **raw,
                 "stream_epochs": {**(raw.get("stream_epochs") or {}), ledger_id: stream_key},
