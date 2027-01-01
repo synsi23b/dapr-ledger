@@ -1273,6 +1273,14 @@ class TestFinding15PlaygroundAndDashboardHardening(unittest.TestCase):
         self.assertIn("new AbortController()", html)
         self.assertIn("apiGet(path, signal)", html)
         self.assertIn("Number.isInteger(parsed)", html)
+        cp_fn_start = html.index("async function loadCheckpointVersion(")
+        cp_fn_end = html.index("function openStreamDrawer(", cp_fn_start)
+        cp_fn = html[cp_fn_start:cp_fn_end]
+        cp_catch = cp_fn[cp_fn.index("catch (err) {") :]
+        self.assertLess(
+            cp_catch.index('if (signal.aborted || (err && err.name === "AbortError"))'),
+            cp_catch.index("Error loading checkpoint:"),
+        )
 
         for p in sorted((root / "playground").rglob("docker-compose.yml")):
             text = p.read_text(encoding="utf-8")
