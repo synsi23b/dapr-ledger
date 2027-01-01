@@ -176,6 +176,8 @@ async def _verify_outputs(
                         raise RuntimeError(f"{name} stored plaintext {pii_field} in MongoDB")
 
         dec_docs = await ledger.decrypt_raw_entries(stored_docs)
+        if len(dec_docs) != history_size or {d["version"] for d in dec_docs} != set(raw_dec_by_ver):
+            raise RuntimeError(f"{name} direct decrypt count/versions mismatch")
         for doc in dec_docs:
             ref = raw_dec_by_ver[doc["version"]]
             for field in ("email", "full_name", "hours"):

@@ -3,6 +3,7 @@ from __future__ import annotations
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -65,6 +66,24 @@ class TestPlaygroundBenchmarkPrivacy(unittest.TestCase):
                 for phase in expected_phases:
                     self.assertIn(phase, report)
                 self.assertIn("all_chains_valid=True", report)
+
+    def test_verify_outputs_rejects_decrypt_count_or_version_mismatch(self) -> None:
+        with (
+            patch(
+                "dapr_ledger.ledger.Ledger.decrypt_raw_entries",
+                new_callable=AsyncMock,
+                return_value=[],
+            ),
+            self.assertRaises(RuntimeError),
+        ):
+            run_benchmark(
+                iterations=4,
+                repeats=3,
+                warmup=2,
+                history_size=5,
+                policy="fields",
+                database=_FakeDatabase(),
+            )
 
 
 if __name__ == "__main__":
