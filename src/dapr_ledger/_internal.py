@@ -822,18 +822,24 @@ async def resolve_epoch_activation(
     return True
 
 
-def _normalize_error_loc(loc: tuple[Any, ...], schema: Mapping[str, Any]) -> tuple[Any, ...]:
+def _normalize_error_loc(
+    loc: tuple[Any, ...], schema: Mapping[str, Any], *, err_type: str | None = None
+) -> tuple[Any, ...]:
     """Strip Pydantic tagged-union branch labels from an error loc using core schema."""
     defs = {d["ref"]: d for d in schema.get("definitions", ())}
     out: list[Any] = []
     cur: Mapping[str, Any] = schema
     i = 0
-    while i < len(loc):
+    while i < len(loc) or err_type == "union_tag_invalid":
         kind = cur.get("type")
         if kind == "definition-ref":
             cur = defs[cur["schema_ref"]]
         elif "schema" in cur:
             cur = cur["schema"]
+        elif i >= len(loc):
+            if kind == "tagged-union" and isinstance(disc := cur.get("discriminator"), str):
+                out.append(disc)
+            break
         elif kind == "model-fields" and loc[i] in cur["fields"]:
             out.append(loc[i])
             cur = cur["fields"][loc[i]]
@@ -872,5 +878,9 @@ def validation_errors_in_redacted_paths(
     return bool(errs) and all(
         any(norm[: len(pfx)] == pfx for pfx in prefixes)
         for e in errs
-        for norm in (_normalize_error_loc(e["loc"], schema) if schema is not None else e["loc"],)
+        for norm in (
+            _normalize_error_loc(e["loc"], schema, err_type=e.get("type"))
+            if schema is not None
+            else e["loc"],
+        )
     )
