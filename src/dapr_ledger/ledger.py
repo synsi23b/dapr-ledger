@@ -11,6 +11,7 @@ from pydantic import BaseModel, ValidationError
 
 from dapr_ledger._internal import (
     KeyedAsyncLock,
+    epoch_cutover_genesis_matches,
     normalize_allowed_key_ids,
     parse_optional_timestamp,
     utc_now_iso,
@@ -443,8 +444,24 @@ class Ledger(Generic[TPayload]):
         """Append v1 cutover genesis, flush it, and advance subject epoch if pseudonymized."""
         prep = self._prepare(payload, actor, notes, raw_stream_key, True)
         raw_st = raw_stream_key if base_subject_id is not None else None
-        genesis = await self._append_prepared(prep, True, True, raw_st)
-        await self.flush(stream_keys=[raw_stream_key], by_subject_id=True)
+        existing = await self.get_latest_unverified(
+            raw_stream_key, decrypt=False, by_subject_id=True
+        )
+        if existing is not None:
+            hist = (
+                await self.get_history(raw_stream_key, decrypt=False, by_subject_id=True)
+                if isinstance(existing, LedgerEntry) and existing.version == 1
+                else []
+            )
+            if not epoch_cutover_genesis_matches(hist, payload.get("epoch_cutover")):
+                raise ValueError(f"Target epoch stream {raw_stream_key!r} already exists")
+            genesis = hist[0]
+        else:
+            genesis = await self._append_prepared(prep, True, True, raw_st)
+        if not await self.flush(stream_keys=[raw_stream_key], by_subject_id=True):
+            raise LedgerError(
+                f"Epoch cutover genesis for {raw_stream_key!r} failed to flush to outbox topic"
+            )
         if base_subject_id is not None and self._privacy_cfg is not None:
             await self._privacy_cfg[0].set_stream_epoch(
                 base_subject_id, self.ledger_id, raw_stream_key

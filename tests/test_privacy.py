@@ -21,6 +21,7 @@ from dapr_ledger import (  # noqa: E402
     CheckpointReceiver,
     InMemorySubjectStore,
     Ledger,
+    LedgerError,
     LedgerRuntime,
     LocalAesKeyWrapper,
     LocalPemKeyResolver,
@@ -130,6 +131,12 @@ class _ConfigModel(BaseModel):
 class _EpochSchema(BaseModel):
     user_id: str
     email: str
+    epoch_cutover: dict[str, Any] | None = None
+
+
+class _EpochSchemaEmptyId(BaseModel):
+    user_id: str = ""
+    email: str = ""
     epoch_cutover: dict[str, Any] | None = None
 
 
@@ -1466,6 +1473,186 @@ class TestPrivacyLedgerEndToEnd(unittest.IsolatedAsyncioTestCase):
         assert got_u2 is not None
         self.assertEqual(got_u2.notes, "[REDACTED]")
         self.assertEqual(got_u2.payload, {"_enc": "[REDACTED]", "epoch_cutover": None})
+
+    async def test_epoch_cutover_flush_failure_does_not_activate_epoch(self) -> None:
+        u_pol = PrivacyPolicy.user_ledger(encrypt_payload=True)
+        led = self._ledger("users", stream_key="user_id", schema=_EpochSchema, policy=u_pol)
+        await led.append(
+            {"user_id": "eve@example.com", "email": "eve@example.com"}, actor="admin", notes="v1"
+        )
+        await self._flush_to_receiver(led)
+        eve_sid = await self.pm.lookup_subject_id("eve@example.com")
+        assert eve_sid is not None
+
+        reconciler = Reconciler(
+            app_id="app1",
+            producer_storage=self.storage,
+            worm_reader=self.cp_storage,
+            key_resolver=self.resolver,
+            policy=self.allowlist,
+        )
+        insp = await reconciler.inspect("users", eve_sid)
+        with patch.object(self.pub, "publish", side_effect=RuntimeError("broker down")):
+            with self.assertRaisesRegex(LedgerError, "failed to flush"):
+                await insp.cutover(
+                    ledger=led,
+                    actor="admin",
+                    notes="cutover fail flush",
+                    extra_payload={"user_id": f"{eve_sid}.e2", "email": "eve@example.com"},
+                )
+
+        rec = await self.pm.lookup_subject("eve@example.com")
+        assert rec is not None
+        self.assertEqual(rec.active_stream_key("users"), eve_sid)
+        e2_docs = [d for d in self.storage.docs["users"] if d["stream_key"] == f"{eve_sid}.e2"]
+        self.assertEqual(len(e2_docs), 1)
+        self.assertEqual(e2_docs[0]["version"], 1)
+        unpub = await self.storage.list_unpublished("users")
+        self.assertEqual([d.stream_key for d in unpub], [f"{eve_sid}.e2"])
+
+    async def test_epoch_cutover_resume_after_set_epoch_failure_and_divergent_rejected(
+        self,
+    ) -> None:
+        u_pol = PrivacyPolicy.user_ledger(encrypt_payload=True)
+        led = self._ledger("users", stream_key="user_id", schema=_EpochSchema, policy=u_pol)
+        await led.append(
+            {"user_id": "frank@example.com", "email": "frank@example.com"},
+            actor="admin",
+            notes="v1",
+        )
+        await self._flush_to_receiver(led)
+        frank_sid = await self.pm.lookup_subject_id("frank@example.com")
+        assert frank_sid is not None
+
+        reconciler = Reconciler(
+            app_id="app1",
+            producer_storage=self.storage,
+            worm_reader=self.cp_storage,
+            key_resolver=self.resolver,
+            policy=self.allowlist,
+        )
+        insp = await reconciler.inspect("users", frank_sid)
+        with patch.object(
+            self.pm.store, "set_stream_epoch", side_effect=RuntimeError("store glitch")
+        ):
+            with self.assertRaisesRegex(RuntimeError, "store glitch"):
+                await insp.cutover(
+                    ledger=led,
+                    actor="admin",
+                    notes="transient fail",
+                    extra_payload={"user_id": f"{frank_sid}.e2", "email": "frank@example.com"},
+                )
+
+        e2_docs = [d for d in self.storage.docs["users"] if d["stream_key"] == f"{frank_sid}.e2"]
+        self.assertEqual(len(e2_docs), 1)
+        first_hash = e2_docs[0]["entry_hash"]
+        rec_mid = await self.pm.lookup_subject("frank@example.com")
+        assert rec_mid is not None
+        self.assertEqual(rec_mid.active_stream_key("users"), frank_sid)
+
+        res = await insp.cutover(
+            ledger=led,
+            actor="admin",
+            notes="retry cutover",
+            extra_payload={"user_id": f"{frank_sid}.e2", "email": "frank@example.com"},
+        )
+        self.assertEqual(res.new_stream_key, f"{frank_sid}.e2")
+        self.assertEqual(res.genesis_entry_hash, first_hash)
+        e2_docs_after = [
+            d for d in self.storage.docs["users"] if d["stream_key"] == f"{frank_sid}.e2"
+        ]
+        self.assertEqual(len(e2_docs_after), 1)
+        rec_after = await self.pm.lookup_subject("frank@example.com")
+        assert rec_after is not None
+        self.assertEqual(rec_after.active_stream_key("users"), f"{frank_sid}.e2")
+
+        # Divergent epoch_cutover metadata on existing v1 raises ValueError.
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            await led.commit_epoch_cutover(
+                {
+                    "user_id": f"{frank_sid}.e2",
+                    "email": "frank@example.com",
+                    "epoch_cutover": {"anchored_version": 999},
+                },
+                raw_stream_key=f"{frank_sid}.e2",
+                base_subject_id=frank_sid,
+                actor="admin",
+                notes="divergent",
+            )
+
+        # Existing v2+ stream raises ValueError.
+        await led.append(
+            {"user_id": "frank@example.com", "email": "frank@example.com"},
+            actor="admin",
+            notes="v2",
+        )
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            await insp.cutover(
+                ledger=led,
+                new_stream_key=f"{frank_sid}.e2",
+                actor="admin",
+                notes="v2 exists",
+                extra_payload={"user_id": f"{frank_sid}.e2", "email": "frank@example.com"},
+            )
+
+        # Plaintext ledger cutover resume exercises BaseModel epoch_cutover matching.
+        plain_pol = PrivacyPolicy(pseudonymize_stream_key=False, encrypt_payload=False)
+        plain_led = self._ledger(
+            "plain", stream_key="user_id", schema=_EpochSchema, policy=plain_pol
+        )
+        await plain_led.append(
+            {"user_id": "p1", "email": "p1@example.com"}, actor="admin", notes="v1"
+        )
+        await self._flush_to_receiver(plain_led)
+        insp_p = await reconciler.inspect("plain", "p1")
+        cut1 = await insp_p.cutover(
+            ledger=plain_led,
+            new_stream_key="p1-e2",
+            actor="admin",
+            notes="first",
+            extra_payload={"user_id": "p1-e2", "email": "p1@example.com"},
+        )
+        cut2 = await insp_p.cutover(
+            ledger=plain_led,
+            new_stream_key="p1-e2",
+            actor="admin",
+            notes="resume",
+            extra_payload={"user_id": "p1-e2", "email": "p1@example.com"},
+        )
+        self.assertEqual(cut1.genesis_entry_hash, cut2.genesis_entry_hash)
+
+    async def test_epoch_cutover_empty_default_user_id_skips_external_id_validation(self) -> None:
+        u_pol = PrivacyPolicy.user_ledger(encrypt_payload=True)
+        led = self._ledger(
+            "users_empty", stream_key="user_id", schema=_EpochSchemaEmptyId, policy=u_pol
+        )
+        await led.append(
+            {"user_id": "grace@example.com", "email": "grace@example.com"},
+            actor="admin",
+            notes="v1",
+        )
+        grace_sid = await self.pm.lookup_subject_id("grace@example.com")
+        assert grace_sid is not None
+
+        genesis = await led.commit_epoch_cutover(
+            {"epoch_cutover": {"anchored_version": 1}},
+            raw_stream_key=f"{grace_sid}.e2",
+            base_subject_id=grace_sid,
+            actor="admin",
+            notes="empty default id",
+        )
+        self.assertEqual(genesis.version, 1)
+        e2_raw = [
+            d for d in self.storage.docs["users_empty"] if d["stream_key"] == f"{grace_sid}.e2"
+        ][0]
+        unprot = await self.pm.unprotect_entries(
+            PrivacyPolicy(pseudonymize_stream_key=False, encrypt_payload=True),
+            app_id="app1",
+            ledger_id="users_empty",
+            stream_key_field="user_id",
+            docs=[e2_raw],
+        )
+        self.assertEqual(unprot[0].doc["payload"]["user_id"], grace_sid)
 
 
 if __name__ == "__main__":

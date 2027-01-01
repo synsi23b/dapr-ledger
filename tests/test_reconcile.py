@@ -303,13 +303,21 @@ class TestReconcileAndHaltRecovery(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(new_cur.status, "active")  # type: ignore[union-attr]
         self.assertEqual(old_cur.status, "halted")  # type: ignore[union-attr]
 
-        # Cutover refuses overwriting an existing stream or mismatched ledger
+        # Cutover resumes an identical v1 genesis, refuses non-matching stream or wrong ledger
+        resumed = await fk_rec.cutover(
+            ledger=cut_ledger,
+            new_stream_key="fk-epoch2",
+            actor="sre@example.com",
+            notes="duplicate",
+        )
+        self.assertEqual(resumed.genesis_entry_hash, cutover.genesis_entry_hash)
+        await cut_ledger.append({"amount": 99}, stream_key="existing-s", actor="sre", notes="v1")
         with self.assertRaises(ValueError):
             await fk_rec.cutover(
                 ledger=cut_ledger,
-                new_stream_key="fk-epoch2",
+                new_stream_key="existing-s",
                 actor="sre@example.com",
-                notes="duplicate",
+                notes="overwrite",
             )
         wrong_ledger = Ledger(
             app_id="app1",

@@ -748,8 +748,11 @@ class PrivacyManager:
             stored_sk = rec.active_stream_key(lid)
         if sk_f in pl:
             pv = pl[sk_f]
-            bad = not isinstance(pv, str) or normalize_external_id(pv) != rec.external_id
-            if exp and raw_st is None and bad:
+            if (
+                exp
+                and raw_st is None
+                and (not isinstance(pv, str) or normalize_external_id(pv) != rec.external_id)
+            ):
                 raise ValueError(f"payload[{sk_f!r}] must match stream_key")
             pl[sk_f] = rec.subject_id
         return rec, stored_sk, rec.external_id

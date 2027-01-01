@@ -756,3 +756,13 @@ def merge_batch_stream_issues(report: Any, batch: Any, stream_report_cls: type[A
             "global_issues": [*extra_global, *report.global_issues],
         }
     )
+
+
+def epoch_cutover_genesis_matches(history: Sequence[Any], expected_cutover: Any) -> bool:
+    """Return True when history is a single v1 genesis carrying expected_cutover."""
+    if len(history) != 1 or history[0].version != 1:
+        return False
+    payload = history[0].payload
+    if isinstance(payload, Mapping):
+        return payload.get("epoch_cutover") == expected_cutover
+    return getattr(payload, "epoch_cutover", None) == expected_cutover

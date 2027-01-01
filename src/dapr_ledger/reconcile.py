@@ -286,9 +286,6 @@ class StreamInspection:
         if ledger.app_id != rep.app_id or ledger.ledger_id != rep.ledger_id:
             got, exp = f"{ledger.app_id}/{ledger.ledger_id}", f"{rep.app_id}/{rep.ledger_id}"
             raise ValueError(f"Ledger ({got}) does not match reconciliation ({exp})")
-        exists = await ledger.get_latest_unverified(new_clean, decrypt=False, by_subject_id=True)
-        if exists is not None:
-            raise ValueError(f"Target epoch stream {new_clean!r} already exists")
         if rep.worm_tamper_reasons:
             raise LedgerTamperedError(sk, list(rep.worm_tamper_reasons))
         if self._allowed_key_ids is None and ledger.allowed_key_ids is not None:
