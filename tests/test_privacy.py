@@ -1911,6 +1911,106 @@ class TestPrivacyLedgerEndToEnd(unittest.IsolatedAsyncioTestCase):
             ("unknown", "field"),
         )
 
+    async def test_discriminated_union_redacted_discriminator_e2e_and_direct(self) -> None:
+        from typing import Annotated, Literal
+
+        from pydantic import Field, ValidationError
+
+        from dapr_ledger._internal import (
+            _normalize_error_loc,
+            validation_errors_in_redacted_paths,
+        )
+
+        class _BranchA(BaseModel):
+            kind: Literal["a"] = "a"
+            account: int
+
+        class _BranchB(BaseModel):
+            kind: Literal["b"] = "b"
+            account: int
+
+        _Branch = Annotated[_BranchA | _BranchB, Field(discriminator="kind")]
+
+        class _UnionDoc(BaseModel):
+            user_id: str
+            profile: _Branch
+            age: int
+
+        class _OptDoc(BaseModel):
+            profile: _Branch | None = None
+
+        # E2E: encrypt_fields=("profile.kind",) on discriminated union payload.
+        pol = PrivacyPolicy.user_ledger(encrypt_fields=("profile.kind",))
+        ledger = self._ledger(
+            "union_disc_shred", stream_key="user_id", schema=_UnionDoc, policy=pol
+        )
+        await ledger.append(
+            {"user_id": "u1", "profile": {"kind": "a", "account": 1001}, "age": 30},
+            actor="admin",
+            notes="v1",
+        )
+        sid = await self.pm.lookup_subject_id("u1")
+        assert sid is not None
+        await self.pm.erase("u1")
+        with self.assertRaises(SubjectShreddedError):
+            await ledger.get_latest(sid, by_subject_id=True)
+        vs = await ledger.verify_stream(sid, by_subject_id=True)
+        self.assertEqual(vs[0].status, "valid")
+
+        # Direct: union_tag_invalid on profile.kind="[REDACTED]".
+        with self.assertRaises(ValidationError) as ctx_tag:
+            _UnionDoc.model_validate(
+                {"user_id": "u1", "profile": {"kind": "[REDACTED]", "account": 1001}, "age": 30}
+            )
+        err = ctx_tag.exception.errors()[0]
+        self.assertEqual(err["type"], "union_tag_invalid")
+        self.assertEqual(err["loc"], ("profile",))
+        self.assertTrue(
+            validation_errors_in_redacted_paths(
+                ctx_tag.exception, ("profile.kind",), model_cls=_UnionDoc
+            )
+        )
+        self.assertFalse(
+            validation_errors_in_redacted_paths(
+                ctx_tag.exception, ("profile.account",), model_cls=_UnionDoc
+            )
+        )
+        self.assertFalse(validation_errors_in_redacted_paths(ctx_tag.exception, ("profile.kind",)))
+
+        # Negative: profile="not-a-dict" (not union_tag_invalid) returns False.
+        with self.assertRaises(ValidationError) as ctx_non_dict:
+            _UnionDoc.model_validate({"user_id": "u1", "profile": "not-a-dict", "age": 30})
+        self.assertFalse(
+            validation_errors_in_redacted_paths(
+                ctx_non_dict.exception, ("profile.kind",), model_cls=_UnionDoc
+            )
+        )
+
+        # Negative: mixed error (profile.kind="[REDACTED]" + age="bad") returns False.
+        with self.assertRaises(ValidationError) as ctx_mixed:
+            _UnionDoc.model_validate(
+                {"user_id": "u1", "profile": {"kind": "[REDACTED]", "account": 1001}, "age": "bad"}
+            )
+        self.assertFalse(
+            validation_errors_in_redacted_paths(
+                ctx_mixed.exception, ("profile.kind",), model_cls=_UnionDoc
+            )
+        )
+
+        # Nullable wrapper + non-tagged-union err_type="union_tag_invalid" branch coverage.
+        self.assertEqual(
+            _normalize_error_loc(
+                ("profile",), _OptDoc.__pydantic_core_schema__, err_type="union_tag_invalid"
+            ),
+            ("profile", "kind"),
+        )
+        self.assertEqual(
+            _normalize_error_loc(
+                ("age",), _UnionDoc.__pydantic_core_schema__, err_type="union_tag_invalid"
+            ),
+            ("age",),
+        )
+
     async def test_epoch_cutover_stale_retry_rejected_and_active_retry_skips_activation(
         self,
     ) -> None:
