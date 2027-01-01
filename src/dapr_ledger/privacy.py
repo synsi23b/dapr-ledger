@@ -17,7 +17,13 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.keywrap import InvalidUnwrap, aes_key_unwrap, aes_key_wrap
 
 from dapr_ledger.errors import PrivacyError
-from dapr_ledger.models import MAX_NOTES_LENGTH, validate_identifier
+from dapr_ledger.models import (
+    MAX_NOTES_LENGTH,
+    LedgerEntryData,
+    StoredLedgerEntry,
+    validate_identifier,
+)
+from dapr_ledger.storage import StoredEntry, normalize_stored_entry_mapping
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +123,30 @@ class SubjectRecord:
     def active_stream_key(self, ledger_id: str) -> str:
         """Return the active stored stream key for ledger_id (base subject_id by default)."""
         return self.stream_epochs.get(ledger_id, self.subject_id)
+
+    def epoch_stream_keys(self, ledger_id: str) -> tuple[str, ...]:
+        """Return stored stream keys for ledger_id in oldest-to-newest epoch order."""
+        active = self.active_stream_key(ledger_id)
+        if active == self.subject_id:
+            return (self.subject_id,)
+        if (m := _EPOCH_RE.fullmatch(active)) is not None and m.group(1) == self.subject_id:
+            return (
+                self.subject_id,
+                *(f"{self.subject_id}.e{i}" for i in range(2, int(m.group(2)) + 1)),
+            )
+        return (self.subject_id, active)
+
+
+def normalize_raw_entry(raw: StoredEntry | Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize a StoredLedgerEntry, LedgerEntryData, or raw DB doc into canonical keys."""
+    if isinstance(raw, (StoredLedgerEntry, LedgerEntryData)):
+        return raw.model_dump(mode="json")
+    if not isinstance(raw, Mapping):
+        raise TypeError(f"Expected StoredEntry or mapping, got {type(raw).__name__}")
+    doc = normalize_stored_entry_mapping(raw)
+    if doc.get("corrupted_duplicate_alias"):
+        raise ValueError("Raw entry contains both compact and canonical key aliases")
+    return doc
 
 
 _RecMap = Mapping[str, SubjectRecord]
@@ -811,10 +841,24 @@ class PrivacyManager:
         stream_key_field: str,
         docs: Sequence[Mapping[str, Any]],
         tolerant: bool = False,
+        prefetched_records: _RecMap | None = None,
+        require_stream_key: bool = False,
     ) -> list[UnprotectedEntry]:
         """Batch-unprotect stored entries using one bulk SubjectStore lookup."""
+        if (
+            require_stream_key
+            and policy.bind_aad
+            and any(not isinstance(d.get("stream_key"), str) or not d["stream_key"] for d in docs)
+        ):
+            raise ValueError("stream_key (or 'sk') is required when privacy bind_aad=True")
         p, sids = policy, _collect_sids(policy, docs)
-        recs = await self._store.get_many_by_subject_ids(sids) if sids else {}
+        recs: dict[str, SubjectRecord] = (
+            {s: prefetched_records[s] for s in sids if s in prefetched_records}
+            if prefetched_records
+            else {}
+        )
+        if missing := sids - recs.keys():
+            recs.update(await self._store.get_many_by_subject_ids(missing))
         cache: _Cache = {}
         ap = f"dapr-ledger:v1:{app_id}:{ledger_id}:" if p.bind_aad else None
         out: list[UnprotectedEntry] = []

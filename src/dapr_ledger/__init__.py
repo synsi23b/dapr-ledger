@@ -37,6 +37,7 @@ from dapr_ledger.privacy import (
     SubjectRecord,
     SubjectStore,
 )
+from dapr_ledger.privacy_cache import CachingSubjectStore
 from dapr_ledger.privacy_stores import (
     DaprStateSubjectStore,
     MongoSubjectStore,
@@ -100,6 +101,7 @@ __all__ = [
     "AzureBlobWormReader",
     "BackgroundWorker",
     "BackgroundWorkerStats",
+    "CachingSubjectStore",
     "CheckpointReceiver",
     "ConcurrentWriteError",
     "DaprEventPublisher",

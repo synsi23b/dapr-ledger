@@ -7,6 +7,7 @@ import os
 import sys
 import tempfile
 import unittest
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -18,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from dapr_ledger import (  # noqa: E402
     MAX_NOTES_LENGTH,
     AllowlistPolicy,
+    CachingSubjectStore,
     CheckpointReceiver,
     InMemorySubjectStore,
     Ledger,
@@ -46,6 +48,7 @@ from dapr_ledger.privacy import (  # noqa: E402
     is_encrypted_token,
     next_epoch_stream_key,
     normalize_external_id,
+    normalize_raw_entry,
     parse_epoch_subject_id,
     parse_token_subject_id,
     resolve_cutover_stream_key,
@@ -1466,6 +1469,304 @@ class TestPrivacyLedgerEndToEnd(unittest.IsolatedAsyncioTestCase):
         assert got_u2 is not None
         self.assertEqual(got_u2.notes, "[REDACTED]")
         self.assertEqual(got_u2.payload, {"_enc": "[REDACTED]", "epoch_cutover": None})
+
+
+class _CountingSubjectStore:
+    def __init__(self, inner: InMemorySubjectStore) -> None:
+        self._inner = inner
+        self.lookups_ext = 0
+        self.bulk_calls: list[list[str]] = []
+
+    async def ensure_indexes(self) -> None:
+        await self._inner.ensure_indexes()
+
+    async def close(self) -> None:
+        await self._inner.close()
+
+    async def get_or_create(self, external_id: str, make_record: Any) -> SubjectRecord:
+        return await self._inner.get_or_create(external_id, make_record)
+
+    async def get_by_external_id(self, external_id: str) -> SubjectRecord | None:
+        self.lookups_ext += 1
+        return await self._inner.get_by_external_id(external_id)
+
+    async def get_by_subject_id(self, subject_id: str) -> SubjectRecord | None:
+        return await self._inner.get_by_subject_id(subject_id)
+
+    async def get_many_by_subject_ids(self, subject_ids: Any) -> dict[str, SubjectRecord]:
+        self.bulk_calls.append(list(subject_ids))
+        return await self._inner.get_many_by_subject_ids(subject_ids)
+
+    async def set_stream_epoch(
+        self, subject_id: str, ledger_id: str, stream_key: str
+    ) -> SubjectRecord:
+        return await self._inner.set_stream_epoch(subject_id, ledger_id, stream_key)
+
+    async def rename_external_id(
+        self, old_external_id: str, new_external_id: str
+    ) -> SubjectRecord | None:
+        return await self._inner.rename_external_id(old_external_id, new_external_id)
+
+    async def delete_by_external_id(self, external_id: str) -> str | None:
+        return await self._inner.delete_by_external_id(external_id)
+
+    async def delete_by_subject_id(self, subject_id: str) -> bool:
+        return await self._inner.delete_by_subject_id(subject_id)
+
+
+class TestQueryHelpersAndReuse(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.storage = InMemoryLedgerStorage()
+        self.pub = InMemoryEventPublisher()
+        self.signer = LocalSigner.generate() if hasattr(LocalSigner, "generate") else None
+        if self.signer is None:
+            self._tmp = tempfile.TemporaryDirectory()
+            key_path = Path(self._tmp.name) / "k.pem"
+            from cryptography.hazmat.primitives import serialization
+            from cryptography.hazmat.primitives.asymmetric import ec
+
+            priv = ec.generate_private_key(ec.SECP256R1())
+            key_path.write_bytes(
+                priv.private_bytes(
+                    serialization.Encoding.PEM,
+                    serialization.PrivateFormat.PKCS8,
+                    serialization.NoEncryption(),
+                )
+            )
+            self.signer = LocalSigner(str(key_path))
+        self.resolver = LocalPemKeyResolver(
+            inline_pems={self.signer.key_id: self.signer.public_pem}
+        )
+        self.wrapper = LocalAesKeyWrapper(keys={"v1": os.urandom(_DEK_SIZE)}, active_key_id="v1")
+
+    async def asyncTearDown(self) -> None:
+        if hasattr(self, "_tmp"):
+            self._tmp.cleanup()
+
+    def test_epoch_stream_keys_and_normalize_raw_entry(self) -> None:
+        base = SubjectRecord("sid-1", "alice", b"w", {})
+        self.assertEqual(base.epoch_stream_keys("u"), ("sid-1",))
+        e2 = SubjectRecord("sid-1", "alice", b"w", {"u": "sid-1.e2"})
+        self.assertEqual(e2.epoch_stream_keys("u"), ("sid-1", "sid-1.e2"))
+        e4 = SubjectRecord("sid-1", "alice", b"w", {"u": "sid-1.e4"})
+        self.assertEqual(e4.epoch_stream_keys("u"), ("sid-1", "sid-1.e2", "sid-1.e3", "sid-1.e4"))
+        custom = SubjectRecord("sid-1", "alice", b"w", {"u": "legacy-custom"})
+        self.assertEqual(custom.epoch_stream_keys("u"), ("sid-1", "legacy-custom"))
+
+        ts = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+        norm = normalize_raw_entry({"_id": "mongo-id", "sk": "s1", "v": 2, "ts": ts, "extra": 9})
+        self.assertEqual(norm["stream_key"], "s1")
+        self.assertEqual(norm["version"], 2)
+        self.assertEqual(norm["extra"], 9)
+        self.assertNotIn("_id", norm)
+        self.assertEqual(norm["timestamp"], "2026-01-01T12:00:00Z")
+        with self.assertRaises(TypeError):
+            normalize_raw_entry("not-a-mapping")  # type: ignore[arg-type]
+        with self.assertRaisesRegex(ValueError, "compact and canonical"):
+            normalize_raw_entry({"sk": "s1", "stream_key": "s1"})
+
+    async def test_uncached_single_call_reuse_and_caching_store(self) -> None:
+        spy = _CountingSubjectStore(InMemorySubjectStore())
+        pm = PrivacyManager(spy, key_wrapper=self.wrapper)
+        pol = PrivacyPolicy.user_ledger(encrypt_fields=["email"])
+        ledger = Ledger(
+            app_id="app",
+            ledger_id="users",
+            stream_key="user_id",
+            storage=self.storage,
+            signer=self.signer,
+            key_resolver=self.resolver,
+            publisher=self.pub,
+            privacy=pm,
+            privacy_policy=pol,
+        )
+        # Self-service entry (actor == stream_key): 0 bulk calls on all single-stream reads.
+        await ledger.append(
+            {"user_id": "alice", "email": "alice@example.com", "hours": 4},
+            actor="alice",
+            notes="self log",
+        )
+        for read_fn in (
+            ledger.get_latest,
+            ledger.get_latest_unverified,
+            ledger.get_history,
+            ledger.get_history_unverified,
+            ledger.verify_stream,
+        ):
+            spy.lookups_ext = 0
+            spy.bulk_calls.clear()
+            await read_fn("alice")
+            self.assertEqual(spy.lookups_ext, 1)
+            self.assertEqual(spy.bulk_calls, [])
+
+        # Different actor: bulk lookup fetches ONLY actor_sid, not stream_sid.
+        await ledger.append(
+            {"user_id": "alice", "email": "alice@example.com", "hours": 2},
+            actor="admin",
+            notes="admin edit",
+        )
+        admin_sid = await pm.lookup_subject_id("admin")
+        spy.bulk_calls.clear()
+        await ledger.get_history("alice")
+        self.assertEqual(spy.bulk_calls, [[admin_sid]])
+
+        # With CachingSubjectStore, warm get_latest makes 0 inner SubjectStore calls.
+        cached = CachingSubjectStore(spy, ttl_seconds=60.0)
+        c_ledger = Ledger(
+            app_id="app",
+            ledger_id="users",
+            stream_key="user_id",
+            storage=self.storage,
+            signer=self.signer,
+            key_resolver=self.resolver,
+            publisher=self.pub,
+            privacy=PrivacyManager(cached, key_wrapper=self.wrapper),
+            privacy_policy=pol,
+        )
+        await c_ledger.get_latest("alice")
+        spy.lookups_ext = 0
+        spy.bulk_calls.clear()
+        got = await c_ledger.get_latest("alice")
+        assert got is not None
+        self.assertEqual(got.payload["email"], "alice@example.com")
+        self.assertEqual(spy.lookups_ext, 0)
+        self.assertEqual(spy.bulk_calls, [])
+
+    async def test_lookup_stream_keys_and_decrypt_raw_entries(self) -> None:
+        spy = _CountingSubjectStore(InMemorySubjectStore())
+        pm = PrivacyManager(spy, key_wrapper=self.wrapper)
+        plain_ledger = Ledger(
+            app_id="app",
+            ledger_id="plain",
+            stream_key="id",
+            storage=self.storage,
+            signer=self.signer,
+            key_resolver=self.resolver,
+            publisher=self.pub,
+        )
+        self.assertEqual(await plain_ledger.lookup_stream_keys("item-1"), ("item-1",))
+        self.assertEqual(await plain_ledger.decrypt_raw_entries([]), [])
+        plain_docs = await plain_ledger.decrypt_raw_entries(
+            [{"_id": "x", "sk": "i1", "p": {"a": 1}}]
+        )
+        self.assertEqual(plain_docs, [{"stream_key": "i1", "payload": {"a": 1}}])
+
+        cfg_ledger = Ledger(
+            app_id="app",
+            ledger_id="cfg",
+            stream_key="id",
+            storage=self.storage,
+            signer=self.signer,
+            key_resolver=self.resolver,
+            publisher=self.pub,
+            privacy=pm,
+            privacy_policy=PrivacyPolicy.config_ledger(),
+        )
+        self.assertEqual(await cfg_ledger.lookup_stream_keys("cfg-1"), ("cfg-1",))
+
+        pol = PrivacyPolicy.user_ledger(encrypt_fields=["email"])
+        users = Ledger(
+            app_id="app",
+            ledger_id="users",
+            stream_key="user_id",
+            storage=self.storage,
+            signer=self.signer,
+            key_resolver=self.resolver,
+            publisher=self.pub,
+            privacy=pm,
+            privacy_policy=pol,
+        )
+        # Unknown subject returns () without creating a record.
+        self.assertEqual(await users.lookup_stream_keys("unknown"), ())
+        self.assertIsNone(await pm.lookup_subject("unknown"))
+
+        await users.append(
+            {"user_id": "alice", "email": "alice@example.com", "hours": 3},
+            actor="alice",
+            notes="day 1",
+        )
+        alice_sid = await pm.lookup_subject_id("alice")
+        assert alice_sid is not None
+        self.assertEqual(await users.lookup_stream_keys("alice"), (alice_sid,))
+
+        # Multi-epoch cutover.
+        e2_key = f"{alice_sid}.e2"
+        await users.commit_epoch_cutover(
+            {"user_id": e2_key, "email": "alice@example.com", "hours": 5},
+            raw_stream_key=e2_key,
+            base_subject_id=alice_sid,
+            actor="alice",
+            notes="cutover e2",
+        )
+        self.assertEqual(await users.lookup_stream_keys("alice"), (alice_sid, e2_key))
+
+        raw_v1 = self.storage.docs["users"][0]
+        raw_e2 = self.storage.docs["users"][1]
+        # MongoDB compact doc with _id, extra field, and corrupted hash/sig (not verified).
+        compact_v1 = {
+            "_id": "oid-1",
+            "sk": raw_v1["stream_key"],
+            "v": raw_v1["version"],
+            "act": raw_v1["actor"],
+            "n": raw_v1["notes"],
+            "p": raw_v1["payload"],
+            "eh": "corrupted-hash",
+            "sig": "corrupted-sig",
+            "total_hours": 3,
+        }
+        spy.bulk_calls.clear()
+        dec = await users.decrypt_raw_entries([compact_v1, raw_e2])
+        self.assertEqual(len(spy.bulk_calls), 1)
+        self.assertNotIn("_id", dec[0])
+        self.assertEqual(dec[0]["total_hours"], 3)
+        self.assertEqual(dec[0]["notes"], "day 1")
+        self.assertEqual(dec[0]["actor"], "alice")
+        self.assertEqual(dec[0]["payload"]["email"], "alice@example.com")
+        self.assertEqual(dec[0]["payload"]["user_id"], "alice")
+        # Retired epoch keeps stored key; active epoch restores external_id.
+        self.assertEqual(dec[0]["stream_key"], alice_sid)
+        self.assertEqual(dec[1]["stream_key"], "alice")
+        self.assertEqual(dec[1]["payload"]["email"], "alice@example.com")
+        self.assertEqual(dec[1]["payload"]["user_id"], "alice")
+
+        # Partial projection without stream_key/sk fails when bind_aad=True, works when False.
+        with self.assertRaisesRegex(ValueError, "stream_key"):
+            await users.decrypt_raw_entries([{"payload": raw_v1["payload"]}])
+        no_aad = Ledger(
+            app_id="app",
+            ledger_id="noaad",
+            stream_key="user_id",
+            storage=self.storage,
+            signer=self.signer,
+            key_resolver=self.resolver,
+            publisher=self.pub,
+            privacy=pm,
+            privacy_policy=PrivacyPolicy(
+                pseudonymize_stream_key=True, encrypt_fields=("email",), bind_aad=False
+            ),
+        )
+        await no_aad.append({"user_id": "bob", "email": "bob@example.com"}, actor="bob", notes="n")
+        bob_raw = self.storage.docs["noaad"][0]
+        bob_dec = await no_aad.decrypt_raw_entries([{"payload": bob_raw["payload"]}])
+        self.assertEqual(bob_dec[0]["payload"]["email"], "bob@example.com")
+
+        # Tampered AAD (wrong stream_key) raises PrivacyError when DEK exists.
+        with self.assertRaises(PrivacyError):
+            await users.decrypt_raw_entries([{**compact_v1, "sk": e2_key}])
+
+        # StoredLedgerEntry works.
+        from dapr_ledger.storage import deserialize_stored_entry
+
+        stored_obj = deserialize_stored_entry(raw_e2)
+        obj_dec = await users.decrypt_raw_entries([stored_obj])
+        self.assertEqual(obj_dec[0]["payload"]["email"], "alice@example.com")
+
+        # Erased subject redacts without raising; lookup_stream_keys returns ().
+        self.assertTrue(await pm.erase("alice"))
+        self.assertEqual(await users.lookup_stream_keys("alice"), ())
+        red = await users.decrypt_raw_entries([compact_v1])
+        self.assertEqual(red[0]["notes"], "[REDACTED]")
+        self.assertEqual(red[0]["payload"]["email"], "[REDACTED]")
 
 
 if __name__ == "__main__":

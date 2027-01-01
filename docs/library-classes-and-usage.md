@@ -66,6 +66,7 @@ Use this table as a table of contents for the library classes. Each row links to
 | [LocalAesKeyWrapper](#privacy-crypto-shredding-and-subject-stores) | `dapr_ledger.LocalAesKeyWrapper` | Production RFC 3394 AES-256-KW key wrapper with multi-key rotation (`kw:v1:<key_id>:`). |
 | [NoopKeyWrapper](#privacy-crypto-shredding-and-subject-stores) | `dapr_ledger.NoopKeyWrapper` | Dev/test key wrapper that logs a warning and stores plaintext DEKs unchanged. |
 | [InMemorySubjectStore](#privacy-crypto-shredding-and-subject-stores) | `dapr_ledger.InMemorySubjectStore` | Async-safe in-memory `SubjectStore` for tests and local development. |
+| [CachingSubjectStore](#privacy-crypto-shredding-and-subject-stores) | `dapr_ledger.CachingSubjectStore` | Opt-in `SubjectStore` wrapper caching `SubjectRecord` objects with load-time TTL and LRU eviction. |
 | [PostgresSubjectStore](#privacy-crypto-shredding-and-subject-stores) | `dapr_ledger.PostgresSubjectStore` | Mutable PostgreSQL `SubjectStore` (`{table_prefix}_subjects`) reusing or owning a pool (`dapr-ledger[postgres]`). |
 | [MongoSubjectStore](#privacy-crypto-shredding-and-subject-stores) | `dapr_ledger.MongoSubjectStore` | Mutable MongoDB `SubjectStore` (`dapr_ledger_subjects`) reusing or taking a database (`dapr-ledger[mongo]`). |
 | [DaprStateSubjectStore](#privacy-crypto-shredding-and-subject-stores) | `dapr_ledger.DaprStateSubjectStore` | Transactional Dapr State Store `SubjectStore` partitioned under `{key_prefix}:subjects`. |
@@ -104,6 +105,8 @@ Use this table as a table of contents for the library classes. Each row links to
 | `Ledger` | `verify_stream(stream_key, *, decrypt=True, by_subject_id=False)` | Inspect one stream and return per-entry `VerifiedLedgerEntry` results. |
 | `Ledger` | `verify_all(*, decrypt=True)` | Inspect every stream in the ledger and return `StreamSummary` items. |
 | `Ledger` | `list_streams(*, decrypt=True)` | List unverified `StreamSummary` items for all streams in storage. |
+| `Ledger` | `lookup_stream_keys(external_id)` | Read-only lookup returning stored stream keys across all epochs for `external_id`. |
+| `Ledger` | `decrypt_raw_entries(docs)` | Decrypt raw DB query or aggregation documents without inspecting hash chains or signatures. |
 | `Ledger` | `ensure_indexes()` | Ask the storage backend (and configured `PrivacyManager`) to create indexes or tables. |
 | `Ledger` | `validate_payload(payload)` | Parse a payload against `schema` and return a model and dictionary. |
 | `Ledger` | `reconcile_registration(*, topic=None, schema=None, schema_version=None, stream_key=None, on_tamper=None, privacy_policy=None)` | Make sure that repeated `get_ledger` calls match existing registration. |
@@ -892,7 +895,7 @@ Crypto-shredding destroys a subject encryption key so stored personal data becom
 
 Configure `PrivacyManager(store, *, key_wrapper=...)` once on `LedgerRuntime.configure(..., privacy=...)` or `LedgerRuntime.create(..., privacy=...)`. Opt in for each ledger with `get_ledger(..., privacy=PrivacyPolicy.config_ledger())` or `PrivacyPolicy.user_ledger(...)`. You can also construct `Ledger(..., privacy=..., privacy_policy=...)` directly. Setting `privacy_policy` requires `privacy`.
 
-`PrivacyManager` is stateless and has no cache. Calling `erase()` or `erase_by_subject_id()` takes effect immediately across every replica. The `key_wrapper` argument is required so plaintext DEKs are not stored by accident. Use `LocalAesKeyWrapper` in production with a single 32-byte `key=...` or multi-key `keys={"v1": old_kek, "v2": new_kek}` and `active_key_id="v2"`. Wrapped DEKs carry a `kw:v1:<key_id>:` prefix for rotation. Use `NoopKeyWrapper` only in local development and tests.
+`PrivacyManager` is stateless and has no cache. By default, calling `erase()` or `erase_by_subject_id()` takes effect immediately across every replica. Single-stream reads reuse the `SubjectRecord` fetched during stream-key resolution for that single call. You can opt in to `CachingSubjectStore` by passing `cache_ttl_seconds` (finite positive float, default `None` for off) and `cache_max_entries` (default `10_000`) to `create_subject_store()` or `create_privacy_manager()`. `CachingSubjectStore` caches `SubjectRecord` objects only (never plaintext DEKs or `None` misses). It uses load-time TTL expiry with LRU eviction, updates or evicts locally on mutations, and exposes a sync `clear_cache()` method. The `key_wrapper` argument is required so plaintext DEKs are not stored by accident. Use `LocalAesKeyWrapper` in production with a single 32-byte `key=...` or multi-key `keys={"v1": old_kek, "v2": new_kek}` and `active_key_id="v2"`. Wrapped DEKs carry a `kw:v1:<key_id>:` prefix for rotation. Use `NoopKeyWrapper` only in local development and tests.
 
 `SubjectStore` adapters reuse an existing `LedgerStorage` connection through `create_subject_store(storage, **kwargs)` or `create_privacy_manager(storage, key_wrapper=..., **kwargs)`. Wrapped adapters do not own the storage lifecycle, so `close()` is a no-op. `PostgresSubjectStore` and `DaprStateSubjectStore` also accept standalone connection arguments and close resources that they create:
 
@@ -909,6 +912,7 @@ On pseudonymized ledgers (`pseudonymize_stream_key=True`), read, snapshot, flush
 - Unverified reads (`*_unverified`) fall back to the raw stored dict on decryption failure. Passing `decrypt=False` always skips decryption.
 - Decryption applies only to `PrivacyPolicy` targets and to explicit `fields` in `decrypt_fields(data, fields, ...)`. Fake `"enc:v1j:..."` strings in unencrypted fields do not raise `PrivacyError`.
 - `StreamInspection.cutover(ledger=..., new_stream_key=None, ...)` generates `<subject_id>.e<N>` under the same `<subject_id>` DEK. With `encrypt_payload=True`, `"epoch_cutover"` stays unencrypted next to `"_enc"`. `commit_epoch_cutover(...)` records the active epoch per ledger.
+- `Ledger.lookup_stream_keys(external_id)` returns stored stream keys in oldest-to-newest epoch order (`()` when unknown or erased) for direct SQL or MongoDB aggregations. `Ledger.decrypt_raw_entries(docs)` normalizes MongoDB compact documents, PostgreSQL dicts, or `StoredLedgerEntry` objects and bulk-decrypts policy fields without inspecting hash chains or signatures. When `bind_aad=True`, partial projections must include `stream_key` (or `sk`).
 
 `PrivacyManager` also provides standalone helpers that use the same per-subject DEKs. Each `encrypt_*` helper accepts `by_subject_id=False`:
 

@@ -30,6 +30,7 @@
         "src/dapr_ledger/policy.py": 100.0,
         "src/dapr_ledger/postgres.py": 100.0,
         "src/dapr_ledger/privacy.py": 100.0,
+        "src/dapr_ledger/privacy_cache.py": 100.0,
         "src/dapr_ledger/privacy_stores.py": 99.3,
         "src/dapr_ledger/publisher.py": 100.0,
         "src/dapr_ledger/receiver_client.py": 98.9,

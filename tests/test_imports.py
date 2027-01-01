@@ -30,6 +30,7 @@ CORE_MODULES: frozenset[str] = frozenset(
         "outbox.py",
         "policy.py",
         "privacy.py",
+        "privacy_cache.py",
         "publisher.py",
         "receiver_policy.py",
         "registry.py",

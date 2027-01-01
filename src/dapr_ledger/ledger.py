@@ -4,7 +4,7 @@ import base64
 import inspect
 import logging
 import uuid
-from collections.abc import AsyncIterator, Callable, Iterable, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from typing import Any, Generic, Literal, TypeVar
 
 from pydantic import BaseModel, ValidationError
@@ -46,8 +46,10 @@ from dapr_ledger.policy import ProducerChainResetSeal
 from dapr_ledger.privacy import (
     PrivacyManager,
     PrivacyPolicy,
+    SubjectRecord,
     UnprotectedEntry,
     normalize_external_id,
+    normalize_raw_entry,
 )
 from dapr_ledger.publisher import EventPublisher
 from dapr_ledger.schema import (
@@ -64,7 +66,12 @@ from dapr_ledger.signing import (
     SignerKeyResolver,
     sign_digest,
 )
-from dapr_ledger.storage import LedgerStorage, extract_stored_head, stored_entry_to_dict
+from dapr_ledger.storage import (
+    LedgerStorage,
+    StoredEntry,
+    extract_stored_head,
+    stored_entry_to_dict,
+)
 from dapr_ledger.stream_verifier import StreamHeadRef as StreamHeadRef
 from dapr_ledger.stream_verifier import StreamVerifier
 from dapr_ledger.verification import (
@@ -88,22 +95,9 @@ _CALLER_ERRORS = (
     AssertionError,
 )
 _IO_DRIVER_PREFIXES = (
-    "aiohttp",
-    "asyncpg",
-    "azure.",
-    "botocore",
-    "bson",
-    "grpc",
-    "httpcore",
-    "httpx",
-    "motor",
-    "psycopg",
-    "pymongo",
-    "redis",
-    "sqlalchemy",
-    "sqlite3",
-    "urllib3",
-)
+    "aiohttp asyncpg azure. botocore bson grpc httpcore httpx "
+    "motor psycopg pymongo redis sqlalchemy sqlite3 urllib3"
+).split()
 
 
 def _is_driver_io_error(exc: Exception) -> bool:
@@ -335,11 +329,32 @@ class Ledger(Generic[TPayload]):
     def _pseudonymize_streams(self) -> bool:
         return self._privacy_cfg is not None and self._privacy_cfg[1].pseudonymize_stream_key
 
-    async def _resolve_sk(self, sk: str, by_subject_id: bool) -> str | None:
+    async def _resolve_sk_rec(
+        self, sk: str, by_subject_id: bool
+    ) -> tuple[str | None, SubjectRecord | None]:
         if self._privacy_cfg is None or not self._pseudonymize_streams or by_subject_id:
-            return self._clean_stream_key(sk)
+            return self._clean_stream_key(sk), None
         rec = await self._privacy_cfg[0].lookup_subject(normalize_external_id(sk))
-        return None if rec is None else rec.active_stream_key(self.ledger_id)
+        return (None, None) if rec is None else (rec.active_stream_key(self.ledger_id), rec)
+
+    async def _resolve_sk(self, sk: str, by_subject_id: bool) -> str | None:
+        return (await self._resolve_sk_rec(sk, by_subject_id))[0]
+
+    async def lookup_stream_keys(self, external_id: str) -> tuple[str, ...]:
+        """Read-only lookup returning stored stream keys across all epochs for external_id."""
+        if self._privacy_cfg is None or not self._pseudonymize_streams:
+            return (self._clean_stream_key(external_id),)
+        rec = await self._privacy_cfg[0].lookup_subject(external_id)
+        return () if rec is None else rec.epoch_stream_keys(self.ledger_id)
+
+    async def decrypt_raw_entries(
+        self, docs: Sequence[StoredEntry | Mapping[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Decrypt raw DB query/aggregation results. Does not inspect hash chains or signatures."""
+        normalized = [normalize_raw_entry(d) for d in docs]
+        if not normalized or (cfg := self._privacy_cfg) is None:
+            return normalized
+        return [u.doc for u in await self._unprotect_docs(cfg, normalized, require_sk=True)]
 
     def _prepare(
         self, payload: Any, actor: str, notes: str, stream_key: str | None, require_empty: bool
@@ -564,47 +579,51 @@ class Ledger(Generic[TPayload]):
     ) -> LedgerEntry[TPayload] | None:
         """Safe read: verifies from v1 once (or signed snapshot anchor), then incrementally."""
         await self._policy_seal.enforce()
-        if (sk := await self._resolve_sk(stream_key, by_subject_id)) is None:
+        sk, rec = await self._resolve_sk_rec(stream_key, by_subject_id)
+        if sk is None:
             return None
         entry = await self._verifier.get_latest(sk)
         if entry is None or not decrypt or (cfg := self._privacy_cfg) is None:
             return entry
-        return (await self._unprotect_typed(cfg, [entry], sk))[0]
+        return (await self._unprotect_typed(cfg, [entry], sk, rec))[0]
 
     async def get_latest_unverified(
         self, stream_key: str, *, decrypt: bool = True, by_subject_id: bool = False
     ) -> LedgerEntry[TPayload] | dict[str, Any] | None:
         """Unsafe fast read: returns latest stored entry without verifying chain integrity."""
-        if (sk := await self._resolve_sk(stream_key, by_subject_id)) is None:
+        sk, rec = await self._resolve_sk_rec(stream_key, by_subject_id)
+        if sk is None:
             return None
         if (raw := await self._storage.get_latest(self.ledger_id, sk)) is None:
             return None
         if not decrypt or (cfg := self._privacy_cfg) is None:
             return self._verifier.decode_entry_or_raw(raw)
-        return (await self._unprotect_raw(cfg, [raw], sk))[0]
+        return (await self._unprotect_raw(cfg, [raw], sk, rec))[0]
 
     async def get_history(
         self, stream_key: str, *, decrypt: bool = True, by_subject_id: bool = False
     ) -> list[LedgerEntry[TPayload]]:
         """Safe read: verifies the full stream chain and raises LedgerTamperedError if invalid."""
         await self._policy_seal.enforce()
-        if (sk := await self._resolve_sk(stream_key, by_subject_id)) is None:
+        sk, rec = await self._resolve_sk_rec(stream_key, by_subject_id)
+        if sk is None:
             return []
         entries = await self._verifier.get_history(sk)
         if not entries or not decrypt or (cfg := self._privacy_cfg) is None:
             return entries
-        return await self._unprotect_typed(cfg, entries, sk)
+        return await self._unprotect_typed(cfg, entries, sk, rec)
 
     async def get_history_unverified(
         self, stream_key: str, *, decrypt: bool = True, by_subject_id: bool = False
     ) -> list[LedgerEntry[TPayload] | dict[str, Any]]:
         """Unsafe fast read: returns stored stream history without verifying chain integrity."""
-        if (sk := await self._resolve_sk(stream_key, by_subject_id)) is None:
+        sk, rec = await self._resolve_sk_rec(stream_key, by_subject_id)
+        if sk is None:
             return []
         raw_docs = await self._storage.get_history(self.ledger_id, sk)
         if not raw_docs or not decrypt or (cfg := self._privacy_cfg) is None:
             return [self._verifier.decode_entry_or_raw(raw) for raw in raw_docs]
-        return await self._unprotect_raw(cfg, raw_docs, sk)
+        return await self._unprotect_raw(cfg, raw_docs, sk, rec)
 
     async def iter_history(
         self,
@@ -682,13 +701,14 @@ class Ledger(Generic[TPayload]):
         self, stream_key: str, *, decrypt: bool = True, by_subject_id: bool = False
     ) -> list[VerifiedLedgerEntry[TPayload]]:
         await self._policy_seal.enforce()
-        if (sk := await self._resolve_sk(stream_key, by_subject_id)) is None:
+        sk, rec = await self._resolve_sk_rec(stream_key, by_subject_id)
+        if sk is None:
             return []
         verified = await self._verifier.verify_stream(sk)
         if not decrypt or (cfg := self._privacy_cfg) is None or not verified:
             return verified
         raw_docs = [self._doc_from_entry(i.entry) for i in verified]
-        unprot = await self._unprotect_docs(cfg, raw_docs, tol=True)
+        unprot = await self._unprotect_docs(cfg, raw_docs, tol=True, prefetched=rec)
         return [
             self._finish_verified(i, d, u, sk)
             for i, d, u in zip(verified, raw_docs, unprot, strict=True)
@@ -747,8 +767,15 @@ class Ledger(Generic[TPayload]):
         return entry.model_dump(mode="json") if isinstance(entry, LedgerEntry) else dict(entry)
 
     async def _unprotect_docs(
-        self, cfg: _PrivacyCfg, docs: Sequence[dict[str, Any]], *, tol: bool = False
+        self,
+        cfg: _PrivacyCfg,
+        docs: Sequence[dict[str, Any]],
+        *,
+        tol: bool = False,
+        prefetched: SubjectRecord | None = None,
+        require_sk: bool = False,
     ) -> list[UnprotectedEntry]:
+        pf = None if prefetched is None else {prefetched.subject_id: prefetched}
         return await cfg[0].unprotect_entries(
             cfg[1],
             app_id=self.app_id,
@@ -756,17 +783,22 @@ class Ledger(Generic[TPayload]):
             stream_key_field=self.stream_key,
             docs=docs,
             tolerant=tol,
+            prefetched_records=pf,
+            require_stream_key=require_sk,
         )
 
     async def _unprotect_typed(
-        self, cfg: _PrivacyCfg, entries: Sequence[Any], sk: str
+        self, cfg: _PrivacyCfg, entries: Sequence[Any], sk: str, rec: SubjectRecord | None = None
     ) -> list[LedgerEntry[TPayload]]:
-        unprot = await self._unprotect_docs(cfg, [self._doc_from_entry(e) for e in entries])
+        docs = [self._doc_from_entry(e) for e in entries]
+        unprot = await self._unprotect_docs(cfg, docs, prefetched=rec)
         return [self._decode(u.doc, u.shredded_subject_ids, sk) for u in unprot]
 
-    async def _unprotect_raw(self, cfg: _PrivacyCfg, raws: Sequence[Any], sk: str) -> list[Any]:
+    async def _unprotect_raw(
+        self, cfg: _PrivacyCfg, raws: Sequence[Any], sk: str, rec: SubjectRecord | None = None
+    ) -> list[Any]:
         docs = [stored_entry_to_dict(r) for r in raws]
-        unprot = await self._unprotect_docs(cfg, docs, tol=True)
+        unprot = await self._unprotect_docs(cfg, docs, tol=True, prefetched=rec)
         return [self._decode_or_raw(d, u, sk) for d, u in zip(docs, unprot, strict=True)]
 
     def _decode(self, doc: dict[str, Any], sh: tuple[str, ...], sk: str) -> LedgerEntry[TPayload]:

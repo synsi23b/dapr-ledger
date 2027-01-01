@@ -259,7 +259,9 @@ To rotate KEKs with no downtime, initialize `LocalAesKeyWrapper(keys={"v1": old_
 
 Do not use `NoopKeyWrapper` in production. It logs a warning and stores plaintext DEKs without encryption.
 
-`PrivacyManager` is stateless and has no cache. It always queries `SubjectStore` before it unwraps a DEK. Erasure therefore takes effect immediately across all replicas with no cache invalidation.
+`PrivacyManager` is stateless and has no cache. By default, every read queries `SubjectStore` before it unwraps a DEK. Erasure takes effect immediately across all replicas with no cache invalidation. Single-stream reads reuse the `SubjectRecord` fetched during stream-key resolution for that single call, so uncached self-service reads take 2 database round-trips.
+
+If you opt in to `CachingSubjectStore` via `cache_ttl_seconds` on `create_subject_store()` or `create_privacy_manager()`, warm reads drop to 1 database round-trip. After a batch delete, rename, or epoch cutover, restart producer pods, wait `ttl_seconds`, or call `clear_cache()` so other replicas drop stale records.
 
 ### Epoch cutover, renaming, and tamper detection
 
