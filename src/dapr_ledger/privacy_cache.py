@@ -3,11 +3,12 @@ from __future__ import annotations
 import time
 from collections.abc import Awaitable, Callable, Collection
 from types import TracebackType
-from typing import Self, cast
+from typing import Self, TypeVar, cast
 
 from dapr_ledger._internal import BoundedLRUMap, validate_pos_float, validate_pos_int
 from dapr_ledger.privacy import SubjectRecord, SubjectStore
 
+_T = TypeVar("_T")
 _MakeRec = Callable[[], Awaitable[SubjectRecord]]
 
 __all__ = ["CachingSubjectStore"]
@@ -40,9 +41,10 @@ class CachingSubjectStore:
         if (old := self._by_sid.pop(subject_id, None)) is not None:
             self._ext_to_sid.pop(old[0].external_id, None)
 
-    def _evict_ext(self, external_id: str) -> None:
-        if (sid := self._ext_to_sid.pop(external_id, None)) is not None:
-            self._by_sid.pop(sid, None)
+    def _evict_ext(self, *external_ids: str) -> None:
+        for external_id in external_ids:
+            if (sid := self._ext_to_sid.pop(external_id, None)) is not None:
+                self._by_sid.pop(sid, None)
 
     def _store_record(self, rec: SubjectRecord) -> None:
         if (old := self._by_sid.get(rec.subject_id)) is not None:
@@ -64,15 +66,29 @@ class CachingSubjectStore:
         return entry[0]
 
     def _fresh_ext(self, external_id: str, now: float) -> SubjectRecord | None:
-        if (sid := self._ext_to_sid.get(external_id)) is None:
-            return None
-        return self._fresh_sid(sid, now)
+        sid = self._ext_to_sid.get(external_id)
+        return None if sid is None else self._fresh_sid(sid, now)
 
     def clear_cache(self) -> None:
-        """Clear all cached SubjectRecord entries and invalidate in-flight reads."""
+        """Clear cached entries and stop in-flight reads from repopulating the cache."""
         self._generation += 1
         self._by_sid.clear()
         self._ext_to_sid.clear()
+
+    async def _mutate(
+        self, op: Awaitable[_T], evict: Callable[[], None], *, store: bool = False
+    ) -> _T:
+        self._generation += 1
+        gen = self._generation
+        try:
+            res = await op
+        finally:
+            ok = self._generation == gen
+            self._generation += 1
+            evict()
+        if store and ok and isinstance(res, SubjectRecord):
+            self._store_record(res)
+        return res
 
     async def __aenter__(self) -> Self:
         return self
@@ -150,41 +166,27 @@ class CachingSubjectStore:
         *,
         expected_stream_key: str | None = None,
     ) -> SubjectRecord:
-        self._generation += 1
-        try:
-            rec = await self._inner.set_stream_epoch(
-                subject_id, ledger_id, stream_key, expected_stream_key=expected_stream_key
-            )
-        except BaseException:
-            self._evict_sid(subject_id)
-            raise
-        self._generation += 1
-        self._store_record(rec)
-        return rec
+        op = self._inner.set_stream_epoch(
+            subject_id, ledger_id, stream_key, expected_stream_key=expected_stream_key
+        )
+        return await self._mutate(op, lambda: self._evict_sid(subject_id), store=True)
 
     async def rename_external_id(
         self, old_external_id: str, new_external_id: str
     ) -> SubjectRecord | None:
-        self._generation += 1
-        rec = await self._inner.rename_external_id(old_external_id, new_external_id)
-        self._generation += 1
-        self._evict_ext(old_external_id)
-        if rec is not None:
-            self._store_record(rec)
-        return rec
+        op = self._inner.rename_external_id(old_external_id, new_external_id)
+        return await self._mutate(
+            op, lambda: self._evict_ext(old_external_id, new_external_id), store=True
+        )
 
     async def delete_by_external_id(self, external_id: str) -> str | None:
-        self._generation += 1
-        sid = await self._inner.delete_by_external_id(external_id)
-        self._generation += 1
-        self._evict_ext(external_id)
+        op = self._inner.delete_by_external_id(external_id)
+        sid = await self._mutate(op, lambda: self._evict_ext(external_id))
         if sid is not None:
             self._evict_sid(sid)
         return sid
 
     async def delete_by_subject_id(self, subject_id: str) -> bool:
-        self._generation += 1
-        deleted = await self._inner.delete_by_subject_id(subject_id)
-        self._generation += 1
-        self._evict_sid(subject_id)
-        return deleted
+        return await self._mutate(
+            self._inner.delete_by_subject_id(subject_id), lambda: self._evict_sid(subject_id)
+        )

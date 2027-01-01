@@ -104,13 +104,14 @@ def parse_epoch_subject_id(stream_key: str) -> str:
     return m.group(1) if (m := _EPOCH_RE.fullmatch(stream_key)) is not None else stream_key
 
 
+def _epoch_num(base_subject_id: str, key: str) -> int:
+    m = _EPOCH_RE.fullmatch(key)
+    return int(m.group(2)) if m is not None and m.group(1) == base_subject_id else 1
+
+
 def next_epoch_stream_key(base_subject_id: str, *existing_keys: str) -> str:
     """Return the next epoch key <base_subject_id>.e<N> strictly after all existing_keys."""
-    epochs = [
-        int(m.group(2))
-        for k in existing_keys
-        if parse_epoch_subject_id(k) == base_subject_id and (m := _EPOCH_RE.fullmatch(k))
-    ]
+    epochs = [_epoch_num(base_subject_id, k) for k in existing_keys]
     return f"{base_subject_id}.e{max(epochs, default=1) + 1}"
 
 
@@ -883,11 +884,14 @@ async def resolve_cutover_stream_key(
         bs = parse_epoch_subject_id(old_stream_key)
         if (rec := await privacy.store.get_by_subject_id(bs)) is None:
             raise PrivacyError(f"Cannot cut over erased or unknown subject {bs!r}")
+        active = rec.active_stream_key(ledger_id)
         if new_stream_key is None:
-            return next_epoch_stream_key(bs, old_stream_key, rec.active_stream_key(ledger_id)), bs
+            return next_epoch_stream_key(bs, old_stream_key, active), bs
         clean = validate_identifier(new_stream_key, field_name="stream_key", disallow_system=True)
         if parse_epoch_subject_id(clean) != bs or clean == bs:
             raise ValueError(f"Cutover key {clean!r} must be an epoch key for {bs!r}")
+        if _epoch_num(bs, clean) < max(_epoch_num(bs, old_stream_key) + 1, _epoch_num(bs, active)):
+            raise ValueError(f"Cannot activate epoch {clean!r}: must advance past {active!r}")
         return clean, bs
     if new_stream_key is None:
         raise ValueError("new_stream_key is required for non-pseudonymized ledgers")

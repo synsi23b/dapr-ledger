@@ -26,7 +26,12 @@ from pathlib import Path
 from typing import Any, Generic, Literal, TypeVar, cast
 from urllib.parse import quote, unquote
 
-from dapr_ledger.models import SecurityIncident, SecurityIncidentPage, validate_identifier
+from dapr_ledger.models import (
+    LedgerEntry,
+    SecurityIncident,
+    SecurityIncidentPage,
+    validate_identifier,
+)
 
 K = TypeVar("K", bound=Hashable)
 T = TypeVar("T")
@@ -936,7 +941,7 @@ async def execute_epoch_cutover(
     if existing is not None:
         hist = (
             await ledger.get_history(raw_stream_key, decrypt=False, by_subject_id=True)
-            if existing.version == 1
+            if isinstance(existing, LedgerEntry) and existing.version == 1
             else []
         )
         if not epoch_cutover_genesis_matches(hist, ec):
