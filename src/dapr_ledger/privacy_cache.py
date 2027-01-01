@@ -75,7 +75,9 @@ class CachingSubjectStore:
         self._by_sid.clear()
         self._ext_to_sid.clear()
 
-    async def _mutate(self, op: Awaitable[_T], evict: Callable[[], None]) -> tuple[_T, bool]:
+    async def _mutate(
+        self, op: Awaitable[_T], evict: Callable[[], None], *, store: bool = False
+    ) -> _T:
         self._generation += 1
         gen = self._generation
         try:
@@ -84,7 +86,9 @@ class CachingSubjectStore:
             ok = self._generation == gen
             self._generation += 1
             evict()
-        return res, ok
+        if store and ok and isinstance(res, SubjectRecord):
+            self._store_record(res)
+        return res
 
     async def __aenter__(self) -> Self:
         return self
@@ -162,40 +166,27 @@ class CachingSubjectStore:
         *,
         expected_stream_key: str | None = None,
     ) -> SubjectRecord:
-        rec, ok = await self._mutate(
-            self._inner.set_stream_epoch(
-                subject_id, ledger_id, stream_key, expected_stream_key=expected_stream_key
-            ),
-            lambda: self._evict_sid(subject_id),
+        op = self._inner.set_stream_epoch(
+            subject_id, ledger_id, stream_key, expected_stream_key=expected_stream_key
         )
-        if ok:
-            self._store_record(rec)
-        return rec
+        return await self._mutate(op, lambda: self._evict_sid(subject_id), store=True)
 
     async def rename_external_id(
         self, old_external_id: str, new_external_id: str
     ) -> SubjectRecord | None:
-        rec, ok = await self._mutate(
-            self._inner.rename_external_id(old_external_id, new_external_id),
-            lambda: self._evict_ext(old_external_id, new_external_id),
+        op = self._inner.rename_external_id(old_external_id, new_external_id)
+        return await self._mutate(
+            op, lambda: self._evict_ext(old_external_id, new_external_id), store=True
         )
-        if rec is not None and ok:
-            self._store_record(rec)
-        return rec
 
     async def delete_by_external_id(self, external_id: str) -> str | None:
-        sid, _ = await self._mutate(
-            self._inner.delete_by_external_id(external_id),
-            lambda: self._evict_ext(external_id),
-        )
+        op = self._inner.delete_by_external_id(external_id)
+        sid = await self._mutate(op, lambda: self._evict_ext(external_id))
         if sid is not None:
             self._evict_sid(sid)
         return sid
 
     async def delete_by_subject_id(self, subject_id: str) -> bool:
-        return (
-            await self._mutate(
-                self._inner.delete_by_subject_id(subject_id),
-                lambda: self._evict_sid(subject_id),
-            )
-        )[0]
+        return await self._mutate(
+            self._inner.delete_by_subject_id(subject_id), lambda: self._evict_sid(subject_id)
+        )
