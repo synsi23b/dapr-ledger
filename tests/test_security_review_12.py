@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.util
 import tempfile
 import unittest
 from pathlib import Path
@@ -38,7 +39,6 @@ from dapr_ledger.privacy_stores import (
     _delete_op,
 )
 from dapr_ledger.reconcile import Reconciler
-from dapr_ledger.reference.config import ReferenceConfig, insecure_settings
 from dapr_ledger.signing import LocalPemKeyResolver, LocalSigner
 from dapr_ledger.testing import (
     InMemoryCheckpointStorage,
@@ -158,7 +158,13 @@ class TestFinding1AuthoritativeLedgerEmptyCheck(unittest.IsolatedAsyncioTestCase
 
 
 class TestFinding2ReferenceConfigValidation(unittest.TestCase):
+    def setUp(self) -> None:
+        if importlib.util.find_spec("jwt") is None:
+            self.skipTest("pyjwt not installed")
+
     def test_direct_construction_normalizes_and_validates(self) -> None:
+        from dapr_ledger.reference.config import ReferenceConfig, insecure_settings
+
         cfg = ReferenceConfig(
             storage_backend=" MEMORY ",
             key_resolver_backend=" NONE ",
@@ -187,6 +193,8 @@ class TestFinding2ReferenceConfigValidation(unittest.TestCase):
         self.assertTrue(any("KEY_VAULT_ALLOWED_HOSTS" in p for p in azure_probs))
 
     def test_rejects_invalid_backends_and_numeric_fields(self) -> None:
+        from dapr_ledger.reference.config import ReferenceConfig
+
         with self.assertRaises(ValueError):
             ReferenceConfig(storage_backend="bogus")
         with self.assertRaises(ValueError):
@@ -217,6 +225,8 @@ class TestFinding2ReferenceConfigValidation(unittest.TestCase):
             cfg.build_storage()
 
     def test_from_env_isolates_dapr_http_url_from_os_environ(self) -> None:
+        from dapr_ledger.reference.config import ReferenceConfig
+
         with mock.patch.dict(
             "os.environ",
             {"DAPR_HTTP_URL": "http://leaked.example:9999", "DAPR_HTTP_PORT": "9999"},
@@ -1109,7 +1119,6 @@ class TestFinding14NumericReprAndOrphanIssues(unittest.IsolatedAsyncioTestCase):
     async def test_numeric_validation_and_secret_repr_redaction(self) -> None:
         from dapr_ledger.azure_blob import AzureBlobClient
         from dapr_ledger.dapr_http import DaprHttpClient
-        from dapr_ledger.reference.auth import Authenticator
 
         for bad in (float("nan"), float("inf"), True, 0):
             with self.assertRaises(ValueError):
@@ -1123,19 +1132,23 @@ class TestFinding14NumericReprAndOrphanIssues(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 AzureBlobClient(blob_service_client=object(), concurrency=bad_conc)
 
-        for bad_cd in (float("nan"), float("inf"), True, -1.0):
-            with self.assertRaises(ValueError):
-                Authenticator(mode="insecure-headers", jwks_refresh_cooldown_seconds=bad_cd)
+        if importlib.util.find_spec("jwt") is not None:
+            from dapr_ledger.reference.auth import Authenticator
+            from dapr_ledger.reference.config import ReferenceConfig
 
-        ref_cfg = ReferenceConfig(
-            azure_connection_string="DefaultEndpointsProtocol=https;AccountKey=SUPERSECRET",
-            dapr_api_token="DAPR_SECRET_TOK",
-            app_api_token="APP_SECRET_TOK",
-        )
-        rep = repr(ref_cfg)
-        self.assertNotIn("SUPERSECRET", rep)
-        self.assertNotIn("DAPR_SECRET_TOK", rep)
-        self.assertNotIn("APP_SECRET_TOK", rep)
+            for bad_cd in (float("nan"), float("inf"), True, -1.0):
+                with self.assertRaises(ValueError):
+                    Authenticator(mode="insecure-headers", jwks_refresh_cooldown_seconds=bad_cd)
+
+            ref_cfg = ReferenceConfig(
+                azure_connection_string="DefaultEndpointsProtocol=https;AccountKey=SUPERSECRET",
+                dapr_api_token="DAPR_SECRET_TOK",
+                app_api_token="APP_SECRET_TOK",
+            )
+            rep = repr(ref_cfg)
+            self.assertNotIn("SUPERSECRET", rep)
+            self.assertNotIn("DAPR_SECRET_TOK", rep)
+            self.assertNotIn("APP_SECRET_TOK", rep)
 
         # Additional numeric guards in dapr_http, postgres, storage, config, _internal.
         from dapr_ledger._internal import FailClosedReloader
