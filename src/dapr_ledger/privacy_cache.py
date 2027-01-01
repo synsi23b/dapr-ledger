@@ -143,11 +143,18 @@ class CachingSubjectStore:
         return out
 
     async def set_stream_epoch(
-        self, subject_id: str, ledger_id: str, stream_key: str
+        self,
+        subject_id: str,
+        ledger_id: str,
+        stream_key: str,
+        *,
+        expected_stream_key: str | None = None,
     ) -> SubjectRecord:
         self._generation += 1
         try:
-            rec = await self._inner.set_stream_epoch(subject_id, ledger_id, stream_key)
+            rec = await self._inner.set_stream_epoch(
+                subject_id, ledger_id, stream_key, expected_stream_key=expected_stream_key
+            )
         except BaseException:
             self._evict_sid(subject_id)
             raise

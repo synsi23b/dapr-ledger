@@ -14,7 +14,6 @@ from dapr_ledger._internal import (
     build_cached_incident_index,
     cache_incident_index_entry,
     encode_incident_key_part,
-    find_first_present_versions,
     incident_index_entry,
     validate_pos_int,
 )
@@ -330,17 +329,13 @@ class DaprStateLedgerStorage(DaprClientMixin, LedgerStorage):
         empty_streams: list[list[Any]],
         meta: dict[str, str],
     ) -> list[list[Any]]:
-        async def _probe(pairs: list[tuple[Any, int]]) -> list[bool]:
-            keys = [self.entry_key(ledger_id, st[0], v) for st, v in pairs]
-            got = await self._http.state_bulk_get(
-                self.store_name, keys, metadata=meta, chunk_size=_SCAN_WAVE_SIZE
-            )
-            return [isinstance(got.get(k), dict) for k in keys]
-
-        hits = await find_first_present_versions([(s, s[2], s[1]) for s in empty_streams], _probe)
-        for st, first_ver in hits:
-            st[2] = first_ver
-        return [st for st, _ in hits]
+        keys = [self.entry_key(ledger_id, st[0], st[1]) for st in empty_streams]
+        got = await self._http.state_bulk_get(
+            self.store_name, keys, metadata=meta, chunk_size=_SCAN_WAVE_SIZE
+        )
+        return [
+            st for st, k in zip(empty_streams, keys, strict=True) if isinstance(got.get(k), dict)
+        ]
 
     def _process_wave_results(
         self,

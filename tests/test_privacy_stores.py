@@ -109,10 +109,21 @@ class _PgConn:
             return _PgCursor([self._row(rec)]) if rec else _PgCursor([])
 
         if "jsonb_set(stream_epochs" in sql_text:
-            lid, sk, sid = params
-            rec = self._pool.by_sid.get(sid)
-            if rec is None:
-                return _PgCursor([])
+            if len(params) == 3:
+                lid, sk, sid = params
+                rec = self._pool.by_sid.get(sid)
+                if rec is None:
+                    return _PgCursor([])
+            else:
+                lid, sk, sid, exp_lid, exp_sk = params
+                rec = self._pool.by_sid.get(sid)
+                if rec is None:
+                    return _PgCursor([])
+                epochs = rec["stream_epochs"]
+                if isinstance(epochs, str):
+                    epochs = json.loads(epochs)
+                if epochs.get(exp_lid, sid) != exp_sk:
+                    return _PgCursor([])
             rec["stream_epochs"][lid] = sk
             return _PgCursor([self._row(rec)])
 
@@ -359,8 +370,29 @@ class TestPostgresSubjectStore(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(PrivacyError):
             await store.set_stream_epoch("missing", "users", "missing.e2")
 
+        # set_stream_epoch CAS (initial absent epoch, transition, stale mismatch, missing).
+        c_init = await store.set_stream_epoch(
+            "sid-win", "cas_led", "sid-win.e2", expected_stream_key="sid-win"
+        )
+        self.assertEqual(c_init.active_stream_key("cas_led"), "sid-win.e2")
+        with self.assertRaisesRegex(ValueError, "Cannot activate epoch"):
+            await store.set_stream_epoch(
+                "sid-win", "cas_led", "sid-win.e9", expected_stream_key="sid-win"
+            )
+        cur_cas = await store.get_by_subject_id("sid-win")
+        assert cur_cas is not None
+        self.assertEqual(cur_cas.active_stream_key("cas_led"), "sid-win.e2")
+        c_upd = await store.set_stream_epoch(
+            "sid-win", "cas_led", "sid-win.e3", expected_stream_key="sid-win.e2"
+        )
+        self.assertEqual(c_upd.active_stream_key("cas_led"), "sid-win.e3")
+        with self.assertRaises(PrivacyError):
+            await store.set_stream_epoch(
+                "missing", "cas_led", "missing.e2", expected_stream_key="missing"
+            )
+
         # rename_external_id (idempotent, missing, duplicate, non-unique error, happy path).
-        self.assertEqual(await store.rename_external_id("alice", "alice"), u2)
+        self.assertEqual(await store.rename_external_id("alice", "alice"), c_upd)
         self.assertIsNone(await store.rename_external_id("ghost", "new"))
         with self.assertRaises(ValueError):
             await store.rename_external_id("alice", "bob")
@@ -524,8 +556,29 @@ class TestMongoSubjectStore(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(PrivacyError):
             await s2.set_stream_epoch("missing", "users", "missing.e2")
 
+        # set_stream_epoch CAS (initial absent epoch, transition, stale mismatch, missing).
+        mc1 = await s2.set_stream_epoch(
+            "sid-winner", "cas.led", "sid-winner.e2", expected_stream_key="sid-winner"
+        )
+        self.assertEqual(mc1.active_stream_key("cas.led"), "sid-winner.e2")
+        with self.assertRaisesRegex(ValueError, "Cannot activate epoch"):
+            await s2.set_stream_epoch(
+                "sid-winner", "cas.led", "sid-winner.e9", expected_stream_key="sid-winner"
+            )
+        cur_mc = await s2.get_by_subject_id("sid-winner")
+        assert cur_mc is not None
+        self.assertEqual(cur_mc.active_stream_key("cas.led"), "sid-winner.e2")
+        mc2 = await s2.set_stream_epoch(
+            "sid-winner", "cas.led", "sid-winner.e3", expected_stream_key="sid-winner.e2"
+        )
+        self.assertEqual(mc2.active_stream_key("cas.led"), "sid-winner.e3")
+        with self.assertRaises(PrivacyError):
+            await s2.set_stream_epoch(
+                "missing", "cas.led", "missing.e2", expected_stream_key="missing"
+            )
+
         # rename_external_id.
-        self.assertEqual(await s2.rename_external_id("alice", "alice"), ep3)
+        self.assertEqual(await s2.rename_external_id("alice", "alice"), mc2)
         self.assertIsNone(await s2.rename_external_id("missing", "new"))
         with self.assertRaises(ValueError):
             await s2.rename_external_id("alice", "bob")
@@ -637,8 +690,64 @@ class TestDaprStateSubjectStore(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(PrivacyError):
                 await standalone.set_stream_epoch("missing", "users", "missing.e2")
 
+            # set_stream_epoch CAS (absent epoch, transition, stale mismatch after ETag retry).
+            dc1 = await standalone.set_stream_epoch(
+                r1.subject_id, "cas_led", f"{r1.subject_id}.e2", expected_stream_key=r1.subject_id
+            )
+            self.assertEqual(dc1.active_stream_key("cas_led"), f"{r1.subject_id}.e2")
+            with self.assertRaisesRegex(ValueError, "Cannot activate epoch"):
+                await standalone.set_stream_epoch(
+                    r1.subject_id,
+                    "cas_led",
+                    f"{r1.subject_id}.e9",
+                    expected_stream_key=r1.subject_id,
+                )
+            dc2 = await standalone.set_stream_epoch(
+                r1.subject_id,
+                "cas_led",
+                f"{r1.subject_id}.e3",
+                expected_stream_key=f"{r1.subject_id}.e2",
+            )
+            self.assertEqual(dc2.active_stream_key("cas_led"), f"{r1.subject_id}.e3")
+            # Simulate concurrent epoch update landing before retry re-read.
+            cas_save_calls = 0
+
+            async def _conflict_with_winner(*args: Any, **kwargs: Any) -> Any:
+                nonlocal cas_save_calls
+                cas_save_calls += 1
+                ik = standalone._id_key(r1.subject_id)
+                cur_raw, cur_ver = sidecar.items[ik]
+                sidecar.items[ik] = (
+                    {
+                        **cur_raw,
+                        "stream_epochs": {
+                            **(cur_raw.get("stream_epochs") or {}),
+                            "cas_led": f"{r1.subject_id}.e4",
+                        },
+                    },
+                    cur_ver + 1,
+                )
+                raise PreconditionFailedError("etag mismatch")
+
+            with patch.object(standalone._http, "state_save", side_effect=_conflict_with_winner):
+                with self.assertRaisesRegex(ValueError, "Cannot activate epoch"):
+                    await standalone.set_stream_epoch(
+                        r1.subject_id,
+                        "cas_led",
+                        f"{r1.subject_id}.e5",
+                        expected_stream_key=f"{r1.subject_id}.e3",
+                    )
+            self.assertEqual(cas_save_calls, 1)
+            cur_dc = await standalone.get_by_subject_id(r1.subject_id)
+            assert cur_dc is not None
+            self.assertEqual(cur_dc.active_stream_key("cas_led"), f"{r1.subject_id}.e4")
+            with self.assertRaises(PrivacyError):
+                await standalone.set_stream_epoch(
+                    "missing", "cas_led", "missing.e2", expected_stream_key="missing"
+                )
+
             # rename_external_id: idempotent, missing, duplicate, dangling, races, ok.
-            self.assertEqual(await standalone.rename_external_id("alice", "alice"), ep1)
+            self.assertEqual(await standalone.rename_external_id("alice", "alice"), cur_dc)
             self.assertIsNone(await standalone.rename_external_id("missing", "x"))
             bob = await standalone.get_or_create("bob", lambda: _rec("sid-bob", "bob"))
             with self.assertRaises(ValueError):
@@ -766,10 +875,17 @@ class _SpySubjectStore:
         return await self._inner.get_many_by_subject_ids(subject_ids)
 
     async def set_stream_epoch(
-        self, subject_id: str, ledger_id: str, stream_key: str
+        self,
+        subject_id: str,
+        ledger_id: str,
+        stream_key: str,
+        *,
+        expected_stream_key: str | None = None,
     ) -> SubjectRecord:
         self.calls.append("set_stream_epoch")
-        return await self._inner.set_stream_epoch(subject_id, ledger_id, stream_key)
+        return await self._inner.set_stream_epoch(
+            subject_id, ledger_id, stream_key, expected_stream_key=expected_stream_key
+        )
 
     async def rename_external_id(
         self, old_external_id: str, new_external_id: str

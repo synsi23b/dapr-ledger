@@ -993,6 +993,45 @@ class TestDaprStateEdgeCases(unittest.IsolatedAsyncioTestCase):
                 await st1.put_incident(inc_race)
             self.assertNotIn(rkey, st1._inc_meta_cache)
 
+    async def test_cold_query_incidents_pagination_with_encoded_ids(self) -> None:
+        from dapr_ledger._internal import validate_incident_query
+
+        sidecar = FakeDaprSidecar()
+        async with sidecar.client() as client:
+            writer = DaprStateCheckpointStorage("statestore", client=client)
+            ts = "2026-12-07T00:00:00Z"
+            for inc_id in ("a:b", "a:c", "a:d"):
+                await writer.put_incident(
+                    SecurityIncident(
+                        incident_id=inc_id,
+                        detected_at=ts,
+                        reason="encoded",
+                        app_id="app-a",
+                        ledger_id="orders",
+                        stream_key="s1",
+                        halted=False,
+                        raw_event={},
+                    )
+                )
+
+            expected = ["a:d", "a:c", "a:b"]
+            cursor: str | None = None
+            seen: list[str] = []
+            seen_cursors: set[str] = set()
+            for _ in range(len(expected) + 1):
+                cold = DaprStateCheckpointStorage("statestore", client=client)
+                page = await cold.query_incidents(validate_incident_query(limit=1, cursor=cursor))
+                seen.extend(inc.incident_id for inc in page.items)
+                if page.next_cursor is None:
+                    break
+                self.assertNotIn(page.next_cursor, seen_cursors)
+                seen_cursors.add(page.next_cursor)
+                cursor = page.next_cursor
+            else:
+                self.fail(f"Pagination did not terminate within {len(expected) + 1} pages")
+
+            self.assertEqual(seen, expected)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.util
 import tempfile
 import unittest
 from pathlib import Path
@@ -38,7 +39,6 @@ from dapr_ledger.privacy_stores import (
     _delete_op,
 )
 from dapr_ledger.reconcile import Reconciler
-from dapr_ledger.reference.config import ReferenceConfig, insecure_settings
 from dapr_ledger.signing import LocalPemKeyResolver, LocalSigner
 from dapr_ledger.testing import (
     InMemoryCheckpointStorage,
@@ -158,7 +158,13 @@ class TestFinding1AuthoritativeLedgerEmptyCheck(unittest.IsolatedAsyncioTestCase
 
 
 class TestFinding2ReferenceConfigValidation(unittest.TestCase):
+    def setUp(self) -> None:
+        if importlib.util.find_spec("jwt") is None:
+            self.skipTest("pyjwt not installed")
+
     def test_direct_construction_normalizes_and_validates(self) -> None:
+        from dapr_ledger.reference.config import ReferenceConfig, insecure_settings
+
         cfg = ReferenceConfig(
             storage_backend=" MEMORY ",
             key_resolver_backend=" NONE ",
@@ -187,6 +193,8 @@ class TestFinding2ReferenceConfigValidation(unittest.TestCase):
         self.assertTrue(any("KEY_VAULT_ALLOWED_HOSTS" in p for p in azure_probs))
 
     def test_rejects_invalid_backends_and_numeric_fields(self) -> None:
+        from dapr_ledger.reference.config import ReferenceConfig
+
         with self.assertRaises(ValueError):
             ReferenceConfig(storage_backend="bogus")
         with self.assertRaises(ValueError):
@@ -217,6 +225,8 @@ class TestFinding2ReferenceConfigValidation(unittest.TestCase):
             cfg.build_storage()
 
     def test_from_env_isolates_dapr_http_url_from_os_environ(self) -> None:
+        from dapr_ledger.reference.config import ReferenceConfig
+
         with mock.patch.dict(
             "os.environ",
             {"DAPR_HTTP_URL": "http://leaked.example:9999", "DAPR_HTTP_PORT": "9999"},
@@ -647,6 +657,41 @@ class TestFinding6DaprStateListUnpublished(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(all_items), 702)
         self.assertEqual(_sv(all_items[-1]), ("z_ok", 1))
 
+    async def test_sparse_stream_preserves_entries_below_midpoint_and_skips_extra(self) -> None:
+        class _FakeHttp:
+            def __init__(self) -> None:
+                self.data: dict[str, Any] = {}
+
+            async def state_get(self, _s: str, k: str, **_kw: Any) -> tuple[Any, str]:
+                return self.data.get(k), "e1"
+
+            async def state_bulk_get(self, _s: str, keys: list[str], **_kw: Any) -> dict[str, Any]:
+                return {k: self.data[k] for k in keys if k in self.data}
+
+        http = _FakeHttp()
+        store = DaprStateLedgerStorage(store_name="statestore", http=http)  # type: ignore[arg-type]
+        http.data["dapr-ledger:streams:orders"] = ["sparse"]
+        http.data[store.head_key("orders", "sparse")] = {"version": 1000}
+        for v in (600, 1000):
+            http.data[store.entry_key("orders", "sparse", v)] = {
+                "stream_key": "sparse",
+                "version": v,
+                "entry_hash": f"h{v}",
+            }
+
+        def _ver(e: Any) -> int:
+            return int(e["version"] if isinstance(e, dict) else e.version)
+
+        items = await store.list_unpublished("orders", stream_keys=["sparse"])
+        self.assertEqual([_ver(x) for x in items], [600, 1000])
+
+        http.data[store.pub_cursor_key("orders", "sparse")] = {
+            "published_through": 0,
+            "extra": [1000],
+        }
+        items_after_extra = await store.list_unpublished("orders", stream_keys=["sparse"])
+        self.assertEqual([_ver(x) for x in items_after_extra], [600])
+
 
 class TestFinding7DockerignoreWriterAndTerraform(unittest.TestCase):
     def test_dockerignore_excludes_terraform_and_cli_state(self) -> None:
@@ -709,7 +754,9 @@ class TestFinding8PrivacyPolicyBounds(unittest.TestCase):
         tok = _enc_json("sid-1", dek, {"ok": True}, None)
         parsed = _split_token(tok)
         assert parsed is not None
-        with mock.patch("dapr_ledger.privacy.json.loads", side_effect=RecursionError("deep")):
+        with mock.patch(
+            "dapr_ledger._privacy_codec.json.loads", side_effect=RecursionError("deep")
+        ):
             with self.assertRaises(PrivacyError):
                 _dec_tok(parsed, dek, None, text_only=False)
 
@@ -1109,7 +1156,6 @@ class TestFinding14NumericReprAndOrphanIssues(unittest.IsolatedAsyncioTestCase):
     async def test_numeric_validation_and_secret_repr_redaction(self) -> None:
         from dapr_ledger.azure_blob import AzureBlobClient
         from dapr_ledger.dapr_http import DaprHttpClient
-        from dapr_ledger.reference.auth import Authenticator
 
         for bad in (float("nan"), float("inf"), True, 0):
             with self.assertRaises(ValueError):
@@ -1123,19 +1169,23 @@ class TestFinding14NumericReprAndOrphanIssues(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 AzureBlobClient(blob_service_client=object(), concurrency=bad_conc)
 
-        for bad_cd in (float("nan"), float("inf"), True, -1.0):
-            with self.assertRaises(ValueError):
-                Authenticator(mode="insecure-headers", jwks_refresh_cooldown_seconds=bad_cd)
+        if importlib.util.find_spec("jwt") is not None:
+            from dapr_ledger.reference.auth import Authenticator
+            from dapr_ledger.reference.config import ReferenceConfig
 
-        ref_cfg = ReferenceConfig(
-            azure_connection_string="DefaultEndpointsProtocol=https;AccountKey=SUPERSECRET",
-            dapr_api_token="DAPR_SECRET_TOK",
-            app_api_token="APP_SECRET_TOK",
-        )
-        rep = repr(ref_cfg)
-        self.assertNotIn("SUPERSECRET", rep)
-        self.assertNotIn("DAPR_SECRET_TOK", rep)
-        self.assertNotIn("APP_SECRET_TOK", rep)
+            for bad_cd in (float("nan"), float("inf"), True, -1.0):
+                with self.assertRaises(ValueError):
+                    Authenticator(mode="insecure-headers", jwks_refresh_cooldown_seconds=bad_cd)
+
+            ref_cfg = ReferenceConfig(
+                azure_connection_string="DefaultEndpointsProtocol=https;AccountKey=SUPERSECRET",
+                dapr_api_token="DAPR_SECRET_TOK",
+                app_api_token="APP_SECRET_TOK",
+            )
+            rep = repr(ref_cfg)
+            self.assertNotIn("SUPERSECRET", rep)
+            self.assertNotIn("DAPR_SECRET_TOK", rep)
+            self.assertNotIn("APP_SECRET_TOK", rep)
 
         # Additional numeric guards in dapr_http, postgres, storage, config, _internal.
         from dapr_ledger._internal import FailClosedReloader
@@ -1189,6 +1239,7 @@ class TestFinding14NumericReprAndOrphanIssues(unittest.IsolatedAsyncioTestCase):
         )
         report = await verify_decoded_batch(batch, key_resolver=NoopKeyResolver())
         self.assertFalse(report.valid)
+        self.assertEqual(report.total_streams, 1)
         self.assertEqual(len(report.streams), 1)
         self.assertEqual(report.streams[0].stream_key, "ghost")
         self.assertFalse(report.streams[0].valid)
@@ -1224,6 +1275,14 @@ class TestFinding15PlaygroundAndDashboardHardening(unittest.TestCase):
         self.assertIn("new AbortController()", html)
         self.assertIn("apiGet(path, signal)", html)
         self.assertIn("Number.isInteger(parsed)", html)
+        cp_fn_start = html.index("async function loadCheckpointVersion(")
+        cp_fn_end = html.index("function openStreamDrawer(", cp_fn_start)
+        cp_fn = html[cp_fn_start:cp_fn_end]
+        cp_catch = cp_fn[cp_fn.index("catch (err) {") :]
+        self.assertLess(
+            cp_catch.index('if (signal.aborted || (err && err.name === "AbortError"))'),
+            cp_catch.index("Error loading checkpoint:"),
+        )
 
         for p in sorted((root / "playground").rglob("docker-compose.yml")):
             text = p.read_text(encoding="utf-8")

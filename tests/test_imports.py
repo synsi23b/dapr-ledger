@@ -29,6 +29,7 @@ CORE_MODULES: frozenset[str] = frozenset(
         "models.py",
         "outbox.py",
         "policy.py",
+        "_privacy_codec.py",
         "privacy.py",
         "privacy_cache.py",
         "publisher.py",

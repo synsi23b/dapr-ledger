@@ -303,13 +303,21 @@ class TestReconcileAndHaltRecovery(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(new_cur.status, "active")  # type: ignore[union-attr]
         self.assertEqual(old_cur.status, "halted")  # type: ignore[union-attr]
 
-        # Cutover refuses overwriting an existing stream or mismatched ledger
+        # Cutover resumes an identical v1 genesis, refuses non-matching stream or wrong ledger
+        resumed = await fk_rec.cutover(
+            ledger=cut_ledger,
+            new_stream_key="fk-epoch2",
+            actor="sre@example.com",
+            notes="duplicate",
+        )
+        self.assertEqual(resumed.genesis_entry_hash, cutover.genesis_entry_hash)
+        await cut_ledger.append({"amount": 99}, stream_key="existing-s", actor="sre", notes="v1")
         with self.assertRaises(ValueError):
             await fk_rec.cutover(
                 ledger=cut_ledger,
-                new_stream_key="fk-epoch2",
+                new_stream_key="existing-s",
                 actor="sre@example.com",
-                notes="duplicate",
+                notes="overwrite",
             )
         wrong_ledger = Ledger(
             app_id="app1",
@@ -837,6 +845,42 @@ class TestReconcileAndHaltRecovery(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(
             any("not allowed" in p or "unauthorized" in p for p in unauth_insp.problems)
         )
+
+    async def test_corrupted_producer_head_preserves_worm_evidence_for_cutover(self) -> None:
+        await self.ledger.append({"stream_key": "ch", "v": 1}, actor="a", notes="v1")
+        await self.ledger.flush(stream_keys=["ch"])
+        for ev in self.pub.events:
+            if ev.entry.stream_key == "ch":
+                await self.receiver.handle_event(ev.model_dump(mode="json"))
+
+        # Corrupt the producer's latest stored entry so extract_stored_head() raises ValueError.
+        for doc in self.prod_storage.docs["orders"]:
+            if doc.get("stream_key") == "ch":
+                doc["entry_hash"] = ""
+
+        inspection = await self._reconciler(reader=self.cp_storage).inspect("orders", "ch")
+        self.assertEqual(inspection.report.status, "tampered")
+        self.assertIn("corrupted_head", inspection.report.problems)
+        self.assertGreaterEqual(len(inspection.worm_records), 1)
+
+        cut_pub = InMemoryEventPublisher()
+        cut_ledger = Ledger(
+            app_id="app1",
+            ledger_id="orders",
+            stream_key="ch-epoch2",
+            storage=self.prod_storage,
+            signer=self.signer,
+            publisher=cut_pub,
+            key_resolver=self.resolver,
+        )
+        cutover = await inspection.cutover(
+            ledger=cut_ledger,
+            new_stream_key="ch-epoch2",
+            actor="sre@example.com",
+            notes="cutover after corrupted producer head",
+        )
+        self.assertEqual(cutover.anchored_from_version, 1)
+        self.assertEqual(cutover.genesis_version, 1)
 
 
 if __name__ == "__main__":

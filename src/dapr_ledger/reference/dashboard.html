@@ -2373,6 +2373,9 @@
           wrap.appendChild(el("pre", "json-box", JSON.stringify(cp.entry.payload, null, 2)));
           container.replaceChildren(wrap);
         } catch (err) {
+          if (signal.aborted || (err && err.name === "AbortError")) {
+            return;
+          }
           container.replaceChildren(el("div", "muted", "Error loading checkpoint: " + err.message));
         }
       }
