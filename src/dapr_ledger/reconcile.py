@@ -625,14 +625,6 @@ class Reconciler:
         watermark: VerificationWatermark | None,
     ) -> StreamEvidence:
         prod_ver, _, _, corrupted = await self._read_producer_head(ledger_id, stream_key)
-        if corrupted:
-            return StreamEvidence(
-                app_id=self._app_id,
-                ledger_id=ledger_id,
-                stream_key=stream_key,
-                policy_status=_CLEAN_POLICY,
-                producer_head_corrupted=True,
-            )
         probes = (prod_ver, prod_ver + 1) if prod_ver is not None else None
         loaded = await self._load_worm(worm_reader, ledger_id, stream_key, probe_versions=probes)
         evidence = await self._acquire_full_evidence(
@@ -644,6 +636,7 @@ class Reconciler:
             missing_worm=loaded.missing_versions,
             policy_inspector=policy_inspector,
             watermark=watermark,
+            producer_head_corrupted=corrupted,
         )
         # Preserve observed get_latest head when it is absent from get_history (vanishing head).
         if prod_ver is not None and prod_ver not in evidence.producer_docs:
