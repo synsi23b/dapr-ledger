@@ -1,0 +1,47 @@
+name: dapr-ledger-benchmark-privacy
+
+# Micro-benchmark comparing raw Ledger, uncached private Ledger, and cached private Ledger
+# (CachingSubjectStore) on MongoDB 8.0 with NullPublisher and local ES256 signing.
+#
+# Host port differs from playground/benchmark (27018) and playground/privacy (27019).
+
+services:
+  mongo:
+    image: mongo:8.0
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${PRIVACY_BENCH_MONGO_PORT:-27020}:27017"
+    healthcheck:
+      test: ["CMD", "env", "HOME=/tmp", "XDG_CONFIG_HOME=/tmp", "XDG_DATA_HOME=/tmp", "mongosh", "--norc", "--quiet", "--eval", "db.runCommand({ ping: 1 }).ok"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  benchmark:
+    image: ${PRIVACY_BENCHMARK_IMAGE:-dapr-ledger-benchmark-privacy:local}
+    build:
+      context: ../..
+      dockerfile: playground/benchmark_privacy/Dockerfile
+      args:
+        DAPR_LEDGER_SPEC: ${DAPR_LEDGER_SPEC:-/tmp/dapr-ledger-src[mongo]}
+    restart: "no"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
+    environment:
+      MONGO_URI: mongodb://mongo:27017
+      MONGO_DB: ${MONGO_DB:-dapr_ledger_privacy_bench}
+      BENCH_POLICY: ${BENCH_POLICY:-fields}
+      BENCH_ITERATIONS: ${BENCH_ITERATIONS:-100}
+      BENCH_REPEATS: ${BENCH_REPEATS:-5}
+      BENCH_WARMUP: ${BENCH_WARMUP:-10}
+      BENCH_HISTORY_SIZE: ${BENCH_HISTORY_SIZE:-20}
+      BENCH_CACHE_TTL: ${BENCH_CACHE_TTL:-300.0}
+      BENCH_CACHE_MAX_ENTRIES: ${BENCH_CACHE_MAX_ENTRIES:-10000}
+    depends_on:
+      mongo:
+        condition: service_healthy
