@@ -1654,6 +1654,158 @@ class TestPrivacyLedgerEndToEnd(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(unprot[0].doc["payload"]["user_id"], grace_sid)
 
+    async def test_get_latest_validates_all_scanned_entries_before_advancing_verified_head(
+        self,
+    ) -> None:
+        from dapr_ledger.errors import LedgerTamperedError
+
+        pol = PrivacyPolicy.user_ledger(encrypt_fields=("email",))
+        writer = self._ledger("u_scan", stream_key="user_id", schema=None, policy=pol)
+        # v1 invalid age, v2 valid age
+        await writer.append(
+            {"user_id": "u1@example.com", "email": "u1@example.com", "age": "not-an-int"},
+            actor="admin",
+            notes="v1-bad",
+        )
+        await writer.append(
+            {"user_id": "u1@example.com", "email": "u1@example.com", "age": 2},
+            actor="admin",
+            notes="v2-ok",
+        )
+        sid = await self.pm.lookup_subject_id("u1@example.com")
+        assert sid is not None
+
+        cold = self._ledger("u_scan", stream_key="user_id", schema=_UserStrict, policy=pol)
+        for _ in range(2):
+            with self.assertRaisesRegex(LedgerTamperedError, "v1:schema_violation"):
+                await cold.get_latest(sid, by_subject_id=True)
+        self.assertNotIn(sid, cold._verifier.verified_heads)
+
+        # Empty stream returns None when transforms_payload=True.
+        self.assertIsNone(await cold.get_latest("missing@example.com", by_subject_id=False))
+
+        # Incremental read: valid v1 read first, then invalid v2 + valid v3 appended.
+        w_inc = self._ledger("u_inc", stream_key="user_id", schema=None, policy=pol)
+        await w_inc.append(
+            {"user_id": "u2@example.com", "email": "u2@example.com", "age": 1},
+            actor="admin",
+            notes="v1-ok",
+        )
+        sid2 = await self.pm.lookup_subject_id("u2@example.com")
+        assert sid2 is not None
+        r_inc = self._ledger("u_inc", stream_key="user_id", schema=_UserStrict, policy=pol)
+        got1 = await r_inc.get_latest(sid2, by_subject_id=True)
+        assert got1 is not None
+        self.assertEqual(got1.version, 1)
+        await w_inc.append(
+            {"user_id": "u2@example.com", "email": "u2@example.com", "age": "bad"},
+            actor="admin",
+            notes="v2-bad",
+        )
+        await w_inc.append(
+            {"user_id": "u2@example.com", "email": "u2@example.com", "age": 3},
+            actor="admin",
+            notes="v3-ok",
+        )
+        for _ in range(2):
+            with self.assertRaisesRegex(LedgerTamperedError, "v2:schema_violation"):
+                await r_inc.get_latest(sid2, by_subject_id=True)
+        self.assertEqual(r_inc._verifier.verified_heads[sid2][0], 1)
+
+        # reconcile_registration binding a schema clears _verified_heads for transforming policies.
+        r_bind = self._ledger("u_inc", stream_key="user_id", schema=None, policy=pol)
+        await r_bind.get_latest(sid2, by_subject_id=True)
+        self.assertIn(sid2, r_bind._verifier.verified_heads)
+        r_bind.reconcile_registration(schema=_UserStrict)
+        self.assertEqual(dict(r_bind._verifier.verified_heads), {})
+
+    async def test_shred_exemption_scoped_to_redacted_payload_paths(self) -> None:
+        from dapr_ledger.errors import LedgerTamperedError
+
+        # 1) Notes-only shred must NOT mask invalid unencrypted payload fields.
+        notes_pol = PrivacyPolicy(
+            pseudonymize_stream_key=False,
+            pseudonymize_actor=True,
+            encrypt_notes=True,
+            notes_subject="actor",
+        )
+        w_notes = self._ledger("notes_only", stream_key="user_id", schema=None, policy=notes_pol)
+        await w_notes.append(
+            {"user_id": "n1", "email": "n1@example.com", "age": "not-an-int"},
+            actor="actor-erased",
+            notes="secret note",
+        )
+        await self.pm.erase("actor-erased")
+        r_notes = self._ledger(
+            "notes_only", stream_key="user_id", schema=_UserStrict, policy=notes_pol
+        )
+        with self.assertRaisesRegex(LedgerTamperedError, "v1:schema_violation"):
+            await r_notes.get_latest("n1")
+        vs_notes = await r_notes.verify_stream("n1")
+        self.assertEqual(vs_notes[0].status, "tampered")
+        self.assertIn("schema_violation", vs_notes[0].tamper_reasons)
+        va_notes = await r_notes.verify_all(decrypt=True)
+        self.assertEqual(va_notes[0].status, "tampered")
+        self.assertIn("v1:schema_violation", va_notes[0].tamper_reasons)
+
+        # 2) Field shred on email + invalid unencrypted age must still report schema_violation.
+        fld_pol = PrivacyPolicy.user_ledger(encrypt_fields=("email",))
+        w_fld = self._ledger("mixed_shred", stream_key="user_id", schema=None, policy=fld_pol)
+        await w_fld.append(
+            {"user_id": "m1@example.com", "email": "m1@example.com", "age": "bad-age"},
+            actor="admin",
+            notes="v1",
+        )
+        await self.pm.erase("m1@example.com")
+        r_fld = self._ledger(
+            "mixed_shred", stream_key="user_id", schema=_UserStrict, policy=fld_pol
+        )
+        va_fld = await r_fld.verify_all(decrypt=True)
+        self.assertEqual(va_fld[0].status, "tampered")
+        self.assertIn("v1:schema_violation", va_fld[0].tamper_reasons)
+
+        # 3) Whole-payload shred with strict schema raises SubjectShreddedError / reports valid.
+        full_pol = PrivacyPolicy.user_ledger(encrypt_payload=True)
+        w_full = self._ledger(
+            "full_shred", stream_key="user_id", schema=_UserStrict, policy=full_pol
+        )
+        await w_full.append(
+            {"user_id": "f1@example.com", "email": "f1@example.com", "age": 42},
+            actor="admin",
+            notes="v1",
+        )
+        f1_sid = await self.pm.lookup_subject_id("f1@example.com")
+        assert f1_sid is not None
+        await self.pm.erase("f1@example.com")
+        with self.assertRaises(SubjectShreddedError):
+            await w_full.get_latest(f1_sid, by_subject_id=True)
+        vs_full = await w_full.verify_stream(f1_sid, by_subject_id=True)
+        self.assertEqual(vs_full[0].status, "valid")
+
+    async def test_validation_errors_in_redacted_paths_direct(self) -> None:
+        from pydantic import ValidationError
+
+        from dapr_ledger._internal import validation_errors_in_redacted_paths
+
+        class _Nested(BaseModel):
+            email: str
+
+        class _Outer(BaseModel):
+            profile: _Nested
+            age: int
+
+        with self.assertRaises(ValidationError) as ctx_empty:
+            _Outer.model_validate({"profile": {"email": 123}, "age": "bad"})
+        self.assertFalse(validation_errors_in_redacted_paths(ctx_empty.exception, ()))
+        self.assertTrue(validation_errors_in_redacted_paths(ctx_empty.exception, ("",)))
+        self.assertFalse(
+            validation_errors_in_redacted_paths(ctx_empty.exception, ("profile.email",))
+        )
+        with self.assertRaises(ValidationError) as ctx_only:
+            _Outer.model_validate({"profile": {"email": 123}, "age": 10})
+        self.assertTrue(validation_errors_in_redacted_paths(ctx_only.exception, ("profile.email",)))
+        self.assertTrue(validation_errors_in_redacted_paths(ctx_only.exception, ("profile",)))
+
 
 if __name__ == "__main__":
     unittest.main()

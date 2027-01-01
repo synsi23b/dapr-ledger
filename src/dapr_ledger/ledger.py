@@ -17,6 +17,7 @@ from dapr_ledger._internal import (
     utc_now_iso,
     validate_on_tamper,
     validate_pos_int,
+    validation_errors_in_redacted_paths,
 )
 from dapr_ledger.errors import (
     LedgerError,
@@ -251,6 +252,8 @@ class Ledger(Generic[TPayload]):
         if merged is not self._schemas:
             self._validate_stream_key_field(self.stream_key, merged.active)
             self._schemas = merged
+            if self._privacy_cfg is not None and self._privacy_cfg[1].transforms_payload:
+                self._verifier._verified_heads.clear()
 
     async def ensure_indexes(self) -> None:
         await self._storage.ensure_indexes(self.ledger_id)
@@ -583,10 +586,18 @@ class Ledger(Generic[TPayload]):
         await self._policy_seal.enforce()
         if (sk := await self._resolve_sk(stream_key, by_subject_id)) is None:
             return None
-        entry = await self._verifier.get_latest(sk)
-        if entry is None or not decrypt or (cfg := self._privacy_cfg) is None:
-            return entry
-        return (await self._unprotect_typed(cfg, [entry], sk))[0]
+        cfg = self._privacy_cfg if decrypt else None
+        if cfg is None or not cfg[1].transforms_payload:
+            entry = await self._verifier.get_latest(sk)
+            if entry is None or cfg is None:
+                return entry
+            return (await self._unprotect_typed(cfg, [entry], sk))[0]
+        entries = await self._verifier._scan_latest(sk, remember_verified=False)
+        if not entries:
+            return None
+        validated = await self._unprotect_typed(cfg, entries, sk)
+        self._verifier._remember_verified_head(sk, (entries[-1].version, entries[-1].entry_hash))
+        return validated[-1]
 
     async def get_latest_unverified(
         self, stream_key: str, *, decrypt: bool = True, by_subject_id: bool = False
@@ -744,7 +755,9 @@ class Ledger(Generic[TPayload]):
                     errs.append(f"v{d.get('version')}:{u.privacy_error}")
                     continue
                 try:
-                    self._decode(u.doc, u.shredded_subject_ids, s.stream_key)
+                    self._decode(
+                        u.doc, u.shredded_subject_ids, s.stream_key, u.redacted_payload_paths
+                    )
                 except SubjectShreddedError:
                     pass
                 except LedgerTamperedError:
@@ -779,20 +792,25 @@ class Ledger(Generic[TPayload]):
         self, cfg: _PrivacyCfg, entries: Sequence[Any], sk: str
     ) -> list[LedgerEntry[TPayload]]:
         unprot = await self._unprotect_docs(cfg, [self._doc_from_entry(e) for e in entries])
-        return [self._decode(u.doc, u.shredded_subject_ids, sk) for u in unprot]
+        return [
+            self._decode(u.doc, u.shredded_subject_ids, sk, u.redacted_payload_paths)
+            for u in unprot
+        ]
 
     async def _unprotect_raw(self, cfg: _PrivacyCfg, raws: Sequence[Any], sk: str) -> list[Any]:
         docs = [stored_entry_to_dict(r) for r in raws]
         unprot = await self._unprotect_docs(cfg, docs, tol=True)
         return [self._decode_or_raw(d, u, sk) for d, u in zip(docs, unprot, strict=True)]
 
-    def _decode(self, doc: dict[str, Any], sh: tuple[str, ...], sk: str) -> LedgerEntry[TPayload]:
+    def _decode(
+        self, doc: dict[str, Any], sh: tuple[str, ...], sk: str, red: tuple[str, ...] = ()
+    ) -> LedgerEntry[TPayload]:
         if (raw_sv := extract_schema_version(doc)) is None:
             raise ValueError("Invalid schema_version")
         try:
             payload = self._schemas.parse_payload(raw_sv, doc["payload"])
         except (ValidationError, UnregisteredSchemaVersionError) as exc:
-            if sh and isinstance(exc, ValidationError):
+            if isinstance(exc, ValidationError) and validation_errors_in_redacted_paths(exc, red):
                 raise SubjectShreddedError(sk, doc.get("version"), sh, doc) from exc
             raise LedgerTamperedError(sk, [f"v{doc.get('version')}:schema_violation"]) from exc
         return LedgerEntry.model_validate({**doc, "payload": payload})
@@ -801,7 +819,7 @@ class Ledger(Generic[TPayload]):
         if u.privacy_error is not None:
             return raw
         try:
-            return self._decode(u.doc, u.shredded_subject_ids, sk)
+            return self._decode(u.doc, u.shredded_subject_ids, sk, u.redacted_payload_paths)
         except _RAW_FALLBACK_ERRORS:
             return raw
 
@@ -814,7 +832,7 @@ class Ledger(Generic[TPayload]):
                 reasons.append(u.privacy_error)
             return VerifiedLedgerEntry(entry=raw, status="tampered", tamper_reasons=reasons)
         try:
-            entry = self._decode(u.doc, u.shredded_subject_ids, sk)
+            entry = self._decode(u.doc, u.shredded_subject_ids, sk, u.redacted_payload_paths)
             return VerifiedLedgerEntry(entry=entry, status=status, tamper_reasons=reasons)
         except SubjectShreddedError:
             return VerifiedLedgerEntry(entry=u.doc, status=status, tamper_reasons=reasons)

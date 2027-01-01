@@ -766,3 +766,14 @@ def epoch_cutover_genesis_matches(history: Sequence[Any], expected_cutover: Any)
     if isinstance(payload, Mapping):
         return payload.get("epoch_cutover") == expected_cutover
     return getattr(payload, "epoch_cutover", None) == expected_cutover
+
+
+def validation_errors_in_redacted_paths(exc: Any, redacted_paths: Sequence[str]) -> bool:
+    """Return True when every Pydantic ValidationError loc falls under a redacted path."""
+    if not redacted_paths:
+        return False
+    if "" in redacted_paths:
+        return True
+    prefixes = tuple(tuple(p.split(".")) for p in redacted_paths)
+    errs = exc.errors()
+    return bool(errs) and all(any(e["loc"][: len(pfx)] == pfx for pfx in prefixes) for e in errs)
