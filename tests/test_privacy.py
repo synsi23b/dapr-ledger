@@ -2103,11 +2103,13 @@ class TestPrivacyLedgerEndToEnd(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(next_entry.version, 3)
 
         # Cover rec is None and non-Mapping epoch_cutover branches directly.
-        self.assertTrue(
-            await resolve_epoch_activation(self.pm, "users", "missing-sid", "missing-sid.e2", None)
+        self.assertEqual(
+            await resolve_epoch_activation(self.pm, "users", "missing-sid", "missing-sid.e2", None),
+            (True, None),
         )
-        self.assertTrue(
-            await resolve_epoch_activation(self.pm, "users", sid, f"{sid}.e4", "not-a-mapping")
+        self.assertEqual(
+            await resolve_epoch_activation(self.pm, "users", sid, f"{sid}.e4", "not-a-mapping"),
+            (True, f"{sid}.e3"),
         )
 
     async def test_epoch_cutover_raw_head_and_monotonic_targets(self) -> None:
@@ -2206,6 +2208,33 @@ class TestPrivacyLedgerEndToEnd(unittest.IsolatedAsyncioTestCase):
         assert rec is not None
         self.assertIn(f"{sid}.e4", rec.epoch_stream_keys("users"))
         self.assertEqual(rec.active_stream_key("users"), f"{sid}.e6")
+
+        # Stale cache + omitted previous_stream_key still uses observed active key in CAS.
+        inner = InMemorySubjectStore()
+        cached_store = CachingSubjectStore(inner, ttl_seconds=60.0)
+        cached_pm = PrivacyManager(cached_store, key_wrapper=self.wrapper)
+        cached_led = self._ledger(
+            "cached_users", stream_key="user_id", schema=_EpochSchema, policy=u_pol
+        )
+        cached_led._privacy_cfg = (cached_pm, u_pol)
+        c_rec = await cached_pm.resolve_subject("iris@example.com")
+        await inner.set_stream_epoch(c_rec.subject_id, "cached_users", f"{c_rec.subject_id}.e2")
+        cached_store.clear_cache()
+        await cached_store.get_by_subject_id(c_rec.subject_id)  # warm cache with .e2
+        await inner.set_stream_epoch(
+            c_rec.subject_id, "cached_users", f"{c_rec.subject_id}.e4"
+        )  # remote replica advances to .e4 while cache holds .e2
+        with self.assertRaisesRegex(ValueError, "active stream is"):
+            await cached_led.commit_epoch_cutover(
+                {"user_id": f"{c_rec.subject_id}.e3", "email": "iris@example.com"},
+                raw_stream_key=f"{c_rec.subject_id}.e3",
+                base_subject_id=c_rec.subject_id,
+                actor="admin",
+                notes="stale cached e3",
+            )
+        after = await inner.get_by_subject_id(c_rec.subject_id)
+        assert after is not None
+        self.assertEqual(after.active_stream_key("cached_users"), f"{c_rec.subject_id}.e4")
 
     async def test_epoch_cutover_concurrent_race_prevents_overwrite(self) -> None:
         u_pol = PrivacyPolicy.user_ledger(encrypt_payload=True)

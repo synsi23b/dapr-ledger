@@ -812,12 +812,12 @@ async def resolve_epoch_activation(
     base_subject_id: str,
     target_stream_key: str,
     epoch_cutover: Any,
-) -> bool:
-    """Return True if target_stream_key should be activated; raise on stale epoch."""
+) -> tuple[bool, str | None]:
+    """Return (should_activate, active_key); raise on stale or non-monotonic epoch."""
     rec = await privacy.store.get_by_subject_id(base_subject_id)
     active = None if rec is None else rec.active_stream_key(ledger_id)
     if active == target_stream_key:
-        return False
+        return False, active
     prev = epoch_cutover.get("previous_stream_key") if isinstance(epoch_cutover, Mapping) else None
     if prev is not None and active != prev:
         raise ValueError(
@@ -828,7 +828,7 @@ async def resolve_epoch_activation(
     if active and (tm := re.fullmatch(pat, target_stream_key)):
         if (am := re.fullmatch(pat, active)) and int(tm.group(1)) <= int(am.group(1)):
             raise ValueError(f"Cannot activate epoch {target_stream_key!r}: active is {active!r}")
-    return True
+    return True, active
 
 
 def _normalize_error_loc(
@@ -933,12 +933,12 @@ async def execute_epoch_cutover(
 ) -> Any:
     """Append or resume a v1 cutover genesis, flush it, and advance subject epoch via CAS."""
     cfg = ledger._privacy_cfg
-    should_activate = (
+    should_activate, expected_sk = (
         await resolve_epoch_activation(
             cfg[0], ledger.ledger_id, base_subject_id, raw_stream_key, ec
         )
         if base_subject_id is not None and cfg is not None
-        else False
+        else (False, None)
     )
     raw_st = raw_stream_key if base_subject_id is not None else None
     existing = await ledger.get_latest_unverified(raw_stream_key, decrypt=False, by_subject_id=True)
@@ -966,6 +966,6 @@ async def execute_epoch_cutover(
             base_subject_id,
             ledger.ledger_id,
             raw_stream_key,
-            expected_stream_key=ec.get("previous_stream_key") if isinstance(ec, Mapping) else None,
+            expected_stream_key=expected_sk,
         )
     return genesis
