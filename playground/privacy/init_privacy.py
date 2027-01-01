@@ -9,9 +9,9 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from dapr_ledger import LocalSigner, PostgresSubjectStore
+from dapr_ledger import LocalSigner, MongoSubjectStore
 from dapr_ledger.models import AllowlistConfig, AppAllowlistEntry
-from dapr_ledger.postgres import PostgresLedgerStorage
+from dapr_ledger.mongo import MongoLedgerStorage
 
 DEFAULT_APP_ID = "privacy-demo"
 DEFAULT_LEDGERS = ("user_profiles", "user_vault", "app_config")
@@ -94,41 +94,89 @@ def init_keys_and_allowlist(
     }
 
 
-async def init_postgres_roles(
+def _parse_role_doc(role_js: str) -> dict[str, Any]:
+    """Extract the JSON role definition from a library grant_*_role_js() snippet."""
+    payload = role_js.split(".createRole(", 1)[1].rsplit(");", 1)[0]
+    role_doc: dict[str, Any] = json.loads(payload)
+    return role_doc
+
+
+async def init_mongo_roles(
     *,
-    admin_conninfo: str,
-    app_role: str,
+    admin_uri: str,
+    database: str,
+    app_user: str,
     app_credential: str,
-    schema: str = "public",
-    table_prefix: str = "dapr_ledger",
+    ledger_ids: Sequence[str] = DEFAULT_LEDGERS,
+    subjects_collection: str = "dapr_ledger_subjects",
 ) -> None:
-    """Create ledger + subject tables and grant least-privilege privileges to app_role."""
-    import psycopg
-    from psycopg import sql
+    """Create ledger + subject indexes and upsert least-privilege roles/user in MongoDB."""
+    from pymongo import AsyncMongoClient
 
-    ledger_ddl = PostgresLedgerStorage.schema_ddl(schema=schema, table_prefix=table_prefix)
-    subject_ddl = PostgresSubjectStore.schema_ddl(schema=schema, table_prefix=table_prefix)
-    append_only_grants = PostgresLedgerStorage.grant_append_only_role_sql(
-        app_role, schema=schema, table_prefix=table_prefix
-    )
-    subject_grants = PostgresSubjectStore.grant_role_sql(
-        app_role, schema=schema, table_prefix=table_prefix
-    )
+    client: AsyncMongoClient[dict[str, Any]] = AsyncMongoClient(admin_uri)
+    try:
+        db = client[database]
+        storage = MongoLedgerStorage(db, auto_create_indexes=False)
+        for lid in ledger_ids:
+            await storage.ensure_indexes(lid)
+        subject_store = MongoSubjectStore(
+            storage, collection=subjects_collection, auto_create_indexes=False
+        )
+        await subject_store.ensure_indexes()
 
-    async with await psycopg.AsyncConnection.connect(admin_conninfo, autocommit=True) as conn:
-        await conn.execute(ledger_ddl)
-        await conn.execute(subject_ddl)
-        cur = await conn.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (app_role,))
-        role_exists = await cur.fetchone() is not None
-        ident = sql.Identifier(app_role)
-        cred_lit = sql.Literal(app_credential)
-        if role_exists:
-            stmt = sql.SQL("ALTER ROLE {} WITH LOGIN PASSWORD {}").format(ident, cred_lit)
+        append_role = _parse_role_doc(
+            MongoLedgerStorage.grant_append_only_role_js(
+                f"{app_user}_ledger", database=database, ledger_ids=ledger_ids
+            )
+        )
+        subject_role = _parse_role_doc(
+            MongoSubjectStore.grant_role_js(
+                f"{app_user}_subjects", database=database, collection=subjects_collection
+            )
+        )
+        for role_doc in (append_role, subject_role):
+            role_name = role_doc["role"]
+            info = await db.command({"rolesInfo": role_name})
+            if info.get("roles"):
+                await db.command(
+                    {
+                        "updateRole": role_name,
+                        "privileges": role_doc["privileges"],
+                        "roles": role_doc["roles"],
+                    }
+                )
+            else:
+                await db.command(
+                    {
+                        "createRole": role_name,
+                        "privileges": role_doc["privileges"],
+                        "roles": role_doc["roles"],
+                    }
+                )
+
+        assigned_roles = [
+            {"role": append_role["role"], "db": database},
+            {"role": subject_role["role"], "db": database},
+        ]
+        uinfo = await db.command({"usersInfo": app_user})
+        if uinfo.get("users"):
+            await db.command(
+                {
+                    "updateUser": app_user,
+                    "pwd": app_credential,
+                    "roles": assigned_roles,
+                }
+            )
         else:
-            stmt = sql.SQL("CREATE ROLE {} WITH LOGIN PASSWORD {}").format(ident, cred_lit)
-        await conn.execute(stmt)
-        await conn.execute(append_only_grants)
-        await conn.execute(subject_grants)
+            await db.command(
+                {
+                    "createUser": app_user,
+                    "pwd": app_credential,
+                    "roles": assigned_roles,
+                }
+            )
+    finally:
+        await client.close()
 
 
 async def _run_main() -> None:
@@ -143,20 +191,23 @@ async def _run_main() -> None:
         app_id=os.getenv("PRODUCER_APP_ID", DEFAULT_APP_ID),
         ledger_ids=DEFAULT_LEDGERS,
     )
-    admin_conninfo = os.getenv("ADMIN_PG_CONNINFO", "").strip()
-    if admin_conninfo:
-        app_role = os.getenv("APP_PG_ROLE", "ledger_app").strip()
-        app_credential = os.getenv("APP_PG_PASSWORD", "").strip()
+    admin_uri = os.getenv("ADMIN_MONGO_URI", "").strip()
+    if admin_uri:
+        mongo_db = os.getenv("MONGO_DB", "dapr_ledger").strip()
+        app_user = os.getenv("APP_MONGO_USER", "ledger_app").strip()
+        app_credential = os.getenv("APP_MONGO_PASSWORD", "").strip()
         if not app_credential:
-            raise ValueError("APP_PG_PASSWORD is required when ADMIN_PG_CONNINFO is set")
-        await init_postgres_roles(
-            admin_conninfo=admin_conninfo,
-            app_role=app_role,
+            raise ValueError("APP_MONGO_PASSWORD is required when ADMIN_MONGO_URI is set")
+        await init_mongo_roles(
+            admin_uri=admin_uri,
+            database=mongo_db,
+            app_user=app_user,
             app_credential=app_credential,
-            schema=os.getenv("PG_SCHEMA", "public"),
-            table_prefix=os.getenv("PG_TABLE_PREFIX", "dapr_ledger"),
+            ledger_ids=DEFAULT_LEDGERS,
+            subjects_collection=os.getenv("MONGO_SUBJECTS_COLLECTION", "dapr_ledger_subjects"),
         )
-        result["postgres_role"] = app_role
+        result["mongo_user"] = app_user
+        result["mongo_db"] = mongo_db
     print(json.dumps(result, indent=2), flush=True)
 
 

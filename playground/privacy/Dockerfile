@@ -1,6 +1,6 @@
 FROM python:3.14-slim
 
-ARG DAPR_LEDGER_SPEC="/tmp/dapr-ledger-src[postgres]"
+ARG DAPR_LEDGER_SPEC="/tmp/dapr-ledger-src[mongo]"
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \

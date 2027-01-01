@@ -1,19 +1,22 @@
 name: dapr-ledger-privacy
 
 services:
-  postgres:
-    image: postgres:17-alpine
+  mongo:
+    image: mongo:8.0
     restart: unless-stopped
     ports:
-      - "127.0.0.1:${PRIVACY_PG_PORT:-5433}:5432"
+      - "127.0.0.1:${PRIVACY_MONGO_PORT:-27019}:27017"
     environment:
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: ${PRIVACY_PG_ADMIN_PASSWORD:-privacy-admin-pass}
-      POSTGRES_DB: dapr_ledger
+      MONGO_INITDB_ROOT_USERNAME: ${PRIVACY_MONGO_ADMIN_USER:-root}
+      MONGO_INITDB_ROOT_PASSWORD: ${PRIVACY_MONGO_ADMIN_PASSWORD:-privacy-admin-pass}
     volumes:
-      - playground-privacy-pg:/var/lib/postgresql/data
+      - playground-privacy-mongo:/data/db
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d dapr_ledger"]
+      test:
+        [
+          "CMD-SHELL",
+          "HOME=/tmp XDG_CONFIG_HOME=/tmp XDG_DATA_HOME=/tmp mongosh --norc --quiet -u \"$$MONGO_INITDB_ROOT_USERNAME\" -p \"$$MONGO_INITDB_ROOT_PASSWORD\" --authenticationDatabase admin --eval \"quit(db.adminCommand({ getCmdLineOpts: 1 }).parsed?.security?.authorization === 'enabled' ? 0 : 1)\"",
+        ]
       interval: 3s
       timeout: 3s
       retries: 20
@@ -33,7 +36,7 @@ services:
       context: ../..
       dockerfile: playground/privacy/Dockerfile
       args:
-        DAPR_LEDGER_SPEC: ${DAPR_LEDGER_SPEC:-/tmp/dapr-ledger-src[postgres]}
+        DAPR_LEDGER_SPEC: ${DAPR_LEDGER_SPEC:-/tmp/dapr-ledger-src[mongo]}
     entrypoint: ["python", "/app/init_privacy.py"]
     restart: "no"
     read_only: true
@@ -48,16 +51,17 @@ services:
       KEK_DIR: /data/keys/keks
       ALLOWLIST_PATH: /data/config/allowlist.json
       CHECKPOINT_DIR: /data/checkpoint-store
-      ADMIN_PG_CONNINFO: postgresql://postgres:${PRIVACY_PG_ADMIN_PASSWORD:-privacy-admin-pass}@postgres:5432/dapr_ledger
-      APP_PG_ROLE: ${PRIVACY_PG_APP_ROLE:-ledger_app}
-      APP_PG_PASSWORD: ${PRIVACY_PG_APP_PASSWORD:-privacy-app-pass}
+      ADMIN_MONGO_URI: mongodb://${PRIVACY_MONGO_ADMIN_USER:-root}:${PRIVACY_MONGO_ADMIN_PASSWORD:-privacy-admin-pass}@mongo:27017/?authSource=admin
+      MONGO_DB: ${PRIVACY_MONGO_DB:-dapr_ledger}
+      APP_MONGO_USER: ${PRIVACY_MONGO_APP_USER:-ledger_app}
+      APP_MONGO_PASSWORD: ${PRIVACY_MONGO_APP_PASSWORD:-privacy-app-pass}
     volumes:
       - playground-privacy-keys:/data/keys
       - playground-privacy-public-keys:/data/public-keys
       - playground-privacy-config:/data/config
       - playground-privacy-checkpoints:/data/checkpoint-store
     depends_on:
-      postgres:
+      mongo:
         condition: service_healthy
 
   checkpoint-receiver:
@@ -175,7 +179,7 @@ services:
       context: ../..
       dockerfile: playground/privacy/Dockerfile
       args:
-        DAPR_LEDGER_SPEC: ${DAPR_LEDGER_SPEC:-/tmp/dapr-ledger-src[postgres]}
+        DAPR_LEDGER_SPEC: ${DAPR_LEDGER_SPEC:-/tmp/dapr-ledger-src[mongo]}
     read_only: true
     cap_drop:
       - ALL
@@ -184,7 +188,8 @@ services:
     tmpfs:
       - /tmp
     environment:
-      PG_CONNINFO: postgresql://${PRIVACY_PG_APP_ROLE:-ledger_app}:${PRIVACY_PG_APP_PASSWORD:-privacy-app-pass}@postgres:5432/dapr_ledger
+      MONGO_URI: mongodb://${PRIVACY_MONGO_APP_USER:-ledger_app}:${PRIVACY_MONGO_APP_PASSWORD:-privacy-app-pass}@mongo:27017/${PRIVACY_MONGO_DB:-dapr_ledger}?authSource=${PRIVACY_MONGO_DB:-dapr_ledger}
+      MONGO_DB: ${PRIVACY_MONGO_DB:-dapr_ledger}
       DAPR_HTTP_URL: http://producer-dapr:3500
       DAPR_APP_ID: ${PRODUCER_APP_ID:-privacy-demo}
       DAPR_PUBSUB_NAME: ${DAPR_PUBSUB_NAME:-pubsub}
@@ -201,7 +206,7 @@ services:
     depends_on:
       init-keys:
         condition: service_completed_successfully
-      postgres:
+      mongo:
         condition: service_healthy
       producer-dapr:
         condition: service_started
@@ -209,7 +214,7 @@ services:
         condition: service_started
 
 volumes:
-  playground-privacy-pg:
+  playground-privacy-mongo:
   playground-privacy-keys:
   playground-privacy-public-keys:
   playground-privacy-config:

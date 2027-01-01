@@ -45,7 +45,8 @@ detect_compose() {
 
 read -r -a COMPOSE_CMD <<< "$(detect_compose)"
 RECEIVER_PORT="${PRIVACY_RECEIVER_PORT:-8150}"
-PG_PORT="${PRIVACY_PG_PORT:-5433}"
+MONGO_PORT="${PRIVACY_MONGO_PORT:-27019}"
+MONGO_DB="${PRIVACY_MONGO_DB:-dapr_ledger}"
 
 cleanup() {
   if [ "${TEARDOWN}" -eq 1 ]; then
@@ -90,7 +91,8 @@ Next commands to try:
   ${COMPOSE_CMD[*]} run --rm demo list-streams --ledger user_profiles
   ${COMPOSE_CMD[*]} run --rm demo verify-worm
   ${COMPOSE_CMD[*]} run --rm demo test-append-only
-  psql "postgresql://postgres:${PRIVACY_PG_ADMIN_PASSWORD:-privacy-admin-pass}@127.0.0.1:${PG_PORT}/dapr_ledger" \\
-    -c "SELECT ledger_id, stream_key, version, actor, notes, payload FROM dapr_ledger_entries;"
+  ${COMPOSE_CMD[*]} exec mongo mongosh -u "${PRIVACY_MONGO_ADMIN_USER:-root}" -p "${PRIVACY_MONGO_ADMIN_PASSWORD:-privacy-admin-pass}" \\
+    --authenticationDatabase admin --quiet "${MONGO_DB}" \\
+    --eval "printjson(db.user_profiles.find().sort({sk:1,v:1}).toArray()); printjson(db.dapr_ledger_subjects.find().toArray())"
   ${COMPOSE_CMD[*]} down -v
 EOF

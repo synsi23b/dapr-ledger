@@ -1,17 +1,17 @@
 # Privacy & Crypto-Shredding Playground
 
-This self-contained Compose stack exercises the full PII / GDPR **Crypto-Shredding** workflow against real PostgreSQL 17, Redis + Dapr Pub/Sub (`daprio/daprd:1.15.4`), and the hardened `CheckpointReceiver` with an immutable `FileCheckpointStorage` **WORM Stream**.
+This self-contained Compose stack exercises the full PII / GDPR **Crypto-Shredding** workflow against real MongoDB 8.0, Redis + Dapr Pub/Sub (`daprio/daprd:1.15.4`), and the hardened `CheckpointReceiver` with an immutable `FileCheckpointStorage` **WORM Stream**.
 
 Do not use these playground values in production. This stack uses `AUTH_MODE=insecure-headers`, `DAPR_LEDGER_INSECURE_DEV=1`, and local KEK files strictly for local testing.
 
 ## Components
 
-- `postgres` (`postgres:17-alpine`, `127.0.0.1:5433`): stores append-only `dapr_ledger_entries` / `dapr_ledger_snapshots`, mutable heads/cursors, and the mutable `dapr_ledger_subjects` table.
+- `mongo` (`mongo:8.0`, `127.0.0.1:27019`): stores append-only `user_profiles`, `user_vault`, `app_config` (plus `*__snapshots`), mutable `dapr_ledger_stream_heads` / `dapr_ledger_pub_cursors`, and the mutable `dapr_ledger_subjects` collection.
 - `redis` (`redis:7.4-alpine`): Dapr Pub/Sub broker.
-- `init-keys` ([`init_privacy.py`](init_privacy.py)): generates the ES256 keypair, `allowlist.json` (for `user_profiles`, `user_vault`, and `app_config`), two 32-byte AES-256 KEK files (`kek-v1.bin`, `kek-v2.bin`), creates PostgreSQL tables, and grants the least-privilege `ledger_app` role (`DELETE` / `UPDATE` allowed *only* on `dapr_ledger_subjects`).
+- `init-keys` ([`init_privacy.py`](init_privacy.py)): generates the ES256 keypair, `allowlist.json` (for `user_profiles`, `user_vault`, and `app_config`), two 32-byte AES-256 KEK files (`kek-v1.bin`, `kek-v2.bin`), creates MongoDB indexes, and grants the least-privilege `ledger_app` user (`ledger_app_ledger`: `find`/`insert` on ledger collections and `find`/`insert`/`update` on heads/cursors; `ledger_app_subjects`: `find`/`insert`/`update`/`remove` *only* on `dapr_ledger_subjects`).
 - `checkpoint-receiver` & `checkpoint-dapr`: verifies entries and writes immutable checkpoints to `/data/checkpoint-store/checkpoints.jsonl`. Dashboard runs at `http://127.0.0.1:8150/dashboard` (click **Auth** -> **Dev Headers**, e.g. `X-Actor: dev`).
 - `producer-dapr` (`127.0.0.1:3550`): producer Dapr sidecar for Pub/Sub publishing.
-- `demo` (`profiles: ["demo"]`, [`demo.py`](demo.py)): connects as `ledger_app` using `PostgresLedgerStorage(..., auto_create_tables=False)` and `PostgresSubjectStore(..., auto_create_tables=False)`.
+- `demo` (`profiles: ["demo"]`, [`demo.py`](demo.py)): connects as `ledger_app` using `MongoLedgerStorage(..., auto_create_indexes=False)` and `MongoSubjectStore(..., auto_create_indexes=False)`.
 
 ## Quickstart (automated 7-step walkthrough)
 
@@ -23,8 +23,8 @@ cd playground/privacy
 
 The `walkthrough` command:
 1. Appends entries across `user_profiles` (`encrypt_fields`), `user_vault` (`encrypt_payload=True`), and `app_config` (`config_ledger()`), flushes via Dapr Pub/Sub, and waits for all 5 WORM checkpoints.
-2. Reads decrypted entries and asserts zero plaintext PII appears in `dapr_ledger_entries` or `checkpoints.jsonl`.
-3. Attempts `DELETE FROM dapr_ledger_entries` as `ledger_app` and confirms PostgreSQL blocks it with `InsufficientPrivilege`.
+2. Reads decrypted entries and asserts zero plaintext PII appears in `user_profiles` / `user_vault` / `app_config` or `checkpoints.jsonl`.
+3. Attempts `delete_many` and `update_many` on `user_profiles` as `ledger_app` and confirms MongoDB blocks both with `OperationFailure` (code `13`, Unauthorized).
 4. Calls `rename_subject("alice@example.com", "alice.new@example.com")` (store-only, continuous history, no new entry).
 5. Runs **Epoch Cutover** on `user_vault` (`<subject_id>.e2`) via `Reconciler` + `FileWormReader` and verifies `"epoch_cutover"` remains unencrypted alongside `"_enc"` while `user_profiles` stays untouched.
 6. Calls `erase("alice.new@example.com")` and `erase("admin@corp.example")`, verifying app reads return `None`, auditor reads (`by_subject_id=True`) show `[REDACTED]` + opaque UUIDs, `app_config` stays readable, and `bob@example.com` is unaffected.
@@ -51,14 +51,22 @@ docker compose run --rm demo test-append-only
 
 To test KEK rotation (wrapping new DEKs under `v2` while still unwrapping legacy `v1` DEKs), set `ACTIVE_KEK_VERSION=v2` when invoking `demo`.
 
-## Inspecting PostgreSQL Directly
+## Inspecting MongoDB Directly
 
 ```bash
-psql "postgresql://postgres:privacy-admin-pass@127.0.0.1:5433/dapr_ledger" \
-  -c "SELECT ledger_id, stream_key, version, actor, notes, payload FROM dapr_ledger_entries ORDER BY ledger_id, stream_key, version;"
+docker compose exec mongo mongosh -u root -p privacy-admin-pass \
+  --authenticationDatabase admin --quiet dapr_ledger \
+  --eval 'printjson(db.user_profiles.find().sort({sk: 1, v: 1}).toArray())'
 
-psql "postgresql://postgres:privacy-admin-pass@127.0.0.1:5433/dapr_ledger" \
-  -c "SELECT subject_id, external_id, stream_epochs FROM dapr_ledger_subjects;"
+docker compose exec mongo mongosh -u root -p privacy-admin-pass \
+  --authenticationDatabase admin --quiet dapr_ledger \
+  --eval 'printjson(db.dapr_ledger_subjects.find().toArray())'
+```
+
+Or connect from the host on port `27019`:
+
+```bash
+mongosh "mongodb://root:privacy-admin-pass@127.0.0.1:27019/dapr_ledger?authSource=admin"
 ```
 
 ## Cleanup

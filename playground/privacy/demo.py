@@ -25,7 +25,7 @@ from dapr_ledger import (
     create_privacy_manager,
     verify_worm_jsonl,
 )
-from dapr_ledger.postgres import PostgresLedgerStorage
+from dapr_ledger.mongo import MongoLedgerStorage
 from dapr_ledger.signing import SignerKeyResolver
 
 DEFAULT_APP_ID = "privacy-demo"
@@ -140,65 +140,68 @@ async def _wait_for_worm_count(
     raise TimeoutError(f"Timed out waiting for {expected_count} WORM checkpoints in {path}")
 
 
-async def _inspect_postgres_raw(
-    storage: PostgresLedgerStorage,
+async def _inspect_mongo_raw(
+    storage: MongoLedgerStorage,
     checkpoint_dir: Path,
+    *,
+    subjects_collection: str = "dapr_ledger_subjects",
 ) -> dict[str, Any]:
-    from psycopg import sql
-
-    pool = await storage.get_pool()
-    entries_tbl = sql.Identifier(storage.schema, storage.entries_table)
-    subjects_tbl = sql.Identifier(storage.schema, f"{storage.table_prefix}_subjects")
-    async with pool.connection() as conn:
-        cur = await conn.execute(
-            sql.SQL(
-                "SELECT ledger_id, stream_key, version, actor, notes, payload "
-                "FROM {} ORDER BY ledger_id, stream_key, version"
-            ).format(entries_tbl)
-        )
-        entry_rows = await cur.fetchall()
-        cur = await conn.execute(
-            sql.SQL(
-                "SELECT subject_id, external_id, stream_epochs FROM {} ORDER BY external_id"
-            ).format(subjects_tbl)
-        )
-        subject_rows = await cur.fetchall()
-
-    entries = [
-        {
-            "ledger_id": r[0],
-            "stream_key": r[1],
-            "version": r[2],
-            "actor": r[3],
-            "notes": r[4],
-            "payload": r[5],
-        }
-        for r in entry_rows
-    ]
+    entries: list[dict[str, Any]] = []
+    for lid in ALL_LEDGERS:
+        docs = await storage.database[lid].find({}, sort=[("sk", 1), ("v", 1)]).to_list(length=None)
+        for doc in docs:
+            entries.append(
+                {
+                    "ledger_id": lid,
+                    "stream_key": doc.get("sk", doc.get("stream_key")),
+                    "version": doc.get("v", doc.get("version")),
+                    "actor": doc.get("act", doc.get("actor")),
+                    "notes": doc.get("n", doc.get("notes")),
+                    "payload": doc.get("p", doc.get("payload")),
+                }
+            )
+    subject_docs = (
+        await storage.database[subjects_collection]
+        .find({}, sort=[("external_id", 1)])
+        .to_list(length=None)
+    )
     subjects = [
-        {"subject_id": r[0], "external_id": r[1], "stream_epochs": r[2]} for r in subject_rows
+        {
+            "subject_id": doc.get("subject_id"),
+            "external_id": doc.get("external_id"),
+            "stream_epochs": {
+                e["ledger_id"]: e["stream_key"] for e in (doc.get("stream_epochs") or ())
+            },
+        }
+        for doc in subject_docs
     ]
     worm_text = _read_worm_text(checkpoint_dir)
     return {
         "entries": entries,
         "subjects": subjects,
-        "plaintext_leaks_in_entries": _find_markers(json.dumps(entries)),
+        "plaintext_leaks_in_entries": _find_markers(json.dumps(entries, default=_json_default)),
         "plaintext_leaks_in_worm": _find_markers(worm_text),
     }
 
 
-async def _test_append_only_role(storage: PostgresLedgerStorage) -> bool:
-    import psycopg
-    from psycopg import sql
+async def _test_append_only_role(storage: MongoLedgerStorage) -> bool:
+    from pymongo.errors import OperationFailure
 
-    pool = await storage.get_pool()
-    entries_tbl = sql.Identifier(storage.schema, storage.entries_table)
-    try:
-        async with pool.connection() as conn:
-            await conn.execute(sql.SQL("DELETE FROM {} WHERE version >= 1").format(entries_tbl))
-    except psycopg.errors.InsufficientPrivilege:
-        return True
-    raise RuntimeError("Least-privilege role was unexpectedly allowed to DELETE ledger entries")
+    col = storage.database[PROFILES_LEDGER]
+    for label, op in (
+        ("delete_many", lambda: col.delete_many({"v": {"$gte": 1}})),
+        ("update_many", lambda: col.update_many({"v": {"$gte": 1}}, {"$set": {"n": "tampered"}})),
+    ):
+        try:
+            await op()
+        except OperationFailure as exc:
+            if exc.code == 13:
+                continue
+            raise
+        raise RuntimeError(
+            f"Least-privilege role was unexpectedly allowed to run {label} on ledger entries"
+        )
+    return True
 
 
 def _require_check(condition: bool, message: str) -> None:
@@ -455,7 +458,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ls.add_argument("--ledger", choices=ALL_LEDGERS, default=PROFILES_LEDGER)
     p_ls.add_argument("--raw", action="store_true")
 
-    sub.add_parser("inspect-raw", help="Inspect raw PostgreSQL tables and check WORM leaks")
+    sub.add_parser("inspect-raw", help="Inspect raw MongoDB collections and check WORM leaks")
 
     p_rn = sub.add_parser("rename", help="Rename a subject external_id (store-only)")
     p_rn.add_argument("--old", required=True)
@@ -473,7 +476,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sh.add_argument("--by-subject-id", action="store_true")
 
     sub.add_parser("verify-worm", help="Verify WORM checkpoints.jsonl offline")
-    sub.add_parser("test-append-only", help="Confirm ledger_app cannot DELETE ledger entries")
+    sub.add_parser(
+        "test-append-only", help="Confirm ledger_app cannot delete or update ledger entries"
+    )
     return parser
 
 
@@ -481,10 +486,11 @@ async def _dispatch_command(
     args: argparse.Namespace,
     *,
     runtime: LedgerRuntime,
-    storage: PostgresLedgerStorage,
+    storage: MongoLedgerStorage,
     privacy: PrivacyManager,
     public_key_path: Path,
     checkpoint_dir: Path,
+    subjects_collection: str = "dapr_ledger_subjects",
 ) -> Any:
     profiles, vault, config = register_ledgers(runtime)
     ledgers = {PROFILES_LEDGER: profiles, VAULT_LEDGER: vault, CONFIG_LEDGER: config}
@@ -497,7 +503,9 @@ async def _dispatch_command(
             public_key_path=public_key_path,
             checkpoint_dir=checkpoint_dir,
             wait_for_worm=lambda n: _wait_for_worm_count(checkpoint_dir, n),
-            inspect_raw=lambda: _inspect_postgres_raw(storage, checkpoint_dir),
+            inspect_raw=lambda: _inspect_mongo_raw(
+                storage, checkpoint_dir, subjects_collection=subjects_collection
+            ),
             test_append_only=lambda: _test_append_only_role(storage),
         )
     if cmd == "write-user":
@@ -537,7 +545,9 @@ async def _dispatch_command(
     if cmd == "list-streams":
         return await ledgers[args.ledger].list_streams(decrypt=not args.raw)
     if cmd == "inspect-raw":
-        return await _inspect_postgres_raw(storage, checkpoint_dir)
+        return await _inspect_mongo_raw(
+            storage, checkpoint_dir, subjects_collection=subjects_collection
+        )
     if cmd == "rename":
         sid = await privacy.rename_subject(args.old, args.new)
         return {"old": args.old, "new": args.new, "subject_id": sid}
@@ -578,9 +588,13 @@ async def _async_main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
 
-    conninfo = os.getenv("PG_CONNINFO", "").strip()
-    if not conninfo:
-        raise ValueError("PG_CONNINFO is required")
+    from pymongo import AsyncMongoClient
+
+    mongo_uri = os.getenv("MONGO_URI", "").strip()
+    if not mongo_uri:
+        raise ValueError("MONGO_URI is required")
+    mongo_db = os.getenv("MONGO_DB", "dapr_ledger").strip()
+    subjects_collection = os.getenv("MONGO_SUBJECTS_COLLECTION", "dapr_ledger_subjects").strip()
     dapr_http_url = os.getenv("DAPR_HTTP_URL", "http://producer-dapr:3500").rstrip("/")
     app_id = os.getenv("DAPR_APP_ID", DEFAULT_APP_ID)
     pubsub = os.getenv("DAPR_PUBSUB_NAME", "pubsub")
@@ -596,14 +610,15 @@ async def _async_main(argv: list[str] | None = None) -> int:
     if args.command in ("walkthrough", "write-user", "write-config", "cutover"):
         await _wait_for_dapr(dapr_http_url)
 
-    storage = PostgresLedgerStorage(
-        conninfo,
-        schema=os.getenv("PG_SCHEMA", "public"),
-        table_prefix=os.getenv("PG_TABLE_PREFIX", "dapr_ledger"),
-        auto_create_tables=False,
-    )
+    client: AsyncMongoClient[dict[str, Any]] = AsyncMongoClient(mongo_uri)
+    storage = MongoLedgerStorage(client[mongo_db], auto_create_indexes=False)
     wrapper = load_key_wrapper(kek_dir, active_version=active_kek)
-    privacy = create_privacy_manager(storage, key_wrapper=wrapper, auto_create_tables=False)
+    privacy = create_privacy_manager(
+        storage,
+        key_wrapper=wrapper,
+        collection=subjects_collection,
+        auto_create_indexes=False,
+    )
     signer = LocalSigner(key_path)
     publisher = DaprEventPublisher(dapr_http_url=dapr_http_url, pubsub_name=pubsub)
     runtime = LedgerRuntime.create(
@@ -625,6 +640,7 @@ async def _async_main(argv: list[str] | None = None) -> int:
             privacy=privacy,
             public_key_path=public_key_path,
             checkpoint_dir=checkpoint_dir,
+            subjects_collection=subjects_collection,
         )
         _print_json(output)
         if args.command == "verify-worm" and not output.valid:
@@ -634,7 +650,7 @@ async def _async_main(argv: list[str] | None = None) -> int:
         await runtime.close()
         await privacy.close()
         await publisher.close()
-        await storage.close()
+        await client.close()
 
 
 def main(argv: list[str] | None = None) -> None:
