@@ -2079,6 +2079,19 @@ class TestPrivacyLedgerEndToEnd(unittest.IsolatedAsyncioTestCase):
                 notes="stale retry e2",
                 extra_payload={"user_id": f"{sid}.e2", "email": "grace@example.com"},
             )
+        # Direct commit_epoch_cutover with stale previous_stream_key also fails activation guard.
+        with self.assertRaisesRegex(ValueError, "active stream is"):
+            await led.commit_epoch_cutover(
+                {
+                    "user_id": f"{sid}.e2",
+                    "email": "grace@example.com",
+                    "epoch_cutover": {"previous_stream_key": sid},
+                },
+                raw_stream_key=f"{sid}.e2",
+                base_subject_id=sid,
+                actor="admin",
+                notes="stale direct commit e2",
+            )
         rec = await self.pm.lookup_subject("grace@example.com")
         assert rec is not None
         self.assertEqual(rec.active_stream_key("users"), f"{sid}.e3")
