@@ -13,7 +13,6 @@ import time
 from collections import OrderedDict
 from collections.abc import (
     AsyncIterator,
-    Awaitable,
     Callable,
     Hashable,
     Iterable,
@@ -602,7 +601,7 @@ def parse_incident_key_parts(
     if not found or not raw_ts or not inc_id:
         return None
     if _KEY_CANONICAL_TS_RE.fullmatch(raw_ts) is not None:
-        return canonical_incident_timestamp(raw_ts), inc_id, sep not in inc_id
+        return canonical_incident_timestamp(raw_ts), inc_id, sep not in inc_id and "%" not in inc_id
     return raw_ts, inc_id, False
 
 
@@ -728,24 +727,6 @@ def anchor_violations(
     return list(dict.fromkeys([*forks, *rollbacks]))
 
 
-async def find_first_present_versions(
-    items: list[tuple[Any, int, int]],
-    probe_batch: Callable[[list[tuple[Any, int]]], Awaitable[list[bool]]],
-) -> list[tuple[Any, int]]:
-    """Probe hi for each (item, lo, hi) and binary-search earliest present version in [lo, hi]."""
-    hi_hits = await probe_batch([(item, hi) for item, _, hi in items])
-    bounds = [[item, lo, hi] for (item, lo, hi), ok in zip(items, hi_hits, strict=True) if ok]
-    while pending := [b for b in bounds if b[1] < b[2]]:
-        mids = [(b[1] + b[2]) // 2 for b in pending]
-        present = await probe_batch([(b[0], m) for b, m in zip(pending, mids, strict=True)])
-        for b, m, ok in zip(pending, mids, present, strict=True):
-            if ok:
-                b[2] = m
-            else:
-                b[1] = m + 1
-    return [(b[0], b[1]) for b in bounds]
-
-
 def merge_batch_stream_issues(report: Any, batch: Any, stream_report_cls: type[Any]) -> Any:
     """Fold parse, misplaced, and orphan stream_issues into a WormVerificationReport."""
     extra_global = [*batch.parse_issues, *batch.misplaced_issues]
@@ -770,7 +751,29 @@ def merge_batch_stream_issues(report: Any, batch: Any, stream_report_cls: type[A
             "valid": ok,
             "total_records": report.total_records + len(extra_global),
             "corrupted_records": report.corrupted_records + batch.corrupted_count,
+            "total_streams": len(upd),
             "streams": upd,
             "global_issues": [*extra_global, *report.global_issues],
         }
     )
+
+
+def epoch_cutover_genesis_matches(history: Sequence[Any], expected_cutover: Any) -> bool:
+    """Return True when history is a single v1 genesis carrying expected_cutover."""
+    if len(history) != 1 or history[0].version != 1:
+        return False
+    payload = history[0].payload
+    if isinstance(payload, Mapping):
+        return payload.get("epoch_cutover") == expected_cutover
+    return getattr(payload, "epoch_cutover", None) == expected_cutover
+
+
+def validation_errors_in_redacted_paths(exc: Any, redacted_paths: Sequence[str]) -> bool:
+    """Return True when every Pydantic ValidationError loc falls under a redacted path."""
+    if not redacted_paths:
+        return False
+    if "" in redacted_paths:
+        return True
+    prefixes = tuple(tuple(p.split(".")) for p in redacted_paths)
+    errs = exc.errors()
+    return bool(errs) and all(any(e["loc"][: len(pfx)] == pfx for pfx in prefixes) for e in errs)

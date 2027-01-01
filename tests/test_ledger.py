@@ -2292,6 +2292,49 @@ class TestBestEffortAppend(unittest.IsolatedAsyncioTestCase):
                         await verifier.get_latest("z")
                 self.assertIn("rollback:known_v2_got_empty", ctx.exception.reasons)
 
+    async def test_stream_verifier_verify_all_drops_docs(self) -> None:
+        from dapr_ledger.publisher import NullPublisher
+
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = InMemoryLedgerStorage()
+            signer = LocalSigner(Path(tmp) / "k.pem")
+            resolver = LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
+            writer = Ledger(
+                app_id="app",
+                ledger_id="orders",
+                stream_key="sk",
+                storage=storage,
+                signer=signer,
+                publisher=NullPublisher(),
+            )
+            e1 = await writer.append({"sk": "s1", "n": 1}, actor="alice", notes="v1")
+            e2 = await writer.append({"sk": "s2", "n": 2}, actor="alice", notes="v2")
+
+            verifier = StreamVerifier(
+                storage, app_id="app", ledger_id="orders", key_resolver=resolver
+            )
+            rows = await verifier._verify_all_entries(include_docs=False)
+            self.assertEqual([s.stream_key for s, _, _ in rows], ["s1", "s2"])
+            self.assertTrue(all(docs == [] for _, docs, _ in rows))
+            self.assertTrue(all(s.status == "valid" for s, _, _ in rows))
+            self.assertEqual(verifier.known_heads["s1"], (1, e1.entry_hash))
+            self.assertEqual(verifier.verified_heads["s2"], (1, e2.entry_hash))
+
+            verifier2 = StreamVerifier(
+                storage, app_id="app", ledger_id="orders", key_resolver=resolver
+            )
+            seen_kwargs: list[dict[str, Any]] = []
+            orig = verifier2._verify_all_entries
+
+            async def _spy(*args: Any, **kwargs: Any):
+                seen_kwargs.append(kwargs)
+                return await orig(*args, **kwargs)
+
+            with patch.object(verifier2, "_verify_all_entries", side_effect=_spy):
+                summaries = await verifier2.verify_all()
+            self.assertEqual([s.stream_key for s in summaries], ["s1", "s2"])
+            self.assertEqual(seen_kwargs, [{"include_docs": False}])
+
 
 if __name__ == "__main__":
     unittest.main()

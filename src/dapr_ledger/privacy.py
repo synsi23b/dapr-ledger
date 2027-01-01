@@ -515,6 +515,7 @@ class UnprotectedEntry:
     doc: dict[str, Any]
     shredded_subject_ids: tuple[str, ...]
     privacy_error: str | None
+    redacted_payload_paths: tuple[str, ...] = ()
 
 
 class PrivacyManager:
@@ -634,9 +635,9 @@ class PrivacyManager:
         base: str | None,
         red: Any,
         tol: bool,
-    ) -> tuple[dict[str, Any], list[str], str | None]:
+    ) -> tuple[dict[str, Any], list[str], list[str], str | None]:
         clones: dict[tuple[str, ...], dict[str, Any]] = {(): dict(data)}
-        shredded, err_out = [], None
+        shredded, redacted_paths, err_out = [], [], None
         for path, tok in found:
             val, ss, err = await self._dec_cached(
                 tok, recs, cache, _join_aad(base, path), False, tol
@@ -646,9 +647,10 @@ class PrivacyManager:
                 continue
             if ss is not None:
                 shredded.append(ss)
+                redacted_paths.append(path)
                 val = red
             _set_cloned(clones, path.split("."), val)
-        return clones[()], shredded, err_out
+        return clones[()], shredded, redacted_paths, err_out
 
     async def encrypt_text(
         self, subject: str, plaintext: str, *, by_subject_id: bool = False, aad: _Aad = None
@@ -748,8 +750,11 @@ class PrivacyManager:
             stored_sk = rec.active_stream_key(lid)
         if sk_f in pl:
             pv = pl[sk_f]
-            bad = not isinstance(pv, str) or normalize_external_id(pv) != rec.external_id
-            if exp and raw_st is None and bad:
+            if (
+                exp
+                and raw_st is None
+                and (not isinstance(pv, str) or normalize_external_id(pv) != rec.external_id)
+            ):
                 raise ValueError(f"payload[{sk_f!r}] must match stream_key")
             pl[sk_f] = rec.subject_id
         return rec, stored_sk, rec.external_id
@@ -841,13 +846,17 @@ class PrivacyManager:
                     res["notes"] = p.redacted_text
                 elif not err:
                     res["notes"] = val
-            pl, p_sh, p_err = await self._unprotect_pl(
+            pl, p_sh, p_red, p_err = await self._unprotect_pl(
                 p, doc.get("payload"), recs, cache, base, bs, stream_key_field, tolerant
             )
             sh.extend(p_sh)
             if "payload" in doc:
                 res["payload"] = pl
-            out.append(UnprotectedEntry(res, tuple(dict.fromkeys(sh)), p_err or err))
+            out.append(
+                UnprotectedEntry(
+                    res, tuple(dict.fromkeys(sh)), p_err or err, tuple(dict.fromkeys(p_red))
+                )
+            )
         return out
 
     async def _unprotect_pl(
@@ -860,14 +869,16 @@ class PrivacyManager:
         bs: str | None,
         sk_f: str,
         tol: bool,
-    ) -> tuple[Any, list[str], str | None]:
-        out, sh, err = pl, list[str](), None
+    ) -> tuple[Any, list[str], list[str], str | None]:
+        out, sh, red_paths, err = pl, list[str](), list[str](), None
         if p.encrypt_payload and isinstance(pl, dict) and (et := _split_token(pl.get("_enc"))):
             val, ss, err = await self._dec_cached(
                 et, recs, cache, _join_aad(base, "payload"), False, tol
             )
             if not err:
-                sh.extend((ss,) if ss else ())
+                if ss is not None:
+                    sh.append(ss)
+                    red_paths.append("")
                 out = _apply_env(pl, val, ss is not None, p.redacted_value)
         elif (
             p.encrypt_fields
@@ -875,13 +886,13 @@ class PrivacyManager:
             and (found := _collect_tokens(pl, p.encrypt_fields))
         ):
             pfx = None if base is None else f"{base}payload."
-            out, sh, err = await self._dec_fields(
+            out, sh, red_paths, err = await self._dec_fields(
                 pl, found, recs, cache, pfx, p.redacted_value, tol
             )
         if bs is not None and bs in recs and isinstance(out, dict) and out.get(sk_f) == bs:
             out = dict(out) if out is pl else out
             out[sk_f] = recs[bs].external_id
-        return out, sh, err
+        return out, sh, red_paths, err
 
 
 async def resolve_cutover_stream_key(

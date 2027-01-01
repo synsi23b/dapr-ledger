@@ -1210,6 +1210,24 @@ class TestReceiverListIncidents(unittest.IsolatedAsyncioTestCase):
             ),
             ("2026-12-01T12:00:00Z", "a", True),
         )
+        # Percent-encoded IDs are marked inexact so they are hydrated before sorting/cursors
+        self.assertEqual(
+            parse_incident_key_parts(
+                "cp:incident:2026-12-01T12-00-00Z:a%3Ad",
+                prefix="cp:incident:",
+                sep=":",
+            ),
+            ("2026-12-01T12:00:00Z", "a%3Ad", False),
+        )
+        self.assertEqual(
+            parse_incident_key_parts(
+                "incidents/2026-12-01T12-00-00Z_a%3Ad.json",
+                prefix="incidents/",
+                sep="_",
+                suffix=".json",
+            ),
+            ("2026-12-01T12:00:00Z", "a%3Ad", False),
+        )
 
         # build_cached_incident_index handles TTL tombstone and unparseable key
         cache: BoundedLRUMap[str, IncidentCacheValue] = BoundedLRUMap(max_entries=4)
