@@ -955,3 +955,77 @@ class TestFinding11RecursionAndValidationBounds(unittest.IsolatedAsyncioTestCase
             self.assertRaises(StorageUnavailableError),
         ):
             await client.get_halt("app1", "orders", "s1")
+
+
+class TestFinding12FastApiAndLiveStatsBounds(unittest.TestCase):
+    def test_mount_dapr_pubsub_rejects_bad_max_bytes_and_huge_content_length(self) -> None:
+        import importlib.util
+
+        from dapr_ledger.fastapi import mount_dapr_pubsub
+
+        if importlib.util.find_spec("fastapi") is None:
+            self.skipTest("fastapi not installed")
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        class _OkHandler:
+            async def handle_bytes(self, _raw: bytes) -> Any:
+                return type("R", (), {"action": "SUCCESS"})()
+
+        for bad in (float("nan"), float("inf"), True, 0):
+            with self.assertRaises(ValueError):
+                mount_dapr_pubsub(
+                    FastAPI(),
+                    _OkHandler(),
+                    app_api_token="tok",
+                    max_event_bytes=bad,  # type: ignore[arg-type]
+                )
+
+        app = FastAPI()
+        configs = mount_dapr_pubsub(app, _OkHandler(), app_api_token="tok", max_event_bytes=16)
+        client = TestClient(app)
+        resp = client.post(
+            configs[0]["route"],
+            content=b"{}",
+            headers={"dapr-api-token": "tok", "content-length": "9" * 5000},
+        )
+        self.assertEqual(resp.status_code, 413)
+
+    def test_live_stats_validates_numbers_and_samples_clock_under_lock(self) -> None:
+        from datetime import UTC, datetime
+
+        from dapr_ledger.reference.stats import LiveStatsCollector
+
+        for bad in (float("nan"), float("inf"), True, 0):
+            with self.assertRaises(ValueError):
+                LiveStatsCollector(rolling_window_size=bad)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                LiveStatsCollector(max_ledgers=bad)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                LiveStatsCollector(max_sources_per_ledger=bad)  # type: ignore[arg-type]
+
+        lock_held: list[bool] = []
+        collector_holder: list[LiveStatsCollector] = []
+
+        def _mono() -> float:
+            if collector_holder:
+                lock_held.append(collector_holder[0]._lock.locked())
+            return 10.0
+
+        def _wall() -> datetime:
+            if collector_holder:
+                lock_held.append(collector_holder[0]._lock.locked())
+            return datetime(2026, 1, 1, tzinfo=UTC)
+
+        collector = LiveStatsCollector(monotonic_clock=_mono, wall_clock=_wall)
+        collector_holder.append(collector)
+        for bad_ms in (float("nan"), float("inf"), True):
+            with self.assertRaises(ValueError):
+                collector.record(bad_ms)  # type: ignore[arg-type]
+        for bad_pts in (float("nan"), True, 0):
+            with self.assertRaises(ValueError):
+                collector.snapshot(max_points=bad_pts)  # type: ignore[arg-type]
+
+        collector.record(1.5, outcome="written", app_id="a", ledger_id="l", source="s")
+        collector.snapshot(max_points=5)
+        self.assertEqual(lock_held, [True, True, True])
