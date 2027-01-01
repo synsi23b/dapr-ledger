@@ -234,7 +234,12 @@ class FailClosedReloader(Generic[T]):
         self._fingerprint = fingerprint
         self._loader = loader
         iv = reload_interval_seconds
-        if iv is not None and (not math.isfinite(iv) or iv < 0):
+        if iv is not None and (
+            isinstance(iv, bool)
+            or not isinstance(iv, (int, float))
+            or not math.isfinite(iv)
+            or iv < 0
+        ):
             raise ValueError("reload_interval_seconds must be finite and >= 0 or None")
         self._reload_interval_seconds = iv
         self._clock = clock
@@ -739,3 +744,33 @@ async def find_first_present_versions(
             else:
                 b[1] = m + 1
     return [(b[0], b[1]) for b in bounds]
+
+
+def merge_batch_stream_issues(report: Any, batch: Any, stream_report_cls: type[Any]) -> Any:
+    """Fold parse, misplaced, and orphan stream_issues into a WormVerificationReport."""
+    extra_global = [*batch.parse_issues, *batch.misplaced_issues]
+    if not extra_global and not batch.stream_issues:
+        return report
+    seen = {(s.app_id, s.ledger_id, s.stream_key) for s in report.streams}
+    upd = [
+        s.model_copy(update={"valid": False, "issues": [*s.issues, *e]})
+        if (e := batch.stream_issues.get((s.app_id, s.ledger_id, s.stream_key)))
+        else s
+        for s in report.streams
+    ] + [
+        stream_report_cls(
+            app_id=a, ledger_id=ldg, stream_key=sk, valid=False, record_count=0, issues=list(e)
+        )
+        for (a, ldg, sk), e in sorted(batch.stream_issues.items())
+        if (a, ldg, sk) not in seen
+    ]
+    ok = not extra_global and not report.global_issues and all(s.valid for s in upd)
+    return report.model_copy(
+        update={
+            "valid": ok,
+            "total_records": report.total_records + len(extra_global),
+            "corrupted_records": report.corrupted_records + batch.corrupted_count,
+            "streams": upd,
+            "global_issues": [*extra_global, *report.global_issues],
+        }
+    )

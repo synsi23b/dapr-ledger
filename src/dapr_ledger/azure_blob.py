@@ -14,6 +14,7 @@ from dapr_ledger._internal import (
     cache_incident_index_entry,
     close_resources,
     encode_incident_metadata,
+    validate_pos_int,
 )
 from dapr_ledger.errors import (
     BlobAlreadyExistsError,
@@ -141,8 +142,7 @@ class AzureBlobClient:
         concurrency: int = DEFAULT_BLOB_CONCURRENCY,
         caller_name: str = "AzureBlobClient",
     ) -> None:
-        if concurrency < 1:
-            raise ValueError("concurrency must be >= 1")
+        validate_pos_int("concurrency", concurrency)
         self._service, self._credential, self._owns_service = _open_blob_service_client(
             connection_string=connection_string,
             account_url=account_url,

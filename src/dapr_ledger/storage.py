@@ -637,6 +637,7 @@ class BaseCheckpointStorage(ABC):
     async def get_checkpoint(
         self, app_id: str, ledger_id: str, stream_key: str, version: int
     ) -> CheckpointRecord | None:
+        validate_pos_int("version", version)
         raw = await self._raw_get_checkpoint(app_id, ledger_id, stream_key, version)
         if raw is None:
             return None

@@ -6,7 +6,7 @@ import math
 import os
 from collections.abc import AsyncIterator, Callable, Collection, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -74,7 +74,7 @@ class CliConfig:
     """Configuration for the Dapr-attached ledger CLI client."""
 
     dapr_http_url: str = "http://localhost:3500"
-    dapr_api_token: str | None = None
+    dapr_api_token: str | None = field(default=None, repr=False)
     app_id: str = "playground-producer"
     ledger_id: str = "demo_ledger"
     statestore: str = "statestore"
@@ -84,7 +84,7 @@ class CliConfig:
     public_key_export_path: Path | None = None
     receiver_url: str = "http://localhost:8000"
     receiver_actor: str = "ledger-cli"
-    receiver_bearer_token: str | None = None
+    receiver_bearer_token: str | None = field(default=None, repr=False)
     receiver_entra_scope: str | None = None
     receiver_roles: str | None = None
     timeout_seconds: float = 5.0

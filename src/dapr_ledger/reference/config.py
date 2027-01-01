@@ -92,7 +92,7 @@ class ReferenceConfig:
     """Centralized startup configuration and adapter builders for the reference server."""
 
     storage_backend: str = "memory"
-    azure_connection_string: str | None = None
+    azure_connection_string: str | None = field(default=None, repr=False)
     azure_account_url: str | None = None
     checkpoints_container: str = "checkpoints"
     incidents_container: str = "incidents"
@@ -103,12 +103,12 @@ class ReferenceConfig:
     checkpoint_policies_file: Path | None = None
     dapr_statestore_name: str = "statestore"
     dapr_http_url: str | None = None
-    dapr_api_token: str | None = None
+    dapr_api_token: str | None = field(default=None, repr=False)
     key_resolver_backend: str = "local"
     local_public_key_path: Path = Path("/data/public-keys/local-es256.pub.pem")
     pubsub_name: str = "pubsub"
     ledger_topic: str = "ledger-entries"
-    app_api_token: str | None = None
+    app_api_token: str | None = field(default=None, repr=False)
     startup_retry_attempts: int = 15
     startup_retry_delay_seconds: float = 1.0
     host: str = _DEFAULT_HOST

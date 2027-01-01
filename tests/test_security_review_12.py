@@ -1049,6 +1049,7 @@ class TestFinding13CiAndDiffSizeGates(unittest.TestCase):
 
     def test_check_pr_diff_size_fails_closed_on_sloc_tamper_and_splits_renames(self) -> None:
         import importlib.util
+        import sys
 
         root = Path(__file__).resolve().parents[1]
         spec = importlib.util.spec_from_file_location(
@@ -1056,6 +1057,7 @@ class TestFinding13CiAndDiffSizeGates(unittest.TestCase):
         )
         assert spec and spec.loader
         mod = importlib.util.module_from_spec(spec)
+        sys.modules["check_pr_diff_size"] = mod
         spec.loader.exec_module(mod)
 
         base = 'MAX_FILE_SLOC = 800\nGRANDFATHERED_LARGE_FILES = {"a.py": 900}\n'
@@ -1101,3 +1103,93 @@ class TestFinding13CiAndDiffSizeGates(unittest.TestCase):
             [(d.path, d.before, d.after) for d in txt_deltas],
             [("src/dapr_ledger/new.py", 0, 1)],
         )
+
+
+class TestFinding14NumericReprAndOrphanIssues(unittest.IsolatedAsyncioTestCase):
+    async def test_numeric_validation_and_secret_repr_redaction(self) -> None:
+        from dapr_ledger.azure_blob import AzureBlobClient
+        from dapr_ledger.dapr_http import DaprHttpClient
+        from dapr_ledger.reference.auth import Authenticator
+
+        for bad in (float("nan"), float("inf"), True, 0):
+            with self.assertRaises(ValueError):
+                DaprHttpClient(timeout_seconds=bad)  # type: ignore[arg-type]
+        http = DaprHttpClient(timeout_seconds=5.0)
+        for bad in (float("nan"), float("inf"), True, 0):
+            with self.assertRaises(ValueError):
+                await http.shutdown(timeout_seconds=bad)  # type: ignore[arg-type]
+
+        for bad_conc in (True, 0):
+            with self.assertRaises(ValueError):
+                AzureBlobClient(blob_service_client=object(), concurrency=bad_conc)
+
+        for bad_cd in (float("nan"), float("inf"), True, -1.0):
+            with self.assertRaises(ValueError):
+                Authenticator(mode="insecure-headers", jwks_refresh_cooldown_seconds=bad_cd)
+
+        ref_cfg = ReferenceConfig(
+            azure_connection_string="DefaultEndpointsProtocol=https;AccountKey=SUPERSECRET",
+            dapr_api_token="DAPR_SECRET_TOK",
+            app_api_token="APP_SECRET_TOK",
+        )
+        rep = repr(ref_cfg)
+        self.assertNotIn("SUPERSECRET", rep)
+        self.assertNotIn("DAPR_SECRET_TOK", rep)
+        self.assertNotIn("APP_SECRET_TOK", rep)
+
+        # Additional numeric guards in dapr_http, postgres, storage, config, _internal.
+        from dapr_ledger._internal import FailClosedReloader
+        from dapr_ledger.config import ReceiverClientConfig
+        from dapr_ledger.postgres import PostgresLedgerStorage
+
+        for bad_to in (float("nan"), float("inf"), True):
+            with self.assertRaises(ValueError):
+                await http.wait_for_healthz(timeout_seconds=bad_to)  # type: ignore[arg-type]
+        for bad_pi in (float("nan"), float("inf"), True, -1.0):
+            with self.assertRaises(ValueError):
+                await http.wait_for_healthz(
+                    timeout_seconds=1.0,
+                    poll_interval_seconds=bad_pi,  # type: ignore[arg-type]
+                )
+        for bad_int in (True, 0):
+            with self.assertRaises(ValueError):
+                await http.state_update_cas("s", "k", lambda _r: None, max_retries=bad_int)
+            with self.assertRaises(ValueError):
+                await http.state_bulk_get("s", ["k"], chunk_size=bad_int)
+            with self.assertRaises(ValueError):
+                PostgresLedgerStorage(conninfo="postgresql://localhost/db", min_size=bad_int)
+            with self.assertRaises(ValueError):
+                PostgresLedgerStorage(conninfo="postgresql://localhost/db", max_size=bad_int)
+            with self.assertRaises(ValueError):
+                await InMemoryCheckpointStorage().get_checkpoint("a", "l", "s", bad_int)
+            with self.assertRaises(ValueError):
+                ReceiverClientConfig(receiver_url="http://localhost:8000", max_retries=bad_int)
+        for bad_iv in (float("nan"), True, -1.0):
+            with self.assertRaises(ValueError):
+                FailClosedReloader(reload_interval_seconds=bad_iv)
+
+    async def test_verify_decoded_batch_reports_orphan_stream_issues(self) -> None:
+        from dapr_ledger.signing import NoopKeyResolver
+        from dapr_ledger.worm import verify_decoded_batch
+        from dapr_ledger.worm_readers import DecodedWormBatch, WormRecordIssue
+
+        orphan_issue = WormRecordIssue(
+            source="orphan.json",
+            app_id="app1",
+            ledger_id="orders",
+            stream_key="ghost",
+            reasons=["corrupted_halt_blob"],
+        )
+        batch = DecodedWormBatch(
+            records=[],
+            halts={},
+            parse_issues=[],
+            misplaced_issues=[],
+            stream_issues={("app1", "orders", "ghost"): [orphan_issue]},
+        )
+        report = await verify_decoded_batch(batch, key_resolver=NoopKeyResolver())
+        self.assertFalse(report.valid)
+        self.assertEqual(len(report.streams), 1)
+        self.assertEqual(report.streams[0].stream_key, "ghost")
+        self.assertFalse(report.streams[0].valid)
+        self.assertEqual(report.streams[0].issues, [orphan_issue])
