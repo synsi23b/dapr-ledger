@@ -97,9 +97,9 @@ A mutable, monotonically advancing per-**Stream** record of the newest **Entry**
 _Avoid_: Stream Cursor, Publish Cursor, checkpoint offset, bookmark.
 
 **Subject**:
-An identity (such as a user or operator) mapped to an opaque subject identifier and a dedicated encryption key so its personal data in **Entries** can be made unreadable without altering **Streams**.
+A person or account mapped to a random UUID and a dedicated encryption key. Personal data for that identity can become unreadable without editing **Streams**.
 _Avoid_: User, person, identity, PII owner.
 
 **Crypto-Shredding**:
-Destroying a **Subject**'s mapping and encryption key so all personal data encrypted for that **Subject** in **Entries** and **WORM Streams** becomes permanently unreadable while hash chains and signatures stay valid.
+Deleting a **Subject** mapping and encryption key so its encrypted personal data becomes unreadable in **Entries** and **WORM Streams**. Hash chains and signatures stay valid.
 _Avoid_: Deletion, purge, anonymization, hard delete.

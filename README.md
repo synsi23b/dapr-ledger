@@ -13,7 +13,7 @@
 | Guide | What it covers |
 |---|---|
 | [Library classes and usage](docs/library-classes-and-usage.md) | Class directory, method tables, and Python usage examples |
-| [Operations and failure modes](docs/operations-and-failure-modes.md) | Daily operations, migrations, quarantine ledgers, and Mode A and Mode B runbooks |
+| [Operations and failure modes](docs/operations-and-failure-modes.md) | Daily operations, migrations, quarantine ledgers, PII crypto-shredding, and Mode A and Mode B runbooks |
 | [Checkpoint receiver server](docs/checkpoint-receiver.md) | Mode A security model, event state machine, Linux `chattr +a`, and environment variables |
 | [Storage backends and Pub/Sub](docs/storage-backends-and-pubsub.md) | Outbox design, table DDL, Direct-to-WORM publishers, and cron configuration |
 | [Hardening on Azure Container Apps](docs/aca-hardening-guide.md) | ACA deployment without Easy Auth and Direct-to-WORM cron job identities |
@@ -343,7 +343,7 @@ In Mode A, run `python -m dapr_ledger.reconcile --json` before producer pods sta
 
 Use [`tools/ledger-cli`](tools/ledger-cli/README.md) (`dapr-ledger-cli`) to run append, read, `verify`, and attest operations against a Dapr sidecar. It also supports `receiver checkpoints`, `verify-worm`, `reconcile`, and attack simulations such as forks, bad signatures, and storage rollbacks.
 
-Run local Docker or Podman Compose projects from [`playground`](playground/README.md). The [basic project](playground/basic/README.md) starts Redis, the receiver, Dapr sidecars, a producer, and `cli`. The [load-test project](playground/loadtest/README.md) runs a Redis-free ramped scale-out across multiple worker replicas with MongoDB, RabbitMQ, Azurite, and Lowkey Vault. You can also run the [direct-to-WORM load test](playground/loadtest_direct_worm/README.md), the [benchmark](playground/benchmark/README.md), and the [failure-modes lab](playground/failure-modes/README.md) (`fm1`–`fm9`).
+Run local Docker or Podman Compose projects from [`playground`](playground/README.md). The [basic project](playground/basic/README.md) starts Redis, the receiver, Dapr sidecars, a producer, and `cli`. The [load-test project](playground/loadtest/README.md) runs a Redis-free ramped scale-out across multiple worker replicas with MongoDB, RabbitMQ, Azurite, and Lowkey Vault. You can also run the [direct-to-WORM load test](playground/loadtest_direct_worm/README.md), the [benchmark](playground/benchmark/README.md), the [failure-modes lab](playground/failure-modes/README.md) (`fm1`–`fm9`), and the [privacy playground](playground/privacy/README.md).
 
 ## License
 

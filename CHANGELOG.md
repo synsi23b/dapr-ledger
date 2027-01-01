@@ -5,20 +5,21 @@ All notable changes to `dapr-ledger` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-> Note: `dapr-ledger` is beta software; interfaces and storage layouts may still change before `1.0.0`.
+> Note: `dapr-ledger` is beta software. Interfaces and storage layouts can change before `1.0.0`.
 
 ## [Unreleased]
 
 ### Added
 
-- **PII / GDPR crypto-shredding:** Added `PrivacyManager`, `PrivacyPolicy` (`.config_ledger()`, `.user_ledger(...)`), `KeyWrapper`, `LocalAesKeyWrapper` (RFC 3394 AES-256-KW with `kw:v1:<key_id>:` multi-key rotation), `NoopKeyWrapper`, `SubjectRecord`, `SubjectStore`, `InMemorySubjectStore`, `PostgresSubjectStore`, `MongoSubjectStore`, `DaprStateSubjectStore`, `create_subject_store()`, `create_privacy_manager()`, `PrivacyError`, and `SubjectShreddedError` (re-exported from `dapr_ledger`).
-- **Transparent `Ledger` / `LedgerRuntime` privacy integration:** Added `privacy` on `LedgerRuntime.configure()` / `.create()` / `LedgerRuntime.privacy`, `privacy` (`PrivacyPolicy | None`) on `LedgerRuntime.get_ledger()`, `privacy` and `privacy_policy` on `Ledger`, explicit `decrypt: bool = True` and `by_subject_id: bool = False` keyword arguments across read/verify/snapshot/flush methods, scoped policy-only decryption, store-only `rename_subject()`, `commit_epoch_cutover()`, `BackgroundWorker` wake-flush support for pseudonymized stream keys, and per-ledger `stream_epochs` **Epoch Cutover** in `StreamInspection.cutover(new_stream_key=None)`.
-- **Public storage/client accessors:** Added `PostgresLedgerStorage.get_pool()`, `MongoLedgerStorage.database`, and `DaprClientMixin.http_client` so `SubjectStore` adapters reuse shared resources cleanly.
-- **Documentation:** Added the **PII, GDPR Erasure & Crypto-Shredding** section to `docs/operations-and-failure-modes.md` and documented all privacy classes, stores, and helpers in `docs/library-classes-and-usage.md`.
+- Added personal data and GDPR crypto-shredding classes: `PrivacyManager`, `PrivacyPolicy` (`.config_ledger()`, `.user_ledger(...)`), `KeyWrapper`, `LocalAesKeyWrapper` (RFC 3394 AES-256-KW with `kw:v1:<key_id>:` rotation), `NoopKeyWrapper`, `SubjectRecord`, `SubjectStore`, `InMemorySubjectStore`, `PostgresSubjectStore`, `MongoSubjectStore`, `DaprStateSubjectStore`, `create_subject_store()`, `create_privacy_manager()`, `PrivacyError`, and `SubjectShreddedError` (exported from `dapr_ledger`).
+- Added `Ledger` and `LedgerRuntime` privacy integration: `privacy` on `LedgerRuntime.configure()`, `.create()`, and `LedgerRuntime.privacy`, `privacy` (`PrivacyPolicy | None`) on `LedgerRuntime.get_ledger()`, `privacy` and `privacy_policy` on `Ledger`, and `decrypt: bool = True` and `by_subject_id: bool = False` keyword arguments across read, snapshot, flush, and inspect methods.
+- Added scoped policy-only decryption, store-only `rename_subject()`, `commit_epoch_cutover()`, `BackgroundWorker` wake-flush support for pseudonymized stream keys, and per-ledger `stream_epochs` epoch cutover in `StreamInspection.cutover(new_stream_key=None)`.
+- Added `PostgresLedgerStorage.get_pool()`, `MongoLedgerStorage.database`, and `DaprClientMixin.http_client` so `SubjectStore` adapters reuse shared resources.
+- Added the `Personal data, GDPR erasure, and crypto-shredding` section to `docs/operations-and-failure-modes.md` and documented all privacy classes, stores, and helpers in `docs/library-classes-and-usage.md`.
 
 ### Changed
 
-- Raised `MAX_NOTES_LENGTH` from `500` to `4096` (exported from `dapr_ledger`) across `LedgerEntryData`, `LedgerEntry`, `Ledger`, and `verify_chain` to accommodate encrypted `notes` tokens (~3,000 UTF-8 plaintext bytes after overhead; post-encryption overflow raises `ValueError`). Upgrade `CheckpointReceiver`, `Reconciler`, and WORM verifier tools **before** enabling producers to write `notes` longer than 500 characters.
+- Raised `MAX_NOTES_LENGTH` from `500` to `4096` (exported from `dapr_ledger`) across `LedgerEntryData`, `LedgerEntry`, `Ledger`, and `verify_chain`. About 3,000 UTF-8 plaintext bytes fit after encryption overhead, and post-encryption overflow raises `ValueError`. Upgrade `CheckpointReceiver`, `Reconciler`, and WORM verifier tools before producers write `notes` longer than 500 characters. Older verifiers reject longer notes with `notes_missing_or_invalid`.
 
 ## [0.6.0] - 2026-12-31
 

@@ -48,7 +48,7 @@ In Mode B, producers write signed (or optional unsigned hash-chained) events str
 - The producer runs with `attest_interval=None` because no live receiver processes head attestations.
 - A scheduled `dapr-ledger-reconcile` job reads producer storage, WORM storage, and (when signed) public keys to detect tampering or rollbacks.
 
-A verification watermark stores the newest inspected version and hash per stream. With it, routine cron runs verify the watermarked WORM record, read new entries after the watermark, and probe past the producer head. Run a periodic `--full-verify` sweep (for example once per month) to inspect every historical record in WORM storage and cross-match the watermark.
+A verification watermark stores the newest inspected version and hash per stream. With it, routine cron runs inspect the watermarked WORM record, read new entries after the watermark, and probe past the producer head. Run a periodic `--full-verify` sweep (for example once per month) to inspect every historical record in WORM storage and cross-match the watermark.
 
 ## Guarantees and limits
 
@@ -70,7 +70,7 @@ The system also has four explicit limits that operators and product owners must 
 
 In Mode B, rollback and tamper alarms fire on the next cron run instead of within seconds. Each producer identity also holds create permission on its own locked WORM container instead of sending messages through a separate receiver process. The locked WORM retention policy still blocks edits or deletes after a write.
 
-For high-cardinality deployments, configure `max_tracked_streams` on `Ledger` or `LedgerRuntime` to bound producer in-memory high-water-mark maps (`_known_heads` and `_verified_heads`) with LRU eviction. Evicted streams lose their local in-process rollback anchor until seen again (relying on receiver/reconciler checks for rollbacks occurring while evicted) and re-verify on the next `get_latest()` from the latest signed snapshot anchor (or `v1` if none exists), so pair `max_tracked_streams` with `snapshot_interval`. On `CheckpointReceiver`, pending version-gap tracking (`_gap_states`) is bounded by `max_gap_states` (`MAX_GAP_STATES`, default `10000`) and idle TTL `gap_state_ttl_seconds` (`GAP_STATE_TTL_SECONDS`, default `3600.0`). When `gap_timeout_seconds` is enabled, idle TTL pruning reclaims reported gap states while unreported timers stay bounded by `max_gap_states`.
+For high-cardinality deployments, configure `max_tracked_streams` on `Ledger` or `LedgerRuntime` to bound producer in-memory high-water-mark maps (`_known_heads` and `_verified_heads`) with LRU eviction. Evicted streams lose their local in-process rollback anchor until seen again. The receiver or reconciler catches rollbacks that happen while a stream is evicted. The next `get_latest()` call inspects the stream again from the latest signed snapshot anchor (or `v1` if no snapshot exists). Pair `max_tracked_streams` with `snapshot_interval`. On `CheckpointReceiver`, pending version-gap tracking (`_gap_states`) is bounded by `max_gap_states` (`MAX_GAP_STATES`, default `10000`) and idle TTL `gap_state_ttl_seconds` (`GAP_STATE_TTL_SECONDS`, default `3600.0`). When `gap_timeout_seconds` is enabled, idle TTL pruning reclaims reported gap states while unreported timers stay bounded by `max_gap_states`.
 
 ## Day-to-day operations
 
@@ -96,7 +96,7 @@ Hands-off environments run `python -m dapr_ledger.reconcile` (or `dapr-ledger-re
 
 In Mode B, you run `/app/.venv/bin/dapr-ledger-reconcile` from the `dapr-ledger-checkpoint` container image on a schedule (for example every 10 minutes). The default `Dockerfile` builds with `EXTRAS=azure,fastapi`. If the cron container connects directly to PostgreSQL or MongoDB, build with `--build-arg EXTRAS=azure,fastapi,postgres` or `--build-arg EXTRAS=azure,fastapi,mongo`.
 
-Set `RECONCILE_WATERMARK_BACKEND` to `azure`, `file`, or `dapr` so routine runs verify the watermarked WORM record, inspect new entries (`version > watermark`), and probe `prod_head + 1`. Pass `--max-ahead-age` (for example `600` seconds) so a stuck producer outbox triggers an alarm. Run a periodic sweep with `--full-verify` (for example monthly) to inspect every historical record in WORM storage and cross-match the saved watermark.
+Set `RECONCILE_WATERMARK_BACKEND` to `azure`, `file`, or `dapr`. Routine runs then inspect the watermarked WORM record, read new entries (`version > watermark`), and probe `prod_head + 1`. Pass `--max-ahead-age` (for example `600` seconds) so a stuck producer outbox triggers an alarm. Run a periodic sweep with `--full-verify` (for example monthly) to inspect every historical record in WORM storage and cross-match the saved watermark.
 
 The cron command uses three exit codes:
 
@@ -125,12 +125,12 @@ In Mode B, follow these steps in order:
 3. Deploy the producer pods configured to sign new entries with the new key version.
 4. Set retired Key Vault key versions to disabled rather than deleted so that historical public keys remain readable.
 
-For optional zero-restart producer rotation with Azure Key Vault, note that allowlists (`AllowlistPolicy` / `allowed_key_ids`) pin exact versioned `key_id` URLs. Enabling automatic `refresh_interval_seconds` on live producers while creating a new Key Vault key version can switch signing before the receiver or verifier allowlist reloads, causing valid events to `DROP`. Use one of two safe sequences:
+For optional zero-restart producer rotation with Azure Key Vault, allowlists (`AllowlistPolicy` or `allowed_key_ids`) pin exact versioned `key_id` URLs. If you enable automatic `refresh_interval_seconds` on live producers while creating a new key version, signing can switch before the allowlist reloads. Valid events then return `DROP`. Use one of two safe sequences:
 
-- **Manual-only reload (recommended for zero-downtime zero-restart rotation):** Leave `refresh_interval_seconds=None`, create the new key version, add its versioned `key_id` to the receiver/verifier allowlist (and producer `allowed_key_ids` if set), wait for propagation (5 seconds for receiver hot-reload, or restart), and then call `await signer.reload(force=True)` so signing switches only after authorization is ready.
-- **Automatic periodic refresh (`refresh_interval_seconds=...`):** Pause producer signing before creating the new key version, propagate the new versioned `key_id` to the receiver/verifier allowlist (and producer `allowed_key_ids` if set), wait for propagation, and only then resume producer signing.
+- Manual-only reload (recommended for zero-downtime zero-restart rotation): leave `refresh_interval_seconds=None` and create the new key version. Add its versioned `key_id` to the receiver or verifier allowlist (and producer `allowed_key_ids` if set). Wait for propagation (5 seconds for receiver hot-reload, or restart). Then call `await signer.reload(force=True)` so signing switches after authorization is ready.
+- Automatic periodic refresh (`refresh_interval_seconds=...`): pause producer signing before you create the new key version. Add the new versioned `key_id` to the receiver or verifier allowlist (and producer `allowed_key_ids` if set). Wait for propagation. Then resume producer signing.
 
-Pair rotating signers with `AzureKeyVaultKeyResolver` (not the default `SignerKeyResolver`) so older key versions stay verifiable. Failed refreshes keep the last known-good signing key, and in-flight signatures finish on their original key version before its client closes.
+Pair rotating signers with `AzureKeyVaultKeyResolver` (not the default `SignerKeyResolver`) so older key versions stay verifiable. Failed refreshes keep the last known-good signing key. In-flight signatures finish on their original key version before its client closes.
 
 In Mode B, you can also omit signing keys and Key Vault when Azure RBAC strictly controls write access to each WORM container. Pass `signer=NoopSigner()` or `signer=None` on producers, set `KEY_RESOLVER_BACKEND=none` on the cron job, and set `allow_unsigned: true` in the allowlist. This keeps hash-chain tamper detection without cryptographic signatures. Do not use unsigned mode in Mode A Pub/Sub.
 
@@ -144,8 +144,8 @@ In Mode A, monitor `GET /readyz` and `GET /metrics/prometheus` on `CheckpointRec
 
 In Mode B, assign separate permissions to the producer and the cron job:
 
-- Producer identity: grant blob create and read permissions on its dedicated locked WORM container (for example, container-scoped `Storage Blob Data Contributor`). Retries read existing blobs to confirm identical content before advancing the publish cursor. Signed producers also need Key Vault sign permission.
-- Cron job identity: grant read-only access on the WORM container, the producer database, and (when signed; omit in unsigned mode) Key Vault public keys.
+- Producer identity: grant blob create and read permissions on its dedicated locked WORM container (for example, container-scoped `Storage Blob Data Contributor`). Retries read existing blobs to make sure that the content matches before advancing the publish cursor. Signed producers also need Key Vault sign permission.
+- Cron job identity: grant read-only access on the WORM container and the producer database. When signed, grant read-only access to Key Vault public keys. Omit key access in unsigned mode.
 - Watermark container: grant read and write access on the separate non-WORM `reconcile-state` container to the cron job identity only.
 - Monitoring: alert on cron exit code `2`, cron exit code `1`, and missed scheduled runs.
 
@@ -191,7 +191,7 @@ In Mode B, follow these steps:
 4. If the replacement database is a non-empty backup, set `expected_start_versions` to `"any"` in the cron job allowlist.
 5. Update producer and cron job configuration to use the new WORM location.
 6. For a non-empty backup, keep producers stopped and run a one-off verify job for all ledgers with `RECONCILE_REPLAY_AHEAD=true`, `--full-verify`, and the matching `--publisher-backend` (`azure-blob`, `dapr-state`, or `file`). Omit `--no-replay-ahead` and `--dry-run`. Use an identity that can read producer history, update publication cursors, read and create WORM records, and access the verification keys and watermark store. Changing start pins does not queue entries already marked published, so idle streams need this replay.
-7. Run verification with `--full-verify --no-replay-ahead --fail-on-ahead` and confirm all streams are in sync before restarting producers and resuming the normal cron schedule.
+7. Run verification with `--full-verify --no-replay-ahead --fail-on-ahead` and make sure that all streams are in sync before you restart producers and resume the normal cron schedule.
 
 ## Keeping critical writes open during tampering
 
@@ -201,7 +201,7 @@ When a producer detects tampering or missing rows on stream `alice`, `Ledger.app
 
 If your application runs live queries or aggregation pipelines on one new collection, configure `on_tamper="continue"` on that `Ledger` and list its `ledger_id` in `chain_reset_ledgers` inside `AllowlistConfig` on `CheckpointReceiver`. When tampering or row loss occurs on an active stream `alice`, the producer writes the next highest version in place with `prev_hash=null` and `allow_chain_reset=true`. The receiver logs a non-halting `chain_reset_detected` security incident in WORM and keeps saving every new receipt in WORM under `alice`. Switching a ledger from allowed back to disallowed (`on_tamper="halt"` or removing it from `chain_reset_ledgers`) writes an irreversible seal, so historical resets remain verifiable while future resets are permanently blocked.
 
-In Mode B, there is no live `CheckpointReceiver` halt marker. You can still set `on_tamper="continue"` with `chain_reset_ledgers` in the cron job allowlist, or use a separate quarantine ledger to isolate damaged streams. Before removing a ledger from `chain_reset_ledgers`, verify its WORM history and save the `entry_hash` of each accepted reset in the app’s `historical_reset_hashes` list. Direct events lack a receiver seal record. These pins let the verifier accept those exact resets after sealing without authorizing new ones.
+In Mode B, there is no live `CheckpointReceiver` halt marker. You can still set `on_tamper="continue"` with `chain_reset_ledgers` in the cron job allowlist, or use a separate quarantine ledger to isolate damaged streams. Before you remove a ledger from `chain_reset_ledgers`, inspect its WORM history. Save the `entry_hash` of each accepted reset in the app `historical_reset_hashes` list. Direct events lack a receiver seal record. These pins let the verifier accept those exact resets after sealing without authorizing new ones.
 
 If you evaluate `dapr-ledger` in shadow mode without `on_tamper="continue"`, call `best_effort_append` as a drop-in replacement for `append`. It logs `LedgerError` or storage and signer failures, runs an optional `on_error` callback, and returns `None` without writing onto a damaged stream.
 
@@ -213,63 +213,77 @@ If a user-facing action for `alice` must never fail and must still leave a WORM 
 4. Alert the security team about the stream halt.
 5. After operators repair or cut over `alice` on the main ledger, replay the quarantined items onto the healthy stream.
 
-## PII, GDPR Erasure & Crypto-Shredding
+## Personal data, GDPR erasure, and crypto-shredding
 
-Immutable **WORM Streams** cannot be edited or erased when a GDPR deletion request arrives. `dapr-ledger` solves this with opt-in **Crypto-Shredding**: **Entries** store pseudonymous **Subject** UUIDs and AES-256-GCM ciphertext while a separate mutable `SubjectStore` holds the `external_id ↔ subject_id` mapping and wrapped per-**Subject** data encryption key (DEK). Destroying that single `SubjectRecord` permanently renders the **Subject**'s personal data unreadable across every **Entry** and **WORM Stream** while preserving valid signatures and hash chains.
+Immutable WORM streams cannot be edited or deleted when a GDPR deletion request arrives. `dapr-ledger` solves this with opt-in crypto-shredding. Crypto-shredding destroys a subject encryption key so stored personal data becomes unreadable. A subject is a person or account mapped to a random UUID and a dedicated encryption key.
+
+Pseudonymization replaces real identifiers with random UUIDs before entries are hashed and signed. A DEK (data encryption key) encrypts personal data for one subject with AES-256-GCM. A separate mutable `SubjectStore` holds the `external_id` to `subject_id` mapping and the wrapped DEK. When you delete that single `SubjectRecord`, the personal data becomes unreadable in every entry and WORM stream. All signatures and hash chains stay valid.
 
 ### Three data zones
 
-Operate **Crypto-Shredding** across three strictly separated data zones:
+Crypto-shredding separates data into three distinct zones:
 
 | Data zone | Storage | Mutability | What lives there |
 |---|---|---|---|
-| Mutable app + `SubjectStore` zone | `*_subjects` table/collection (`PostgresSubjectStore`, `MongoSubjectStore`, `DaprStateSubjectStore`) | `SELECT`, `INSERT`, `UPDATE`, `DELETE` | `subject_id`, `external_id`, KEK-wrapped DEK, per-**Ledger** `stream_epochs`, and normal mutable app tables |
-| Append-only **Ledger** zone | `ledger_entries` (and snapshots) | `SELECT`, `INSERT` only | Signed **Entries** containing opaque UUIDs, encrypted `notes`/fields/payloads, hashes, and signatures |
-| Immutable **WORM Stream** zone | Locked Azure Blob container, `chattr +a` JSONL, or write-once Dapr state | Write-once (no edits, no deletes) | Authoritative **Checkpoints** (Mode A) or Direct-to-WORM `LedgerEntryAppendedEvent` records (Mode B) with the same UUIDs and ciphertext |
+| Mutable app and `SubjectStore` zone | `*_subjects` table or collection (`PostgresSubjectStore`, `MongoSubjectStore`, `DaprStateSubjectStore`) | `SELECT`, `INSERT`, `UPDATE`, `DELETE` | `subject_id`, `external_id`, KEK-wrapped DEK, per-ledger `stream_epochs`, and normal mutable app tables |
+| Append-only ledger zone | `ledger_entries` (and snapshots) | `SELECT`, `INSERT` only | Signed entries with opaque UUIDs, encrypted `notes`, fields, or payloads, hashes, and signatures |
+| Immutable WORM stream zone | Locked Azure Blob container, `chattr +a` JSONL, or write-once Dapr state | Write-once (no edits, no deletes) | Checkpoints (Mode A) or Direct-to-WORM `LedgerEntryAppendedEvent` records (Mode B) with the same UUIDs and ciphertext |
 
-### Config ledgers vs. user ledgers
+### Database roles and backup retention
 
-Choose a `PrivacyPolicy` preset per **Ledger** based on what identifies a **Subject**:
+Keep the runtime database role append-only on ledger storage. Grant `DELETE` and `UPDATE` only on the mutable `*_subjects` table or collection:
 
-- **Config ledgers (`PrivacyPolicy.config_ledger()`):** Pseudonymizes `actor` to an opaque `subject_id` UUID, encrypts `notes` under the `actor` **Subject**'s DEK, and leaves the configuration payload readable in plaintext. Erasing the operator **Subject** leaves the opaque UUID as `actor`, redacts `notes`, and keeps configuration history intact and verifiable.
-- **User ledgers (`PrivacyPolicy.user_ledger(...)`):** Pseudonymizes both `actor` and `stream_key`, encrypts `notes` and either configured `encrypt_fields` (exact top-level or dotted nested paths) or the entire payload (`encrypt_payload=True`, mutually exclusive with `encrypt_fields`), and rewrites `payload[stream_key]` to the opaque `subject_id` UUID before hashing and signing. When `encrypt_payload=True`, the payload is stored as `{"_enc": "enc:v1j:<subject_id>:<b64url>"}`.
+- PostgreSQL: run `PostgresLedgerStorage.grant_append_only_role_sql(role_name, schema=..., table_prefix=...)` for ledger tables. That grants `SELECT` and `INSERT` on entries and snapshots, and `UPDATE` without `DELETE` on heads and cursors. Run `PostgresSubjectStore.grant_role_sql(role_name, schema=..., table_prefix=...)` to grant `SELECT`, `INSERT`, `UPDATE`, and `DELETE` only on `"{schema}"."{table_prefix}_subjects"`.
+- MongoDB: run `MongoLedgerStorage.grant_append_only_role_js(role_name, database=..., ledger_ids=...)` for ledger collections. Run `MongoSubjectStore.grant_role_js(role_name, database=..., collection=...)` to grant `find`, `insert`, `update`, and `remove` only on the subjects collection.
 
-### Single-owner `notes` PII warning
+Deleting a `SubjectRecord` finishes GDPR crypto-shredding only after every backup copy also expires. A WAL (write-ahead log) is a database log of recent changes used for recovery. PITR (point-in-time recovery) restores a database from backups and WAL files to an earlier time. Match `SubjectStore` backups, WAL archives, and PITR windows to your erasure SLA. If audit backups must stay longer than your erasure window, isolate `SubjectStore` in its own schema, database, or table prefix with shorter retention.
 
-Each encrypted field is encrypted under exactly one **Subject**'s DEK. With the default `notes_subject="auto"` (and `payload_subject="auto"`), ownership resolves to `"stream"` when `pseudonymize_stream_key=True` and to `"actor"` otherwise. Applications must never mix a second party's personal data into `notes` on single-owner **Streams** (for example, do not write an administrator's email or another customer's name into a customer's `notes` field), because erasing the owning **Subject** shreds the entire `notes` string and erasing the other party will not shred it.
+### Privacy policies and ownership rules
 
-### Least-privilege database role grants
+Choose a `PrivacyPolicy` preset for each ledger based on what identifies a subject:
 
-Keep the runtime role append-only on **Ledger** storage and grant `DELETE`/`UPDATE` *only* on the mutable `*_subjects` table or collection:
+- Configuration ledgers (`PrivacyPolicy.config_ledger()`): this preset pseudonymizes `actor` to an opaque `subject_id` UUID. It encrypts `notes` under the `actor` subject DEK and keeps the configuration payload readable. Erasing the operator leaves the UUID in `actor` and redacts `notes`. Configuration history stays readable and valid.
+- User ledgers (`PrivacyPolicy.user_ledger(...)`): this preset pseudonymizes both `actor` and `stream_key`. It encrypts `notes` and either `encrypt_fields` (top-level or dotted paths) or `encrypt_payload=True`. Those two arguments are mutually exclusive. Before hashing and signing, it replaces `payload[stream_key]` with `subject_id`. With `encrypt_payload=True`, it stores `{"_enc": "enc:v1j:<subject_id>:<b64url>"}`.
 
-- **PostgreSQL:** Run `PostgresLedgerStorage.grant_append_only_role_sql(role_name, schema=..., table_prefix=...)` for **Ledger** tables (`SELECT`/`INSERT` on entries and snapshots; `UPDATE` without `DELETE` on heads and cursors), and run `PostgresSubjectStore.grant_role_sql(role_name, schema=..., table_prefix=...)` to grant `SELECT, INSERT, UPDATE, DELETE` exclusively on `"{schema}"."{table_prefix}_subjects"`.
-- **MongoDB:** Run `MongoLedgerStorage.grant_append_only_role_js(role_name, database=..., ledger_ids=...)` for **Ledger** collections, and run `MongoSubjectStore.grant_role_js(role_name, database=..., collection=...)` to grant `find, insert, update, remove` exclusively on the subjects collection.
+Each encrypted value uses one subject DEK. With default `notes_subject="auto"` and `payload_subject="auto"`, ownership uses `"stream"` when `pseudonymize_stream_key=True`. Otherwise, ownership uses `"actor"`.
 
-### Backup, WAL, and PITR retention alignment
+Do not write a second person's personal data into `notes` on a single-owner stream. For example, do not put an administrator email or another customer name in one customer's `notes`. Erasing the owning subject shreds all of `notes`. Erasing the other person does not shred it.
 
-Destroying a `SubjectRecord` in `SubjectStore` achieves timely GDPR **Crypto-Shredding** only if every backup copy of that record also expires within your erasure SLA. Align `SubjectStore` database backups, WAL archives, and point-in-time recovery (PITR) windows with your erasure SLA. When append-only audit backups must be retained longer than your GDPR erasure window, isolate `SubjectStore` in its own schema, database, or table prefix with a shorter backup retention policy.
+The `SubjectStore` strips leading and trailing whitespace from `external_id` and rejects empty values. It keeps `external_id` case-sensitive inside one flat namespace. If you have multiple tenants or overlapping IDs (such as customer `42` and staff `42`), add prefixes like `"customer:42"` and `"staff:42"`. You can also use separate `SubjectStore` instances or table prefixes.
 
-### Flat `external_id` namespace
+### Key encryption and rotation
 
-`external_id` values are stripped of leading and trailing whitespace, rejected if empty, and kept **case-sensitive** inside a single flat namespace per `SubjectStore`. Deployments with multiple tenants or overlapping ID spaces (for example, customer ID `42` and operator ID `42`) should either prefix `external_id` (such as `"customer:42"` and `"staff:42"`) or run separate `SubjectStore` instances or table prefixes.
+`PrivacyManager` requires an explicit `key_wrapper` so plaintext DEKs are not stored by accident. A KEK (key-encryption key) wraps each subject DEK before storage. In production, use `LocalAesKeyWrapper` and load 32-byte AES-256 KEKs from a secret store at startup (Azure Key Vault Secret, Kubernetes Secret, or Dapr Secret Store).
 
-### `LocalAesKeyWrapper` KEK management and rotation
+To rotate KEKs with no downtime, initialize `LocalAesKeyWrapper(keys={"v1": old_kek, "v2": new_kek}, active_key_id="v2")`. Wrapped DEKs carry a `kw:v1:<key_id>:` prefix. New DEKs wrap under `v2`, and old records still unwrap under `v1`.
 
-`PrivacyManager` requires an explicit `key_wrapper` so plaintext DEKs are never stored accidentally. In production, use `LocalAesKeyWrapper` and load 32-byte AES-256 key-encryption key(s) (KEKs) from a secret store (Azure Key Vault Secret, Kubernetes Secret, or Dapr Secret Store) at startup:
+Do not use `NoopKeyWrapper` in production. It logs a warning and stores plaintext DEKs without encryption.
 
-- **Zero-downtime KEK rotation:** Initialize `LocalAesKeyWrapper(keys={"v1": old_kek, "v2": new_kek}, active_key_id="v2")`. Wrapped DEKs carry `kw:v1:<key_id>:` framing so new DEKs wrap under `v2` while existing records continue unwrapping under `v1`.
-- **Dev/test only:** `NoopKeyWrapper` logs a warning on initialization and stores plaintext DEKs unchanged; never use it in production.
-- **Immediate cross-replica effect:** `PrivacyManager` is stateless and cache-free—it always queries `SubjectStore` before unwrapping a DEK, so **Crypto-Shredding** takes effect immediately across every replica without cache invalidation.
+`PrivacyManager` is stateless and has no cache. It always queries `SubjectStore` before it unwraps a DEK. Erasure therefore takes effect immediately across all replicas with no cache invalidation.
 
-### Epoch Cutover, renaming, and tamper vs. shredding on pseudonymized Streams
+### Epoch cutover, renaming, and tamper detection
 
-- **Epoch Cutover on pseudonymized Streams:** When a halted **Stream** on a `pseudonymize_stream_key=True` **Ledger** requires an **Epoch Cutover**, call `StreamInspection.cutover(...)`. Passing `new_stream_key=None` automatically generates `<subject_id>.e<N>` (starting at `.e2` and incrementing strictly past existing epochs), encrypted under the same `<subject_id>` DEK. When `encrypt_payload=True`, `"epoch_cutover"` stays unencrypted as a top-level sibling alongside `"_enc"` so offline WORM tools can still inspect the anchor. `commit_epoch_cutover(...)` records the active epoch per **Ledger** in `stream_epochs`, so healthy **Streams** for the same **Subject** in other **Ledgers** remain untouched. Calling `erase()` once destroys the `SubjectRecord` and shreds every epoch across every **Ledger**. On `list_streams()` and `verify_all()`, the active epoch displays `external_id` while retired epochs remain visible under their stored `<subject_id>` or `<subject_id>.e<k>` key. Cutting over an erased or unknown **Subject** raises `PrivacyError`.
-- **Store-only renaming:** `PrivacyManager.rename_subject(old_external_id, new_external_id)` updates `external_id` in `SubjectStore` only—it writes no **Entry** and preserves the same `subject_id`, DEK, `stream_epochs`, and continuous **WORM Stream** chain. It returns `None` if `old_external_id` is missing and raises `ValueError` if `new_external_id` already exists.
-- **Distinguishing tampering from Crypto-Shredding:** A *missing* DEK in `SubjectStore` indicates **Crypto-Shredding**: external-ID reads return `None`/`[]`, `by_subject_id=True` reads redact affected fields (or raise `SubjectShreddedError` carrying the verified redacted dict on `.entry` when a typed `Ledger[TModel]` cannot validate the redacted shape), and `verify_stream()` / `verify_all()` keep the **Stream** `"valid"`. An *existing* DEK paired with an AES-GCM authentication failure or AAD mismatch indicates tampering or corruption: safe reads raise `PrivacyError`, and `verify_stream()` / `verify_all()` record `"privacy_decryption_failed"` (`status="tampered"`) without aborting the scan.
+An epoch cutover starts a new stream at version 1 anchored to the last valid WORM checkpoint of a halted stream. To cut over a halted pseudonymized stream (`pseudonymize_stream_key=True`), call `StreamInspection.cutover(...)`. Passing `new_stream_key=None` generates `<subject_id>.e<N>` (starting at `.e2` and increasing past existing epochs). The new stream uses the same `<subject_id>` DEK.
 
-### `MAX_NOTES_LENGTH = 4096` rollout order
+When `encrypt_payload=True`, `"epoch_cutover"` stays unencrypted next to `"_enc"` so offline WORM tools can read the anchor. `commit_epoch_cutover(...)` records the active epoch per ledger in `stream_epochs`. Healthy streams for that subject in other ledgers stay untouched.
 
-`MAX_NOTES_LENGTH` is `4096` characters across `LedgerEntryData`, `LedgerEntry`, `Ledger`, and `verify_chain`. Roughly 3,000 UTF-8 plaintext bytes fit comfortably in `notes` after AES-256-GCM encryption, base64url encoding, and the `enc:v1:<subject_id>:` token prefix; post-encryption overflow raises `ValueError` (even through `best_effort_append`). During upgrades, deploy updated `CheckpointReceiver`, `Reconciler`, and WORM verifier tools **before** enabling producers to write `notes` longer than 500 characters so older verifiers do not reject valid **Entries** with `notes_missing_or_invalid`.
+Calling `erase()` once deletes the `SubjectRecord` and shreds every epoch across every ledger. On `list_streams()` and `verify_all()`, the active epoch shows `external_id`. Retired epochs stay visible under `<subject_id>` or `<subject_id>.e<k>`. Cutting over an erased or unknown subject raises `PrivacyError`.
+
+`PrivacyManager.rename_subject(old_external_id, new_external_id)` changes only `external_id` in `SubjectStore`. It writes no ledger entry. It keeps the same `subject_id`, DEK, `stream_epochs`, and continuous WORM stream chain. It returns `None` if `old_external_id` is missing and raises `ValueError` if `new_external_id` already exists.
+
+A missing DEK in `SubjectStore` means the subject was erased by crypto-shredding:
+
+- Reads by `external_id` return `None` or `[]`.
+- Reads with `by_subject_id=True` redact the erased fields. On a typed `Ledger[TModel]`, if the model rejects the redacted dict, the read raises `SubjectShreddedError` with the redacted dict on `.entry`.
+- `verify_stream()` and `verify_all()` keep the stream status `"valid"`.
+
+An existing DEK with an AES-GCM failure or AAD mismatch means tampering or corruption. AAD (additional authenticated data) binds ciphertext to its entry metadata. In that case, safe reads raise `PrivacyError`. `verify_stream()` and `verify_all()` record `"privacy_decryption_failed"` with `status="tampered"` and continue scanning.
+
+### Rolling out longer notes
+
+`MAX_NOTES_LENGTH` is `4096` characters across `LedgerEntryData`, `LedgerEntry`, `Ledger`, and `verify_chain`. About 3,000 UTF-8 plaintext bytes fit in `notes` after AES-256-GCM encryption, base64url encoding, and the `enc:v1:<subject_id>:` prefix. If encrypted `notes` exceed `4096` characters, the append raises `ValueError`, even through `best_effort_append`.
+
+Upgrade `CheckpointReceiver`, `Reconciler`, and WORM verifier tools before producers write `notes` longer than 500 characters. Older verifiers reject longer notes with `notes_missing_or_invalid`.
 
 ## Failure modes
 
@@ -374,7 +388,7 @@ Producer reads or writes raise `LedgerTamperedError` with `unknown_signing_key` 
 
 ![Missing old key resolvers or strict schema changes trigger false tamper alarms even when both databases are intact.](images/19-fm7-false-positive-config.svg)
 
-Neither the producer database nor WORM storage suffered any corruption or data loss, and no stream halted in WORM. Producer pods fail to read or extend older streams until you deploy the missing key resolver or compatible model. Appending new streams that use only the newest key and newest model can still succeed during this misconfiguration.
+Neither the producer database nor WORM storage suffered any corruption or data loss, and no stream halted in WORM. Producer pods fail to read or extend older streams until you deploy the missing key resolver or compatible model. Appending new streams that use only the newest key and newest model can still succeed with this wrong configuration.
 
 Do not wipe the database or cut over stream names. Fix the deployment configuration with these steps:
 
