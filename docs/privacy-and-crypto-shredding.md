@@ -91,7 +91,7 @@ Apps that want fewer `SubjectStore` round-trips can opt in to `CachingSubjectSto
 - Local calls to `delete_by_external_id()`, `delete_by_subject_id()`, `rename_external_id()`, and `set_stream_epoch()` evict or update the local cache at once.
 - Call `clear_cache()` to drop all cached entries and prevent in-flight reads from repopulating the cache. It does not cancel those reads or discard records returned to their callers.
 
-After a batch delete, rename, or epoch cutover, other replicas can still serve stale `SubjectRecord` entries. An in-flight read that loaded the old record before the change can populate the cache afterward, starting a fresh `ttl_seconds` window. Restart every process that holds a `CachingSubjectStore`, call `clear_cache()` on each replica after the change commits, or wait `ttl_seconds` after pre-change reads finish.
+After a batch delete, rename, or epoch cutover, other replicas can still serve stale `SubjectRecord` entries. An in-flight read or pending record-returning mutation (such as a remote `set_stream_epoch()` or `rename_external_id()`) that loaded the old record before the change can populate the cache afterward, starting a fresh `ttl_seconds` window. Restart every process that holds a `CachingSubjectStore`, call `clear_cache()` on each replica after the change commits, or wait `ttl_seconds` after pre-change reads and pending record-returning mutations finish.
 
 ## Rich queries and aggregations on encrypted ledgers
 
