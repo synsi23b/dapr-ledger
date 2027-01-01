@@ -89,20 +89,20 @@ Apps that want fewer `SubjectStore` round-trips can opt in to `CachingSubjectSto
 - `get_or_create()` returns fresh cache hits without querying the inner store.
 - `get_many_by_subject_ids()` fetches only missing or expired IDs.
 - Local calls to `delete_by_external_id()`, `delete_by_subject_id()`, `rename_external_id()`, and `set_stream_epoch()` evict or update the local cache at once.
-- Call `clear_cache()` to drop all cached entries and ignore in-flight reads.
+- Call `clear_cache()` to drop all cached entries and prevent in-flight reads from repopulating the cache. It does not cancel those reads or discard records returned to their callers.
 
-After a batch delete, rename, or epoch cutover, other replicas keep stale `SubjectRecord` entries until `ttl_seconds` expires. Restart producer pods, wait `ttl_seconds`, or call `clear_cache()` on each replica when you need immediate effect.
+After a batch delete, rename, or epoch cutover, other replicas can still serve stale `SubjectRecord` entries. An in-flight read that loaded the old record before the change can populate the cache afterward, starting a fresh `ttl_seconds` window. Restart producer pods, call `clear_cache()` on each replica after the change commits, or wait `ttl_seconds` after pre-change reads finish.
 
 ## Rich queries and aggregations on encrypted ledgers
 
 Ledgers are built for tamper-evident append and per-stream replay. When your app needs rich queries or aggregations, choose one of two patterns:
 
 1. Mutable read model: for queries that filter or sort by personal data, project decrypted fields into a normal mutable table or collection. Delete the user row during GDPR erasure.
-2. Direct aggregation on `encrypt_fields` ledgers: for sums and counts over non-personal fields, query the ledger table or collection directly. Use `await ledger.lookup_stream_keys(external_id)` to resolve every stored epoch key for a user (`()` if unknown or erased, or `(subject_id, f"{subject_id}.e2", ...)` in oldest-to-newest order). Pass those keys to SQL `ANY(%s)` or MongoDB `$in`.
+2. Direct aggregation on `encrypt_fields` ledgers: for sums and counts over non-personal fields, query the ledger table or collection directly. Use `await ledger.lookup_stream_keys(external_id)` to resolve every stored epoch key for a user. On pseudonymized streams (`pseudonymize_stream_key=True`), it returns `()` if unknown or erased, or `(subject_id, f"{subject_id}.e2", ...)` in oldest-to-newest order (after explicit forward epoch skips, candidate intermediate `.e<k>` keys are included and safely match zero rows). Without stream-key pseudonymization—including policies that encrypt fields under the actor—it returns `(clean_stream_key(external_id),)` without querying `SubjectStore`. Pass those keys to SQL `ANY(%s)` or MongoDB `$in`.
 
-When you also need encrypted fields in the query results, pass the returned rows, MongoDB compact documents (`sk`, `v`, `p`, `a`, `n`), or `StoredLedgerEntry` objects to `await ledger.decrypt_raw_entries(docs)`. The helper normalizes compact keys, bulk-decrypts policy fields in one `SubjectStore` batch, redacts erased subjects, and raises `PrivacyError` on AES-GCM or AAD corruption.
+When you also need encrypted fields in the query results, pass the returned rows, MongoDB compact documents (`sk`, `v`, `p`, `act`, `n`), or `StoredLedgerEntry` objects to `await ledger.decrypt_raw_entries(docs)`. The helper normalizes compact keys, bulk-decrypts policy fields in one `SubjectStore` batch, redacts erased subjects, and raises `PrivacyError` on AES-GCM or AAD corruption.
 
-When `bind_aad=True`, partial projections must include `stream_key` (or `sk`). On multi-epoch results, active epoch documents restore `stream_key` to `external_id`, while retired epoch documents keep their stored `<subject_id>` key. `decrypt_raw_entries()` does not inspect hash chains or ES256 signatures.
+When `bind_aad=True`, partial projections must include `stream_key` (or `sk`). On multi-epoch results, active epoch documents restore `stream_key` to `external_id`, while retired epoch documents keep their full stored stream key including any epoch suffix (for example, `<subject_id>` or `<subject_id>.e2`) so consumers can distinguish epochs. `decrypt_raw_entries()` does not inspect hash chains or ES256 signatures.
 
 ## Erasing, renaming, and epoch cutover
 

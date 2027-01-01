@@ -265,7 +265,7 @@ Do not use `NoopKeyWrapper` in production. It logs a warning and stores plaintex
 
 `PrivacyManager` is stateless and has no cache. By default, every read queries `SubjectStore` before it unwraps a DEK. Erasure takes effect immediately across all replicas with no cache invalidation. Single-stream reads reuse the `SubjectRecord` fetched during stream-key resolution for that single call, so uncached self-service reads take 2 database round-trips.
 
-If you opt in to `CachingSubjectStore` via `cache_ttl_seconds` on `create_subject_store()` or `create_privacy_manager()`, warm reads drop to 1 database round-trip. After a batch delete, rename, or epoch cutover, restart producer pods, wait `ttl_seconds`, or call `clear_cache()` so other replicas drop stale records.
+If you opt in to `CachingSubjectStore` via `cache_ttl_seconds` on `create_subject_store()` or `create_privacy_manager()`, warm reads drop to 1 database round-trip. `clear_cache()` applies only to the local replica. After a batch delete, rename, or epoch cutover, restart producer pods, call `clear_cache()` on every replica (coordinated invalidation), or wait `ttl_seconds` after pre-change in-flight loads on other replicas have finished.
 
 ### Epoch cutover, renaming, and tamper detection
 
