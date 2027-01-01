@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from dapr_ledger._internal import close_resource
+from dapr_ledger._internal import close_resource, validate_pos_int
 from dapr_ledger._internal import parse_env_bool as parse_env_bool
 from dapr_ledger._internal import parse_reload_interval as parse_reload_interval
 from dapr_ledger._internal import resolve_app_id as resolve_app_id
@@ -59,8 +59,7 @@ class ReceiverClientConfig:
             or self.timeout_seconds <= 0
         ):
             raise ValueError("http_timeout must be finite and > 0")
-        if isinstance(self.max_retries, bool) or self.max_retries < 1:
-            raise ValueError("http_retries must be >= 1")
+        validate_pos_int("http_retries", self.max_retries)
 
     @classmethod
     def from_env(

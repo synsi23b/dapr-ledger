@@ -19,3 +19,8 @@ NICE_TO_HAVE.md
 security_review*.md
 .worktrees
 sec_reviews
+**/.terraform
+**/*.tfstate
+**/*.tfstate.*
+**/terraform.tfvars
+.dapr-ledger-cli

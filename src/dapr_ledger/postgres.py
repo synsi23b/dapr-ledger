@@ -70,7 +70,7 @@ def _row_to_stored_entry(row: tuple[Any, ...]) -> StoredEntry:
     if isinstance(data.get("payload"), str):
         try:
             data["payload"] = json.loads(data["payload"])
-        except ValueError:
+        except (ValueError, TypeError, RecursionError):
             pass
     return deserialize_stored_entry(data)
 
@@ -181,7 +181,9 @@ class PostgresLedgerStorage(LedgerStorage):
     ) -> None:
         if pool is None and (not conninfo or not conninfo.strip()):
             raise ValueError("Either conninfo or pool is required")
-        if min_size < 1 or max_size < min_size:
+        validate_pos_int("min_size", min_size)
+        validate_pos_int("max_size", max_size)
+        if max_size < min_size:
             raise ValueError("Pool sizes must satisfy 1 <= min_size <= max_size")
         self.schema = _validate_pg_ident(schema, label="schema")
         self.table_prefix = _validate_pg_ident(table_prefix, label="table_prefix")

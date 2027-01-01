@@ -11,7 +11,15 @@ import re
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Callable, Hashable, Iterable, Mapping, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Hashable,
+    Iterable,
+    Mapping,
+    Sequence,
+)
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -226,7 +234,12 @@ class FailClosedReloader(Generic[T]):
         self._fingerprint = fingerprint
         self._loader = loader
         iv = reload_interval_seconds
-        if iv is not None and (not math.isfinite(iv) or iv < 0):
+        if iv is not None and (
+            isinstance(iv, bool)
+            or not isinstance(iv, (int, float))
+            or not math.isfinite(iv)
+            or iv < 0
+        ):
             raise ValueError("reload_interval_seconds must be finite and >= 0 or None")
         self._reload_interval_seconds = iv
         self._clock = clock
@@ -572,6 +585,11 @@ def decode_incident_metadata(
     )
 
 
+def encode_incident_key_part(value: str, *, safe: str = "-._~") -> str:
+    """Percent-encode an incident timestamp or ID component for safe storage keys."""
+    return quote(value, safe=safe)
+
+
 def parse_incident_key_parts(
     storage_key: str, *, prefix: str, sep: str, suffix: str = ""
 ) -> tuple[str, str, bool] | None:
@@ -708,3 +726,51 @@ def anchor_violations(
         elif head[0] < anchor_ver:
             rollbacks.append(f"rollback:known_v{anchor_ver}_got_v{head[0]}")
     return list(dict.fromkeys([*forks, *rollbacks]))
+
+
+async def find_first_present_versions(
+    items: list[tuple[Any, int, int]],
+    probe_batch: Callable[[list[tuple[Any, int]]], Awaitable[list[bool]]],
+) -> list[tuple[Any, int]]:
+    """Probe hi for each (item, lo, hi) and binary-search earliest present version in [lo, hi]."""
+    hi_hits = await probe_batch([(item, hi) for item, _, hi in items])
+    bounds = [[item, lo, hi] for (item, lo, hi), ok in zip(items, hi_hits, strict=True) if ok]
+    while pending := [b for b in bounds if b[1] < b[2]]:
+        mids = [(b[1] + b[2]) // 2 for b in pending]
+        present = await probe_batch([(b[0], m) for b, m in zip(pending, mids, strict=True)])
+        for b, m, ok in zip(pending, mids, present, strict=True):
+            if ok:
+                b[2] = m
+            else:
+                b[1] = m + 1
+    return [(b[0], b[1]) for b in bounds]
+
+
+def merge_batch_stream_issues(report: Any, batch: Any, stream_report_cls: type[Any]) -> Any:
+    """Fold parse, misplaced, and orphan stream_issues into a WormVerificationReport."""
+    extra_global = [*batch.parse_issues, *batch.misplaced_issues]
+    if not extra_global and not batch.stream_issues:
+        return report
+    seen = {(s.app_id, s.ledger_id, s.stream_key) for s in report.streams}
+    upd = [
+        s.model_copy(update={"valid": False, "issues": [*s.issues, *e]})
+        if (e := batch.stream_issues.get((s.app_id, s.ledger_id, s.stream_key)))
+        else s
+        for s in report.streams
+    ] + [
+        stream_report_cls(
+            app_id=a, ledger_id=ldg, stream_key=sk, valid=False, record_count=0, issues=list(e)
+        )
+        for (a, ldg, sk), e in sorted(batch.stream_issues.items())
+        if (a, ldg, sk) not in seen
+    ]
+    ok = not extra_global and not report.global_issues and all(s.valid for s in upd)
+    return report.model_copy(
+        update={
+            "valid": ok,
+            "total_records": report.total_records + len(extra_global),
+            "corrupted_records": report.corrupted_records + batch.corrupted_count,
+            "streams": upd,
+            "global_issues": [*extra_global, *report.global_issues],
+        }
+    )

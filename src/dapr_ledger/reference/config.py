@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from dapr_ledger._internal import validate_pos_float, validate_pos_int
 from dapr_ledger.allowlist import AllowlistPolicy
 from dapr_ledger.config import (
     parse_env_bool,
@@ -41,6 +42,14 @@ def _parse_optional_pos_float(raw: str | None, *, default: float, name: str) -> 
     return val
 
 
+def _validate_nonneg_float(name: str, value: object) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{name} must be finite and >= 0")
+    if value < 0:
+        raise ValueError(f"{name} must be finite and >= 0")
+    return float(value)
+
+
 def insecure_settings(
     *,
     storage: CheckpointStorage | None,
@@ -52,22 +61,21 @@ def insecure_settings(
     policy: AllowlistPolicy | None = None,
 ) -> list[str]:
     """List settings that are unsafe outside local development."""
+    sb = storage_backend.strip().lower()
+    am = auth_mode.strip().lower()
+    krb = key_resolver_backend.strip().lower()
     problems: list[str] = []
-    if isinstance(storage, InMemoryCheckpointStorage) or (
-        storage is None and storage_backend == "memory"
-    ):
+    if isinstance(storage, InMemoryCheckpointStorage) or (storage is None and sb == "memory"):
         problems.append(
             "in-memory checkpoint storage (set CHECKPOINT_STORAGE_BACKEND=azure|file|dapr)"
         )
-    if auth_mode not in PRODUCTION_AUTH_MODES:
+    if am not in PRODUCTION_AUTH_MODES:
         problems.append(f"AUTH_MODE={auth_mode} (use entra, oidc, or easyauth)")
-    if key_resolver is None and key_resolver_backend == "azure" and not allowed_vault_hosts:
+    if key_resolver is None and krb == "azure" and not allowed_vault_hosts:
         problems.append("no KEY_VAULT_ALLOWED_HOSTS (required when KEY_RESOLVER_BACKEND=azure)")
     if key_resolver is not None and getattr(key_resolver, "allowed_vault_hosts", "ok") is None:
         problems.append("unsafe Key Vault resolver (allowed_vault_hosts unset)")
-    if (key_resolver is None and key_resolver_backend == "none") or isinstance(
-        key_resolver, NoopKeyResolver
-    ):
+    if (key_resolver is None and krb == "none") or isinstance(key_resolver, NoopKeyResolver):
         problems.append(
             "unsigned mode (KEY_RESOLVER_BACKEND=none / NoopKeyResolver) "
             "is unsafe for Pub/Sub receiver"
@@ -84,7 +92,7 @@ class ReferenceConfig:
     """Centralized startup configuration and adapter builders for the reference server."""
 
     storage_backend: str = "memory"
-    azure_connection_string: str | None = None
+    azure_connection_string: str | None = field(default=None, repr=False)
     azure_account_url: str | None = None
     checkpoints_container: str = "checkpoints"
     incidents_container: str = "incidents"
@@ -95,12 +103,12 @@ class ReferenceConfig:
     checkpoint_policies_file: Path | None = None
     dapr_statestore_name: str = "statestore"
     dapr_http_url: str | None = None
-    dapr_api_token: str | None = None
+    dapr_api_token: str | None = field(default=None, repr=False)
     key_resolver_backend: str = "local"
     local_public_key_path: Path = Path("/data/public-keys/local-es256.pub.pem")
     pubsub_name: str = "pubsub"
     ledger_topic: str = "ledger-entries"
-    app_api_token: str | None = None
+    app_api_token: str | None = field(default=None, repr=False)
     startup_retry_attempts: int = 15
     startup_retry_delay_seconds: float = 1.0
     host: str = _DEFAULT_HOST
@@ -121,6 +129,50 @@ class ReferenceConfig:
     dashboard_enabled: bool = False
     log_format: str = "text"
     insecure_dev: bool = False
+
+    def __post_init__(self) -> None:
+        sb = self.storage_backend.strip().lower()
+        if sb not in ("azure", "file", "dapr", "memory"):
+            raise ValueError(
+                f"Unsupported storage_backend: {self.storage_backend!r} "
+                "(expected 'azure', 'file', 'dapr', or 'memory')"
+            )
+        krb = self.key_resolver_backend.strip().lower()
+        if krb not in ("local", "azure", "none"):
+            raise ValueError(
+                f"Unsupported key_resolver_backend: {self.key_resolver_backend!r} "
+                "(expected 'local', 'azure', or 'none')"
+            )
+        lf = self.log_format.strip().lower()
+        if lf not in ("text", "json"):
+            raise ValueError(f"Unsupported LOG_FORMAT: {lf!r} (expected 'text' or 'json')")
+        object.__setattr__(self, "storage_backend", sb)
+        object.__setattr__(self, "key_resolver_backend", krb)
+        object.__setattr__(self, "log_format", lf)
+        validate_pos_int("STARTUP_RETRY_ATTEMPTS", self.startup_retry_attempts)
+        _validate_nonneg_float("STARTUP_RETRY_DELAY_SECONDS", self.startup_retry_delay_seconds)
+        if (
+            isinstance(self.port, bool)
+            or not isinstance(self.port, int)
+            or not 1 <= self.port <= 65535
+        ):
+            raise ValueError("PORT must be between 1 and 65535")
+        _validate_nonneg_float(
+            "ATTESTATION_CLOCK_SKEW_SECONDS", self.attestation_clock_skew_seconds
+        )
+        validate_pos_float("GAP_TIMEOUT_SECONDS", self.gap_timeout_seconds, allow_none=True)
+        validate_pos_int("MAX_GAP_STATES", self.max_gap_states)
+        validate_pos_float("GAP_STATE_TTL_SECONDS", self.gap_state_ttl_seconds, allow_none=True)
+        if self.allowlist_reload_interval_seconds is not None:
+            _validate_nonneg_float(
+                "ALLOWLIST_RELOAD_INTERVAL_SECONDS",
+                self.allowlist_reload_interval_seconds,
+            )
+        if self.local_public_key_reload_interval_seconds is not None:
+            _validate_nonneg_float(
+                "LOCAL_PUBLIC_KEY_RELOAD_INTERVAL_SECONDS",
+                self.local_public_key_reload_interval_seconds,
+            )
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> ReferenceConfig:
@@ -195,7 +247,11 @@ class ReferenceConfig:
 
         dapr_http_url: str | None = (
             resolve_dapr_http_url(environ=env)
-            if (env.get("DAPR_HTTP_URL", "").strip() or env.get("DAPR_HTTP_PORT", "").strip())
+            if (
+                storage_backend == "dapr"
+                or env.get("DAPR_HTTP_URL", "").strip()
+                or env.get("DAPR_HTTP_PORT", "").strip()
+            )
             else None
         )
 
@@ -283,7 +339,9 @@ class ReferenceConfig:
                 dapr_http_url=self.dapr_http_url,
                 api_token=self.dapr_api_token,
             )
-        return InMemoryCheckpointStorage()
+        if self.storage_backend == "memory":
+            return InMemoryCheckpointStorage()
+        raise ValueError(f"Unsupported storage_backend: {self.storage_backend!r}")
 
     def build_key_resolver(self) -> KeyResolver:
         return resolve_key_resolver_spec(

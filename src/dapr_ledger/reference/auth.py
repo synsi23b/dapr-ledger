@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import math
 import os
 import re
 import threading
@@ -256,6 +257,13 @@ class Authenticator:
         jwks_refresh_cooldown_seconds: float = 60.0,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        if (
+            isinstance(jwks_refresh_cooldown_seconds, bool)
+            or not isinstance(jwks_refresh_cooldown_seconds, (int, float))
+            or not math.isfinite(jwks_refresh_cooldown_seconds)
+            or jwks_refresh_cooldown_seconds < 0
+        ):
+            raise ValueError("jwks_refresh_cooldown_seconds must be finite and >= 0")
         self.mode = mode.strip().lower()
         self.dev_secret = dev_secret
         self.audience = (audience.strip() if audience else "") or _DEFAULT_DEV_AUDIENCE

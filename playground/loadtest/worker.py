@@ -411,9 +411,14 @@ class Worker:
 
     async def run(self) -> int:
         loop = asyncio.get_running_loop()
+
+        def _request_stop() -> None:
+            self._stop_signal.set()
+            self.rate.wake()
+
         for sig in (signal.SIGINT, signal.SIGTERM):
             with contextlib.suppress(NotImplementedError):
-                loop.add_signal_handler(sig, self._stop_signal.set)
+                loop.add_signal_handler(sig, _request_stop)
 
         daprd: LocalDaprd | None = None
         mongo_client: AsyncMongoClient[dict[str, Any]] | None = None

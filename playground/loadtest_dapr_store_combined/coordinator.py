@@ -776,7 +776,10 @@ class Coordinator:
         params = {k: v[-1] for k, v in parse_qs(url.query).items()}
         parsed_body: dict[str, Any] = {}
         if raw_body.strip():
-            loaded = json.loads(raw_body)
+            try:
+                loaded = json.loads(raw_body)
+            except (ValueError, RecursionError) as exc:
+                raise ValueError("invalid JSON body") from exc
             if not isinstance(loaded, dict):
                 raise ValueError("JSON body must be an object")
             parsed_body = loaded

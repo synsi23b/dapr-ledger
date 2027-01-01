@@ -91,6 +91,14 @@ def _normalize_encrypt_fields(fields: Sequence[str]) -> tuple[str, ...]:
         if not isinstance(item, str) or item != item.strip() or not all(item.split(".")):
             raise ValueError(f"Invalid encrypt_fields path: {item!r}")
         result[item] = None
+    ordered = sorted(result)
+    for i, a in enumerate(ordered):
+        prefix = a + "."
+        for b in ordered[i + 1 :]:
+            if b.startswith(prefix):
+                raise ValueError(f"Overlapping encrypt_fields paths: {a!r} and {b!r}")
+            if not b.startswith(a):
+                break
     return tuple(result)
 
 
@@ -391,7 +399,9 @@ def _enc_tok(prefix: str, sid: str, dek: bytes, raw: bytes, aad: bytes | None) -
 
 
 def _enc_json(sid: str, dek: bytes, value: Any, aad: bytes | None) -> str:
-    raw = json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    raw = json.dumps(value, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode(
+        "utf-8"
+    )
     return _enc_tok(_JSON_TOKEN_PREFIX, sid, dek, raw, aad)
 
 
@@ -405,7 +415,7 @@ def _dec_tok(parsed: _Tok, dek: bytes, aad: bytes | None, text_only: bool) -> An
             raise PrivacyError("Ciphertext token is truncated")
         text = AESGCM(dek).decrypt(raw[:_NONCE_SIZE], raw[_NONCE_SIZE:], aad).decode("utf-8")
         return text if prefix == _TEXT_TOKEN_PREFIX else json.loads(text)
-    except (InvalidTag, ValueError) as exc:
+    except (InvalidTag, ValueError, RecursionError) as exc:
         raise PrivacyError("Failed to decrypt privacy token") from exc
 
 

@@ -14,6 +14,7 @@ from dapr_ledger._internal import (
     cache_incident_index_entry,
     close_resources,
     encode_incident_metadata,
+    validate_pos_int,
 )
 from dapr_ledger.errors import (
     BlobAlreadyExistsError,
@@ -141,8 +142,7 @@ class AzureBlobClient:
         concurrency: int = DEFAULT_BLOB_CONCURRENCY,
         caller_name: str = "AzureBlobClient",
     ) -> None:
-        if concurrency < 1:
-            raise ValueError("concurrency must be >= 1")
+        validate_pos_int("concurrency", concurrency)
         self._service, self._credential, self._owns_service = _open_blob_service_client(
             connection_string=connection_string,
             account_url=account_url,
@@ -196,6 +196,18 @@ class AzureBlobClient:
         """Download a blob's bytes, returning None when absent."""
         raw, _ = await self.download_blob_with_etag(container_name, blob_name, label=label)
         return raw
+
+    async def has_blob_with_prefix(
+        self, container_name: str, prefix: str, *, label: str = "blobs"
+    ) -> bool:
+        """Return True if at least one blob exists with the given `prefix`."""
+        container = self._service.get_container_client(container_name)
+        try:
+            async for _ in container.list_blobs(name_starts_with=prefix):
+                return True
+        except Exception as exc:
+            raise StorageUnavailableError(f"Failed checking {label}: {exc}") from exc
+        return False
 
     async def list_blob_names(
         self,
@@ -379,6 +391,12 @@ class AzureBlobCheckpointStorage(BaseCheckpointStorage):
             self._state_container,
         ):
             await self._blobs.ensure_container(container_name)
+
+    async def has_ledger_checkpoints(self, app_id: str, ledger_id: str) -> bool:
+        prefix = stream_blob_prefix(app_id, ledger_id)
+        return await self._blobs.has_blob_with_prefix(
+            self._checkpoints_container, prefix, label="checkpoints"
+        )
 
     async def _raw_get_checkpoint(
         self, app_id: str, ledger_id: str, stream_key: str, version: int

@@ -470,9 +470,7 @@ class Reconciler:
         reset_versions: set[int] = set()
         if reset_at_next:
             docs = [
-                d
-                for d in docs
-                if (v := inspect_stored_entry(d).version) is not None and v > worm_ver
+                d for d in docs if (v := inspect_stored_entry(d).version) is None or v > worm_ver
             ]
             start_version = worm_ver + 1
         else:
@@ -777,11 +775,7 @@ class Reconciler:
         else:
             verify_start = wm_ver
         verify_docs = (
-            [
-                d
-                for d in docs
-                if (v := inspect_stored_entry(d).version) is not None and v >= verify_start
-            ]
+            [d for d in docs if (v := inspect_stored_entry(d).version) is None or v >= verify_start]
             if verify_start > wm_ver
             else docs
         )
@@ -1397,24 +1391,24 @@ class Reconciler:
         if worm_checkpoints is None:
             if self._worm_reader is None:
                 raise ValueError("inspect requires worm_reader or explicit worm_checkpoints")
-            loaded = await self._load_worm(self._worm_reader, ledger_clean, stream_clean)
-            records, cursor, halt_incident, missing_worm = (
-                loaded.records,
-                loaded.cursor,
-                loaded.halt,
-                loaded.missing_versions,
+            evidence = await self._acquire_full_load(
+                ledger_clean,
+                stream_clean,
+                worm_reader=self._worm_reader,
+                policy_inspector=self._policy_inspector,
+                watermark=None,
             )
+            cursor, halt_incident = evidence.cursor, evidence.halt_incident
         else:
-            records, missing_worm = tuple(worm_checkpoints), ()
-        evidence = await self._acquire_full_evidence(
-            ledger_clean,
-            stream_clean,
-            records=records,
-            cursor=cursor,
-            halt_incident=halt_incident,
-            missing_worm=missing_worm,
-            policy_inspector=self._policy_inspector,
-        )
+            evidence = await self._acquire_full_evidence(
+                ledger_clean,
+                stream_clean,
+                records=tuple(worm_checkpoints),
+                cursor=cursor,
+                halt_incident=halt_incident,
+                missing_worm=(),
+                policy_inspector=self._policy_inspector,
+            )
         decision = evaluate_stream(
             evidence,
             intent="inspect",

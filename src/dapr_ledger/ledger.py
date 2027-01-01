@@ -674,7 +674,7 @@ class Ledger(Generic[TPayload]):
                 if isinstance(rv, int) and not isinstance(rv, bool):
                     last_ver = rv
                 yield item
-            if len(page_docs) < page_size or last_ver is None:
+            if len(page_docs) < page_size or last_ver is None or last_ver < cursor_ver:
                 break
             cursor_ver = last_ver + 1
 
@@ -708,28 +708,37 @@ class Ledger(Generic[TPayload]):
 
     async def verify_all(self, *, decrypt: bool = True) -> list[StreamSummary[TPayload]]:
         await self._policy_seal.enforce()
-        summaries = await self._verifier.verify_all()
-        if not decrypt or (cfg := self._privacy_cfg) is None or not summaries:
-            return summaries
-        per_docs = []
-        for s in summaries:
-            raws = await self._storage.get_history(self.ledger_id, s.stream_key)
-            per_docs.append([stored_entry_to_dict(r) for r in raws])
-        flat = [d for docs in per_docs for d in docs]
+        if not decrypt or (cfg := self._privacy_cfg) is None:
+            return await self._verifier.verify_all()
+        rows = await self._verifier._verify_all_entries(remember_heads=False)
+        if not rows:
+            return []
+        flat = [d for _, docs, _ in rows for d in docs]
         unprot = await self._unprotect_docs(cfg, flat, tol=True) if flat else []
         out, pos = list[StreamSummary[TPayload]](), 0
-        for s, docs in zip(summaries, per_docs, strict=True):
+        for s, docs, head_ref in rows:
             chunk, pos = unprot[pos : pos + len(docs)], pos + len(docs)
             if not docs:
                 out.append(s)
                 continue
-            errs = [
-                f"v{d.get('version')}:{u.privacy_error}"
-                for d, u in zip(docs, chunk, strict=True)
-                if u.privacy_error
-            ]
+            errs: list[str] = []
+            for d, u in zip(docs, chunk, strict=True):
+                if u.privacy_error:
+                    errs.append(f"v{d.get('version')}:{u.privacy_error}")
+                    continue
+                try:
+                    self._decode(u.doc, u.shredded_subject_ids, s.stream_key)
+                except SubjectShreddedError:
+                    pass
+                except LedgerTamperedError:
+                    errs.append(f"v{d.get('version')}:schema_violation")
+                except (KeyError, TypeError, ValueError):
+                    errs.append(f"v{d.get('version')}:invalid_entry_envelope")
             reasons = [*s.tamper_reasons, *errs]
             st: Literal["unverified", "valid", "tampered"] = "tampered" if reasons else s.status
+            if st == "valid" and head_ref is not None:
+                self._verifier._remember_head(s.stream_key, head_ref)
+                self._verifier._remember_verified_head(s.stream_key, head_ref)
             out.append(self._to_summary(s.stream_key, docs[-1], chunk[-1], st, reasons))
         return out
 

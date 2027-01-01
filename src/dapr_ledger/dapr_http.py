@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import sys
 import time
@@ -13,6 +14,7 @@ from urllib.parse import quote, urlparse
 
 import httpx2
 
+from dapr_ledger._internal import validate_pos_float, validate_pos_int
 from dapr_ledger.errors import PreconditionFailedError, StorageUnavailableError
 
 logger = logging.getLogger(__name__)
@@ -136,7 +138,7 @@ class DaprHttpClient:
             raise ValueError("Pass either client or transport, not both")
         self.dapr_http_url = resolve_dapr_http_url(dapr_http_url)
         self.api_token = resolve_dapr_api_token(api_token)
-        self.timeout_seconds = timeout_seconds
+        self.timeout_seconds = validate_pos_float("timeout_seconds", timeout_seconds) or 5.0
         self._injected_client = client
         self._transport = transport
         self._trace_injector = trace_injector or inject_trace_headers
@@ -217,6 +219,19 @@ class DaprHttpClient:
         sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
     ) -> None:
         """Poll /v1.0/healthz/outbound until it responds 2xx or times out."""
+        if (
+            isinstance(timeout_seconds, bool)
+            or not isinstance(timeout_seconds, (int, float))
+            or not math.isfinite(timeout_seconds)
+        ):
+            raise ValueError("timeout_seconds must be finite")
+        if (
+            isinstance(poll_interval_seconds, bool)
+            or not isinstance(poll_interval_seconds, (int, float))
+            or not math.isfinite(poll_interval_seconds)
+            or poll_interval_seconds < 0
+        ):
+            raise ValueError("poll_interval_seconds must be finite and >= 0")
         if timeout_seconds <= 0:
             return
         url = f"{self.dapr_http_url}/v1.0/healthz/outbound"
@@ -245,7 +260,11 @@ class DaprHttpClient:
         """Request clean Dapr sidecar shutdown without raising on HTTP/transport failure."""
         url = f"{self.dapr_http_url}/v1.0/shutdown"
         headers = self.build_headers() or None
-        req_timeout = self.timeout_seconds if timeout_seconds is None else timeout_seconds
+        req_timeout = (
+            self.timeout_seconds
+            if timeout_seconds is None
+            else validate_pos_float("timeout_seconds", timeout_seconds)
+        )
         try:
             resp = await self.get_client().post(url, headers=headers, timeout=req_timeout)
             if 200 <= resp.status_code < 300:
@@ -370,8 +389,7 @@ class DaprHttpClient:
         max_retries: int = 5,
     ) -> bool:
         """Apply a conditional ETag compare-and-swap update; return False if mutate skips."""
-        if max_retries < 1:
-            raise ValueError("max_retries must be >= 1")
+        validate_pos_int("max_retries", max_retries)
         for attempt in range(max_retries):
             raw, etag = await self.state_get(store_name, key, metadata=metadata)
             updated = mutate(raw)
@@ -425,8 +443,7 @@ class DaprHttpClient:
         metadata: Mapping[str, str] | None = None,
         chunk_size: int = 100,
     ) -> dict[str, Any]:
-        if chunk_size < 1:
-            raise ValueError("chunk_size must be >= 1")
+        validate_pos_int("chunk_size", chunk_size)
         if not keys:
             return {}
         base = f"{self._state_base(store_name)}/bulk"

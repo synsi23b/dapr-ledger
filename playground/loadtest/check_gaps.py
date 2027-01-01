@@ -170,6 +170,16 @@ class GapChecker:
                 "AZURE_STORAGE_CONNECTION_STRING (or --azure-connection-string) is required"
             )
 
+        self.policy = (
+            AllowlistPolicy.from_env({"ALLOWLIST_PATH": args.allowlist_path})
+            if args.allowlist_path and Path(args.allowlist_path).is_file()
+            else None
+        )
+        self.summary = self._load_summary(Path(args.summary)) if args.summary else None
+        self.run_id: str | None = args.run_id or (self.summary or {}).get("run_id")
+        if self.summary and self.summary.get("run_id") != self.run_id:
+            self.summary = None
+
         self.mongo_client: AsyncMongoClient[dict[str, Any]] = AsyncMongoClient(args.mongo_uri)
         self.storage = MongoLedgerStorage(
             self.mongo_client[args.mongo_db], auto_create_indexes=False
@@ -178,11 +188,6 @@ class GapChecker:
         key_names = _split_csv(args.key_vault_allowed_key_names) or None
         self.key_resolver = AzureKeyVaultKeyResolver(
             allowed_vault_hosts=hosts, allowed_key_names=key_names
-        )
-        self.policy = (
-            AllowlistPolicy.from_env({"ALLOWLIST_PATH": args.allowlist_path})
-            if args.allowlist_path and Path(args.allowlist_path).is_file()
-            else None
         )
         self.blob_storage = AzureBlobCheckpointStorage(
             connection_string=args.azure_connection_string,
@@ -199,17 +204,14 @@ class GapChecker:
             background_worker=False,
         )
         self.ledger = self.runtime.get_ledger(self.ledger_id, stream_key="stream")
-        self.summary = self._load_summary(Path(args.summary)) if args.summary else None
-        self.run_id: str | None = args.run_id or (self.summary or {}).get("run_id")
-        if self.summary and self.summary.get("run_id") != self.run_id:
-            self.summary = None
 
     @staticmethod
     def _load_summary(path: Path) -> dict[str, Any] | None:
         try:
-            return json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError):
             return None
+        return data if isinstance(data, dict) else None
 
     async def close(self) -> None:
         with contextlib.suppress(Exception):

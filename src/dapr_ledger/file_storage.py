@@ -203,7 +203,7 @@ class IndexedJsonlLog(Generic[_TRecord]):
                     lead = len(line) - len(line.lstrip())
                     try:
                         rec = self._parse(stripped)
-                    except (ValidationError, ValueError) as exc:
+                    except (ValidationError, ValueError, RecursionError) as exc:
                         if self._strict:
                             raise StorageUnavailableError(
                                 f"Corrupted line at offset {pos} in {self.path}: {exc}"
@@ -223,10 +223,12 @@ class IndexedJsonlLog(Generic[_TRecord]):
             _flock_ex(fd)
             try:
                 self.sync()
-                if precheck is not None:
-                    precheck()
                 st = os.fstat(fd)
                 size = st.st_size
+                if size > self._indexed_size and self._strict:
+                    raise StorageUnavailableError(f"Unterminated trailing line in {self.path}")
+                if precheck is not None:
+                    precheck()
                 prefix = b"\n" if _needs_leading_newline(self.path, size) else b""
                 payload = prefix + body + b"\n"
                 _write_all(fd, payload)
@@ -367,6 +369,16 @@ class FileCheckpointStorage(BaseCheckpointStorage):
             ledger_id,
             stream_key,
             version,
+        )
+
+    def _has_ledger_checkpoints_sync(self, app_id: str, ledger_id: str) -> bool:
+        with self._lock:
+            self._cp_log.sync()
+            return any(a == app_id and ldg == ledger_id for a, ldg, _, _ in self._cp_offsets)
+
+    async def has_ledger_checkpoints(self, app_id: str, ledger_id: str) -> bool:
+        return await self._run_io(
+            "checking ledger checkpoints", self._has_ledger_checkpoints_sync, app_id, ledger_id
         )
 
     def _get_latest_checkpoint_sync(
