@@ -13,6 +13,7 @@
 | Guide | What it covers |
 |---|---|
 | [Library classes and usage](docs/library-classes-and-usage.md) | Class directory, method tables, and Python usage examples |
+| [Privacy and crypto-shredding](docs/privacy-and-crypto-shredding.md) | DEK and KEK diagrams, decryption flow, Azure Key Vault setup, and GDPR erasure |
 | [Operations and failure modes](docs/operations-and-failure-modes.md) | Daily operations, migrations, quarantine ledgers, PII crypto-shredding, and Mode A and Mode B runbooks |
 | [Checkpoint receiver server](docs/checkpoint-receiver.md) | Mode A security model, event state machine, Linux `chattr +a`, and environment variables |
 | [Storage backends and Pub/Sub](docs/storage-backends-and-pubsub.md) | Outbox design, table DDL, Direct-to-WORM publishers, and cron configuration |

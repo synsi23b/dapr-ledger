@@ -215,7 +215,7 @@ If a user-facing action for `alice` must never fail and must still leave a WORM 
 
 ## Personal data, GDPR erasure, and crypto-shredding
 
-Immutable WORM streams cannot be edited or deleted when a GDPR deletion request arrives. `dapr-ledger` solves this with opt-in crypto-shredding. Crypto-shredding destroys a subject encryption key so stored personal data becomes unreadable. A subject is a person or account mapped to a random UUID and a dedicated encryption key.
+Immutable WORM streams cannot be edited or deleted when a GDPR deletion request arrives. `dapr-ledger` solves this with opt-in crypto-shredding. Crypto-shredding destroys a subject encryption key so stored personal data becomes unreadable. A subject is a person or account mapped to a random UUID and a dedicated encryption key. Read [Privacy and crypto-shredding](privacy-and-crypto-shredding.md) for diagrams, step-by-step decryption details, and Azure Key Vault KEK setup.
 
 Pseudonymization replaces real identifiers with random UUIDs before entries are hashed and signed. A DEK (data encryption key) encrypts personal data for one subject with AES-256-GCM. A separate mutable `SubjectStore` holds the `external_id` to `subject_id` mapping and the wrapped DEK. When you delete that single `SubjectRecord`, the personal data becomes unreadable in every entry and WORM stream. All signatures and hash chains stay valid.
 

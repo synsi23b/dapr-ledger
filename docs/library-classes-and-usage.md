@@ -888,7 +888,7 @@ assert result.action == "SUCCESS"
 
 ### Privacy, crypto-shredding, and subject stores
 
-Crypto-shredding destroys a subject encryption key so stored personal data becomes unreadable. A subject is a person or account mapped to a random UUID and a dedicated encryption key. Pseudonymization replaces real identifiers with random UUIDs before hashing and signing. A DEK (data encryption key) encrypts personal data for one subject with AES-256-GCM. A KEK (key-encryption key) wraps each DEK before storage.
+Crypto-shredding destroys a subject encryption key so stored personal data becomes unreadable. A subject is a person or account mapped to a random UUID and a dedicated encryption key. Pseudonymization replaces real identifiers with random UUIDs before hashing and signing. A DEK (data encryption key) encrypts personal data for one subject with AES-256-GCM. A KEK (key-encryption key) wraps each DEK before storage. Read [Privacy and crypto-shredding](privacy-and-crypto-shredding.md) for architecture diagrams and Azure Key Vault KEK setup.
 
 Configure `PrivacyManager(store, *, key_wrapper=...)` once on `LedgerRuntime.configure(..., privacy=...)` or `LedgerRuntime.create(..., privacy=...)`. Opt in for each ledger with `get_ledger(..., privacy=PrivacyPolicy.config_ledger())` or `PrivacyPolicy.user_ledger(...)`. You can also construct `Ledger(..., privacy=..., privacy_policy=...)` directly. Setting `privacy_policy` requires `privacy`.
 

@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added `Ledger` and `LedgerRuntime` privacy integration: `privacy` on `LedgerRuntime.configure()`, `.create()`, and `LedgerRuntime.privacy`, `privacy` (`PrivacyPolicy | None`) on `LedgerRuntime.get_ledger()`, `privacy` and `privacy_policy` on `Ledger`, and `decrypt: bool = True` and `by_subject_id: bool = False` keyword arguments across read, snapshot, flush, and inspect methods.
 - Added scoped policy-only decryption, store-only `rename_subject()`, `commit_epoch_cutover()`, `BackgroundWorker` wake-flush support for pseudonymized stream keys, and per-ledger `stream_epochs` epoch cutover in `StreamInspection.cutover(new_stream_key=None)`.
 - Added `PostgresLedgerStorage.get_pool()`, `MongoLedgerStorage.database`, and `DaprClientMixin.http_client` so `SubjectStore` adapters reuse shared resources.
-- Added the `Personal data, GDPR erasure, and crypto-shredding` section to `docs/operations-and-failure-modes.md` and documented all privacy classes, stores, and helpers in `docs/library-classes-and-usage.md`.
+- Added [docs/privacy-and-crypto-shredding.md](docs/privacy-and-crypto-shredding.md), added the `Personal data, GDPR erasure, and crypto-shredding` section to `docs/operations-and-failure-modes.md`, and documented all privacy classes, stores, and helpers in `docs/library-classes-and-usage.md`.
 
 ### Changed
 
