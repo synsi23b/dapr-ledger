@@ -62,7 +62,7 @@ echo "==> Starting dapr-ledger-privacy stack..."
 echo "==> Waiting for checkpoint-receiver http://127.0.0.1:${RECEIVER_PORT}/readyz ..."
 ready=0
 for _ in $(seq 1 60); do
-  if curl -sf "http://127.0.0.1:${RECEIVER_PORT}/readyz" >/dev/null 2>&1; then
+  if curl -sf --noproxy '*' "http://127.0.0.1:${RECEIVER_PORT}/readyz" >/dev/null 2>&1; then
     ready=1
     break
   fi

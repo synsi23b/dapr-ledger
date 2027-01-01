@@ -368,9 +368,14 @@ class WorkerHarness:
 
     def install_signal_handlers(self) -> None:
         loop = asyncio.get_running_loop()
+
+        def _request_stop() -> None:
+            self.stop_signal.set()
+            self.rate.wake()
+
         for sig in (signal.SIGINT, signal.SIGTERM):
             with contextlib.suppress(NotImplementedError):
-                loop.add_signal_handler(sig, self.stop_signal.set)
+                loop.add_signal_handler(sig, _request_stop)
 
     @property
     def owned_streams(self) -> list[str]:

@@ -1193,3 +1193,72 @@ class TestFinding14NumericReprAndOrphanIssues(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report.streams[0].stream_key, "ghost")
         self.assertFalse(report.streams[0].valid)
         self.assertEqual(report.streams[0].issues, [orphan_issue])
+
+
+class TestFinding15PlaygroundAndDashboardHardening(unittest.TestCase):
+    def test_playground_scripts_dashboard_and_healthchecks_hardened(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        for rel in (
+            "playground/loadtest/coordinator.py",
+            "playground/loadtest_dapr_store_combined/coordinator.py",
+        ):
+            src = (root / rel).read_text(encoding="utf-8")
+            self.assertIn("except (ValueError, RecursionError) as exc:", src)
+
+        for rel in (
+            "playground/loadtest/check_gaps.py",
+            "playground/loadtest_dapr_store_combined/check_gaps.py",
+        ):
+            src = (root / rel).read_text(encoding="utf-8")
+            self.assertIn("except (OSError, ValueError, RecursionError):", src)
+            self.assertIn("return data if isinstance(data, dict) else None", src)
+
+        demo = (root / "playground" / "privacy" / "demo.py").read_text(encoding="utf-8")
+        self.assertIn("rec.active_stream_key(VAULT_LEDGER)", demo)
+        self.assertIn("write-config payload must be a JSON object", demo)
+        self.assertIn("with contextlib.suppress(Exception):", demo)
+
+        html = (root / "src" / "dapr_ledger" / "reference" / "dashboard.html").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("new AbortController()", html)
+        self.assertIn("apiGet(path, signal)", html)
+        self.assertIn("Number.isInteger(parsed)", html)
+
+        for p in sorted((root / "playground").rglob("docker-compose.yml")):
+            text = p.read_text(encoding="utf-8")
+            self.assertNotIn("urllib.request.urlopen(", text, msg=str(p))
+        for rel in (
+            "playground/loadtest_dapr_store_combined/run.sh",
+            "playground/privacy/run_demo.sh",
+        ):
+            self.assertIn("--noproxy '*'", (root / rel).read_text(encoding="utf-8"))
+
+        for rel, stop_attr in (
+            ("playground/loadtest/worker.py", "self._stop_signal.set()"),
+            (
+                "playground/loadtest_dapr_store_combined/worker_test_harness.py",
+                "self.stop_signal.set()",
+            ),
+        ):
+            text = (root / rel).read_text(encoding="utf-8")
+            self.assertIn("def _request_stop() -> None:", text)
+            self.assertIn(stop_attr, text)
+            self.assertIn("self.rate.wake()", text)
+            self.assertIn("loop.add_signal_handler(sig, _request_stop)", text)
+
+        for rel, client_marker in (
+            ("playground/loadtest/check_gaps.py", "self.mongo_client:"),
+            ("playground/loadtest_dapr_store_combined/check_gaps.py", "self.storage ="),
+        ):
+            text = (root / rel).read_text(encoding="utf-8")
+            self.assertLess(text.index("self.policy ="), text.index(client_marker))
+            self.assertLess(text.index("self.summary ="), text.index(client_marker))
+
+        dash = (root / "playground" / "loadtest_direct_worm" / "dashboard_app.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn(
+            "except BaseException:\n            await self.stop()\n            raise",
+            dash,
+        )

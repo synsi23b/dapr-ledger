@@ -213,28 +213,32 @@ class DashboardReader:
         return self._blob_client is not None
 
     async def start(self) -> None:
-        if self._db is None:
-            if self._external_db is not None:
-                self._db = self._external_db
-            else:
-                from pymongo import AsyncMongoClient
+        try:
+            if self._db is None:
+                if self._external_db is not None:
+                    self._db = self._external_db
+                else:
+                    from pymongo import AsyncMongoClient
 
-                self._mongo_client = AsyncMongoClient(
-                    self.cfg.mongo_uri, maxPoolSize=self.cfg.mongo_max_pool_size
+                    self._mongo_client = AsyncMongoClient(
+                        self.cfg.mongo_uri, maxPoolSize=self.cfg.mongo_max_pool_size
+                    )
+                    self._db = self._mongo_client[self.cfg.mongo_db]
+                self._storage = MongoLedgerStorage(self._db, auto_create_indexes=False)
+            if self._blob_client is None and (
+                self._external_blob_service is not None
+                or self.cfg.azure_connection_string
+                or self.cfg.azure_account_url
+            ):
+                self._blob_client = AzureBlobClient(
+                    connection_string=self.cfg.azure_connection_string,
+                    account_url=self.cfg.azure_account_url,
+                    blob_service_client=self._external_blob_service,
+                    caller_name="DashboardReader",
                 )
-                self._db = self._mongo_client[self.cfg.mongo_db]
-            self._storage = MongoLedgerStorage(self._db, auto_create_indexes=False)
-        if self._blob_client is None and (
-            self._external_blob_service is not None
-            or self.cfg.azure_connection_string
-            or self.cfg.azure_account_url
-        ):
-            self._blob_client = AzureBlobClient(
-                connection_string=self.cfg.azure_connection_string,
-                account_url=self.cfg.azure_account_url,
-                blob_service_client=self._external_blob_service,
-                caller_name="DashboardReader",
-            )
+        except BaseException:
+            await self.stop()
+            raise
         logger.info(
             "Dashboard reader connected to %s (stats=%s stress=%s/%s multi=%s worm=%s)",
             self.cfg.mongo_db,

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import os
 import sys
@@ -528,7 +529,12 @@ async def _dispatch_command(
         await runtime.flush()
         return {"profile_version": pe.version, "vault_version": ve.version if ve else None}
     if cmd == "write-config":
-        body = json.loads(args.payload)
+        try:
+            body = json.loads(args.payload)
+        except (ValueError, RecursionError) as exc:
+            raise ValueError("write-config payload must be valid JSON") from exc
+        if not isinstance(body, dict):
+            raise ValueError("write-config payload must be a JSON object")
         body.setdefault("stream", args.stream)
         ce = await config.append(body, actor=args.actor, notes=args.notes)
         await runtime.flush()
@@ -552,7 +558,8 @@ async def _dispatch_command(
         sid = await privacy.rename_subject(args.old, args.new)
         return {"old": args.old, "new": args.new, "subject_id": sid}
     if cmd == "cutover":
-        sid = await privacy.lookup_subject_id(args.subject) or args.subject
+        rec = await privacy.lookup_subject(args.subject)
+        sk = rec.active_stream_key(VAULT_LEDGER) if rec is not None else args.subject
         reconciler = Reconciler(
             app_id=vault.app_id,
             producer_storage=storage,
@@ -561,7 +568,7 @@ async def _dispatch_command(
             publisher=runtime._config.publisher if runtime._config is not None else None,
             topic_name=vault.topic_name,
         )
-        insp = await reconciler.inspect(VAULT_LEDGER, sid)
+        insp = await reconciler.inspect(VAULT_LEDGER, sk)
         return await insp.cutover(
             ledger=vault,
             actor=args.actor,
@@ -647,10 +654,14 @@ async def _async_main(argv: list[str] | None = None) -> int:
             return 2
         return 0
     finally:
-        await runtime.close()
-        await privacy.close()
-        await publisher.close()
-        await client.close()
+        with contextlib.suppress(Exception):
+            await runtime.close()
+        with contextlib.suppress(Exception):
+            await privacy.close()
+        with contextlib.suppress(Exception):
+            await publisher.close()
+        with contextlib.suppress(Exception):
+            await client.close()
 
 
 def main(argv: list[str] | None = None) -> None:
