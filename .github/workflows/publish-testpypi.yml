@@ -94,6 +94,8 @@ jobs:
           pip-audit --skip-editable --progress-spinner off
           ruff check src tests tools/ledger-cli playground scripts
           ruff format --check src tests tools/ledger-cli playground scripts
+          mypy src/dapr_ledger tools/ledger-cli/ledger_cli
+          python -c "import dapr_ledger; print(dapr_ledger.__version__)"
           python scripts/check_coverage.py
       - name: Build and validate sdist and wheel
         run: |

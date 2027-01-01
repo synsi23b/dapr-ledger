@@ -1029,3 +1029,75 @@ class TestFinding12FastApiAndLiveStatsBounds(unittest.TestCase):
         collector.record(1.5, outcome="written", app_id="a", ledger_id="l", source="s")
         collector.snapshot(max_points=5)
         self.assertEqual(lock_held, [True, True, True])
+
+
+class TestFinding13CiAndDiffSizeGates(unittest.TestCase):
+    def test_workflows_include_privacy_review12_and_mypy(self) -> None:
+        wf = Path(__file__).resolve().parents[1] / ".github" / "workflows"
+        ci = (wf / "ci.yml").read_text(encoding="utf-8")
+        for needle in (
+            "tests/test_privacy.py",
+            "tests/test_playground_privacy.py",
+            "tests/test_security_review_12.py",
+        ):
+            self.assertIn(needle, ci)
+        for name in ("publish-pypi.yml", "publish-testpypi.yml", "publish-ghcr.yml"):
+            text = (wf / name).read_text(encoding="utf-8")
+            self.assertIn("mypy src/dapr_ledger tools/ledger-cli/ledger_cli", text)
+            if name != "publish-ghcr.yml":
+                self.assertIn("import dapr_ledger; print(dapr_ledger.__version__)", text)
+
+    def test_check_pr_diff_size_fails_closed_on_sloc_tamper_and_splits_renames(self) -> None:
+        import importlib.util
+
+        root = Path(__file__).resolve().parents[1]
+        spec = importlib.util.spec_from_file_location(
+            "check_pr_diff_size", root / "scripts" / "check_pr_diff_size.py"
+        )
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        base = 'MAX_FILE_SLOC = 800\nGRANDFATHERED_LARGE_FILES = {"a.py": 900}\n'
+        self.assertTrue(mod.detect_ceiling_raises(base, None))
+        self.assertTrue(mod.detect_ceiling_raises(base, "def broken(:\n"))
+        self.assertTrue(mod.detect_ceiling_raises(base, "MAX_FILE_SLOC = 400 + 400\n"))
+        self.assertTrue(mod.detect_ceiling_raises(base, "GRANDFATHERED_LARGE_FILES = {}\n"))
+        self.assertTrue(
+            mod.detect_ceiling_raises(base, "MAX_FILE_SLOC = 800\nGRANDFATHERED_LARGE_FILES = []\n")
+        )
+        self.assertTrue(
+            mod.detect_ceiling_raises(
+                base, 'MAX_FILE_SLOC = 800\nGRANDFATHERED_LARGE_FILES = {"a.py": 1 + 2}\n'
+            )
+        )
+        # Tightening by removing one dict key is allowed.
+        self.assertEqual(
+            mod.detect_ceiling_raises(
+                base, "MAX_FILE_SLOC = 800\nGRANDFATHERED_LARGE_FILES = {}\n"
+            ),
+            [],
+        )
+
+        # Cross-bucket rename splits into delete in old bucket + add in new bucket.
+        with mock.patch.object(
+            mod,
+            "_git_show_text",
+            side_effect=lambda _r, ref, _p: "x = 1\n" if ref == "b" else "x = 1\ny = 2\n",
+        ):
+            deltas = mod._collect_entry_deltas(
+                root, "b", "h", "R", "tests/old.py", "src/dapr_ledger/new.py"
+            )
+        self.assertEqual(
+            [(d.path, d.before, d.after) for d in deltas],
+            [("tests/old.py", 1, 0), ("src/dapr_ledger/new.py", 0, 2)],
+        )
+        # Non-.py -> .py rename counts full new file as added.
+        with mock.patch.object(mod, "_git_show_text", return_value="x = 1\n"):
+            txt_deltas = mod._collect_entry_deltas(
+                root, "b", "h", "R", "notes.txt", "src/dapr_ledger/new.py"
+            )
+        self.assertEqual(
+            [(d.path, d.before, d.after) for d in txt_deltas],
+            [("src/dapr_ledger/new.py", 0, 1)],
+        )
