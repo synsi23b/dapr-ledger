@@ -555,13 +555,13 @@ class MongoSubjectStore:
             if doc is None:
                 doc = await col.find_one_and_update(filt, upd, return_document=after)
         else:
-            filt = {
+            cas_filt: dict[str, Any] = {
                 "subject_id": subject_id,
                 "stream_epochs": {
                     "$elemMatch": {"ledger_id": ledger_id, "stream_key": expected_stream_key}
                 },
             }
-            doc = await col.find_one_and_update(filt, upd, return_document=after)
+            doc = await col.find_one_and_update(cas_filt, upd, return_document=after)
             if doc is None and expected_stream_key == subject_id:
                 doc = await col.find_one_and_update(
                     {"subject_id": subject_id, "stream_epochs.ledger_id": {"$ne": ledger_id}},
