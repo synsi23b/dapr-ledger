@@ -1045,6 +1045,140 @@ class TestCachingSubjectStore(unittest.IsolatedAsyncioTestCase):
         await cache.get_or_create("dave", lambda: _rec("sid-d", "dave"))
         self.assertNotIn("sid-d", cache._by_sid)
 
+    async def test_mutation_generation_guard_and_failure_eviction(self) -> None:
+        inner = InMemorySubjectStore()
+        cache = CachingSubjectStore(inner, ttl_seconds=60.0, max_entries=10)
+
+        # 1a. set_stream_epoch racing with mid-flight clear_cache()
+        await cache.get_or_create("alice", lambda: _rec("sid-a", "alice"))
+        orig_set_epoch = inner.set_stream_epoch
+
+        async def _epoch_with_clear(
+            subject_id: str,
+            ledger_id: str,
+            stream_key: str,
+            *,
+            expected_stream_key: str | None = None,
+        ) -> SubjectRecord:
+            rec = await orig_set_epoch(
+                subject_id, ledger_id, stream_key, expected_stream_key=expected_stream_key
+            )
+            cache.clear_cache()
+            return rec
+
+        with patch.object(inner, "set_stream_epoch", side_effect=_epoch_with_clear):
+            upd = await cache.set_stream_epoch("sid-a", "users", "sid-a.e2")
+        self.assertEqual(upd.active_stream_key("users"), "sid-a.e2")
+        self.assertNotIn("sid-a", cache._by_sid)
+        self.assertNotIn("alice", cache._ext_to_sid)
+
+        # 1b. set_stream_epoch racing with mid-flight delete_by_subject_id()
+        await cache.get_by_subject_id("sid-a")
+        self.assertIn("sid-a", cache._by_sid)
+
+        async def _epoch_with_delete(
+            subject_id: str,
+            ledger_id: str,
+            stream_key: str,
+            *,
+            expected_stream_key: str | None = None,
+        ) -> SubjectRecord:
+            rec = await orig_set_epoch(
+                subject_id, ledger_id, stream_key, expected_stream_key=expected_stream_key
+            )
+            self.assertTrue(await cache.delete_by_subject_id(subject_id))
+            return rec
+
+        with patch.object(inner, "set_stream_epoch", side_effect=_epoch_with_delete):
+            upd2 = await cache.set_stream_epoch("sid-a", "users", "sid-a.e3")
+        self.assertEqual(upd2.active_stream_key("users"), "sid-a.e3")
+        self.assertNotIn("sid-a", cache._by_sid)
+        self.assertNotIn("alice", cache._ext_to_sid)
+        self.assertIsNone(await cache.get_by_subject_id("sid-a"))
+
+        # 2a. rename_external_id racing with mid-flight clear_cache()
+        await cache.get_or_create("bob", lambda: _rec("sid-b", "bob"))
+        orig_rename = inner.rename_external_id
+
+        async def _rename_with_clear(old_ext: str, new_ext: str) -> SubjectRecord | None:
+            rec = await orig_rename(old_ext, new_ext)
+            cache.clear_cache()
+            return rec
+
+        with patch.object(inner, "rename_external_id", side_effect=_rename_with_clear):
+            ren = await cache.rename_external_id("bob", "bob2")
+        assert ren is not None
+        self.assertEqual(ren.external_id, "bob2")
+        self.assertNotIn("bob", cache._ext_to_sid)
+        self.assertNotIn("bob2", cache._ext_to_sid)
+        self.assertNotIn("sid-b", cache._by_sid)
+
+        # 2b. rename_external_id racing with overlapping delete_by_external_id()
+        await cache.get_by_external_id("bob2")
+        self.assertIn("bob2", cache._ext_to_sid)
+
+        async def _rename_with_delete(old_ext: str, new_ext: str) -> SubjectRecord | None:
+            rec = await orig_rename(old_ext, new_ext)
+            self.assertEqual(await cache.delete_by_external_id(new_ext), "sid-b")
+            return rec
+
+        with patch.object(inner, "rename_external_id", side_effect=_rename_with_delete):
+            ren2 = await cache.rename_external_id("bob2", "bob3")
+        assert ren2 is not None
+        self.assertEqual(ren2.external_id, "bob3")
+        self.assertNotIn("bob2", cache._ext_to_sid)
+        self.assertNotIn("bob3", cache._ext_to_sid)
+        self.assertNotIn("sid-b", cache._by_sid)
+        self.assertIsNone(await cache.get_by_external_id("bob3"))
+
+        # 3. Backend exceptions preserve original error, evict entries, and bump _generation by 2.
+        await cache.get_or_create("u1", lambda: _rec("sid-1", "u1"))
+        gen = cache._generation
+        err1 = RuntimeError("epoch fail")
+        with patch.object(inner, "set_stream_epoch", side_effect=err1):
+            with self.assertRaises(RuntimeError) as ctx1:
+                await cache.set_stream_epoch("sid-1", "users", "sid-1.e2")
+        self.assertIs(ctx1.exception, err1)
+        self.assertNotIn("sid-1", cache._by_sid)
+        self.assertNotIn("u1", cache._ext_to_sid)
+        self.assertEqual(cache._generation, gen + 2)
+
+        await cache.get_or_create("u-old", lambda: _rec("sid-old", "u-old"))
+        await cache.get_or_create("u-new", lambda: _rec("sid-new", "u-new"))
+        gen = cache._generation
+        err2 = RuntimeError("rename fail")
+        with patch.object(inner, "rename_external_id", side_effect=err2):
+            with self.assertRaises(RuntimeError) as ctx2:
+                await cache.rename_external_id("u-old", "u-new")
+        self.assertIs(ctx2.exception, err2)
+        self.assertNotIn("sid-old", cache._by_sid)
+        self.assertNotIn("u-old", cache._ext_to_sid)
+        self.assertNotIn("sid-new", cache._by_sid)
+        self.assertNotIn("u-new", cache._ext_to_sid)
+        self.assertEqual(cache._generation, gen + 2)
+
+        await cache.get_or_create("u-de", lambda: _rec("sid-de", "u-de"))
+        gen = cache._generation
+        err3 = RuntimeError("delete ext fail")
+        with patch.object(inner, "delete_by_external_id", side_effect=err3):
+            with self.assertRaises(RuntimeError) as ctx3:
+                await cache.delete_by_external_id("u-de")
+        self.assertIs(ctx3.exception, err3)
+        self.assertNotIn("sid-de", cache._by_sid)
+        self.assertNotIn("u-de", cache._ext_to_sid)
+        self.assertEqual(cache._generation, gen + 2)
+
+        await cache.get_or_create("u-ds", lambda: _rec("sid-ds", "u-ds"))
+        gen = cache._generation
+        err4 = RuntimeError("delete sid fail")
+        with patch.object(inner, "delete_by_subject_id", side_effect=err4):
+            with self.assertRaises(RuntimeError) as ctx4:
+                await cache.delete_by_subject_id("sid-ds")
+        self.assertIs(ctx4.exception, err4)
+        self.assertNotIn("sid-ds", cache._by_sid)
+        self.assertNotIn("u-ds", cache._ext_to_sid)
+        self.assertEqual(cache._generation, gen + 2)
+
 
 if __name__ == "__main__":
     unittest.main()
