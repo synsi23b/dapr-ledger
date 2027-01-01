@@ -1014,17 +1014,23 @@ class TestDaprStateEdgeCases(unittest.IsolatedAsyncioTestCase):
                     )
                 )
 
+            expected = ["a:d", "a:c", "a:b"]
             cursor: str | None = None
             seen: list[str] = []
-            while True:
+            seen_cursors: set[str] = set()
+            for _ in range(len(expected) + 1):
                 cold = DaprStateCheckpointStorage("statestore", client=client)
                 page = await cold.query_incidents(validate_incident_query(limit=1, cursor=cursor))
                 seen.extend(inc.incident_id for inc in page.items)
                 if page.next_cursor is None:
                     break
+                self.assertNotIn(page.next_cursor, seen_cursors)
+                seen_cursors.add(page.next_cursor)
                 cursor = page.next_cursor
+            else:
+                self.fail(f"Pagination did not terminate within {len(expected) + 1} pages")
 
-            self.assertEqual(seen, ["a:d", "a:c", "a:b"])
+            self.assertEqual(seen, expected)
 
 
 if __name__ == "__main__":

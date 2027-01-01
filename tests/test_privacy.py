@@ -1096,7 +1096,7 @@ class TestPrivacyLedgerEndToEnd(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(SubjectShreddedError) as ctx_latest:
             await strict_age.get_latest(bob_sid, by_subject_id=True)
         self.assertEqual(ctx_latest.exception.stream_key, bob_sid)
-        self.assertEqual(ctx_latest.exception.version, 3)
+        self.assertEqual(ctx_latest.exception.version, 1)
         self.assertIn(bob_sid, ctx_latest.exception.shredded_subject_ids)
         self.assertEqual(ctx_latest.exception.entry["payload"]["age"], "[REDACTED]")
 
@@ -1806,6 +1806,279 @@ class TestPrivacyLedgerEndToEnd(unittest.IsolatedAsyncioTestCase):
             _Outer.model_validate({"profile": {"email": 123}, "age": 10})
         self.assertTrue(validation_errors_in_redacted_paths(ctx_only.exception, ("profile.email",)))
         self.assertTrue(validation_errors_in_redacted_paths(ctx_only.exception, ("profile",)))
+
+    async def test_discriminated_union_redacted_paths_e2e_and_direct(self) -> None:
+        from typing import Annotated, Literal
+
+        from pydantic import Field, ValidationError
+
+        from dapr_ledger._internal import (
+            _normalize_error_loc,
+            validation_errors_in_redacted_paths,
+        )
+
+        class _BranchA(BaseModel):
+            kind: Literal["a"] = "a"
+            account: int
+
+        class _BranchB(BaseModel):
+            kind: Literal["b"] = "b"
+            account: int
+
+        _Branch = Annotated[_BranchA | _BranchB, Field(discriminator="kind")]
+
+        class _UnionDoc(BaseModel):
+            user_id: str
+            profile: _Branch
+            age: int
+
+        # End-to-end: erase subject with encrypt_fields=("profile.account",).
+        pol = PrivacyPolicy.user_ledger(encrypt_fields=("profile.account",))
+        ledger = self._ledger("union_shred", stream_key="user_id", schema=_UnionDoc, policy=pol)
+        await ledger.append(
+            {"user_id": "u1", "profile": {"kind": "a", "account": 1001}, "age": 30},
+            actor="admin",
+            notes="v1",
+        )
+        sid = await self.pm.lookup_subject_id("u1")
+        assert sid is not None
+        await self.pm.erase("u1")
+        with self.assertRaises(SubjectShreddedError):
+            await ledger.get_latest(sid, by_subject_id=True)
+        vs = await ledger.verify_stream(sid, by_subject_id=True)
+        self.assertEqual(vs[0].status, "valid")
+
+        # Direct 1: ('profile', 'a', 'account') -> True with model_cls, False without.
+        with self.assertRaises(ValidationError) as ctx_union:
+            _UnionDoc.model_validate(
+                {"user_id": "u1", "profile": {"kind": "a", "account": "bad"}, "age": 30}
+            )
+        self.assertEqual(ctx_union.exception.errors()[0]["loc"], ("profile", "a", "account"))
+        self.assertTrue(
+            validation_errors_in_redacted_paths(
+                ctx_union.exception, ("profile.account",), model_cls=_UnionDoc
+            )
+        )
+        self.assertFalse(
+            validation_errors_in_redacted_paths(ctx_union.exception, ("profile.account",))
+        )
+
+        # Direct 2: discriminated union error + unrelated ('age',) error -> False.
+        with self.assertRaises(ValidationError) as ctx_mixed:
+            _UnionDoc.model_validate(
+                {"user_id": "u1", "profile": {"kind": "a", "account": "bad"}, "age": "bad"}
+            )
+        self.assertFalse(
+            validation_errors_in_redacted_paths(
+                ctx_mixed.exception, ("profile.account",), model_cls=_UnionDoc
+            )
+        )
+
+        # Direct 3: dict[str, _Branch] keeps data key 'a' (not stripped as a union label).
+        class _DictDoc(BaseModel):
+            profile: dict[str, _BranchA]
+
+        with self.assertRaises(ValidationError) as ctx_dict:
+            _DictDoc.model_validate({"profile": {"a": {"kind": "a", "account": "bad"}}})
+        self.assertEqual(ctx_dict.exception.errors()[0]["loc"], ("profile", "a", "account"))
+        self.assertFalse(
+            validation_errors_in_redacted_paths(
+                ctx_dict.exception, ("profile.account",), model_cls=_DictDoc
+            )
+        )
+
+        # Direct 4: list[Annotated[A | B, Field(discriminator="kind")]] drops branch label only.
+        class _ListDoc(BaseModel):
+            primary: _Branch
+            profiles: list[_Branch]
+
+        with self.assertRaises(ValidationError) as ctx_list:
+            _ListDoc.model_validate(
+                {
+                    "primary": {"kind": "a", "account": 1},
+                    "profiles": [{"kind": "b", "account": "bad"}],
+                }
+            )
+        self.assertEqual(ctx_list.exception.errors()[0]["loc"], ("profiles", 0, "b", "account"))
+        self.assertEqual(
+            _normalize_error_loc(
+                ctx_list.exception.errors()[0]["loc"], _ListDoc.__pydantic_core_schema__
+            ),
+            ("profiles", 0, "account"),
+        )
+        self.assertEqual(
+            _normalize_error_loc(("unknown", "field"), _UnionDoc.__pydantic_core_schema__),
+            ("unknown", "field"),
+        )
+
+    async def test_epoch_cutover_stale_retry_rejected_and_active_retry_skips_activation(
+        self,
+    ) -> None:
+        from dapr_ledger._internal import resolve_epoch_activation
+
+        u_pol = PrivacyPolicy.user_ledger(encrypt_payload=True)
+        led = self._ledger("users", stream_key="user_id", schema=_EpochSchema, policy=u_pol)
+        await led.append(
+            {"user_id": "grace@example.com", "email": "grace@example.com"},
+            actor="admin",
+            notes="v1",
+        )
+        await self._flush_to_receiver(led)
+        sid = await self.pm.lookup_subject_id("grace@example.com")
+        assert sid is not None
+
+        reconciler = Reconciler(
+            app_id="app1",
+            producer_storage=self.storage,
+            worm_reader=self.cp_storage,
+            key_resolver=self.resolver,
+            policy=self.allowlist,
+        )
+        insp1 = await reconciler.inspect("users", sid)
+        await insp1.cutover(
+            ledger=led,
+            new_stream_key=f"{sid}.e2",
+            actor="admin",
+            notes="cutover e2",
+            extra_payload={"user_id": f"{sid}.e2", "email": "grace@example.com"},
+        )
+        await self._flush_to_receiver(led, start=len(self.pub.events) - 1)
+        insp2 = await reconciler.inspect("users", f"{sid}.e2")
+        await insp2.cutover(
+            ledger=led,
+            new_stream_key=f"{sid}.e3",
+            actor="admin",
+            notes="cutover e3",
+            extra_payload={"user_id": f"{sid}.e3", "email": "grace@example.com"},
+        )
+        # Idempotent retry of active sid.e3 (before v2 append) leaves set_stream_epoch uncalled.
+        with patch.object(self.pm, "set_stream_epoch", wraps=self.pm.set_stream_epoch) as spy:
+            await insp2.cutover(
+                ledger=led,
+                new_stream_key=f"{sid}.e3",
+                actor="admin",
+                notes="cutover e3 retry",
+                extra_payload={"user_id": f"{sid}.e3", "email": "grace@example.com"},
+            )
+            spy.assert_not_awaited()
+
+        await led.append(
+            {"user_id": "grace@example.com", "email": "grace@example.com"},
+            actor="admin",
+            notes="e3 v2",
+        )
+        # Retrying stale sid -> sid.e2 cutover must raise and not reactivate sid.e2.
+        with self.assertRaisesRegex(ValueError, "Cannot activate epoch"):
+            await insp1.cutover(
+                ledger=led,
+                new_stream_key=f"{sid}.e2",
+                actor="admin",
+                notes="stale retry e2",
+                extra_payload={"user_id": f"{sid}.e2", "email": "grace@example.com"},
+            )
+        rec = await self.pm.lookup_subject("grace@example.com")
+        assert rec is not None
+        self.assertEqual(rec.active_stream_key("users"), f"{sid}.e3")
+        next_entry = await led.append(
+            {"user_id": "grace@example.com", "email": "grace@example.com"},
+            actor="admin",
+            notes="e3 v3",
+        )
+        self.assertEqual(next_entry.version, 3)
+
+        # Cover rec is None and non-Mapping epoch_cutover branches directly.
+        self.assertTrue(
+            await resolve_epoch_activation(self.pm, "users", "missing-sid", "missing-sid.e2", None)
+        )
+        self.assertTrue(
+            await resolve_epoch_activation(self.pm, "users", sid, f"{sid}.e4", "not-a-mapping")
+        )
+
+    async def test_epoch_cutover_resumed_genesis_returns_caller_facing_entry(self) -> None:
+        class _EncNotesSchema(BaseModel):
+            user_id: str
+            email: str
+            epoch_cutover: dict[str, Any] | None = None
+
+        pol = PrivacyPolicy(
+            pseudonymize_stream_key=True,
+            encrypt_fields=("email",),
+            encrypt_notes=True,
+        )
+        led = self._ledger("users_enc", stream_key="user_id", schema=_EncNotesSchema, policy=pol)
+        await led.append(
+            {"user_id": "heidi@example.com", "email": "heidi@example.com"},
+            actor="admin",
+            notes="v1",
+        )
+        sid = await self.pm.lookup_subject_id("heidi@example.com")
+        assert sid is not None
+        payload = {
+            "user_id": f"{sid}.e2",
+            "email": "heidi@example.com",
+            "epoch_cutover": {
+                "previous_stream_key": sid,
+                "anchored_version": 1,
+                "anchored_hash": "a" * 64,
+            },
+        }
+        first = await led.commit_epoch_cutover(
+            payload,
+            raw_stream_key=f"{sid}.e2",
+            base_subject_id=sid,
+            actor="admin",
+            notes="secret cutover note",
+        )
+        second = await led.commit_epoch_cutover(
+            payload,
+            raw_stream_key=f"{sid}.e2",
+            base_subject_id=sid,
+            actor="admin",
+            notes="secret cutover note",
+        )
+        self.assertIsInstance(second.payload, _EncNotesSchema)
+        self.assertEqual(second.payload.email, first.payload.email)
+        self.assertEqual(second.notes, first.notes)
+        self.assertEqual(second.entry_hash, first.entry_hash)
+        self.assertEqual(second.stream_key, first.stream_key)
+
+    async def test_get_latest_schema_heads_isolated_from_unvalidated_verified_heads(self) -> None:
+        from dapr_ledger.errors import LedgerTamperedError
+
+        class _UserStrict(BaseModel):
+            user_id: str
+            email: str
+            age: int
+
+        pol = PrivacyPolicy(pseudonymize_stream_key=True, encrypt_fields=("email",))
+        writer = self._ledger("u_schema_head", stream_key="user_id", schema=None, policy=pol)
+        await writer.append(
+            {"user_id": "ivan@example.com", "email": "ivan@example.com", "age": "not-an-int"},
+            actor="admin",
+            notes="v1-bad",
+        )
+        await writer.append(
+            {"user_id": "ivan@example.com", "email": "ivan@example.com", "age": 2},
+            actor="admin",
+            notes="v2-ok",
+        )
+        sid = await self.pm.lookup_subject_id("ivan@example.com")
+        assert sid is not None
+
+        # 1) decrypt=False caches chain-verified v2; decrypt=True must still catch v1 violation.
+        r1 = self._ledger("u_schema_head", stream_key="user_id", schema=_UserStrict, policy=pol)
+        raw_v2 = await r1.get_latest(sid, decrypt=False, by_subject_id=True)
+        assert raw_v2 is not None
+        self.assertEqual(raw_v2.version, 2)
+        with self.assertRaisesRegex(LedgerTamperedError, "v1:schema_violation"):
+            await r1.get_latest(sid, decrypt=True, by_subject_id=True)
+
+        # 2) Failed get_history(decrypt=True) caches chain-verified v2; get_latest must still fail.
+        r2 = self._ledger("u_schema_head", stream_key="user_id", schema=_UserStrict, policy=pol)
+        with self.assertRaisesRegex(LedgerTamperedError, "v1:schema_violation"):
+            await r2.get_history(sid, decrypt=True, by_subject_id=True)
+        with self.assertRaisesRegex(LedgerTamperedError, "v1:schema_violation"):
+            await r2.get_latest(sid, decrypt=True, by_subject_id=True)
 
 
 if __name__ == "__main__":

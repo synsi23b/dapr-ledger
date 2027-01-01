@@ -10,15 +10,19 @@ from typing import Any, Generic, Literal, TypeVar
 from pydantic import BaseModel, ValidationError
 
 from dapr_ledger._internal import (
+    CALLER_ERRORS,
+    BoundedLRUMap,
     KeyedAsyncLock,
     epoch_cutover_genesis_matches,
+    is_driver_io_error,
     normalize_allowed_key_ids,
     parse_optional_timestamp,
+    resolve_epoch_activation,
     utc_now_iso,
     validate_on_tamper,
     validate_pos_int,
-    validation_errors_in_redacted_paths,
 )
+from dapr_ledger._internal import validation_errors_in_redacted_paths as _errs_in_redacted
 from dapr_ledger.errors import (
     LedgerError,
     LedgerPolicyError,
@@ -81,36 +85,6 @@ TPayload = TypeVar("TPayload")
 _PrivacyCfg = tuple[PrivacyManager, PrivacyPolicy]
 _Prepared = tuple[str, str, Any, dict[str, Any], str]
 _RAW_FALLBACK_ERRORS = (SubjectShreddedError, LedgerTamperedError, KeyError, TypeError, ValueError)
-_CALLER_ERRORS = (
-    ValueError,
-    TypeError,
-    LookupError,
-    AttributeError,
-    ArithmeticError,
-    AssertionError,
-)
-_IO_DRIVER_PREFIXES = (
-    "aiohttp",
-    "asyncpg",
-    "azure.",
-    "botocore",
-    "bson",
-    "grpc",
-    "httpcore",
-    "httpx",
-    "motor",
-    "psycopg",
-    "pymongo",
-    "redis",
-    "sqlalchemy",
-    "sqlite3",
-    "urllib3",
-)
-
-
-def _is_driver_io_error(exc: Exception) -> bool:
-    mod = type(exc).__module__
-    return any(mod == p.rstrip(".") or mod.startswith(p) for p in _IO_DRIVER_PREFIXES)
 
 
 class Ledger(Generic[TPayload]):
@@ -186,6 +160,9 @@ class Ledger(Generic[TPayload]):
             ledger_module_version=ledger_module_version,
             max_tracked_streams=max_tracked_streams,
         )
+        self._schema_heads: BoundedLRUMap[str, tuple[int, str]] = BoundedLRUMap(
+            max_entries=max_tracked_streams
+        )
 
     @property
     def privacy(self) -> PrivacyManager | None:
@@ -254,6 +231,7 @@ class Ledger(Generic[TPayload]):
             self._schemas = merged
             if self._privacy_cfg is not None and self._privacy_cfg[1].transforms_payload:
                 self._verifier._verified_heads.clear()
+                self._schema_heads.clear()
 
     async def ensure_indexes(self) -> None:
         await self._storage.ensure_indexes(self.ledger_id)
@@ -296,7 +274,7 @@ class Ledger(Generic[TPayload]):
         except Exception as exc:
             if isinstance(exc, LedgerPolicyError):
                 raise
-            is_caller = isinstance(exc, _CALLER_ERRORS) and not _is_driver_io_error(exc)
+            is_caller = isinstance(exc, CALLER_ERRORS) and not is_driver_io_error(exc)
             if not isinstance(exc, (LedgerError, OSError)) and is_caller:
                 raise
             is_tamper = isinstance(exc, LedgerTamperedError)
@@ -446,6 +424,18 @@ class Ledger(Generic[TPayload]):
     ) -> LedgerEntry[TPayload]:
         """Append v1 cutover genesis, flush it, and advance subject epoch if pseudonymized."""
         prep = self._prepare(payload, actor, notes, raw_stream_key, True)
+        cfg = self._privacy_cfg
+        should_activate = (
+            await resolve_epoch_activation(
+                cfg[0],
+                self.ledger_id,
+                base_subject_id,
+                raw_stream_key,
+                payload.get("epoch_cutover"),
+            )
+            if base_subject_id is not None and cfg is not None
+            else False
+        )
         raw_st = raw_stream_key if base_subject_id is not None else None
         existing = await self.get_latest_unverified(
             raw_stream_key, decrypt=False, by_subject_id=True
@@ -458,17 +448,19 @@ class Ledger(Generic[TPayload]):
             )
             if not epoch_cutover_genesis_matches(hist, payload.get("epoch_cutover")):
                 raise ValueError(f"Target epoch stream {raw_stream_key!r} already exists")
-            genesis = hist[0]
+            genesis = (
+                (await self._unprotect_typed(cfg, hist, raw_stream_key))[0]
+                if cfg is not None
+                else hist[0]
+            )
         else:
             genesis = await self._append_prepared(prep, True, True, raw_st)
         if not await self.flush(stream_keys=[raw_stream_key], by_subject_id=True):
             raise LedgerError(
                 f"Epoch cutover genesis for {raw_stream_key!r} failed to flush to outbox topic"
             )
-        if base_subject_id is not None and self._privacy_cfg is not None:
-            await self._privacy_cfg[0].set_stream_epoch(
-                base_subject_id, self.ledger_id, raw_stream_key
-            )
+        if should_activate and base_subject_id is not None and cfg is not None:
+            await cfg[0].set_stream_epoch(base_subject_id, self.ledger_id, raw_stream_key)
         return genesis
 
     def validate_payload(self, payload: Any) -> tuple[Any, dict[str, Any]]:
@@ -592,11 +584,15 @@ class Ledger(Generic[TPayload]):
             if entry is None or cfg is None:
                 return entry
             return (await self._unprotect_typed(cfg, [entry], sk))[0]
-        entries = await self._verifier._scan_latest(sk, remember_verified=False)
+        entries = await self._verifier._scan_latest(
+            sk, remember_verified=False, anchor=self._schema_heads.get(sk)
+        )
         if not entries:
             return None
         validated = await self._unprotect_typed(cfg, entries, sk)
-        self._verifier._remember_verified_head(sk, (entries[-1].version, entries[-1].entry_hash))
+        head = (entries[-1].version, entries[-1].entry_hash)
+        self._schema_heads.put(sk, head)
+        self._verifier._remember_verified_head(sk, head)
         return validated[-1]
 
     async def get_latest_unverified(
@@ -810,7 +806,8 @@ class Ledger(Generic[TPayload]):
         try:
             payload = self._schemas.parse_payload(raw_sv, doc["payload"])
         except (ValidationError, UnregisteredSchemaVersionError) as exc:
-            if isinstance(exc, ValidationError) and validation_errors_in_redacted_paths(exc, red):
+            m = self._schemas.resolve(raw_sv)
+            if isinstance(exc, ValidationError) and _errs_in_redacted(exc, red, model_cls=m):
                 raise SubjectShreddedError(sk, doc.get("version"), sh, doc) from exc
             raise LedgerTamperedError(sk, [f"v{doc.get('version')}:schema_violation"]) from exc
         return LedgerEntry.model_validate({**doc, "payload": payload})
@@ -828,8 +825,7 @@ class Ledger(Generic[TPayload]):
     ) -> VerifiedLedgerEntry[TPayload]:
         reasons, status = list(item.tamper_reasons), item.status
         if u.privacy_error is not None:
-            if u.privacy_error not in reasons:
-                reasons.append(u.privacy_error)
+            reasons = list(dict.fromkeys([*reasons, u.privacy_error]))
             return VerifiedLedgerEntry(entry=raw, status="tampered", tamper_reasons=reasons)
         try:
             entry = self._decode(u.doc, u.shredded_subject_ids, sk, u.redacted_payload_paths)
