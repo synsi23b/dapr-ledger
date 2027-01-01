@@ -124,7 +124,7 @@ flowchart LR
 
 Three operations manage the subject lifecycle:
 
-- Erasure: `erase(external_id)` and `erase_by_subject_id(subject_id)` delete the `SubjectRecord` and DEK from `SubjectStore`. Because `PrivacyManager` has no cache, erasure takes effect immediately across all replicas and shreds every ledger and epoch for that subject.
+- Erasure: `erase(external_id)` and `erase_by_subject_id(subject_id)` delete the `SubjectRecord` and DEK from `SubjectStore`, shredding every ledger and epoch for that subject. With the default uncached store, erasure takes effect immediately across all replicas because `PrivacyManager` has no cache. With opt-in `CachingSubjectStore`, other replicas can retain the erased subject's wrapped DEK until invalidation or expiry; see [Optional subject caching with CachingSubjectStore](#optional-subject-caching-with-cachingsubjectstore).
 - Renaming: `rename_subject(old_external_id, new_external_id)` updates only `external_id` in `SubjectStore`. It writes no ledger entry and preserves the same `subject_id`, DEK, `stream_epochs`, and continuous WORM stream chain. It returns `None` if `old_external_id` is missing and raises `ValueError` if `new_external_id` already exists.
 - Epoch cutover: an epoch cutover starts a new stream at version 1 anchored to the last valid WORM checkpoint of a halted stream. Call `StreamInspection.cutover(new_stream_key=None)` on a halted pseudonymized stream to generate `<subject_id>.e<N>` under the same DEK. With `encrypt_payload=True`, `"epoch_cutover"` stays unencrypted next to `"_enc"` so offline WORM tools can read the anchor. `commit_epoch_cutover(...)` updates `stream_epochs` for that ledger only. Cutting over an erased or unknown subject raises `PrivacyError`.
 
