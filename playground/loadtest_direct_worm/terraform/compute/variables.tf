@@ -184,6 +184,18 @@ variable "dashboard_memory" {
   default     = "0.5Gi"
 }
 
+variable "dashboard_external_enabled" {
+  description = "Expose the unauthenticated load-test dashboard publicly when true (opt-in)."
+  type        = bool
+  default     = false
+}
+
+variable "dashboard_allowed_cidrs" {
+  description = "CIDR allowlist applied to dashboard ingress via ip_security_restriction."
+  type        = list(string)
+  default     = []
+}
+
 variable "replica_count" {
   description = "Number of competing Container App replicas."
   type        = number

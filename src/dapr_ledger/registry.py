@@ -26,6 +26,7 @@ from dapr_ledger.errors import (
 from dapr_ledger.ledger import Ledger
 from dapr_ledger.models import validate_identifier
 from dapr_ledger.outbox import Outbox
+from dapr_ledger.privacy import PrivacyManager, PrivacyPolicy
 from dapr_ledger.publisher import DaprEventPublisher, EventPublisher
 from dapr_ledger.schema import SchemaSpec
 from dapr_ledger.signing import KeyResolver, NoopSigner, Signer
@@ -162,11 +163,13 @@ class BackgroundWorker:
         ledger: Ledger[Any],
         *,
         stream_keys: Sequence[str] | None = None,
+        by_subject_id: bool = False,
     ) -> bool:
         try:
             if op == "flush":
                 ok = await ledger.flush(
                     stream_keys=self._outbox_stream_keys if stream_keys is None else stream_keys,
+                    by_subject_id=by_subject_id,
                     use_lease=True,
                 )
                 return not ok
@@ -274,7 +277,9 @@ class BackgroundWorker:
             )
             if not should_run:
                 continue
-            if await self._run_op("flush", ledger, stream_keys=target_streams):
+            if await self._run_op(
+                "flush", ledger, stream_keys=target_streams, by_subject_id=filter_local
+            ):
                 had_failure = True
         self._bump_tick("flush")
         return had_failure
@@ -345,6 +350,7 @@ class _ConfigureOptions(TypedDict, total=False):
     outbox_stream_keys: Iterable[str] | None
     run_on_start: bool
     worker_on_error: Callable[[str, str, Exception], Any] | None
+    privacy: PrivacyManager | None
 
 
 @dataclass
@@ -368,6 +374,7 @@ class _RuntimeConfig:
     outbox_stream_keys: tuple[str, ...] | None = None
     run_on_start: bool = True
     worker_on_error: Callable[[str, str, Exception], Any] | None = None
+    privacy: PrivacyManager | None = None
 
 
 def _validate_stream_keys(stream_keys: Iterable[str] | None) -> tuple[str, ...] | None:
@@ -408,6 +415,10 @@ class LedgerRuntime:
     def ledgers(self) -> Mapping[str, Ledger[Any]]:
         """Read-only view of registered ledgers on this runtime."""
         return MappingProxyType(self._ledgers)
+
+    @property
+    def privacy(self) -> PrivacyManager | None:
+        return None if self._config is None else self._config.privacy
 
     def _track_task(self, task: asyncio.Task[Any]) -> None:
         if not task.done():
@@ -466,6 +477,7 @@ class LedgerRuntime:
         outbox_stream_keys: Iterable[str] | None = None,
         run_on_start: bool = True,
         worker_on_error: Callable[[str, str, Exception], Any] | None = None,
+        privacy: PrivacyManager | None = None,
     ) -> None:
         """Configure this runtime."""
         resolved_snapshot_interval = validate_pos_int(
@@ -519,6 +531,7 @@ class LedgerRuntime:
             outbox_stream_keys=resolved_stream_keys,
             run_on_start=run_on_start,
             worker_on_error=worker_on_error,
+            privacy=privacy,
         )
         self._outbox = Outbox(
             storage,
@@ -602,6 +615,7 @@ class LedgerRuntime:
         stream_key: str | None = None,
         topic: str | None = None,
         on_tamper: Literal["halt", "continue"] | None = None,
+        privacy: PrivacyPolicy | None = None,
     ) -> Ledger[dict[str, Any]]: ...
 
     @overload
@@ -614,6 +628,7 @@ class LedgerRuntime:
         stream_key: str | None = None,
         topic: str | None = None,
         on_tamper: Literal["halt", "continue"] | None = None,
+        privacy: PrivacyPolicy | None = None,
     ) -> Ledger[TModel]: ...
 
     @overload
@@ -626,6 +641,7 @@ class LedgerRuntime:
         stream_key: str | None = None,
         topic: str | None = None,
         on_tamper: Literal["halt", "continue"] | None = None,
+        privacy: PrivacyPolicy | None = None,
     ) -> Ledger[TModel]: ...
 
     def get_ledger(
@@ -637,6 +653,7 @@ class LedgerRuntime:
         stream_key: str | None = None,
         topic: str | None = None,
         on_tamper: Literal["halt", "continue"] | None = None,
+        privacy: PrivacyPolicy | None = None,
     ) -> Ledger[Any]:
         """Return a configured Ledger instance by ledger_id."""
         if self._config is None:
@@ -652,6 +669,7 @@ class LedgerRuntime:
                 schema_version=schema_version,
                 stream_key=stream_key,
                 on_tamper=on_tamper,
+                privacy_policy=privacy,
             )
             return existing
 
@@ -676,6 +694,8 @@ class LedgerRuntime:
             on_tamper=on_tamper or self._config.on_tamper,
             outbox=self._outbox,
             on_append=self._on_entry_appended,
+            privacy=self._config.privacy,
+            privacy_policy=privacy,
         )
         self._ledgers[clean_id] = ledger
         if worker := self._ensure_background_worker():
@@ -740,6 +760,7 @@ class LedgerRuntime:
         *,
         ledger_ids: Iterable[str] | None = None,
         stream_keys: Sequence[str] | None = None,
+        by_subject_id: bool = False,
         use_lease: bool = False,
     ) -> bool:
         """Drain unpublished outbox entries for target ledgers; return True if all clean."""
@@ -755,7 +776,9 @@ class LedgerRuntime:
                     targets.append(self._ledgers[clean_id])
         all_ok = True
         for ledger in targets:
-            if not await ledger.flush(stream_keys=stream_keys, use_lease=use_lease):
+            if not await ledger.flush(
+                stream_keys=stream_keys, by_subject_id=by_subject_id, use_lease=use_lease
+            ):
                 all_ok = False
         return all_ok
 

@@ -451,9 +451,15 @@ def _classify_forensic_status(
         if missing_in_prod:
             problems.extend(f"rollback_detected:missing_v{v}" for v in missing_in_prod)
         return "halted", action, problems
-    if worm_all_reasons or prod_all_reasons or evidence.producer_head_corrupted:
+    vanished_head = (
+        evidence.producer_head_version is not None
+        and evidence.producer_head_version not in prod_by_ver
+    )
+    if worm_all_reasons or prod_all_reasons or evidence.producer_head_corrupted or vanished_head:
         if evidence.producer_head_corrupted:
             problems.append("corrupted_head")
+        if vanished_head:
+            problems.append(f"missing_version:v{evidence.producer_head_version}")
         problems.extend(worm_all_reasons)
         problems.extend(prod_all_reasons)
         return "tampered", "manual_investigation", problems
@@ -765,7 +771,11 @@ def evaluate_stream(
     pinned_start_version: int | None = None,
 ) -> StreamDecision:
     """Single pure Reconciliation evaluation ladder shared by inspect, verify, and restore."""
-    report = build_forensic_report(evidence) if evidence.full_history_loaded else None
+    report = (
+        build_forensic_report(evidence)
+        if evidence.full_history_loaded or intent == "inspect"
+        else None
+    )
     continuation = evaluate_chain_reset_continuation(evidence)
     worm_head = evidence.worm_head_version or 0
     prod_head = evidence.producer_head_version

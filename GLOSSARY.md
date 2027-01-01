@@ -95,3 +95,11 @@ _Avoid_: Serverless mode, brokerless mode, direct blob mode.
 **Verification Watermark**:
 A mutable, monotonically advancing per-**Stream** record of the newest **Entry** version and hash inspected by a scheduled cron verifier.
 _Avoid_: Stream Cursor, Publish Cursor, checkpoint offset, bookmark.
+
+**Subject**:
+A person or account mapped to a random UUID and a dedicated encryption key. Personal data for that identity can become unreadable without editing **Streams**.
+_Avoid_: User, person, identity, PII owner.
+
+**Crypto-Shredding**:
+Deleting a **Subject** mapping and encryption key so its encrypted personal data becomes unreadable in **Entries** and **WORM Streams**. Hash chains and signatures stay valid.
+_Avoid_: Deletion, purge, anonymization, hard delete.

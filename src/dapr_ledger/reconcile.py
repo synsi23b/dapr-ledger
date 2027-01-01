@@ -55,6 +55,7 @@ from dapr_ledger.models import (
 )
 from dapr_ledger.outbox import stored_entry_to_event
 from dapr_ledger.policy import ProducerChainResetInspector, ProducerPolicyStatus
+from dapr_ledger.privacy import resolve_cutover_stream_key
 from dapr_ledger.publisher import EventPublisher
 from dapr_ledger.reconcile_io import (
     GateResourceOpener,
@@ -266,7 +267,7 @@ class StreamInspection:
         self,
         *,
         ledger: Ledger[Any],
-        new_stream_key: str,
+        new_stream_key: str | None = None,
         actor: str,
         notes: str,
         extra_payload: dict[str, Any] | None = None,
@@ -274,19 +275,17 @@ class StreamInspection:
         """Cut over to a fresh epoch Stream anchored to the last verified WORM Checkpoint."""
         rep = self.report
         sk = rep.stream_key
-        new_clean = validate_identifier(new_stream_key, field_name="stream_key")
+        new_clean, base_sid = await resolve_cutover_stream_key(
+            rep.ledger_id, sk, new_stream_key, ledger.privacy, ledger.privacy_policy
+        )
         if sk == new_clean:
             raise ValueError("new_stream_key must differ from old_stream_key")
         worm_by_ver = self._evidence.worm_records_by_version
         if not worm_by_ver:
             raise ValueError("worm_checkpoints must not be empty for epoch cutover")
         if ledger.app_id != rep.app_id or ledger.ledger_id != rep.ledger_id:
-            raise ValueError(
-                f"Ledger ({ledger.app_id}/{ledger.ledger_id}) does not match "
-                f"reconciliation ({rep.app_id}/{rep.ledger_id})"
-            )
-        if await ledger.get_latest_unverified(new_clean) is not None:
-            raise ValueError(f"Target epoch stream {new_clean!r} already exists")
+            got, exp = f"{ledger.app_id}/{ledger.ledger_id}", f"{rep.app_id}/{rep.ledger_id}"
+            raise ValueError(f"Ledger ({got}) does not match reconciliation ({exp})")
         if rep.worm_tamper_reasons:
             raise LedgerTamperedError(sk, list(rep.worm_tamper_reasons))
         if self._allowed_key_ids is None and ledger.allowed_key_ids is not None:
@@ -311,13 +310,11 @@ class StreamInspection:
         }
         _, validated_dict = ledger.validate_payload(payload)
         if validated_dict.get("epoch_cutover") != payload["epoch_cutover"]:
-            raise ValueError(
-                "Ledger schema must retain 'epoch_cutover' metadata on epoch cutover genesis"
-            )
-        genesis = await ledger.append(
-            payload, actor=actor, notes=notes, stream_key=new_clean, require_empty=True
+            msg = "Ledger schema must retain 'epoch_cutover' metadata on epoch cutover genesis"
+            raise ValueError(msg)
+        genesis = await ledger.commit_epoch_cutover(
+            payload, raw_stream_key=new_clean, base_subject_id=base_sid, actor=actor, notes=notes
         )
-        await ledger.flush(stream_keys=[new_clean])
         return EpochCutoverResult(
             old_stream_key=sk,
             new_stream_key=new_clean,
@@ -470,9 +467,7 @@ class Reconciler:
         reset_versions: set[int] = set()
         if reset_at_next:
             docs = [
-                d
-                for d in docs
-                if (v := inspect_stored_entry(d).version) is not None and v > worm_ver
+                d for d in docs if (v := inspect_stored_entry(d).version) is None or v > worm_ver
             ]
             start_version = worm_ver + 1
         else:
@@ -630,14 +625,6 @@ class Reconciler:
         watermark: VerificationWatermark | None,
     ) -> StreamEvidence:
         prod_ver, _, _, corrupted = await self._read_producer_head(ledger_id, stream_key)
-        if corrupted:
-            return StreamEvidence(
-                app_id=self._app_id,
-                ledger_id=ledger_id,
-                stream_key=stream_key,
-                policy_status=_CLEAN_POLICY,
-                producer_head_corrupted=True,
-            )
         probes = (prod_ver, prod_ver + 1) if prod_ver is not None else None
         loaded = await self._load_worm(worm_reader, ledger_id, stream_key, probe_versions=probes)
         evidence = await self._acquire_full_evidence(
@@ -649,6 +636,7 @@ class Reconciler:
             missing_worm=loaded.missing_versions,
             policy_inspector=policy_inspector,
             watermark=watermark,
+            producer_head_corrupted=corrupted,
         )
         # Preserve observed get_latest head when it is absent from get_history (vanishing head).
         if prod_ver is not None and prod_ver not in evidence.producer_docs:
@@ -777,11 +765,7 @@ class Reconciler:
         else:
             verify_start = wm_ver
         verify_docs = (
-            [
-                d
-                for d in docs
-                if (v := inspect_stored_entry(d).version) is not None and v >= verify_start
-            ]
+            [d for d in docs if (v := inspect_stored_entry(d).version) is None or v >= verify_start]
             if verify_start > wm_ver
             else docs
         )
@@ -1397,24 +1381,24 @@ class Reconciler:
         if worm_checkpoints is None:
             if self._worm_reader is None:
                 raise ValueError("inspect requires worm_reader or explicit worm_checkpoints")
-            loaded = await self._load_worm(self._worm_reader, ledger_clean, stream_clean)
-            records, cursor, halt_incident, missing_worm = (
-                loaded.records,
-                loaded.cursor,
-                loaded.halt,
-                loaded.missing_versions,
+            evidence = await self._acquire_full_load(
+                ledger_clean,
+                stream_clean,
+                worm_reader=self._worm_reader,
+                policy_inspector=self._policy_inspector,
+                watermark=None,
             )
+            cursor, halt_incident = evidence.cursor, evidence.halt_incident
         else:
-            records, missing_worm = tuple(worm_checkpoints), ()
-        evidence = await self._acquire_full_evidence(
-            ledger_clean,
-            stream_clean,
-            records=records,
-            cursor=cursor,
-            halt_incident=halt_incident,
-            missing_worm=missing_worm,
-            policy_inspector=self._policy_inspector,
-        )
+            evidence = await self._acquire_full_evidence(
+                ledger_clean,
+                stream_clean,
+                records=tuple(worm_checkpoints),
+                cursor=cursor,
+                halt_incident=halt_incident,
+                missing_worm=(),
+                policy_inspector=self._policy_inspector,
+            )
         decision = evaluate_stream(
             evidence,
             intent="inspect",

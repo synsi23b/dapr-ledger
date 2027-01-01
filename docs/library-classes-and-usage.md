@@ -58,7 +58,19 @@ Use this table as a table of contents for the library classes. Each row links to
 | [InMemoryLedgerStorage](#in-memory-testing-classes) | `dapr_ledger.testing.InMemoryLedgerStorage` | Provides an in-memory `LedgerStorage` double for unit tests. |
 | [InMemoryCheckpointStorage](#in-memory-testing-classes) | `dapr_ledger.testing.InMemoryCheckpointStorage` | Provides an in-memory `CheckpointStorage` double for unit tests. |
 | [InMemoryEventPublisher](#in-memory-testing-classes) | `dapr_ledger.testing.InMemoryEventPublisher` | Records published entry and head-attestation events in memory for unit tests. |
-| [Models, WORM audit, reconciliation, and errors](#offline-worm-auditing-reconciliation-models-and-errors) | `dapr_ledger` | Provides offline WORM audit functions, stream reconciliation helpers, Pydantic models, and `LedgerError` classes. |
+| [PrivacyManager](#privacy-crypto-shredding-and-subject-stores) | `dapr_ledger.PrivacyManager` | Stateless, cache-free pseudonymization, AES-256-GCM encryption, and crypto-shredding engine. |
+| [PrivacyPolicy](#privacy-crypto-shredding-and-subject-stores) | `dapr_ledger.PrivacyPolicy` | Per-ledger pseudonymization and encryption policy (`.config_ledger()`, `.user_ledger(...)`). |
+| [SubjectRecord](#privacy-crypto-shredding-and-subject-stores) | `dapr_ledger.SubjectRecord` | Immutable mapping of `external_id`, `subject_id`, wrapped DEK, and per-ledger `stream_epochs`. |
+| [SubjectStore](#privacy-crypto-shredding-and-subject-stores) | `dapr_ledger.SubjectStore` | Structural protocol for mutable subject mappings and wrapped DEKs. |
+| [KeyWrapper](#privacy-crypto-shredding-and-subject-stores) | `dapr_ledger.KeyWrapper` | Structural 2-method async protocol for wrapping and unwrapping DEKs. |
+| [LocalAesKeyWrapper](#privacy-crypto-shredding-and-subject-stores) | `dapr_ledger.LocalAesKeyWrapper` | Production RFC 3394 AES-256-KW key wrapper with multi-key rotation (`kw:v1:<key_id>:`). |
+| [NoopKeyWrapper](#privacy-crypto-shredding-and-subject-stores) | `dapr_ledger.NoopKeyWrapper` | Dev/test key wrapper that logs a warning and stores plaintext DEKs unchanged. |
+| [InMemorySubjectStore](#privacy-crypto-shredding-and-subject-stores) | `dapr_ledger.InMemorySubjectStore` | Async-safe in-memory `SubjectStore` for tests and local development. |
+| [PostgresSubjectStore](#privacy-crypto-shredding-and-subject-stores) | `dapr_ledger.PostgresSubjectStore` | Mutable PostgreSQL `SubjectStore` (`{table_prefix}_subjects`) reusing or owning a pool (`dapr-ledger[postgres]`). |
+| [MongoSubjectStore](#privacy-crypto-shredding-and-subject-stores) | `dapr_ledger.MongoSubjectStore` | Mutable MongoDB `SubjectStore` (`dapr_ledger_subjects`) reusing or taking a database (`dapr-ledger[mongo]`). |
+| [DaprStateSubjectStore](#privacy-crypto-shredding-and-subject-stores) | `dapr_ledger.DaprStateSubjectStore` | Transactional Dapr State Store `SubjectStore` partitioned under `{key_prefix}:subjects`. |
+| [create_subject_store / create_privacy_manager](#privacy-crypto-shredding-and-subject-stores) | `dapr_ledger` | Factory helpers creating a matching `SubjectStore` or `PrivacyManager` from any `LedgerStorage`. |
+| [Models, WORM audit, reconciliation, and errors](#offline-worm-auditing-reconciliation-models-and-errors) | `dapr_ledger` | Provides offline WORM audit functions, stream reconciliation helpers, Pydantic models, `MAX_NOTES_LENGTH`, and `LedgerError` / `PrivacyError` classes. |
 
 ### Runtime, ledger, and worker methods
 
@@ -67,35 +79,39 @@ Use this table as a table of contents for the library classes. Each row links to
 | Class | Method or property | Description |
 |---|---|---|
 | `LedgerRuntime` | `create(*, storage, signer, ...)` | Create and configure an isolated runtime instance. |
-| `LedgerRuntime` | `configure(*, storage, signer, ...)` | Set storage, signer, publisher, and worker parameters on this runtime. |
-| `LedgerRuntime` | `get_ledger(ledger_id, schema=None, *, schema_version=None, stream_key=None, topic=None, on_tamper=None)` | Return a cached `Ledger` or register a new one. |
-| `LedgerRuntime` | `flush(*, ledger_ids=None, stream_keys=None, use_lease=False)` | Drain unpublished outbox entries for target ledgers; return `True` if clean. |
+| `LedgerRuntime` | `configure(*, storage, signer, ..., privacy=None)` | Set storage, signer, publisher, worker, and optional `PrivacyManager` parameters on this runtime. |
+| `LedgerRuntime` | `get_ledger(ledger_id, schema=None, *, schema_version=None, stream_key=None, topic=None, on_tamper=None, privacy=None)` | Return a cached `Ledger` or register a new one with an optional `PrivacyPolicy`. |
+| `LedgerRuntime` | `flush(*, ledger_ids=None, stream_keys=None, by_subject_id=False, use_lease=False)` | Drain unpublished outbox entries for target ledgers. Returns `True` if clean. |
 | `LedgerRuntime` | `start_background_worker(*, outbox_interval=5.0, attest_interval=300.0, ...)` | Start background outbox retry and head attestation loops. |
 | `LedgerRuntime` | `stop_background_worker()` | Stop the active background worker and await task shutdown. |
 | `LedgerRuntime` | `close(*, drain=False)` | Stop the worker, optionally drain the outbox, close runtime-owned publishers, and reset state. |
 | `LedgerRuntime` | `reset()` | Cancel worker tasks and clear configuration and cached ledgers. |
 | `LedgerRuntime` | `ledgers` | Read-only mapping of registered `Ledger` objects on this runtime. |
+| `LedgerRuntime` | `privacy` | Configured `PrivacyManager` on this runtime, or `None`. |
 | `LedgerRuntime` | `background_worker` | Active `BackgroundWorker` on this runtime, or `None`. |
 | `Ledger` | `append(payload, *, actor, notes, stream_key=None, require_empty=False)` | Sign and append an entry, and wake the outbox background worker (outbox-only publishing). |
 | `Ledger` | `best_effort_append(payload, *, actor, notes, ..., on_error=None)` | Attempt `append`, log `LedgerError` or I/O errors, and return `None`. |
-| `Ledger` | `get_latest(stream_key)` | Replay the stream chain and return the newest entry or `None`. |
-| `Ledger` | `get_latest_unverified(stream_key)` | Return the newest stored entry without replaying the hash chain. |
-| `Ledger` | `get_history(stream_key)` | Replay and return the full entry list for one stream. |
-| `Ledger` | `get_history_unverified(stream_key)` | Return all stored entries for one stream without chain replay. |
-| `Ledger` | `iter_history(stream_key, *, min_version=1, page_size=500)` | Async iterator that replays pages and cross-page links. |
-| `Ledger` | `iter_history_unverified(stream_key, *, min_version=1, page_size=500)` | Async iterator that yields stored pages without chain replay. |
-| `Ledger` | `create_snapshot(stream_key)` | Replay a stream and save a signed `StreamSnapshot` anchor. |
-| `Ledger` | `flush(*, stream_keys=None, batch_size=50, stream_batch_size=25, publish_concurrency=16, lease_ttl=None, use_lease=False)` | Publish queued outbox entries in FIFO waves; returns `True` if clean. |
+| `Ledger` | `commit_epoch_cutover(payload, *, raw_stream_key, base_subject_id, actor, notes)` | Append a `v1` epoch cutover genesis entry, flush it, and update `stream_epochs` when pseudonymized. |
+| `Ledger` | `get_latest(stream_key, *, decrypt=True, by_subject_id=False)` | Replay the stream chain and return the newest entry or `None`. |
+| `Ledger` | `get_latest_unverified(stream_key, *, decrypt=True, by_subject_id=False)` | Return the newest stored entry without replaying the hash chain. |
+| `Ledger` | `get_history(stream_key, *, decrypt=True, by_subject_id=False)` | Replay and return the full entry list for one stream. |
+| `Ledger` | `get_history_unverified(stream_key, *, decrypt=True, by_subject_id=False)` | Return all stored entries for one stream without chain replay. |
+| `Ledger` | `iter_history(stream_key, *, min_version=1, page_size=500, decrypt=True, by_subject_id=False)` | Async iterator that replays pages and cross-page links. |
+| `Ledger` | `iter_history_unverified(stream_key, *, min_version=1, page_size=500, decrypt=True, by_subject_id=False)` | Async iterator that yields stored pages without chain replay. |
+| `Ledger` | `create_snapshot(stream_key, *, by_subject_id=False)` | Replay a stream and save a signed `StreamSnapshot` anchor under the resolved stored stream key. |
+| `Ledger` | `flush(*, stream_keys=None, by_subject_id=False, batch_size=50, stream_batch_size=25, publish_concurrency=16, lease_ttl=None, use_lease=False)` | Publish queued outbox entries in FIFO waves. Returns `True` if clean. |
 | `Ledger` | `publish_head_attestation(*, max_streams_per_event=500)` | Publish signed stream head summaries for rollback detection. |
-| `Ledger` | `verify_stream(stream_key)` | Inspect one stream and return per-entry `VerifiedLedgerEntry` results. |
-| `Ledger` | `verify_all()` | Inspect every stream in the ledger and return `StreamSummary` items. |
-| `Ledger` | `list_streams()` | List unverified `StreamSummary` items for all streams in storage. |
-| `Ledger` | `ensure_indexes()` | Ask the storage backend to create indexes or tables. |
+| `Ledger` | `verify_stream(stream_key, *, decrypt=True, by_subject_id=False)` | Inspect one stream and return per-entry `VerifiedLedgerEntry` results. |
+| `Ledger` | `verify_all(*, decrypt=True)` | Inspect every stream in the ledger and return `StreamSummary` items. |
+| `Ledger` | `list_streams(*, decrypt=True)` | List unverified `StreamSummary` items for all streams in storage. |
+| `Ledger` | `ensure_indexes()` | Ask the storage backend (and configured `PrivacyManager`) to create indexes or tables. |
 | `Ledger` | `validate_payload(payload)` | Parse a payload against `schema` and return a model and dictionary. |
-| `Ledger` | `reconcile_registration(*, topic=None, schema=None, schema_version=None, stream_key=None, on_tamper=None)` | Make sure that repeated `get_ledger` calls match existing registration. |
+| `Ledger` | `reconcile_registration(*, topic=None, schema=None, schema_version=None, stream_key=None, on_tamper=None, privacy_policy=None)` | Make sure that repeated `get_ledger` calls match existing registration. |
 | `Ledger` | `schema` | Active Pydantic model class registered with this ledger, or `None`. |
 | `Ledger` | `schema_version` | Integer schema version stamped onto newly appended entries. |
 | `Ledger` | `schema_for_version(schema_version)` | Return the registered payload model class for `schema_version`. |
+| `Ledger` | `privacy` | Configured `PrivacyManager` bound to this ledger, or `None`. |
+| `Ledger` | `privacy_policy` | Configured `PrivacyPolicy` bound to this ledger, or `None`. |
 | `Ledger` | `allowed_key_ids` | Frozenset of accepted signing key IDs, or `None`. |
 | `Ledger` | `max_tracked_streams` | Maximum streams retained in-memory for HWM rollback tracking, or `None` if unbounded. |
 | `Ledger` | `on_tamper` | Policy on tampering or rollback (`"halt"` or `"continue"`, new ledgers only). |
@@ -128,9 +144,12 @@ Every producer storage adapter implements the `LedgerStorage` protocol. `DaprSta
 | `LedgerStorage` | `get_latest_snapshot(ledger_id, stream_key)` | Return the newest `StreamSnapshot` for one stream, or `None`. |
 | `LedgerStorage` | `list_stream_keys(ledger_id)` | Return sorted stream keys stored in `ledger_id`. |
 | `LedgerStorage` | `list_stream_heads(ledger_id)` | Return a mapping of sorted stream keys to their latest stored entry, using bulk head reads where supported. |
+| `DaprStateLedgerStorage` | `http_client` | Underlying `DaprHttpClient` instance (reused by `DaprStateSubjectStore`). |
 | `DaprStateLedgerStorage` | `close()` | Close the internally owned `httpx2.AsyncClient`. |
 | `DaprStateLedgerStorage` | `close_nowait()` | Schedule client closure without awaiting. |
+| `MongoLedgerStorage` | `database` | Underlying MongoDB database handle (reused by `MongoSubjectStore`). |
 | `MongoLedgerStorage` | `grant_append_only_role_js(role_name, *, database, ledger_ids, ...)` | Return a `mongosh` script for a `find` and `insert` role. |
+| `PostgresLedgerStorage` | `get_pool()` | Return the active connection pool, opening it on first use (reused by `PostgresSubjectStore`). |
 | `PostgresLedgerStorage` | `schema_ddl(*, schema="public", table_prefix="dapr_ledger")` | Return idempotent SQL DDL for entries, stream heads, publish cursors, and snapshots tables. |
 | `PostgresLedgerStorage` | `grant_append_only_role_sql(role_name, *, schema="public", table_prefix="dapr_ledger")` | Return SQL granting `SELECT` and `INSERT` on entries/snapshots, plus `UPDATE` on heads/cursors. |
 | `PostgresLedgerStorage` | `close()` | Close the internally owned connection pool. |
@@ -191,7 +210,7 @@ Signers implement the `Signer` protocol to produce 64-byte ES256 (`IEEE P1363`) 
 | `AllowlistPolicy` | `reload(*, force=False)` | Reload allowlist JSON from disk and fail closed on errors. |
 | `AllowlistPolicy` | `allows_chain_reset(app_id, ledger_id)` | Return whether `chain_reset_ledgers` permits chain resets for this ledger. |
 | `AllowlistPolicy` | `allows_direct_reset(app_id, ledger_id, entry_hash)` | Return whether `chain_reset_ledgers` or pinned `historical_reset_hashes` permits a Direct-to-WORM reset. |
-| `AllowlistPolicy` | `enforce_receiver_restrictions()` | Atomically validate and permanently enable strict and `forbid_unsigned` checks on this policy and future reloads. |
+| `AllowlistPolicy` | `enforce_receiver_restrictions()` | Atomically inspect and permanently enable strict and `forbid_unsigned` rules on this policy and future reloads. |
 | `AllowlistPolicy` | `active_config()` | Return the active `AllowlistConfig`, triggering hot-reload if due. |
 | `AllowlistDecision` | `allow()` | Construct an allowed `AllowlistDecision`. |
 | `AllowlistDecision` | `deny(reason, detail)` | Construct a denied `AllowlistDecision` with reason and detail. |
@@ -240,7 +259,34 @@ Every checkpoint storage adapter implements the `CheckpointStorage` protocol. In
 | `verify_checkpoint_chain(records, ...)` | Function | Audit an in-memory sequence of `CheckpointRecord` items. |
 | `verify_stream_checkpoints(records, ...)` | Function | Audit all WORM checkpoints for a single stream. |
 | `Reconciler` | Class | Stateful reconciler providing `verify(...)`, `restore(...)`, `inspect(...)`, and optional `watermark_store`. |
-| `StreamInspection` | Class | Verified snapshot handle supporting `require_intact_worm()`, `restore()`, `replay_ahead()`, and `cutover(...)`. |
+| `StreamInspection` | Class | Verified snapshot handle supporting `require_intact_worm()`, `restore()`, `replay_ahead()`, and `cutover(new_stream_key=None, ...)`. |
+
+### Privacy, crypto-shredding, and subject store methods
+
+`PrivacyManager` is a stateless, cache-free pseudonymization and AES-256-GCM encryption engine backed by a mutable `SubjectStore` and an explicit `KeyWrapper`. Pair it with `PrivacyPolicy` on `LedgerRuntime` / `Ledger` for transparent protection, or call its standalone helpers directly using the same per-subject DEKs.
+
+| Class or function | Method or property | Description |
+|---|---|---|
+| `PrivacyPolicy` | `config_ledger(*, encrypt_notes=True, redacted_text="[REDACTED]")` | Preset pseudonymizing `actor`, encrypting `notes` under actor DEK, keeping payload readable. |
+| `PrivacyPolicy` | `user_ledger(*, encrypt_notes=True, encrypt_fields=(), encrypt_payload=False, redacted_text="[REDACTED]", redacted_value="[REDACTED]")` | Preset pseudonymizing `actor` and `stream_key`, encrypting `notes` and fields or full payload. |
+| `PrivacyPolicy` | `transforms_payload`, `resolved_notes_subject`, `resolved_payload_subject` | Properties summarizing payload mutation and `"auto"` ownership resolution. |
+| `SubjectRecord` | `active_stream_key(ledger_id)` | Return `stream_epochs[ledger_id]` when cut over, else base `subject_id`. |
+| `KeyWrapper` | `wrap(plaintext_dek)`, `unwrap(wrapped_dek)` | Async protocol for wrapping and unwrapping 32-byte DEKs. |
+| `LocalAesKeyWrapper` | `wrap(plaintext_dek)`, `unwrap(wrapped_dek)` | RFC 3394 AES-256-KW with single `key` or `keys` + `active_key_id` (`kw:v1:<key_id>:`). |
+| `NoopKeyWrapper` | `wrap(plaintext_dek)`, `unwrap(wrapped_dek)` | Dev/test wrapper logging a warning and returning DEKs unchanged. |
+| `SubjectStore` | `ensure_indexes()`, `get_or_create(...)`, `get_by_external_id(...)`, `get_by_subject_id(...)`, `get_many_by_subject_ids(...)`, `set_stream_epoch(...)`, `rename_external_id(...)`, `delete_by_external_id(...)`, `delete_by_subject_id(...)`, `close()` | Protocol implemented by `InMemorySubjectStore`, `PostgresSubjectStore`, `MongoSubjectStore`, and `DaprStateSubjectStore`. |
+| `PostgresSubjectStore` | `schema_ddl(...)`, `grant_role_sql(role_name, ...)` | Return SQL DDL and least-privilege `SELECT`/`INSERT`/`UPDATE`/`DELETE` grant on `{table_prefix}_subjects` only. |
+| `MongoSubjectStore` | `grant_role_js(role_name, *, database, collection=...)` | Return `mongosh` script granting `find`/`insert`/`update`/`remove` on the subjects collection only. |
+| `PrivacyManager` | `resolve_subject(ext)`, `resolve_subject_id(ext)`, `lookup_subject(ext)`, `lookup_subject_id(ext)`, `lookup_external_id(sid)` | Get-or-create and read-only subject lookup methods (case-sensitive, stripped `external_id`). |
+| `PrivacyManager` | `erase(external_id)`, `erase_by_subject_id(subject_id)` | Destroy a `SubjectRecord` and DEK across all ledgers and epochs. |
+| `PrivacyManager` | `rename_subject(old_external_id, new_external_id)` | Store-only `external_id` rename preserving `subject_id`, DEK, and `stream_epochs` (writes no entry). |
+| `PrivacyManager` | `set_stream_epoch(subject_id, ledger_id, stream_key)` | Persist the active cutover epoch stream key for `ledger_id`. |
+| `PrivacyManager` | `encrypt_text` / `decrypt_text` | Encrypt/decrypt `enc:v1:` text tokens (plain strings pass through on decrypt). |
+| `PrivacyManager` | `encrypt_value` / `decrypt_value` | Encrypt/decrypt typed JSON `enc:v1j:` tokens preserving Python types. |
+| `PrivacyManager` | `encrypt_fields` / `decrypt_fields` | Encrypt/decrypt explicit top-level and dotted nested field paths (`fields` required on decrypt). |
+| `PrivacyManager` | `encrypt_payload` / `decrypt_payload` | Encrypt/decrypt full payloads into `{"_enc": token}`, keeping `"epoch_cutover"` unencrypted as a sibling. |
+| `create_subject_store(storage, **kwargs)` | Function | Build a matching `SubjectStore` for any built-in `LedgerStorage` (fresh `InMemorySubjectStore` per call). |
+| `create_privacy_manager(storage, *, key_wrapper, **kwargs)` | Function | Build a `PrivacyManager` wrapping `create_subject_store(storage, **kwargs)`. |
 
 ## Detailed class guides and usage examples
 
@@ -297,7 +343,7 @@ await dapr_ledger.close()
 
 `Ledger` appends entries signed with ES256 (an elliptic-curve digital signature algorithm). It signs digests built with RFC 8785 JCS (a formatter that turns JSON into one exact byte sequence). Pass `schema=MyModel` for a single schema, `schema=[(5, ModelV2), (0, ModelV1)]` (plus optional `schema_version=N`) for versioned schema evolution, or omit `schema` to use raw dictionaries. Pass `stream_key` when registering the ledger so `append()` extracts the stream key from each payload automatically.
 
-Safe reads (`get_latest()`, `get_history()`, `iter_history()`) replay the hash chain and raise `LedgerTamperedError` or `LedgerRollbackError` on tampering. A high-water mark is the newest version and hash that a process remembers in memory. Pass `max_tracked_streams` on `Ledger` or `LedgerRuntime` to cap the in-memory high-water-mark maps (`_known_heads` and `_verified_heads`) with LRU eviction (`None` leaves them unbounded). Evicted streams lose their in-process rollback anchor until seen again (so rollbacks or truncations occurring while evicted are not caught locally by that verifier) and re-verify on the next `get_latest()` from the latest signed snapshot anchor (or `v1` if no snapshot exists). Pair `max_tracked_streams` with `snapshot_interval` in high-cardinality workloads. Fast reads (`get_latest_unverified()`, `get_history_unverified()`, `iter_history_unverified()`) return stored entries without chain replay. A stream snapshot is a signed anchor at one stream version that speeds up cold-start reads. Use `best_effort_append()` when audit failures must not block business requests, and use `verify_stream()` or `verify_all()` to inspect streams without raising.
+Safe reads (`get_latest()`, `get_history()`, `iter_history()`) replay the hash chain and raise `LedgerTamperedError` or `LedgerRollbackError` on tampering. A high-water mark is the newest version and hash that a process remembers in memory. Pass `max_tracked_streams` on `Ledger` or `LedgerRuntime` to cap the in-memory high-water-mark maps (`_known_heads` and `_verified_heads`) with LRU eviction (`None` leaves them unbounded). Evicted streams lose their in-process rollback anchor until seen again. The receiver or reconciler catches rollbacks that happen while a stream is evicted. The next `get_latest()` call inspects the stream again from the latest signed snapshot anchor (or `v1` if no snapshot exists). Pair `max_tracked_streams` with `snapshot_interval` in high-cardinality workloads. Fast reads (`get_latest_unverified()`, `get_history_unverified()`, `iter_history_unverified()`) return stored entries without chain replay. A stream snapshot is a signed anchor at one stream version that speeds up cold-start reads. Use `best_effort_append()` when audit failures must not block business requests, and use `verify_stream()` or `verify_all()` to inspect streams without raising.
 
 ```python
 from dapr_ledger import LedgerRuntime, LocalPemKeyResolver, LocalSigner
@@ -547,7 +593,7 @@ A verification watermark is a mutable record (`VerificationWatermark`) of the ne
 - `DaprStateWatermarkStore(store_name="statestore")`: stores per-stream keys and an index with ETag concurrency.
 - `InMemoryWatermarkStore()`: stores watermarks in memory for unit tests.
 
-Pass `watermark_store=...` to `Reconciler(...)` so routine `verify(...)` calls verify the watermarked WORM record, read new entries after the watermark, and issue one rollback probe.
+Pass `watermark_store=...` to `Reconciler(...)` so routine `verify(...)` calls inspect the watermarked WORM record, read new entries after the watermark, and issue one rollback probe.
 
 ```python
 from dapr_ledger import Reconciler
@@ -603,7 +649,7 @@ print("key_id:", signer.key_id, "reloaded:", reloaded, "curve:", pub_key.curve.n
 
 Install `dapr-ledger[azure]` to sign and resolve keys through Azure Key Vault. `AzureKeyVaultSigner` reads the active key version at startup and calls `CryptographyClient.sign` in a worker thread. `AzureKeyVaultKeyResolver` resolves versioned key URLs and caches public keys in memory.
 
-For optional zero-restart key rotation, pass `refresh_interval_seconds=...` to check Key Vault automatically before signing (throttled and coalesced across concurrent callers), or call `await signer.reload(*, force=False)` explicitly. Always add the new versioned `key_id` to the receiver/verifier allowlist (and producer `allowed_key_ids`) before rotating, and configure `AzureKeyVaultKeyResolver` alongside rotating signers so historical key versions remain readable. `sign_with_metadata(digest)` (used automatically by `Ledger` and `sign_stream_snapshot`) returns `(signature_bytes, key_id, algorithm)` atomically so concurrent rotation cannot tear a signature from its stamped `key_id`. On refresh failure, `AzureKeyVaultSigner` logs a warning and keeps the last known-good key; retired `CryptographyClient` instances close only after in-flight signatures finish.
+For optional zero-restart key rotation, pass `refresh_interval_seconds=...` to inspect Key Vault automatically before signing (throttled and coalesced across concurrent callers), or call `await signer.reload(*, force=False)` explicitly. Always add the new versioned `key_id` to the receiver/verifier allowlist (and producer `allowed_key_ids`) before rotating, and configure `AzureKeyVaultKeyResolver` alongside rotating signers so historical key versions remain readable. `sign_with_metadata(digest)` (used automatically by `Ledger` and `sign_stream_snapshot`) returns `(signature_bytes, key_id, algorithm)` atomically so concurrent rotation cannot tear a signature from its stamped `key_id`. On refresh failure, `AzureKeyVaultSigner` logs a warning and keeps the last known-good key. Retired `CryptographyClient` instances close only after in-flight signatures finish.
 
 Pass `allowed_vault_hosts` (hostnames without `https://`) and `allowed_key_names` to `AzureKeyVaultKeyResolver` so untrusted events cannot redirect key lookups to arbitrary hosts. Use `create_unsafe()` only in local tests. Always disable retired key versions in Key Vault rather than deleting them so old entries remain readable, and call `await signer.close()` and `await resolver.close()` on shutdown.
 
@@ -840,11 +886,118 @@ result = await receiver.handle_event(publisher.events[0].model_dump(mode="json")
 assert result.action == "SUCCESS"
 ```
 
+### Privacy, crypto-shredding, and subject stores
+
+Crypto-shredding destroys a subject encryption key so stored personal data becomes unreadable. A subject is a person or account mapped to a random UUID and a dedicated encryption key. Pseudonymization replaces real identifiers with random UUIDs before hashing and signing. A DEK (data encryption key) encrypts personal data for one subject with AES-256-GCM. A KEK (key-encryption key) wraps each DEK before storage. Read [Privacy and crypto-shredding](privacy-and-crypto-shredding.md) for architecture diagrams and Azure Key Vault KEK setup.
+
+Configure `PrivacyManager(store, *, key_wrapper=...)` once on `LedgerRuntime.configure(..., privacy=...)` or `LedgerRuntime.create(..., privacy=...)`. Opt in for each ledger with `get_ledger(..., privacy=PrivacyPolicy.config_ledger())` or `PrivacyPolicy.user_ledger(...)`. You can also construct `Ledger(..., privacy=..., privacy_policy=...)` directly. Setting `privacy_policy` requires `privacy`.
+
+`PrivacyManager` is stateless and has no cache. Calling `erase()` or `erase_by_subject_id()` takes effect immediately across every replica. The `key_wrapper` argument is required so plaintext DEKs are not stored by accident. Use `LocalAesKeyWrapper` in production with a single 32-byte `key=...` or multi-key `keys={"v1": old_kek, "v2": new_kek}` and `active_key_id="v2"`. Wrapped DEKs carry a `kw:v1:<key_id>:` prefix for rotation. Use `NoopKeyWrapper` only in local development and tests.
+
+`SubjectStore` adapters reuse an existing `LedgerStorage` connection through `create_subject_store(storage, **kwargs)` or `create_privacy_manager(storage, key_wrapper=..., **kwargs)`. Wrapped adapters do not own the storage lifecycle, so `close()` is a no-op. `PostgresSubjectStore` and `DaprStateSubjectStore` also accept standalone connection arguments and close resources that they create:
+
+- `InMemorySubjectStore`: async-safe in-memory double. `create_subject_store(InMemoryLedgerStorage())` returns a fresh store on each call.
+- `PostgresSubjectStore`: `{schema}.{table_prefix}_subjects` table with `schema_ddl(...)` and `grant_role_sql(...)`. It reuses `PostgresLedgerStorage.get_pool()`.
+- `MongoSubjectStore`: `dapr_ledger_subjects` collection with `grant_role_js(...)`. It reuses `MongoLedgerStorage.database` and stores `stream_epochs` as an array safe for dotted `ledger_id` values.
+- `DaprStateSubjectStore`: transactional Dapr state store under `{key_prefix}:subjects`. It reuses `DaprStateLedgerStorage.http_client` and hashes `external_id` with SHA-256 hex for lookup keys.
+
+On pseudonymized ledgers (`pseudonymize_stream_key=True`), read, snapshot, flush, and inspect methods on `Ledger` accept `by_subject_id: bool = False`. Read and inspect methods also accept `decrypt: bool = True`:
+
+- Normal reads (`by_subject_id=False`) look up `external_id` read-only. After erasure, they return `None` or `[]` without querying storage.
+- Audit reads (`by_subject_id=True`) inspect stored ciphertext and redact missing-DEK fields. If a typed `Ledger[TModel]` rejects the redacted dict, the read raises `SubjectShreddedError` with `.entry`, `.stream_key`, `.version`, and `.shredded_subject_ids`.
+- If an existing DEK fails AES-GCM decryption or AAD fails to match, safe reads raise `PrivacyError`. `verify_stream()` and `verify_all()` record `"privacy_decryption_failed"` with `status="tampered"` and continue scanning.
+- Unverified reads (`*_unverified`) fall back to the raw stored dict on decryption failure. Passing `decrypt=False` always skips decryption.
+- Decryption applies only to `PrivacyPolicy` targets and to explicit `fields` in `decrypt_fields(data, fields, ...)`. Fake `"enc:v1j:..."` strings in unencrypted fields do not raise `PrivacyError`.
+- `StreamInspection.cutover(ledger=..., new_stream_key=None, ...)` generates `<subject_id>.e<N>` under the same `<subject_id>` DEK. With `encrypt_payload=True`, `"epoch_cutover"` stays unencrypted next to `"_enc"`. `commit_epoch_cutover(...)` records the active epoch per ledger.
+
+`PrivacyManager` also provides standalone helpers that use the same per-subject DEKs. Each `encrypt_*` helper accepts `by_subject_id=False`:
+
+- `encrypt_text` and `decrypt_text`: encrypt and decrypt `enc:v1:` text tokens.
+- `encrypt_value` and `decrypt_value`: encrypt and decrypt typed JSON `enc:v1j:` tokens.
+- `encrypt_fields` and `decrypt_fields`: encrypt and decrypt top-level and dotted nested paths. `None` leaves stay unencrypted, missing keys and `None` intermediates are skipped, and non-dict intermediates raise `ValueError`.
+- `encrypt_payload` and `decrypt_payload`: encrypt and decrypt full payloads as `{"_enc": ...}` while keeping `"epoch_cutover"` unencrypted.
+- `rename_subject(old, new)`: update `external_id` in `SubjectStore` only without writing a ledger entry.
+- `erase(external_id)` and `erase_by_subject_id(subject_id)`: destroy the `SubjectRecord` and DEK across all ledgers and epochs.
+
+```python
+import os
+from dapr_ledger import (
+    LedgerRuntime,
+    LocalAesKeyWrapper,
+    LocalPemKeyResolver,
+    LocalSigner,
+    PrivacyPolicy,
+    SubjectShreddedError,
+    create_privacy_manager,
+)
+from dapr_ledger.testing import InMemoryEventPublisher, InMemoryLedgerStorage
+from pydantic import BaseModel
+
+
+class Profile(BaseModel):
+    user_id: str
+    email: str
+
+
+storage = InMemoryLedgerStorage()
+wrapper = LocalAesKeyWrapper(keys={"v1": os.urandom(32)}, active_key_id="v1")
+privacy = create_privacy_manager(storage, key_wrapper=wrapper)
+signer = LocalSigner("/tmp/privacy-key.pem")
+resolver = LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
+
+async with LedgerRuntime.create(
+    app_id="accounts",
+    storage=storage,
+    signer=signer,
+    key_resolver=resolver,
+    publisher=InMemoryEventPublisher(),
+    privacy=privacy,
+) as runtime:
+    profiles = runtime.get_ledger(
+        "profiles",
+        schema=Profile,
+        stream_key="user_id",
+        privacy=PrivacyPolicy.user_ledger(encrypt_fields=["email"]),
+    )
+    await profiles.append(
+        Profile(user_id="alice@example.com", email="alice@example.com"),
+        actor="admin@example.com",
+        notes="initial profile",
+    )
+    subject_id = await privacy.lookup_subject_id("alice@example.com")
+
+    # Standalone same-DEK helpers
+    tok = await privacy.encrypt_text("alice@example.com", "secret note", aad="profile:note")
+    plain = await privacy.decrypt_text(tok, aad="profile:note")
+    doc = await privacy.encrypt_fields(
+        "alice@example.com", {"contact": {"email": "alice@example.com"}}, ["contact.email"]
+    )
+    restored = await privacy.decrypt_fields(doc, ["contact.email"])
+
+    # Rename in SubjectStore only (no ledger entry written)
+    await privacy.rename_subject("alice@example.com", "alice.new@example.com")
+
+    # Crypto-shredding takes effect immediately across all replicas
+    await privacy.erase("alice.new@example.com")
+    assert await profiles.get_latest("alice.new@example.com") is None
+    assert subject_id is not None
+    # Typed reads succeed if fields allow "[REDACTED]"; otherwise raise SubjectShreddedError
+    try:
+        shredded = await profiles.get_latest(subject_id, by_subject_id=True)
+        print("redacted entry:", shredded.notes if shredded else None)
+    except SubjectShreddedError as exc:
+        print("verified redacted dict:", exc.entry, "shredded:", exc.shredded_subject_ids)
+    raw = await profiles.get_latest(subject_id, decrypt=False, by_subject_id=True)
+    print("raw ciphertext version:", raw.version if raw else None, plain, restored)
+
+await privacy.close()
+```
+
 ### Offline WORM auditing, reconciliation, models, and errors
 
-Use `verify_checkpoint_chain`, `verify_stream_checkpoints`, `verify_worm_jsonl`, `verify_worm_azure_blob`, and `verify_worm_dapr_state` to audit WORM records offline with public keys only. They ignore mutable cursors and return a `WormVerificationReport` with `valid`, `total_records`, `total_streams`, `corrupted_records`, `streams`, and `global_issues`. Use `canonicalize(value)` when external tools must compute matching RFC 8785 JCS bytes.
+Use `verify_checkpoint_chain`, `verify_stream_checkpoints`, `verify_worm_jsonl`, `verify_worm_azure_blob`, and `verify_worm_dapr_state` to audit WORM records offline with public keys only. They ignore mutable cursors and return a `WormVerificationReport` with `valid`, `total_records`, `total_streams`, `corrupted_records`, `streams`, and `global_issues`. Use `canonicalize(value)` when external tools must compute matching RFC 8785 JCS bytes. `MAX_NOTES_LENGTH` (`4096`) defines the maximum stored `notes` character length across `LedgerEntryData`, `LedgerEntry`, `Ledger`, and `verify_chain`.
 
-Reconciliation compares producer storage against WORM checkpoints to detect rollbacks, forks, or tampering. Construct a `Reconciler` and call `await reconciler.inspect(ledger_id, stream_key)` to obtain a verified `StreamInspection` handle with a self-contained `.report` (`status`, `ok`, `problems`, `missing_worm_versions`, `is_lagging`, `worm_intact`). Call `await rec.restore()`, `await rec.replay_ahead()`, or `await rec.cutover(...)` on that handle without re-reading producer history or re-verifying WORM checkpoints. For scheduled or pre-start runs, call `await reconciler.verify(ledger_ids, fail_on_ahead=..., max_ahead_age_seconds=..., full_verify=...)` or `await reconciler.restore(ledger_ids, dry_run=...)`. All library exceptions inherit from `LedgerError`. These classes include `LedgerNotConfiguredError`, `ConcurrentWriteError`, `LedgerTamperedError`, `LedgerRollbackError`, `KeyNotFoundError`, `KeyResolutionTransientError`, `StorageUnavailableError`, `BlobAlreadyExistsError`, and `PreconditionFailedError`.
+Reconciliation compares producer storage against WORM checkpoints to detect rollbacks, forks, or tampering. Construct a `Reconciler` and call `await reconciler.inspect(ledger_id, stream_key)` to get a `StreamInspection` handle. Its `.report` holds `status`, `ok`, `problems`, `missing_worm_versions`, `is_lagging`, and `worm_intact`. Call `await rec.restore()`, `await rec.replay_ahead()`, or `await rec.cutover(ledger=..., new_stream_key=None, ...)` without reading producer history again. Passing `new_stream_key=None` generates `<subject_id>.e<N>` on pseudonymized ledgers. On non-pseudonymized ledgers, `new_stream_key` is required. For scheduled or pre-start runs, call `await reconciler.verify(ledger_ids, fail_on_ahead=..., max_ahead_age_seconds=..., full_verify=...)` or `await reconciler.restore(ledger_ids, dry_run=...)`. All library exceptions inherit from `LedgerError`. These classes include `LedgerNotConfiguredError`, `ConcurrentWriteError`, `LedgerTamperedError`, `LedgerRollbackError`, `KeyNotFoundError`, `KeyResolutionTransientError`, `StorageUnavailableError`, `BlobAlreadyExistsError`, `PreconditionFailedError`, `PrivacyError`, and `SubjectShreddedError`.
 
 ```python
 from dapr_ledger import (

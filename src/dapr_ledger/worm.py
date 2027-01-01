@@ -10,7 +10,11 @@ from typing import Any, Protocol, Self, cast, runtime_checkable
 
 from pydantic import BaseModel, Field, ValidationError
 
-from dapr_ledger._internal import close_resource, normalize_timestamp
+from dapr_ledger._internal import (
+    close_resource,
+    merge_batch_stream_issues,
+    normalize_timestamp,
+)
 from dapr_ledger.allowlist import AllowlistPolicy
 from dapr_ledger.errors import LedgerTamperedError, StorageUnavailableError
 from dapr_ledger.models import (
@@ -1287,24 +1291,4 @@ async def verify_decoded_batch(
         allowed_key_ids=allowed_key_ids,
         sources=[src for src, _ in batch.records],
     )
-    extra_global = [*batch.parse_issues, *batch.misplaced_issues]
-    if not extra_global and not batch.stream_issues:
-        return report
-    updated_streams = [
-        s.model_copy(update={"valid": False, "issues": [*s.issues, *extra]})
-        if (extra := batch.stream_issues.get((s.app_id, s.ledger_id, s.stream_key)))
-        else s
-        for s in report.streams
-    ]
-    all_valid = (
-        not extra_global and not report.global_issues and all(s.valid for s in updated_streams)
-    )
-    return report.model_copy(
-        update={
-            "valid": all_valid,
-            "total_records": report.total_records + len(extra_global),
-            "corrupted_records": report.corrupted_records + batch.corrupted_count,
-            "streams": updated_streams,
-            "global_issues": [*extra_global, *report.global_issues],
-        }
-    )
+    return merge_batch_stream_issues(report, batch, WormStreamReport)

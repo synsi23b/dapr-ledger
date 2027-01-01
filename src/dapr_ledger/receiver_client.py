@@ -348,16 +348,20 @@ class CheckpointReceiverClient(CursorTipWormReader):
         cursor, _ = await self.get_cursor(app_id, ledger_id, stream_key)
         if cursor is None or cursor.status != "halted":
             return None
-        return SecurityIncident(
-            incident_id="cursor-halted",
-            detected_at=cursor.halted_at or cursor.updated_at,
-            reason=cursor.halted_reason or "stream_halted",
-            app_id=cursor.app_id,
-            ledger_id=cursor.ledger_id,
-            stream_key=cursor.stream_key,
-            version=cursor.last_version or None,
-            halted=True,
-            raw_event={},
+        return _validate_model(
+            SecurityIncident,
+            {
+                "incident_id": "cursor-halted",
+                "detected_at": cursor.halted_at or cursor.updated_at,
+                "reason": cursor.halted_reason or "stream_halted",
+                "app_id": cursor.app_id,
+                "ledger_id": cursor.ledger_id,
+                "stream_key": cursor.stream_key,
+                "version": cursor.last_version or None,
+                "halted": True,
+                "raw_event": {},
+            },
+            "halt incident",
         )
 
     async def discover_streams(self, app_id: str, ledger_id: str) -> DiscoveredStreams:

@@ -230,6 +230,11 @@ class MongoLedgerStorage(LedgerStorage):
         self._indexed_ledgers: set[str] = set()
         self._meta_indexed = False
 
+    @property
+    def database(self) -> Any:
+        """Return the underlying MongoDB database handle."""
+        return self._db
+
     @staticmethod
     def grant_append_only_role_js(
         role_name: str,

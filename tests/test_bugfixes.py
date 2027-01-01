@@ -32,6 +32,7 @@ from dapr_ledger.azure import AzureBlobCheckpointStorage  # noqa: E402
 from dapr_ledger.dapr_http import DaprHttpClient  # noqa: E402
 from dapr_ledger.errors import StorageUnavailableError  # noqa: E402
 from dapr_ledger.models import (  # noqa: E402
+    MAX_NOTES_LENGTH,
     AllowlistConfig,
     AppAllowlistEntry,
     HeadAttestationData,
@@ -232,9 +233,11 @@ class TestAuditedBugFixes(unittest.IsolatedAsyncioTestCase):
             signer=self.signer,
             publisher=self.pub,
         )
-        # Front-door append rejects > 500 char notes before storage/signing
+        # Front-door append rejects > MAX_NOTES_LENGTH char notes before storage/signing
         with self.assertRaises(ValueError):
-            await led.append({"ok": True}, actor="alice", notes="x" * 501, stream_key="s1")
+            await led.append(
+                {"ok": True}, actor="alice", notes="x" * (MAX_NOTES_LENGTH + 1), stream_key="s1"
+            )
         self.assertEqual(self.storage.docs.get("cfg", []), [])
         self.assertEqual(self.pub.events, [])
 
@@ -262,7 +265,7 @@ class TestAuditedBugFixes(unittest.IsolatedAsyncioTestCase):
         self.storage.clear_stream("cfg", "s1")
         self.storage.clear_stream("cfg", "s2")
         await led.append({"ok": True}, actor="alice", notes="v1", stream_key="s3")
-        self.storage.tamper_doc("cfg", 0, notes="y" * 501)
+        self.storage.tamper_doc("cfg", 0, notes="y" * (MAX_NOTES_LENGTH + 1))
         with self.assertRaises(LedgerTamperedError) as ctx:
             await led.get_latest("s3")
         self.assertIn("v1:notes_missing_or_invalid", ctx.exception.reasons)

@@ -276,7 +276,7 @@ def deserialize_stream_snapshot(
     if isinstance(raw, str):
         try:
             data = json.loads(raw)
-        except ValueError as exc:
+        except (ValueError, TypeError, RecursionError) as exc:
             raise LedgerTamperedError(stream_key, ["corrupted_snapshot"]) from exc
     if isinstance(data, Mapping):
         data = dict(data)
@@ -445,6 +445,7 @@ class CheckpointStorage(WormStreamReader, Protocol):
     async def get_ledger_policy(
         self, app_id: str, ledger_id: str
     ) -> frozenset[LedgerPolicyMarker]: ...
+    async def has_ledger_checkpoints(self, app_id: str, ledger_id: str) -> bool: ...
 
 
 def encode_storage_segment(segment: str) -> str:
@@ -491,8 +492,8 @@ def cursor_blob_name(app_id: str, ledger_id: str, stream_key: str) -> str:
 
 
 def incident_blob_name(detected_at: str, incident_id: str) -> str:
-    safe_ts = detected_at.replace(":", "-")
-    return f"incidents/{safe_ts}_{incident_id}.json"
+    safe_ts = quote(detected_at.replace(":", "-"), safe="-.+")
+    return f"incidents/{safe_ts}_{quote(incident_id, safe='-._~')}.json"
 
 
 def halt_blob_name(app_id: str, ledger_id: str, stream_key: str) -> str:
@@ -583,6 +584,10 @@ class BaseCheckpointStorage(ABC):
     async def ensure_containers(self) -> None:
         return None
 
+    async def has_ledger_checkpoints(self, app_id: str, ledger_id: str) -> bool:
+        """Return True when authoritative WORM Checkpoints exist for this Ledger."""
+        return False
+
     @abstractmethod
     async def put_checkpoint_if_absent(self, record: CheckpointRecord) -> None: ...
 
@@ -632,6 +637,7 @@ class BaseCheckpointStorage(ABC):
     async def get_checkpoint(
         self, app_id: str, ledger_id: str, stream_key: str, version: int
     ) -> CheckpointRecord | None:
+        validate_pos_int("version", version)
         raw = await self._raw_get_checkpoint(app_id, ledger_id, stream_key, version)
         if raw is None:
             return None

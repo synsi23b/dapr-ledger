@@ -1,6 +1,6 @@
 # dapr-ledger Playground
 
-The playground holds local Compose projects for Docker or Podman. Each project is a separate Compose project with its own containers, network, and volumes. The projects use different host ports, so you can run both at the same time.
+The playground holds local Compose projects for Docker or Podman. Each project is a separate Compose project with its own containers, network, and volumes. The projects use different host ports, so you can run multiple projects at the same time.
 
 | Project | Directory | What it does | Host ports |
 | --- | --- | --- | --- |
@@ -9,10 +9,11 @@ The playground holds local Compose projects for Docker or Podman. Each project i
 | Direct-to-WORM load test | [`loadtest_direct_worm`](loadtest_direct_worm/README.md) | Mode B competing-replica test with no Key Vault, no Pub/Sub, and no Dapr sidecar: scalable `N` writers across `latencystats`, `stress_ledger/hot-stream`, and 2×20 multi-stream ledgers + 1 DB-backed dashboard reader. | dashboard `8140` |
 | Benchmark | [`benchmark`](benchmark/README.md) | `timeit` micro-benchmark comparing `dapr-ledger` vs a bare ~50-SLOC MongoDB + Dapr Pub/Sub + local ES256 baseline. | MongoDB `27018`, Dapr `3502` |
 | Failure modes | [`failure-modes`](failure-modes/README.md) | Interactive wizard and per-fault Compose stacks (`fm1`–`fm9`) reproducing and fixing every failure mode from the operations manual. | receiver `8201`–`8209`, Dapr `3601`–`3609` |
+| Privacy / Crypto-Shredding | [`privacy`](privacy/README.md) | End-to-end GDPR crypto-shredding demo on MongoDB 8.0, Dapr Pub/Sub, and `CheckpointReceiver`: least-privilege `ledger_app` user, `encrypt_fields`, `encrypt_payload`, `config_ledger`, `rename_subject`, epoch cutover, crypto-shredding, and WORM inspection after erasure. | receiver `8150`, Dapr `3550`, MongoDB `27019` |
 
-Do not use these playground values in production. Both projects use `AUTH_MODE=insecure-headers` and `DAPR_LEDGER_INSECURE_DEV=1` only for local tests.
+Do not use these playground values in production. These projects use `AUTH_MODE=insecure-headers` and `DAPR_LEDGER_INSECURE_DEV=1` only for local tests.
 
-Every project that runs `checkpoint-receiver` enables the read-only dashboard at `http://127.0.0.1:<receiver-port>/dashboard` (`DASHBOARD_ENABLED=true`). Because playground stacks use `AUTH_MODE=insecure-headers`, click **Auth** in the dashboard and select **Dev Headers** (for example `X-Actor: dev`) to view metrics, streams, and incidents.
+Every project that runs `checkpoint-receiver` enables the read-only dashboard at `http://127.0.0.1:<receiver-port>/dashboard` (`DASHBOARD_ENABLED=true`). Because playground stacks use `AUTH_MODE=insecure-headers`, select Auth in the dashboard and choose Dev Headers (for example `X-Actor: dev`) to view metrics, streams, and incidents.
 
 ## Quickstart
 
@@ -38,6 +39,10 @@ docker compose run --rm --build benchmark
 # Failure modes interactive lab
 cd playground/failure-modes
 ./wizard.sh
+
+# Privacy / crypto-shredding walkthrough (MongoDB 8.0 + Dapr + CheckpointReceiver)
+cd playground/privacy
+./run_demo.sh
 ```
 
 ## Testing a published release
@@ -45,5 +50,5 @@ cd playground/failure-modes
 By default, each project builds the images from your local checkout. To test a published release instead, set `CHECKPOINT_IMAGE` (or `CHECKPOINT_AZURE_IMAGE` for loadtest) and `DAPR_LEDGER_SPEC` when you start a project. Run this command from the project directory:
 
 ```bash
-CHECKPOINT_IMAGE=ghcr.io/synsi23b/dapr-ledger-checkpoint:0.6.0 DAPR_LEDGER_SPEC=dapr-ledger==0.6.0 docker compose up --build -d
+CHECKPOINT_IMAGE=ghcr.io/synsi23b/dapr-ledger-checkpoint:0.7.0 DAPR_LEDGER_SPEC=dapr-ledger==0.7.0 docker compose up --build -d
 ```

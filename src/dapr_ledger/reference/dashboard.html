@@ -2323,7 +2323,11 @@
         grid.appendChild(el("div", mono ? "kv-val mono" : "kv-val", value === null || value === undefined ? "--" : String(value)));
       }
 
+      let _cpAbort = null;
       async function loadCheckpointVersion(cursor, version, container, titleNode) {
+        if (_cpAbort) _cpAbort.abort();
+        _cpAbort = new AbortController();
+        const signal = _cpAbort.signal;
         titleNode.textContent =
           cursor.app_id + " / " + cursor.ledger_id + " / " + cursor.stream_key + " @ v" + version;
         container.replaceChildren(el("div", "muted", "Loading WORM checkpoint v" + version + "..."));
@@ -2339,7 +2343,8 @@
           encodeURIComponent(String(version));
 
         try {
-          const res = await apiGet(path);
+          const res = await apiGet(path, signal);
+          if (signal.aborted) return;
           if (!res.ok) {
             const detail = res.body && res.body.detail ? res.body.detail : "HTTP " + res.status;
             container.replaceChildren(el("div", "muted", "Unable to load checkpoint: " + detail));
@@ -2368,6 +2373,9 @@
           wrap.appendChild(el("pre", "json-box", JSON.stringify(cp.entry.payload, null, 2)));
           container.replaceChildren(wrap);
         } catch (err) {
+          if (signal.aborted || (err && err.name === "AbortError")) {
+            return;
+          }
           container.replaceChildren(el("div", "muted", "Error loading checkpoint: " + err.message));
         }
       }
@@ -2426,7 +2434,9 @@
         function syncVersion(nextVer) {
           const minV = cursor.start_version || 1;
           const maxV = Math.max(minV, cursor.last_version || 1);
-          const clamped = Math.max(minV, Math.min(maxV, nextVer));
+          const parsed = Number(nextVer);
+          const safe = Number.isInteger(parsed) ? parsed : minV;
+          const clamped = Math.max(minV, Math.min(maxV, safe));
           verInput.value = String(clamped);
           prevBtn.disabled = clamped <= minV;
           nextBtn.disabled = clamped >= maxV;

@@ -40,6 +40,13 @@ class UpdateResult:
         self.modified_count = matched_count if modified_count is None else modified_count
 
 
+class DeleteResult:
+    """Minimal Mongo delete result exposing deleted_count."""
+
+    def __init__(self, deleted_count: int) -> None:
+        self.deleted_count = deleted_count
+
+
 class FakeAsyncCursor:
     """In-memory async Mongo cursor supporting skip(), limit(), and to_list()."""
 
@@ -94,11 +101,17 @@ class FakeAsyncCollection:
             return (doc_val is not None) if cond["$exists"] else (doc_val is None)
         if isinstance(cond, dict):
             for op, value in cond.items():
-                if op == "$in" and doc_val not in value:
+                if op == "$ne":
+                    if isinstance(doc_val, float) and math.isnan(doc_val):
+                        if isinstance(value, float) and math.isnan(value):
+                            return False
+                    elif doc_val == value:
+                        return False
+                elif op == "$in" and doc_val not in value:
                     return False
-                if op == "$nin" and doc_val in value:
+                elif op == "$nin" and doc_val in value:
                     return False
-                if op in ("$gt", "$gte", "$lt", "$lte"):
+                elif op in ("$gt", "$gte", "$lt", "$lte"):
                     if not isinstance(doc_val, type(value)) or isinstance(doc_val, bool):
                         return False
                     if op == "$gt" and doc_val <= value:
@@ -135,15 +148,121 @@ class FakeAsyncCollection:
             cur = nxt
         cur[parts[-1]] = copy.deepcopy(value)
 
-    def _matches(self, doc: dict[str, Any], filt: dict[str, Any]) -> bool:
+    def _match_path(self, doc: dict[str, Any], key: str, cond: Any) -> tuple[bool, int | None]:
+        parts = key.split(".")
+        cur: Any = doc
+        for idx, part in enumerate(parts):
+            if isinstance(cur, list):
+                sub_key = ".".join(parts[idx:])
+                elems = [el for el in cur if isinstance(el, dict)]
+                if isinstance(cond, dict) and set(cond) == {"$ne"}:
+                    target = cond["$ne"]
+                    matched = all(
+                        not self._matches_field(self._get_field(el, sub_key), target)
+                        for el in elems
+                    )
+                    return matched, None
+                for pos, el in enumerate(cur):
+                    if isinstance(el, dict) and self._matches_field(
+                        self._get_field(el, sub_key), cond
+                    ):
+                        return True, pos
+                return False, None
+            if not isinstance(cur, dict):
+                return self._matches_field(None, cond), None
+            cur = cur.get(part)
+        if isinstance(cur, list) and isinstance(cond, dict) and "$elemMatch" in cond:
+            sub_filt = cond["$elemMatch"]
+            for pos, el in enumerate(cur):
+                if isinstance(el, dict) and self._matches(el, sub_filt):
+                    return True, pos
+            return False, None
+        return self._matches_field(cur, cond), None
+
+    def _match_with_pos(self, doc: dict[str, Any], filt: dict[str, Any]) -> tuple[bool, int | None]:
+        matched_pos: int | None = None
         for k, v in filt.items():
             if k == "$or":
-                if not any(self._matches(doc, sub) for sub in v):
-                    return False
+                sub_match = False
+                for sub in v:
+                    ok, pos = self._match_with_pos(doc, sub)
+                    if ok:
+                        sub_match = True
+                        if matched_pos is None and pos is not None:
+                            matched_pos = pos
+                        break
+                if not sub_match:
+                    return False, None
                 continue
-            if not self._matches_field(self._get_field(doc, k), v):
-                return False
-        return True
+            ok, pos = self._match_path(doc, k, v)
+            if not ok:
+                return False, None
+            if matched_pos is None and pos is not None:
+                matched_pos = pos
+        return True, matched_pos
+
+    def _matches(self, doc: dict[str, Any], filt: dict[str, Any]) -> bool:
+        return self._match_with_pos(doc, filt)[0]
+
+    def _check_unique(
+        self, doc: dict[str, Any], *, exclude_idx: int | None = None, use_fallback: bool = True
+    ) -> None:
+        if self.indexes:
+            for keys, unique in self.indexes:
+                if not unique:
+                    continue
+                key_tuple = tuple(self._get_field(doc, k) for k, _ in keys)
+                if any(
+                    idx != exclude_idx
+                    and tuple(self._get_field(existing, k) for k, _ in keys) == key_tuple
+                    for idx, existing in enumerate(self.docs)
+                ):
+                    raise DuplicateKeyError("E11000 duplicate key error")
+        elif use_fallback:
+            doc_key = self._unique_key(doc)
+            if any(
+                idx != exclude_idx and self._unique_key(existing) == doc_key
+                for idx, existing in enumerate(self.docs)
+            ):
+                raise DuplicateKeyError("E11000 duplicate key error")
+
+    def _apply_update(
+        self,
+        doc: dict[str, Any],
+        update: dict[str, Any],
+        *,
+        is_insert: bool,
+        matched_pos: int | None = None,
+    ) -> None:
+        if is_insert:
+            for k, v in (update.get("$setOnInsert") or {}).items():
+                self._set_field(doc, k, v)
+        for k, v in (update.get("$set") or {}).items():
+            if ".$." in k:
+                arr_key, _, rest = k.partition(".$.")
+                arr = self._get_field(doc, arr_key)
+                if isinstance(arr, list) and matched_pos is not None:
+                    self._set_field(arr[matched_pos], rest, v)
+            else:
+                self._set_field(doc, k, v)
+        for k, v in (update.get("$push") or {}).items():
+            existing = self._get_field(doc, k)
+            if not isinstance(existing, list):
+                existing = []
+                self._set_field(doc, k, existing)
+            existing.append(copy.deepcopy(v))
+        for k, v in (update.get("$max") or {}).items():
+            if is_insert or k not in doc or v > doc[k]:
+                doc[k] = copy.deepcopy(v)
+
+    def _build_upsert_doc(self, filt: dict[str, Any], update: dict[str, Any]) -> dict[str, Any]:
+        new_doc = {
+            k: copy.deepcopy(v)
+            for k, v in filt.items()
+            if k != "$or" and not (isinstance(v, dict) and any(sk.startswith("$") for sk in v))
+        }
+        self._apply_update(new_doc, update, is_insert=True)
+        return new_doc
 
     async def find_one(
         self,
@@ -198,19 +317,7 @@ class FakeAsyncCollection:
         if self.inject_duplicate_on_next_insert:
             self.inject_duplicate_on_next_insert = False
             raise DuplicateKeyError("E11000 duplicate key error")
-        for keys, unique in self.indexes:
-            if not unique:
-                continue
-            key_tuple = tuple(self._get_field(doc, k) for k, _ in keys)
-            if any(
-                tuple(self._get_field(existing, k) for k, _ in keys) == key_tuple
-                for existing in self.docs
-            ):
-                raise DuplicateKeyError("E11000 duplicate key error")
-        if not self.indexes:
-            doc_key = self._unique_key(doc)
-            if any(self._unique_key(existing) == doc_key for existing in self.docs):
-                raise DuplicateKeyError("E11000 duplicate key error")
+        self._check_unique(doc, use_fallback=True)
         stored = copy.deepcopy(doc)
         stored.setdefault("_id", f"oid-{len(self.docs) + 1}")
         doc["_id"] = stored["_id"]
@@ -227,47 +334,62 @@ class FakeAsyncCollection:
         if self.inject_duplicate_on_next_update:
             self.inject_duplicate_on_next_update = False
             raise DuplicateKeyError("E11000 duplicate key error")
-        for doc in self.docs:
-            if self._matches(doc, filt):
-                for k, v in (update.get("$set") or {}).items():
-                    self._set_field(doc, k, v)
-                for k, v in (update.get("$max") or {}).items():
-                    if k not in doc or v > doc[k]:
-                        doc[k] = copy.deepcopy(v)
+        for idx, doc in enumerate(self.docs):
+            ok, pos = self._match_with_pos(doc, filt)
+            if ok:
+                candidate = copy.deepcopy(doc)
+                self._apply_update(candidate, update, is_insert=False, matched_pos=pos)
+                self._check_unique(candidate, exclude_idx=idx, use_fallback=False)
+                self.docs[idx] = candidate
                 return UpdateResult(1)
         if not upsert:
             return UpdateResult(0)
-        new_doc = {
-            k: copy.deepcopy(v)
-            for k, v in filt.items()
-            if k != "$or" and not (isinstance(v, dict) and any(sk.startswith("$") for sk in v))
-        }
-        for k, v in (update.get("$set") or {}).items():
-            self._set_field(new_doc, k, v)
-        for k, v in (update.get("$max") or {}).items():
-            new_doc[k] = copy.deepcopy(v)
-        for keys, unique in self.indexes:
-            if not unique:
-                continue
-            key_tuple = tuple(self._get_field(new_doc, k) for k, _ in keys)
-            if any(
-                tuple(self._get_field(existing, k) for k, _ in keys) == key_tuple
-                for existing in self.docs
-            ):
-                raise DuplicateKeyError("E11000 duplicate key error")
-        if not self.indexes:
-            doc_key = self._unique_key(new_doc)
-            if any(self._unique_key(existing) == doc_key for existing in self.docs):
-                raise DuplicateKeyError("E11000 duplicate key error")
+        new_doc = self._build_upsert_doc(filt, update)
+        self._check_unique(new_doc, use_fallback=True)
         new_doc["_id"] = f"oid-{len(self.docs) + 1}"
         self.docs.append(new_doc)
         return UpdateResult(0)
 
-    async def delete_one(self, filt: dict[str, Any]) -> None:
+    async def find_one_and_update(
+        self,
+        filt: dict[str, Any],
+        update: dict[str, Any],
+        *,
+        upsert: bool = False,
+        return_document: Any = None,
+    ) -> dict[str, Any] | None:
+        if self.inject_duplicate_on_next_update:
+            self.inject_duplicate_on_next_update = False
+            raise DuplicateKeyError("E11000 duplicate key error")
+        for idx, doc in enumerate(self.docs):
+            ok, pos = self._match_with_pos(doc, filt)
+            if ok:
+                before = copy.deepcopy(doc)
+                candidate = copy.deepcopy(doc)
+                self._apply_update(candidate, update, is_insert=False, matched_pos=pos)
+                self._check_unique(candidate, exclude_idx=idx, use_fallback=False)
+                self.docs[idx] = candidate
+                return copy.deepcopy(candidate) if return_document else before
+        if not upsert:
+            return None
+        new_doc = self._build_upsert_doc(filt, update)
+        self._check_unique(new_doc, use_fallback=True)
+        new_doc["_id"] = f"oid-{len(self.docs) + 1}"
+        self.docs.append(new_doc)
+        return copy.deepcopy(new_doc) if return_document else None
+
+    async def find_one_and_delete(self, filt: dict[str, Any]) -> dict[str, Any] | None:
+        for idx, doc in enumerate(self.docs):
+            if self._matches(doc, filt):
+                return copy.deepcopy(self.docs.pop(idx))
+        return None
+
+    async def delete_one(self, filt: dict[str, Any]) -> DeleteResult:
         for idx, doc in enumerate(self.docs):
             if self._matches(doc, filt):
                 self.docs.pop(idx)
-                return
+                return DeleteResult(1)
+        return DeleteResult(0)
 
     async def delete_many(self, filt: dict[str, Any]) -> None:
         self.docs = [d for d in self.docs if not self._matches(d, filt)]

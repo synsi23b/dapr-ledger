@@ -144,21 +144,70 @@ def extract_sloc_ceilings(source: str) -> tuple[dict[str, int], dict[str, dict[s
     return scalars, dicts
 
 
+def _is_strict_int(node: ast.expr) -> bool:
+    return (
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, int)
+        and not isinstance(node.value, bool)
+    )
+
+
+def _check_head_ceiling_literals(head_tree: ast.Module) -> list[str]:
+    issues: list[str] = []
+    for stmt in head_tree.body:
+        target_name: str | None = None
+        value: ast.expr | None = None
+        if (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+        ):
+            target_name, value = stmt.targets[0].id, stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            target_name, value = stmt.target.id, stmt.value
+        if target_name in _BUDGET_SCALAR_NAMES and value is not None and not _is_strict_int(value):
+            issues.append(f"{target_name}: non-literal ceiling expression")
+        elif target_name in _BUDGET_DICT_NAMES and value is not None:
+            if not isinstance(value, ast.Dict):
+                issues.append(f"{target_name}: non-literal ceiling dict")
+            else:
+                for k_node, v_node in zip(value.keys, value.values, strict=True):
+                    if (
+                        k_node is None
+                        or not isinstance(k_node, ast.Constant)
+                        or not _is_strict_int(v_node)
+                    ):
+                        issues.append(f"{target_name}: non-literal ceiling entry")
+                        break
+    return issues
+
+
 def detect_ceiling_raises(base_source: str | None, head_source: str | None) -> list[str]:
     """Return human-readable descriptions of any SLOC budget ceiling raised in the PR."""
-    if not base_source or not head_source:
+    if not base_source:
         return []
+    if not head_source:
+        return [f"{SLOC_TEST_PATH} deleted or emptied"]
     base_scalars, base_dicts = extract_sloc_ceilings(base_source)
+    try:
+        head_tree = ast.parse(head_source, filename=SLOC_TEST_PATH)
+    except SyntaxError as exc:
+        return [f"{SLOC_TEST_PATH} failed to parse: {exc}"]
     head_scalars, head_dicts = extract_sloc_ceilings(head_source)
-    raises: list[str] = []
+    raises: list[str] = _check_head_ceiling_literals(head_tree)
     for name in sorted(_BUDGET_SCALAR_NAMES):
-        if (
+        if name in base_scalars and name not in head_scalars:
+            raises.append(f"{name}: removed from {SLOC_TEST_PATH}")
+        elif (
             name in base_scalars
             and name in head_scalars
             and head_scalars[name] > base_scalars[name]
         ):
             raises.append(f"{name}: {base_scalars[name]} -> {head_scalars[name]}")
     for dict_name in sorted(_BUDGET_DICT_NAMES):
+        if dict_name in base_dicts and dict_name not in head_dicts:
+            raises.append(f"{dict_name}: removed from {SLOC_TEST_PATH}")
+            continue
         base_map = base_dicts.get(dict_name, {})
         head_map = head_dicts.get(dict_name, {})
         for key, new_val in sorted(head_map.items()):
@@ -166,7 +215,7 @@ def detect_ceiling_raises(base_source: str | None, head_source: str | None) -> l
                 raises.append(f"{dict_name}[{key!r}] added ({new_val})")
             elif new_val > base_map[key]:
                 raises.append(f"{dict_name}[{key!r}]: {base_map[key]} -> {new_val}")
-    return raises
+    return list(dict.fromkeys(raises))
 
 
 def evaluate_diff_size(
@@ -248,6 +297,64 @@ def parse_name_status_z(raw: bytes) -> list[tuple[str, str | None, str | None]]:
     return out
 
 
+def _sloc_at(repo_root: Path, ref: str, path: str) -> int:
+    src = _git_show_text(repo_root, ref, path)
+    return count_sloc_source(src, filename=path) if src else 0
+
+
+def _collect_entry_deltas(
+    repo_root: Path,
+    merge_base: str,
+    head_ref: str,
+    code: str,
+    old_path: str | None,
+    new_path: str | None,
+) -> list[FileDelta]:
+    if code in ("R", "C") and old_path and new_path and old_path != new_path:
+        old_bucket = classify_python_path(old_path) if old_path.endswith(".py") else None
+        new_bucket = classify_python_path(new_path) if new_path.endswith(".py") else None
+        if old_bucket == new_bucket and old_bucket is not None:
+            return [
+                FileDelta(
+                    path=new_path,
+                    bucket=new_bucket,
+                    before=_sloc_at(repo_root, merge_base, old_path),
+                    after=_sloc_at(repo_root, head_ref, new_path),
+                )
+            ]
+        out: list[FileDelta] = []
+        if code == "R" and old_bucket is not None:
+            out.append(
+                FileDelta(
+                    path=old_path,
+                    bucket=old_bucket,
+                    before=_sloc_at(repo_root, merge_base, old_path),
+                    after=0,
+                )
+            )
+        if new_bucket is not None:
+            out.append(
+                FileDelta(
+                    path=new_path,
+                    bucket=new_bucket,
+                    before=0,
+                    after=_sloc_at(repo_root, head_ref, new_path),
+                )
+            )
+        return out
+    display_path = new_path or old_path or ""
+    if not display_path.endswith(".py"):
+        return []
+    return [
+        FileDelta(
+            path=display_path,
+            bucket=classify_python_path(display_path),
+            before=_sloc_at(repo_root, merge_base, old_path) if old_path else 0,
+            after=_sloc_at(repo_root, head_ref, new_path) if new_path else 0,
+        )
+    ]
+
+
 def collect_git_diff_report(
     repo_root: Path,
     *,
@@ -263,23 +370,11 @@ def collect_git_diff_report(
 
     file_deltas: list[FileDelta] = []
     sloc_file_touched = False
-    for _code, old_path, new_path in changes:
-        display_path = new_path or old_path or ""
-        if not display_path.endswith(".py"):
-            continue
-        if display_path == SLOC_TEST_PATH or old_path == SLOC_TEST_PATH:
+    for code, old_path, new_path in changes:
+        if old_path == SLOC_TEST_PATH or new_path == SLOC_TEST_PATH:
             sloc_file_touched = True
-        before_src = _git_show_text(repo_root, merge_base, old_path) if old_path else None
-        after_src = _git_show_text(repo_root, head_ref, new_path) if new_path else None
-        before_sloc = count_sloc_source(before_src, filename=old_path) if before_src else 0
-        after_sloc = count_sloc_source(after_src, filename=new_path) if after_src else 0
-        file_deltas.append(
-            FileDelta(
-                path=display_path,
-                bucket=classify_python_path(display_path),
-                before=before_sloc,
-                after=after_sloc,
-            )
+        file_deltas.extend(
+            _collect_entry_deltas(repo_root, merge_base, head_ref, code, old_path, new_path)
         )
 
     ceiling_raises: list[str] = []

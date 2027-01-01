@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import secrets
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -16,13 +17,20 @@ from dapr_ledger import (
     DaprStateLedgerStorage,
     Ledger,
     LedgerTamperedError,
+    LocalAesKeyWrapper,
     LocalPemKeyResolver,
     LocalSigner,
     NullPublisher,
+    PostgresSubjectStore,
+    PrivacyError,
+    PrivacyManager,
+    PrivacyPolicy,
+    create_privacy_manager,
 )
 from dapr_ledger.models import AllowlistConfig, AppAllowlistEntry
 from dapr_ledger.mongo import MongoLedgerStorage
 from dapr_ledger.postgres import PostgresLedgerStorage
+from dapr_ledger.storage import LedgerStorage
 from dapr_ledger.testing import InMemoryEventPublisher
 
 
@@ -159,9 +167,314 @@ async def _verify_dapr_state_ledger(
             all(s.status == "valid" for s in summaries),
             f"expected all streams valid, got {summaries}",
         )
+        await _verify_privacy_backend(
+            backend_label="DaprStateSubjectStore",
+            app_id="it-dapr-priv",
+            storage_a=storage_a,
+            storage_b=storage_b,
+            signer=signer,
+            pub_path=pub_path,
+        )
     finally:
         await storage_a.close()
         await storage_b.close()
+
+
+async def _verify_privacy_store_ops(
+    *,
+    backend_label: str,
+    privacy_a: PrivacyManager,
+    privacy_b: PrivacyManager,
+    kek_v1: bytes,
+    kek_v2: bytes,
+    storage_b: LedgerStorage,
+    store_kwargs: dict[str, Any],
+) -> None:
+    print(f"--> Testing {backend_label} store ops (races, rename, epochs, KEK rotation, erase)")
+    if store_kwargs.get("auto_create_tables", True):
+        await privacy_a.ensure_indexes()
+
+    # Concurrent get_or_create race must return a single winning subject_id & wrapped_dek.
+    raced = await asyncio.gather(*(privacy_a.resolve_subject("race@example.com") for _ in range(6)))
+    _expect(
+        len({r.subject_id for r in raced}) == 1 and len({r.wrapped_dek for r in raced}) == 1,
+        f"{backend_label}: get_or_create race produced inconsistent records: {raced}",
+    )
+
+    # Rename preserves subject_id & wrapped_dek, rejects duplicate target, handles self-rename.
+    bob = await privacy_a.resolve_subject("bob@example.com")
+    alice = await privacy_a.resolve_subject("alice@example.com")
+    bob_ct = await privacy_a.encrypt_text("bob@example.com", "legacy-v1-secret")
+    renamed_sid = await privacy_a.rename_subject("alice@example.com", "alice.new@example.com")
+    _expect(renamed_sid == alice.subject_id, f"{backend_label}: rename changed subject_id")
+    _expect(
+        await privacy_a.lookup_subject("alice@example.com") is None,
+        f"{backend_label}: old external_id still resolved after rename",
+    )
+    renamed_rec = await privacy_b.lookup_subject("alice.new@example.com")
+    _expect(
+        renamed_rec is not None and renamed_rec.wrapped_dek == alice.wrapped_dek,
+        f"{backend_label}: rename did not preserve wrapped_dek",
+    )
+    dup_raised = False
+    try:
+        await privacy_a.rename_subject("alice.new@example.com", "bob@example.com")
+    except ValueError:
+        dup_raised = True
+    _expect(dup_raised, f"{backend_label}: duplicate rename must raise ValueError")
+    _expect(
+        await privacy_a.rename_subject("bob@example.com", "bob@example.com") == bob.subject_id,
+        f"{backend_label}: idempotent self-rename failed",
+    )
+
+    # Per-ledger stream_epochs with dotted ledger_id (add then overwrite existing).
+    await privacy_a.set_stream_epoch(alice.subject_id, "eu.vault", f"{alice.subject_id}.e2")
+    await privacy_a.set_stream_epoch(alice.subject_id, "eu.vault", f"{alice.subject_id}.e3")
+    after_epoch = await privacy_b.lookup_subject("alice.new@example.com")
+    _expect(
+        after_epoch is not None
+        and after_epoch.active_stream_key("eu.vault") == f"{alice.subject_id}.e3"
+        and after_epoch.active_stream_key("other") == alice.subject_id,
+        f"{backend_label}: stream_epochs mismatch: {after_epoch}",
+    )
+
+    # Zero-downtime KEK rotation: wrap new DEK under v2 while unwrapping legacy v1 DEK.
+    wrapper_v2 = LocalAesKeyWrapper(keys={"v1": kek_v1, "v2": kek_v2}, active_key_id="v2")
+    rotated = create_privacy_manager(storage_b, key_wrapper=wrapper_v2, **store_kwargs)
+    try:
+        carol = await rotated.resolve_subject("carol@example.com")
+        carol_ct = await rotated.encrypt_text("carol@example.com", "rotated-v2-secret")
+        _expect(
+            await rotated.decrypt_text(carol_ct) == "rotated-v2-secret",
+            f"{backend_label}: rotated v2 decrypt failed",
+        )
+        _expect(
+            await rotated.decrypt_text(bob_ct) == "legacy-v1-secret",
+            f"{backend_label}: legacy v1 decrypt failed under rotated wrapper",
+        )
+    finally:
+        await rotated.close()
+
+    # Cross-replica erasure & PrivacyError on erased set_stream_epoch.
+    _expect(await privacy_b.erase("race@example.com"), f"{backend_label}: expected erase True")
+    _expect(
+        not await privacy_b.erase("race@example.com"),
+        f"{backend_label}: expected second erase False",
+    )
+    _expect(
+        await privacy_b.erase_by_subject_id(carol.subject_id),
+        f"{backend_label}: expected erase_by_subject_id True",
+    )
+    _expect(
+        not await privacy_b.erase_by_subject_id(carol.subject_id),
+        f"{backend_label}: expected second erase_by_subject_id False",
+    )
+    erased_epoch_raised = False
+    try:
+        await privacy_a.set_stream_epoch(carol.subject_id, "eu.vault", f"{carol.subject_id}.e2")
+    except PrivacyError:
+        erased_epoch_raised = True
+    _expect(
+        erased_epoch_raised,
+        f"{backend_label}: erased set_stream_epoch must raise PrivacyError",
+    )
+
+
+async def _verify_privacy_ledger_flow(
+    *,
+    backend_label: str,
+    app_id: str,
+    storage_a: LedgerStorage,
+    storage_b: LedgerStorage,
+    privacy_a: PrivacyManager,
+    privacy_b: PrivacyManager,
+    signer: LocalSigner,
+    resolver: LocalPemKeyResolver,
+) -> None:
+    print(f"--> Testing {backend_label} end-to-end Ledger crypto-shredding flow")
+    profiles: Ledger[dict[str, Any]] = Ledger(
+        app_id=app_id,
+        ledger_id="priv_profiles",
+        stream_key="email",
+        storage=storage_a,
+        signer=signer,
+        publisher=NullPublisher(),
+        key_resolver=resolver,
+        privacy=privacy_a,
+        privacy_policy=PrivacyPolicy.user_ledger(encrypt_fields=("full_name", "contact.phone")),
+    )
+    vault: Ledger[dict[str, Any]] = Ledger(
+        app_id=app_id,
+        ledger_id="priv_vault",
+        stream_key="email",
+        storage=storage_a,
+        signer=signer,
+        publisher=NullPublisher(),
+        key_resolver=resolver,
+        privacy=privacy_a,
+        privacy_policy=PrivacyPolicy.user_ledger(encrypt_payload=True),
+    )
+    config: Ledger[dict[str, Any]] = Ledger(
+        app_id=app_id,
+        ledger_id="priv_config",
+        stream_key="stream",
+        storage=storage_a,
+        signer=signer,
+        publisher=NullPublisher(),
+        key_resolver=resolver,
+        privacy=privacy_a,
+        privacy_policy=PrivacyPolicy.config_ledger(),
+    )
+    alice_v1 = {
+        "email": "alice.new@example.com",
+        "full_name": "Alice Meyer",
+        "contact": {"phone": "+81-90-1234-5678"},
+        "tier": "pro",
+    }
+    await profiles.append(alice_v1, actor="alice.new@example.com", notes="Alice v1")
+    await profiles.append(
+        {**alice_v1, "tier": "enterprise"}, actor="alice.new@example.com", notes="Alice v2"
+    )
+    await profiles.append(
+        {
+            "email": "bob@example.com",
+            "full_name": "Bob Sato",
+            "contact": {"phone": "+81-90-0000-1111"},
+            "tier": "free",
+        },
+        actor="bob@example.com",
+        notes="Bob v1",
+    )
+    await vault.append(
+        {"email": "alice.new@example.com", "iban": "DE89370400440532013000"},
+        actor="alice.new@example.com",
+        notes="Stored IBAN",
+    )
+    await config.append(
+        {"stream": "feature-flags", "dark_mode": True},
+        actor="admin@corp.example",
+        notes="Enabled dark_mode for alice.new@example.com",
+    )
+
+    alice_sid = await privacy_a.lookup_subject_id("alice.new@example.com")
+    admin_sid = await privacy_a.lookup_subject_id("admin@corp.example")
+    _expect(alice_sid is not None and admin_sid is not None, f"{backend_label}: missing subject ID")
+    if alice_sid is None or admin_sid is None:
+        raise RuntimeError("unreachable")
+
+    raw_entry = await profiles.get_latest(alice_sid, decrypt=False, by_subject_id=True)
+    _expect(
+        raw_entry is not None
+        and "Alice Meyer" not in str(raw_entry.payload)
+        and "alice.new@example.com" not in raw_entry.notes
+        and raw_entry.stream_key == alice_sid,
+        f"{backend_label}: plaintext leaked in raw stored profile entry",
+    )
+    _expect(
+        len(await profiles.list_streams()) == 2
+        and all(s.status == "valid" for s in await profiles.verify_all()),
+        f"{backend_label}: pre-shred list_streams/verify_all failed",
+    )
+
+    # Cross-replica Crypto-Shredding via privacy_b must take effect immediately on privacy_a.
+    _expect(await privacy_b.erase("alice.new@example.com"), f"{backend_label}: alice erase failed")
+    _expect(await privacy_b.erase_by_subject_id(admin_sid), f"{backend_label}: admin erase failed")
+    _expect(
+        await profiles.get_latest("alice.new@example.com") is None
+        and await vault.get_latest("alice.new@example.com") is None,
+        f"{backend_label}: erased user still resolved by external_id",
+    )
+    shredded_prof = await profiles.get_latest(alice_sid, by_subject_id=True)
+    shredded_vault = await vault.get_latest(alice_sid, by_subject_id=True)
+    shredded_cfg = await config.get_latest("feature-flags")
+    bob_entry = await profiles.get_latest("bob@example.com")
+    _expect(
+        shredded_prof is not None
+        and shredded_prof.stream_key == alice_sid
+        and shredded_prof.payload["full_name"] == "[REDACTED]"
+        and shredded_prof.payload["contact"]["phone"] == "[REDACTED]"
+        and shredded_prof.payload["tier"] == "enterprise",
+        f"{backend_label}: shredded profile mismatch: {shredded_prof}",
+    )
+    _expect(
+        shredded_vault is not None and shredded_vault.payload == "[REDACTED]",
+        f"{backend_label}: shredded vault mismatch: {shredded_vault}",
+    )
+    _expect(
+        shredded_cfg is not None
+        and shredded_cfg.payload == {"stream": "feature-flags", "dark_mode": True}
+        and shredded_cfg.notes == "[REDACTED]"
+        and shredded_cfg.actor == admin_sid,
+        f"{backend_label}: shredded config mismatch: {shredded_cfg}",
+    )
+    _expect(
+        bob_entry is not None and bob_entry.payload["full_name"] == "Bob Sato",
+        f"{backend_label}: bob affected by alice erasure",
+    )
+
+    cold_profiles: Ledger[dict[str, Any]] = Ledger(
+        app_id=app_id,
+        ledger_id="priv_profiles",
+        stream_key="email",
+        storage=storage_b,
+        signer=signer,
+        publisher=NullPublisher(),
+        key_resolver=resolver,
+        privacy=privacy_b,
+        privacy_policy=PrivacyPolicy.user_ledger(encrypt_fields=("full_name", "contact.phone")),
+    )
+    for lid, ledger in (
+        ("priv_profiles", cold_profiles),
+        ("priv_vault", vault),
+        ("priv_config", config),
+    ):
+        results = await ledger.verify_all()
+        _expect(
+            all(s.status == "valid" for s in results),
+            f"{backend_label}: post-shred verify_all failed for {lid}: {results}",
+        )
+
+
+async def _verify_privacy_backend(
+    *,
+    backend_label: str,
+    app_id: str,
+    storage_a: LedgerStorage,
+    storage_b: LedgerStorage,
+    signer: LocalSigner,
+    pub_path: Path,
+    store_kwargs: dict[str, Any] | None = None,
+) -> None:
+    kwargs = dict(store_kwargs or {})
+    kek_v1 = secrets.token_bytes(32)
+    kek_v2 = secrets.token_bytes(32)
+    wrapper_v1 = LocalAesKeyWrapper(keys={"v1": kek_v1}, active_key_id="v1")
+    privacy_a = create_privacy_manager(storage_a, key_wrapper=wrapper_v1, **kwargs)
+    privacy_b = create_privacy_manager(storage_b, key_wrapper=wrapper_v1, **kwargs)
+    resolver = LocalPemKeyResolver(key_path=pub_path)
+    try:
+        await _verify_privacy_store_ops(
+            backend_label=backend_label,
+            privacy_a=privacy_a,
+            privacy_b=privacy_b,
+            kek_v1=kek_v1,
+            kek_v2=kek_v2,
+            storage_b=storage_b,
+            store_kwargs=kwargs,
+        )
+        await _verify_privacy_ledger_flow(
+            backend_label=backend_label,
+            app_id=app_id,
+            storage_a=storage_a,
+            storage_b=storage_b,
+            privacy_a=privacy_a,
+            privacy_b=privacy_b,
+            signer=signer,
+            resolver=resolver,
+        )
+    finally:
+        await privacy_a.close()
+        await privacy_b.close()
 
 
 class _FailingPublisher:
@@ -355,6 +668,15 @@ async def _verify_mongo_ledger(
         except LedgerTamperedError:
             tamper_raised = True
         _expect(tamper_raised, "expected LedgerTamperedError after direct MongoDB tamper")
+        storage_b = MongoLedgerStorage(db)
+        await _verify_privacy_backend(
+            backend_label="MongoSubjectStore",
+            app_id="it-mongo-priv",
+            storage_a=storage,
+            storage_b=storage_b,
+            signer=signer,
+            pub_path=pub_path,
+        )
     finally:
         await client.close()
 
@@ -370,7 +692,11 @@ async def _verify_postgres_ledger(
 
     # 1. Provision schema and restricted append-only role as admin
     ddl = PostgresLedgerStorage.schema_ddl(schema="public", table_prefix="it_ledger")
+    subject_ddl = PostgresSubjectStore.schema_ddl(schema="public", table_prefix="it_ledger")
     grant_sql = PostgresLedgerStorage.grant_append_only_role_sql(
+        "ledger_writer", schema="public", table_prefix="it_ledger"
+    )
+    subject_grant_sql = PostgresSubjectStore.grant_role_sql(
         "ledger_writer", schema="public", table_prefix="it_ledger"
     )
     async with await psycopg.AsyncConnection.connect(postgres_url, autocommit=True) as admin_conn:
@@ -381,7 +707,9 @@ async def _verify_postgres_ledger(
             "END IF; END $$;"
         )
         await admin_conn.execute(ddl)
+        await admin_conn.execute(subject_ddl)
         await admin_conn.execute(grant_sql)
+        await admin_conn.execute(subject_grant_sql)
 
     writer_url = postgres_url.replace(
         "://postgres:it-postgres-pass@", "://ledger_writer:writer-pass@"
@@ -407,6 +735,9 @@ async def _verify_postgres_ledger(
 
     # 3. Full ledger lifecycle running strictly as the restricted runtime role!
     storage = PostgresLedgerStorage(
+        writer_url, schema="public", table_prefix="it_ledger", auto_create_tables=False
+    )
+    storage_b = PostgresLedgerStorage(
         writer_url, schema="public", table_prefix="it_ledger", auto_create_tables=False
     )
     resolver = LocalPemKeyResolver(key_path=pub_path)
@@ -445,8 +776,19 @@ async def _verify_postgres_ledger(
         _expect(len(await storage.list_unpublished("pg_outbox")) == 1, "expected 1 pg unpub")
         await storage.mark_published("pg_outbox", "po-1", 1)
         _expect(len(await storage.list_unpublished("pg_outbox")) == 0, "expected 0 pg unpub")
+
+        await _verify_privacy_backend(
+            backend_label="PostgresSubjectStore",
+            app_id="it-pg-priv",
+            storage_a=storage,
+            storage_b=storage_b,
+            signer=signer,
+            pub_path=pub_path,
+            store_kwargs={"auto_create_tables": False},
+        )
     finally:
         await storage.close()
+        await storage_b.close()
 
 
 async def main() -> None:

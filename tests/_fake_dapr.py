@@ -150,6 +150,16 @@ class FakeDaprSidecar:
                 if op.get("operation") == "upsert":
                     if not self._apply_upsert(op["request"], staging, staging_parts, tx_pk):
                         return httpx2.Response(409, json={"error": "tx_etag_conflict"})
+                elif op.get("operation") == "delete":
+                    req = op["request"]
+                    key = req["key"]
+                    etag = req.get("etag")
+                    current = staging.get(key) if staging_parts.get(key, tx_pk) == tx_pk else None
+                    if etag is not None and (current is None or str(current[1]) != str(etag)):
+                        return httpx2.Response(409, json={"error": "tx_etag_conflict"})
+                    if current is not None:
+                        del staging[key]
+                        del staging_parts[key]
             self.items = staging
             self.partitions = staging_parts
             return httpx2.Response(204)

@@ -11,6 +11,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel
 
+from dapr_ledger._internal import validate_pos_int
 from dapr_ledger.fastapi import BytesHandler, BytesResult
 
 _SECONDS_1M = 60
@@ -231,12 +232,9 @@ class LiveStatsCollector:
         monotonic_clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
-        if rolling_window_size < 1:
-            raise ValueError("rolling_window_size must be >= 1")
-        if max_ledgers < 1:
-            raise ValueError("max_ledgers must be >= 1")
-        if max_sources_per_ledger < 1:
-            raise ValueError("max_sources_per_ledger must be >= 1")
+        validate_pos_int("rolling_window_size", rolling_window_size)
+        validate_pos_int("max_ledgers", max_ledgers)
+        validate_pos_int("max_sources_per_ledger", max_sources_per_ledger)
         self._rolling_window_size = rolling_window_size
         self._max_ledgers = max_ledgers
         self._max_sources_per_ledger = max_sources_per_ledger
@@ -330,18 +328,24 @@ class LiveStatsCollector:
         """Record a classified delivery outcome; latency samples are recorded only for writes."""
         if outcome not in _VALID_OUTCOMES:
             raise ValueError(f"Unsupported delivery outcome: {outcome!r}")
+        if (
+            isinstance(duration_ms, bool)
+            or not isinstance(duration_ms, (int, float))
+            or not math.isfinite(duration_ms)
+        ):
+            raise ValueError("duration_ms must be finite")
         ms = max(0.0, float(duration_ms))
-        mono_now = self._monotonic()
-        wall_now = self._wall()
-        sec_idx = math.floor(mono_now)
-        min_idx = math.floor(mono_now / 60.0)
-        wall_iso = _format_utc_iso(wall_now)
-        wall_minute = math.floor(wall_now.timestamp() / 60.0)
         norm_app = _cap_label(app_id) or UNKNOWN_LABEL
         norm_ledger = _cap_label(ledger_id) or UNKNOWN_LABEL
         norm_source = _cap_label(source) or DIRECT_SOURCE_LABEL
 
         with self._lock:
+            mono_now = self._monotonic()
+            wall_now = self._wall()
+            sec_idx = math.floor(mono_now)
+            min_idx = math.floor(mono_now / 60.0)
+            wall_iso = _format_utc_iso(wall_now)
+            wall_minute = math.floor(wall_now.timestamp() / 60.0)
             _bump_outcome(self, outcome)
             self._last_outcome = outcome
             self._last_event_at = wall_iso
@@ -551,16 +555,14 @@ class LiveStatsCollector:
             raise ValueError(
                 f"Unsupported granularity: {granularity!r} (expected '1m', '5m', '1h')"
             )
-        if max_points < 1:
-            raise ValueError("max_points must be >= 1")
+        validate_pos_int("max_points", max_points)
         step = _GRANULARITY_MINUTES[granularity]
 
-        mono_now = self._monotonic()
-        now_sec = math.floor(mono_now)
-        now_min = math.floor(mono_now / 60.0)
-        uptime_seconds = max(0.0, mono_now - self._started_mono)
-
         with self._lock:
+            mono_now = self._monotonic()
+            now_sec = math.floor(mono_now)
+            now_min = math.floor(mono_now / 60.0)
+            uptime_seconds = max(0.0, mono_now - self._started_mono)
             (w_1m, d_1m, x_1m, r_1m), (w_5m, d_5m, x_5m, r_5m) = self._sum_second_windows(
                 self._second_buckets, now_sec
             )

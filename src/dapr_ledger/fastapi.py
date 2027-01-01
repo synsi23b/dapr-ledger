@@ -3,6 +3,8 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol, TypeGuard
 
+from dapr_ledger._internal import validate_pos_int
+
 DEFAULT_MAX_EVENT_BYTES = 1024 * 1024
 
 
@@ -100,8 +102,7 @@ def mount_dapr_pubsub(
     register_subscribe_route: bool = True,
 ) -> list[dict[str, str]]:
     """Mount 1..N Dapr pub/sub routes and an optional aggregated /dapr/subscribe endpoint."""
-    if isinstance(max_event_bytes, bool) or max_event_bytes < 1:
-        raise ValueError("max_event_bytes must be >= 1")
+    validate_pos_int("max_event_bytes", max_event_bytes)
     if not (callable(app_api_token) or (isinstance(app_api_token, str) and app_api_token.strip())):
         raise ValueError("app_api_token is required and must be a non-empty string or callable")
     normalized = _normalize_routes(routes)
@@ -135,13 +136,13 @@ def mount_dapr_pubsub(
     def _make_endpoint(item: DaprPubSubRoute) -> Callable[[Request], Awaitable[dict[str, str]]]:
         async def _on_ledger_event(request: Request) -> dict[str, str]:
             declared = request.headers.get("content-length")
-            if (
-                declared is not None
-                and declared.isascii()
-                and declared.isdigit()
-                and int(declared) > max_event_bytes
-            ):
-                raise HTTPException(status_code=413)
+            if declared is not None and declared.isascii() and declared.isdigit():
+                try:
+                    oversized = int(declared) > max_event_bytes
+                except ValueError:
+                    oversized = True
+                if oversized:
+                    raise HTTPException(status_code=413)
             chunks: list[bytes] = []
             total = 0
             async for chunk in request.stream():

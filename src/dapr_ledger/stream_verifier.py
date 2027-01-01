@@ -17,12 +17,7 @@ from dapr_ledger._internal import (
     validate_pos_int,
 )
 from dapr_ledger.errors import LedgerRollbackError, LedgerTamperedError
-from dapr_ledger.models import (
-    LedgerEntry,
-    StoredLedgerEntry,
-    StreamSummary,
-    VerifiedLedgerEntry,
-)
+from dapr_ledger.models import LedgerEntry, StoredLedgerEntry, StreamSummary, VerifiedLedgerEntry
 from dapr_ledger.schema import LedgerSchema, extract_schema_version
 from dapr_ledger.signing import KeyResolver, is_authorized_signer
 from dapr_ledger.storage import (
@@ -195,7 +190,12 @@ class StreamVerifier(Generic[TPayload]):
         fresh_heads = [
             h for d in fresh_docs if (h := _extract_head_or_tampered(stream_key, d)) is not None
         ]
-        recheck = anchor_violations(anchors, head=fresh_heads[-1], entries=fresh_heads)
+        recheck = (
+            anchor_violations(anchors, head=fresh_heads[-1], entries=fresh_heads)
+            or [f"rollback:known_v{v}_missing" for v, h in anchors if (v, h) not in fresh_heads]
+            if fresh_heads
+            else violations
+        )
         if recheck:
             raise LedgerRollbackError(stream_key, recheck)
 
@@ -206,14 +206,13 @@ class StreamVerifier(Generic[TPayload]):
         known_before: Sequence[StreamHeadRef],
         *,
         attempt: int,
+        remember_verified: bool = True,
     ) -> bool:
         anchors = collect_anchors(known_before, self._known_heads.get(stream_key))
         head = (entries[-1].version, entries[-1].entry_hash) if entries else None
         if anchors:
             violations = anchor_violations(
-                anchors,
-                head=head,
-                entries=[(e.version, e.entry_hash) for e in entries],
+                anchors, head=head, entries=[(e.version, e.entry_hash) for e in entries]
             )
             if violations:
                 if violations[0].startswith("fork:") or head is None:
@@ -225,7 +224,8 @@ class StreamVerifier(Generic[TPayload]):
                     raise LedgerRollbackError(stream_key, violations)
         if head is not None:
             self._remember_head(stream_key, head)
-            self._remember_verified_head(stream_key, head)
+            if remember_verified:
+                self._remember_verified_head(stream_key, head)
         return True
 
     async def _verify_docs(
@@ -497,7 +497,7 @@ class StreamVerifier(Generic[TPayload]):
                 stream_key, can_reset=can_reset, require_empty=require_empty
             )
         except LedgerTamperedError as exc:
-            if not can_reset:
+            if not can_reset or require_empty:
                 raise
             chain_reset, token, prev_hash, tail_verified = True, None, None, True
             version = await self._resolve_reset_version(stream_key)
@@ -586,28 +586,31 @@ class StreamVerifier(Generic[TPayload]):
 
     async def get_latest(self, stream_key: str) -> LedgerEntry[TPayload] | None:
         """Safe read: verifies from v1 once (or signed snapshot anchor), then incrementally."""
+        entries = await self._scan_latest(stream_key, remember_verified=True)
+        return entries[-1] if entries else None
+
+    async def _scan_latest(
+        self, stream_key: str, *, remember_verified: bool = True, anchor: Any = False
+    ) -> list[LedgerEntry[TPayload]]:
         self._schema()
         known_before: tuple[StreamHeadRef, ...] = ()
         for attempt in range(self._max_read_attempts):
             known_before = collect_anchors(known_before, self._known_heads.get(stream_key))
-            anchor = self._verified_heads.get(stream_key)
-            if anchor is None:
-                anchor, snap_anchor = await self._resolve_snapshot_anchor(stream_key, known_before)
+            cur = self._verified_heads.get(stream_key) if anchor is False else anchor
+            if cur is None:
+                cur, snap_anchor = await self._resolve_snapshot_anchor(stream_key, known_before)
                 known_before = collect_anchors(known_before, snap_anchor)
             else:
-                anchor = min((*known_before, anchor), key=lambda a: a[0])
+                cur = min((*known_before, cur), key=lambda a: a[0])
             entries: list[LedgerEntry[TPayload]] | None = None
-            if anchor is not None:
-                anchor_ver, anchor_hash = anchor
+            if cur is not None:
+                anchor_ver, anchor_hash = cur
                 tail_docs = await self._storage.get_history(
                     self._ledger_id, stream_key, min_version=anchor_ver
                 )
                 if tail_docs:
                     entries = await self._verify_incremental_tail(
-                        stream_key,
-                        tail_docs,
-                        anchor_version=anchor_ver,
-                        anchor_hash=anchor_hash,
+                        stream_key, tail_docs, anchor_version=anchor_ver, anchor_hash=anchor_hash
                     )
                 elif attempt < self._max_read_attempts - 1:
                     await self._confirm_or_raise(stream_key, None, fallback_known=known_before)
@@ -619,7 +622,7 @@ class StreamVerifier(Generic[TPayload]):
                     await self._confirm_or_raise(stream_key, None, fallback_known=known_before)
                     if attempt < self._max_read_attempts - 1 and known_before:
                         continue
-                    return None
+                    return []
                 reset_tail = _find_chain_reset_tail(raw_docs, min_version=2)
                 target_docs, start_ver = reset_tail if reset_tail is not None else (raw_docs, 1)
                 verified = self._wrap_verified_docs(
@@ -629,9 +632,15 @@ class StreamVerifier(Generic[TPayload]):
                 )
                 entries = self._collect_verified_entries(stream_key, verified)
 
-            if await self._finish_verified_read(stream_key, entries, known_before, attempt=attempt):
-                return entries[-1]
-        return None  # pragma: no cover
+            if await self._finish_verified_read(
+                stream_key,
+                entries,
+                known_before,
+                attempt=attempt,
+                remember_verified=remember_verified,
+            ):
+                return entries
+        return []  # pragma: no cover
 
     async def get_history(self, stream_key: str) -> list[LedgerEntry[TPayload]]:
         """Safe read: verifies the full stream chain and raises LedgerTamperedError if invalid."""
@@ -655,7 +664,7 @@ class StreamVerifier(Generic[TPayload]):
         self, stream_key: str, known: StreamHeadRef, min_version: int
     ) -> str:
         tail_anchor = await self._storage.get_history(
-            self._ledger_id, stream_key, min_version=known[0]
+            self._ledger_id, stream_key, min_version=known[0], max_version=min_version - 1
         )
         if not tail_anchor:
             raise LedgerRollbackError(stream_key, [f"rollback:known_v{known[0]}_got_empty"])
@@ -697,11 +706,7 @@ class StreamVerifier(Generic[TPayload]):
                     raise LedgerRollbackError(stream_key, [f"fork:known_v{known[0]}_hash_changed"])
 
     async def iter_history(
-        self,
-        stream_key: str,
-        *,
-        min_version: int = 1,
-        page_size: int = 500,
+        self, stream_key: str, *, min_version: int = 1, page_size: int = 500
     ) -> AsyncIterator[LedgerEntry[TPayload]]:
         """Bounded paginated iterator verifying hashes, signatures, and cross-page links."""
         validate_pos_int("min_version", min_version)
@@ -772,7 +777,15 @@ class StreamVerifier(Generic[TPayload]):
         known = self._known_heads.touch(stream_key)
         docs = await self._storage.get_history(self._ledger_id, stream_key)
         if not docs:
-            return []
+            anc = collect_anchors((), known, self._known_heads.touch(stream_key))
+            if not anc:
+                return []
+            rsn = anchor_violations(anc, head=None)
+            return [
+                VerifiedLedgerEntry(
+                    entry={"stream_key": stream_key}, status="tampered", tamper_reasons=rsn
+                )
+            ]
         out = self._wrap_verified_docs(await self._verify_docs(stream_key, docs))
         anchors = collect_anchors((), known, self._known_heads.touch(stream_key))
         if not out or not anchors:
@@ -794,12 +807,13 @@ class StreamVerifier(Generic[TPayload]):
             out[-1].status = "tampered"
         return out
 
-    async def verify_all(self) -> list[StreamSummary[TPayload]]:
-        """Non-throwing Ledger-wide audit returning StreamSummary per observed Stream."""
+    async def _verify_all_entries(
+        self, *, remember_heads: bool = True, include_docs: bool = True
+    ) -> list[tuple[StreamSummary[TPayload], list[dict[str, Any]], StreamHeadRef | None]]:
         self._schema()
         initial_known = dict(self._known_heads)
         keys = await self._storage.list_stream_keys(self._ledger_id)
-        summaries: list[StreamSummary[TPayload]] = []
+        rows: list[tuple[StreamSummary[TPayload], list[dict[str, Any]], StreamHeadRef | None]] = []
         for stream_key in sorted(set(keys) | set(initial_known)):
             docs = await self._storage.get_history(self._ledger_id, stream_key)
             anchors = collect_anchors(
@@ -807,14 +821,13 @@ class StreamVerifier(Generic[TPayload]):
             )
             if not docs:
                 if anchors:
-                    summaries.append(
-                        StreamSummary(
-                            stream_key=stream_key,
-                            latest_version=None,
-                            status="tampered",
-                            tamper_reasons=anchor_violations(anchors, head=None),
-                        )
+                    s = StreamSummary[TPayload](
+                        stream_key=stream_key,
+                        latest_version=None,
+                        status="tampered",
+                        tamper_reasons=anchor_violations(anchors, head=None),
                     )
+                    rows.append((s, [], None))
                 continue
             verified = await self._verify_docs(stream_key, docs)
             reasons = [f"v{i.doc.get('version')}:{r}" for i in verified for r in i.tamper_reasons]
@@ -841,11 +854,15 @@ class StreamVerifier(Generic[TPayload]):
                 status="valid" if not reasons else "tampered",
                 tamper_reasons=reasons,
             )
-            if summary.status == "valid" and latest_head is not None:
+            if remember_heads and summary.status == "valid" and latest_head is not None:
                 self._remember_head(stream_key, latest_head)
                 self._remember_verified_head(stream_key, latest_head)
-            summaries.append(summary)
-        return summaries
+            rows.append((summary, [i.doc for i in verified] if include_docs else [], latest_head))
+        return rows
+
+    async def verify_all(self) -> list[StreamSummary[TPayload]]:
+        """Non-throwing Ledger-wide audit returning StreamSummary per observed Stream."""
+        return [s for s, _, _ in await self._verify_all_entries(include_docs=False)]
 
     async def guard_heads(self, observed: Mapping[str, StreamHeadRef]) -> None:
         """Verify observed Stream heads against in-process HWMs, raising LedgerRollbackError."""

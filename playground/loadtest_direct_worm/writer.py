@@ -155,13 +155,16 @@ class DirectWormWriter:
                 await self.run_startup_baseline()
         except BaseException:
             if self._runtime is not None:
-                await self._runtime.aclose()
+                with contextlib.suppress(Exception):
+                    await self._runtime.close()
                 self._runtime = None
             if self._publisher is not None:
-                await self._publisher.close()
+                with contextlib.suppress(Exception):
+                    await self._publisher.close()
                 self._publisher = None
             if self._mongo_client is not None:
-                await self._mongo_client.close()
+                with contextlib.suppress(Exception):
+                    await self._mongo_client.close()
                 self._mongo_client = None
             self._db = None
             self._storage = None

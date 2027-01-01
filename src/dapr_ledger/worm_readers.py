@@ -87,7 +87,7 @@ def decode_worm_jsonl(
         src = f"{log_path}:line:{lineno}"
         try:
             rec = parse_worm_record(stripped)
-        except (ValidationError, ValueError):
+        except (ValidationError, ValueError, RecursionError):
             parse_issues.append(WormRecordIssue(source=src, reasons=["corrupted_jsonl_line"]))
             corrupted_count += 1
             continue
@@ -110,7 +110,7 @@ def decode_worm_jsonl(
                     continue
                 try:
                     inc = SecurityIncident.model_validate_json(stripped)
-                except (ValidationError, ValueError):
+                except (ValidationError, ValueError, RecursionError):
                     parse_issues.append(
                         WormRecordIssue(
                             source=f"{inc_path}:line:{lineno}",
@@ -245,7 +245,7 @@ def _decode_azure_record_blob(
     """Decode one Azure WORM blob and validate its canonical path."""
     try:
         rec = parse_worm_record(raw or b"")
-    except (ValidationError, ValueError):
+    except (ValidationError, ValueError, RecursionError):
         return None, WormRecordIssue(source=name, reasons=["corrupted_checkpoint_blob"])
     expected_name = checkpoint_blob_name(
         rec.entry.app_id, rec.entry.ledger_id, rec.entry.stream_key, rec.entry.version
@@ -271,7 +271,7 @@ def _decode_azure_halt_blob(
     """Decode one Azure Halt Marker blob and validate its stream identity and path."""
     try:
         inc = SecurityIncident.model_validate_json(raw or b"")
-    except (ValidationError, ValueError):
+    except (ValidationError, ValueError, RecursionError):
         return (
             None,
             None,

@@ -11,7 +11,14 @@ import re
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Callable, Hashable, Iterable, Mapping, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Callable,
+    Hashable,
+    Iterable,
+    Mapping,
+    Sequence,
+)
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -226,7 +233,12 @@ class FailClosedReloader(Generic[T]):
         self._fingerprint = fingerprint
         self._loader = loader
         iv = reload_interval_seconds
-        if iv is not None and (not math.isfinite(iv) or iv < 0):
+        if iv is not None and (
+            isinstance(iv, bool)
+            or not isinstance(iv, (int, float))
+            or not math.isfinite(iv)
+            or iv < 0
+        ):
             raise ValueError("reload_interval_seconds must be finite and >= 0 or None")
         self._reload_interval_seconds = iv
         self._clock = clock
@@ -572,6 +584,11 @@ def decode_incident_metadata(
     )
 
 
+def encode_incident_key_part(value: str, *, safe: str = "-._~") -> str:
+    """Percent-encode an incident timestamp or ID component for safe storage keys."""
+    return quote(value, safe=safe)
+
+
 def parse_incident_key_parts(
     storage_key: str, *, prefix: str, sep: str, suffix: str = ""
 ) -> tuple[str, str, bool] | None:
@@ -584,7 +601,7 @@ def parse_incident_key_parts(
     if not found or not raw_ts or not inc_id:
         return None
     if _KEY_CANONICAL_TS_RE.fullmatch(raw_ts) is not None:
-        return canonical_incident_timestamp(raw_ts), inc_id, sep not in inc_id
+        return canonical_incident_timestamp(raw_ts), inc_id, sep not in inc_id and "%" not in inc_id
     return raw_ts, inc_id, False
 
 
@@ -708,3 +725,162 @@ def anchor_violations(
         elif head[0] < anchor_ver:
             rollbacks.append(f"rollback:known_v{anchor_ver}_got_v{head[0]}")
     return list(dict.fromkeys([*forks, *rollbacks]))
+
+
+def merge_batch_stream_issues(report: Any, batch: Any, stream_report_cls: type[Any]) -> Any:
+    """Fold parse, misplaced, and orphan stream_issues into a WormVerificationReport."""
+    extra_global = [*batch.parse_issues, *batch.misplaced_issues]
+    if not extra_global and not batch.stream_issues:
+        return report
+    seen = {(s.app_id, s.ledger_id, s.stream_key) for s in report.streams}
+    upd = [
+        s.model_copy(update={"valid": False, "issues": [*s.issues, *e]})
+        if (e := batch.stream_issues.get((s.app_id, s.ledger_id, s.stream_key)))
+        else s
+        for s in report.streams
+    ] + [
+        stream_report_cls(
+            app_id=a, ledger_id=ldg, stream_key=sk, valid=False, record_count=0, issues=list(e)
+        )
+        for (a, ldg, sk), e in sorted(batch.stream_issues.items())
+        if (a, ldg, sk) not in seen
+    ]
+    ok = not extra_global and not report.global_issues and all(s.valid for s in upd)
+    return report.model_copy(
+        update={
+            "valid": ok,
+            "total_records": report.total_records + len(extra_global),
+            "corrupted_records": report.corrupted_records + batch.corrupted_count,
+            "total_streams": len(upd),
+            "streams": upd,
+            "global_issues": [*extra_global, *report.global_issues],
+        }
+    )
+
+
+def epoch_cutover_genesis_matches(history: Sequence[Any], expected_cutover: Any) -> bool:
+    """Return True when history is a single v1 genesis carrying expected_cutover."""
+    if len(history) != 1 or history[0].version != 1:
+        return False
+    payload = history[0].payload
+    if isinstance(payload, Mapping):
+        return payload.get("epoch_cutover") == expected_cutover
+    return getattr(payload, "epoch_cutover", None) == expected_cutover
+
+
+CALLER_ERRORS = (
+    ValueError,
+    TypeError,
+    LookupError,
+    AttributeError,
+    ArithmeticError,
+    AssertionError,
+)
+_IO_DRIVER_PREFIXES = (
+    "aiohttp",
+    "asyncpg",
+    "azure.",
+    "botocore",
+    "bson",
+    "grpc",
+    "httpcore",
+    "httpx",
+    "motor",
+    "psycopg",
+    "pymongo",
+    "redis",
+    "sqlalchemy",
+    "sqlite3",
+    "urllib3",
+)
+
+
+def is_driver_io_error(exc: Exception) -> bool:
+    """Return True if exc comes from a known database or HTTP driver module."""
+    mod = type(exc).__module__
+    return any(mod == p.rstrip(".") or mod.startswith(p) for p in _IO_DRIVER_PREFIXES)
+
+
+async def resolve_epoch_activation(
+    privacy: Any,
+    ledger_id: str,
+    base_subject_id: str,
+    target_stream_key: str,
+    epoch_cutover: Any,
+) -> bool:
+    """Return True if target_stream_key should be activated; raise on stale epoch."""
+    rec = await privacy.store.get_by_subject_id(base_subject_id)
+    active = None if rec is None else rec.active_stream_key(ledger_id)
+    if active == target_stream_key:
+        return False
+    prev = epoch_cutover.get("previous_stream_key") if isinstance(epoch_cutover, Mapping) else None
+    if prev is not None and active != prev:
+        raise ValueError(
+            f"Cannot activate epoch {target_stream_key!r}: "
+            f"active stream is {active!r}, expected {prev!r}"
+        )
+    return True
+
+
+def _normalize_error_loc(
+    loc: tuple[Any, ...], schema: Mapping[str, Any], *, err_type: str | None = None
+) -> tuple[Any, ...]:
+    """Strip Pydantic tagged-union branch labels from an error loc using core schema."""
+    defs = {d["ref"]: d for d in schema.get("definitions", ())}
+    out: list[Any] = []
+    cur: Mapping[str, Any] = schema
+    i = 0
+    while i < len(loc) or err_type == "union_tag_invalid":
+        kind = cur.get("type")
+        if kind == "definition-ref":
+            cur = defs[cur["schema_ref"]]
+        elif "schema" in cur:
+            cur = cur["schema"]
+        elif i >= len(loc):
+            if kind == "tagged-union" and isinstance(disc := cur.get("discriminator"), str):
+                out.append(disc)
+            break
+        elif kind == "model-fields" and loc[i] in cur["fields"]:
+            out.append(loc[i])
+            cur = cur["fields"][loc[i]]
+            i += 1
+        elif kind == "tagged-union" and loc[i] in cur["choices"]:
+            cur = cur["choices"][loc[i]]
+            i += 1
+        elif kind in ("list", "sequence"):
+            out.append(loc[i])
+            cur = cur["items_schema"]
+            i += 1
+        elif kind == "dict":
+            out.append(loc[i])
+            cur = cur["values_schema"]
+            i += 1
+        else:
+            out.extend(loc[i:])
+            break
+    return tuple(out)
+
+
+def validation_errors_in_redacted_paths(
+    exc: Any,
+    redacted_paths: Sequence[str],
+    *,
+    model_cls: type[Any] | None = None,
+) -> bool:
+    """Return True when every Pydantic ValidationError loc falls under a redacted path."""
+    if not redacted_paths:
+        return False
+    if "" in redacted_paths:
+        return True
+    schema = getattr(model_cls, "__pydantic_core_schema__", None)
+    prefixes = tuple(tuple(p.split(".")) for p in redacted_paths)
+    errs = exc.errors()
+    return bool(errs) and all(
+        any(norm[: len(pfx)] == pfx for pfx in prefixes)
+        for e in errs
+        for norm in (
+            _normalize_error_loc(e["loc"], schema, err_type=e.get("type"))
+            if schema is not None
+            else e["loc"],
+        )
+    )

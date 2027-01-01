@@ -105,9 +105,9 @@ trap cleanup EXIT INT TERM
 fetch_health() {
   local url="http://127.0.0.1:${CONTROL_PORT}/health"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsS --max-time 2 "${url}" 2>/dev/null || true
+    curl -fsS --noproxy '*' --max-time 2 "${url}" 2>/dev/null || true
   else
-    python3 -c 'import sys, urllib.request; print(urllib.request.urlopen(sys.argv[1], timeout=2).read().decode())' "${url}" 2>/dev/null || true
+    python3 -c 'import sys, urllib.request; print(urllib.request.build_opener(urllib.request.ProxyHandler({})).open(sys.argv[1], timeout=2).read().decode())' "${url}" 2>/dev/null || true
   fi
 }
 

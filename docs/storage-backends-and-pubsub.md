@@ -1,50 +1,53 @@
 # Storage Backends and Pub/Sub Architecture
 
-This document explains how `dapr-ledger` handles Pub/Sub publishing, background retries, and consumer delivery across all **Producer Storage (`LedgerStorage`)** and **Checkpoint Storage (`CheckpointStorage`)** backends, with emphasis on why `DaprStateLedgerStorage` experiences outbox congestion when publishing fails.
+This document explains how `dapr-ledger` handles Pub/Sub publishing, background retries, and consumer delivery across all Producer Storage (`LedgerStorage`) and Checkpoint Storage (`CheckpointStorage`) backends. It also explains why `DaprStateLedgerStorage` experienced outbox congestion in older versions when publishing failed.
 
 ---
 
-## 1. Overview: Unified Two-Head Outbox & Outbox-Only Publishing
+## 1. Overview: Unified Two-Head Outbox and Outbox-Only Publishing
 
-Previously, `DaprStateLedgerStorage` stored all unpublished **Entry** pointers in a single JSON array key (`{key_prefix}:unpublished:{ledger_id}`), `PostgresLedgerStorage` stored one row per entry forever in `_published`, and `MongoLedgerStorage` inserted and deleted a per-entry pointer document in `dapr_ledger_outbox`.
+In older versions, `DaprStateLedgerStorage` stored all unpublished entry pointers in one JSON array key (`{key_prefix}:unpublished:{ledger_id}`). `PostgresLedgerStorage` stored one row per entry forever in `_published`. `MongoLedgerStorage` inserted and deleted a per-entry pointer document in `dapr_ledger_outbox`.
 
-All three production `LedgerStorage` backends (`DaprStateLedgerStorage`, `PostgresLedgerStorage`, and `MongoLedgerStorage`) now share the same **two-head + per-stream lease** model and **outbox-only publishing** (`inline` mode has been removed):
+All three production `LedgerStorage` backends (`DaprStateLedgerStorage`, `PostgresLedgerStorage`, and `MongoLedgerStorage`) now share the same two-head and per-stream lease model. They all use outbox-only publishing (`inline` mode was removed):
 
 ```text
 Write head (updated only by append_entry):      stream_heads / head      -> (head_version, head_hash)
 Pub cursor (updated only by background worker): pub_cursors / pub-cursor -> (published_through, extra, lease)
 ```
 
-1. **Zero outbox-cursor contention on append.** `append_entry()` updates only the write head and immutable entry — never the publisher cursor or entries' `"published"` flags.
-2. **O(1) cursor size forever.** Even a prolonged broker outage leaves `pub-cursor` at ~30 bytes per **Stream**, with zero append-vs-drainer contention.
-3. **Strict FIFO wave draining + leases.** `Outbox.drain()` (exposed via `Ledger.flush() -> bool`) drains round-robin waves across streams (defaults `batch_size=50`, `stream_batch_size=25`, `publish_concurrency=16`), never publishing a later version of a failed stream ahead of an earlier version, and caches per-stream leases (15s TTL by default) inside `Outbox` so storage adapters stay stateless on leases.
-4. **Outbox-only with wake-on-append & explicit `flush()`.** `Ledger.append()` invokes `LedgerRuntime`'s `on_append` hook (which records bounded pending streams and wakes `BackgroundWorker` with brief coalescing, backing off to `outbox_interval` on failures) and returns immediately. Scripts or CronJobs without a background worker call `await ledger.flush()`, `await runtime.flush()`, or `await runtime.close(drain=True)`.
+1. Zero outbox-cursor contention on append. `append_entry()` updates only the write head and immutable entry. It never updates the publisher cursor or `"published"` flags on entries.
+2. O(1) cursor size forever. Even during a long broker outage, `pub-cursor` stays at about 30 bytes per stream, with zero append-versus-drainer contention.
+3. Strict FIFO wave draining and leases. `Outbox.drain()` (called by `Ledger.flush() -> bool`) drains round-robin waves across streams (defaults `batch_size=50`, `stream_batch_size=25`, `publish_concurrency=16`). It never publishes a later version of a failed stream ahead of an earlier version. It caches per-stream leases (15s TTL by default) inside `Outbox` so storage adapters stay stateless on leases.
+4. Outbox-only with wake-on-append and explicit `flush()`. `Ledger.append()` calls the `on_append` hook on `LedgerRuntime`. That hook records bounded pending streams and wakes `BackgroundWorker` with brief coalescing, backing off to `outbox_interval` on failures, and returns immediately. Scripts or CronJobs without a background worker call `await ledger.flush()`, `await runtime.flush()`, or `await runtime.close(drain=True)`.
 
 ---
 
 ## 2. How Pub/Sub Is Handled End-to-End
 
-### Producer Write & Outbox-Only Publishing (`ledger.py`, `publisher.py`)
-- `Ledger.append()` ([`src/dapr_ledger/ledger.py`](../src/dapr_ledger/ledger.py)) acquires a per-**Stream** `KeyedAsyncLock`, verifies head continuity, computes the JCS + SHA-256 `entry_hash` and `ES256` signature, and calls `storage.append_entry(ledger_id, record)` so the **Entry** is durably persisted.
-- Every backend uses **outbox-only publishing**: `append()` notifies `LedgerRuntime`/`BackgroundWorker` via `on_append` (recording the stream and waking the loop) and returns immediately without blocking on Pub/Sub; `Outbox` itself stays a pure FIFO and `Stream Lease` drainer.
-- Short-lived scripts or processes running with `background_worker=False` call `await ledger.flush()`, `await runtime.flush()`, `await dapr_ledger.flush()`, or `await runtime.close(drain=True)` to publish immediately via `DaprEventPublisher.publish(topic, event)` ([`src/dapr_ledger/publisher.py`](../src/dapr_ledger/publisher.py)) -> `POST /v1.0/publish/{pubsub}/{topic}`.
+### Producer Write and Outbox-Only Publishing (`ledger.py`, `publisher.py`)
 
-### Background Retry & Head Attestations (`registry.py`, `outbox.py`, `ledger.py`)
+- `Ledger.append()` ([`src/dapr_ledger/ledger.py`](../src/dapr_ledger/ledger.py)) acquires a per-stream `KeyedAsyncLock` and inspects head continuity. It computes the JCS and SHA-256 `entry_hash` and `ES256` signature, then calls `storage.append_entry(ledger_id, record)` to persist the entry.
+- Every backend uses outbox-only publishing. `append()` notifies `LedgerRuntime` and `BackgroundWorker` through `on_append` (recording the stream and waking the loop) and returns immediately without blocking on Pub/Sub. `Outbox` stays a pure FIFO and Stream Lease drainer.
+- Short-lived scripts or processes with `background_worker=False` call `await ledger.flush()`, `await runtime.flush()`, `await dapr_ledger.flush()`, or `await runtime.close(drain=True)`. Those calls publish immediately through `DaprEventPublisher.publish(topic, event)` ([`src/dapr_ledger/publisher.py`](../src/dapr_ledger/publisher.py)) to `POST /v1.0/publish/{pubsub}/{topic}`.
+
+### Background Retry and Head Attestations (`registry.py`, `outbox.py`, `ledger.py`)
+
 - `LedgerRuntime` ([`src/dapr_ledger/registry.py`](../src/dapr_ledger/registry.py)) auto-starts `BackgroundWorker` with defaults `outbox_interval=5.0`s, `attest_interval=300.0`s, `outbox_lease_ttl=15.0`s, and `run_on_start=True`.
-- The **Outbox** loop waits on `BackgroundWorker`'s internal wake tracker (coalesced up to `min(0.1, outbox_interval)`) and sweeps all streams on timer ticks, backing off to `outbox_interval` whenever `Outbox.drain()` returns `False`.
+- The outbox loop waits on the internal wake tracker in `BackgroundWorker` (coalesced up to `min(0.1, outbox_interval)`). It sweeps all streams on timer ticks, backing off to `outbox_interval` whenever `Outbox.drain()` returns `False`.
 - `Ledger.flush(stream_keys=None, batch_size=50, stream_batch_size=25, publish_concurrency=16, lease_ttl=None, use_lease=False) -> bool` delegates to `Outbox.drain(...)` ([`src/dapr_ledger/outbox.py`](../src/dapr_ledger/outbox.py)):
-  - Reads unpublished **Entries** via the mandatory `LedgerStorage.list_unpublished(..., stream_keys, exclude_streams)` contract.
-  - Acquires per-stream leases via stateless `LedgerStorage.try_acquire_stream_lease(...)` (2/3-TTL local cache owned by `Outbox`).
-  - Publishes strictly FIFO per stream in **round-robin waves** across streams, batch-marking via `LedgerStorage.mark_published(ledger_id, stream_key, versions)`.
-  - On publish or mark failure for a stream, halts that stream for the rest of the tick so later versions never jump ahead of earlier unpublished versions and returns `False`.
-- The attestation loop calls `Ledger.publish_head_attestation(max_streams_per_event=500)` directly to Pub/Sub (fire-and-forget; bypasses the **Outbox**).
+  - Reads unpublished entries through the mandatory `LedgerStorage.list_unpublished(..., stream_keys, exclude_streams)` contract.
+  - Acquires per-stream leases through stateless `LedgerStorage.try_acquire_stream_lease(...)` (2/3-TTL local cache owned by `Outbox`).
+  - Publishes strictly FIFO per stream in round-robin waves across streams, and batch-marks with `LedgerStorage.mark_published(ledger_id, stream_key, versions)`.
+  - On publish or mark failure for a stream, halts that stream for the rest of the tick and returns `False`. Later versions never jump ahead of earlier unpublished versions.
+- The attestation loop calls `Ledger.publish_head_attestation(max_streams_per_event=500)` directly to Pub/Sub. It is fire-and-forget and bypasses the outbox.
 
-### Consumer Ingress & Delivery Semantics (`fastapi.py`, `subscriber.py`, `checkpoint.py`)
-- `mount_dapr_pubsub` ([`src/dapr_ledger/fastapi.py`](../src/dapr_ledger/fastapi.py)) registers `GET /dapr/subscribe` and `POST {route}` with mandatory `dapr-api-token` HMAC verification and `DEFAULT_MAX_EVENT_BYTES` (`1024 * 1024`, 1 MiB) request body limit.
-- Both `LedgerSubscriber` ([`src/dapr_ledger/subscriber.py`](../src/dapr_ledger/subscriber.py)) and `CheckpointReceiver` ([`src/dapr_ledger/checkpoint.py`](../src/dapr_ledger/checkpoint.py)) return a `action` mapped to `{"status": "SUCCESS" | "RETRY" | "DROP"}`:
-  - `SUCCESS`: verified and accepted (or idempotent duplicate **Checkpoint**, or ignored **Head Attestation** on `LedgerSubscriber`).
-  - `RETRY`: transient errors (`StorageUnavailableError`, `PreconditionFailedError`, `KeyResolutionTransientError`) or out-of-order version gap deferral in `CheckpointReceiver` — tells Dapr to redeliver.
-  - `DROP`: permanent validation, signature, allowlist, schema, or tamper failure (recorded as a `SecurityIncident` + **Stream** **Halt Marker** in `CheckpointReceiver`).
+### Consumer Ingress and Delivery Semantics (`fastapi.py`, `subscriber.py`, `checkpoint.py`)
+
+- `mount_dapr_pubsub` ([`src/dapr_ledger/fastapi.py`](../src/dapr_ledger/fastapi.py)) registers `GET /dapr/subscribe` and `POST {route}`. It enforces mandatory `dapr-api-token` HMAC comparison and the `DEFAULT_MAX_EVENT_BYTES` (`1024 * 1024`, 1 MiB) request body limit.
+- Both `LedgerSubscriber` ([`src/dapr_ledger/subscriber.py`](../src/dapr_ledger/subscriber.py)) and `CheckpointReceiver` ([`src/dapr_ledger/checkpoint.py`](../src/dapr_ledger/checkpoint.py)) return an `action` mapped to `{"status": "SUCCESS" | "RETRY" | "DROP"}`:
+  - `SUCCESS`: Accepted (or idempotent duplicate checkpoint, or ignored head attestation on `LedgerSubscriber`).
+  - `RETRY`: Transient errors (`StorageUnavailableError`, `PreconditionFailedError`, `KeyResolutionTransientError`) or out-of-order version gap deferral in `CheckpointReceiver`. This tells Dapr to redeliver.
+  - `DROP`: Permanent rule, signature, allowlist, schema, or tamper failure. `CheckpointReceiver` records this as a `SecurityIncident` and stream halt marker.
 
 ### End-to-End Pub/Sub Sequence
 
@@ -112,14 +115,14 @@ async def on_ledger_event(request):
 
 ---
 
-## 3. Producer Storage Backends (`LedgerStorage`) — Comparison Matrix
+## 3. Producer Storage Backends (`LedgerStorage`) Comparison Matrix
 
 | Backend | Data Model | Outbox Storage | `append_entry` Cost ($N$ unpublished) | `mark_published` Cost ($N$ unpublished) | `list_unpublished` Query | Contention Scope During Publisher Outage | Least-Privilege / Append-Only Profile |
 |---|---|---|---|---|---|---|---|
-| **`DaprStateLedgerStorage`** (`dapr_state.py`) | KV keys partitioned by `ledger_id` | Immutable entries + per-stream watermark `{prefix}:pub-cursor:{ledger_id}:{stream_key}` | **$O(1)$** (`entry` + `head` only; no outbox write) | **$O(1)$** single cursor CAS (`mark_published`) | Bulk-get `head` + `pub-cursor`, round-robin `state_bulk_get` (up to `500`/batch) | **Per-Stream** only (`pub-lease` coordinates replicas; zero append-vs-drainer contention) | No DB-enforced WORM; relies on app ETag CAS |
-| **`PostgresLedgerStorage`** (`postgres.py`) | Relational tables `_entries`, `_stream_heads`, `_pub_cursors`, `_snapshots` | Two-head watermark: `_stream_heads` vs `_pub_cursors` (`published_through`, `extra`, lease) | **$O(1)$** `INSERT` into `_entries` + atomic upsert on `_stream_heads` | **$O(1)$** `FOR UPDATE` watermark advance (`mark_published`) | Join O(streams) `_stream_heads` LEFT JOIN `_pub_cursors` + single `unnest` fetch | **Per-Stream** `pg_advisory_xact_lock` + lease column (zero append-vs-drainer lock contention) | `SELECT, INSERT` on `_entries`/`_snapshots`; `SELECT, INSERT, UPDATE` on heads/cursors |
-| **`MongoLedgerStorage`** (`mongo.py`) | `{ledger_id}`, `{ledger_id}__snapshots`, `dapr_ledger_stream_heads`, `dapr_ledger_pub_cursors` | Two-head watermark: write-ahead `$max` head vs cursor doc (`published_through`, `extra`, lease) | **$O(1)$** write-ahead `$max` on `heads` + `insert_one` on `{ledger_id}` | **$O(1)$** CAS `update_one` on `cursors` (`mark_published`) | Read O(streams) heads + cursors + range query per behind stream | **Per-Stream** unique index + conditional lease (zero append-vs-drainer contention) | `find, insert` on ledger/snapshots; `find, insert, update` on heads/cursors |
-| **`InMemoryLedgerStorage`** (`testing.py`) | `dict[ledger_id, list[dict]]` | Two-head parity: `pub_cursors` (`PublishCursor`) + `leases` | **$O(S)$** stream scan under per-stream lock | **$O(1)$** `PublishCursor.advance()` | Scan heads vs `pub_cursors` + round-robin select | **Per-Stream** `KeyedAsyncLock` | Test double only (ephemeral) |
+| `DaprStateLedgerStorage` (`dapr_state.py`) | KV keys partitioned by `ledger_id` | Immutable entries + per-stream watermark `{prefix}:pub-cursor:{ledger_id}:{stream_key}` | $O(1)$ (`entry` + `head` only, no outbox write) | $O(1)$ single cursor CAS (`mark_published`) | Bulk-get `head` + `pub-cursor`, round-robin `state_bulk_get` (up to `500`/batch) | Per-stream only (`pub-lease` coordinates replicas, zero append-vs-drainer contention) | No DB-enforced WORM, relies on app ETag CAS |
+| `PostgresLedgerStorage` (`postgres.py`) | Relational tables `_entries`, `_stream_heads`, `_pub_cursors`, `_snapshots` | Two-head watermark: `_stream_heads` vs `_pub_cursors` (`published_through`, `extra`, lease) | $O(1)$ `INSERT` into `_entries` + atomic upsert on `_stream_heads` | $O(1)$ `FOR UPDATE` watermark advance (`mark_published`) | Join O(streams) `_stream_heads` LEFT JOIN `_pub_cursors` + single `unnest` fetch | Per-stream `pg_advisory_xact_lock` + lease column (zero append-vs-drainer lock contention) | `SELECT, INSERT` on `_entries`/`_snapshots`, `SELECT, INSERT, UPDATE` on heads/cursors |
+| `MongoLedgerStorage` (`mongo.py`) | `{ledger_id}`, `{ledger_id}__snapshots`, `dapr_ledger_stream_heads`, `dapr_ledger_pub_cursors` | Two-head watermark: write-ahead `$max` head vs cursor doc (`published_through`, `extra`, lease) | $O(1)$ write-ahead `$max` on `heads` + `insert_one` on `{ledger_id}` | $O(1)$ CAS `update_one` on `cursors` (`mark_published`) | Read O(streams) heads + cursors + range query per behind stream | Per-stream unique index + conditional lease (zero append-vs-drainer contention) | `find, insert` on ledger/snapshots, `find, insert, update` on heads/cursors |
+| `InMemoryLedgerStorage` (`testing.py`) | `dict[ledger_id, list[dict]]` | Two-head parity: `pub_cursors` (`PublishCursor`) + `leases` | $O(S)$ stream scan under per-stream lock | $O(1)$ `PublishCursor.advance()` | Scan heads vs `pub_cursors` + round-robin select | Per-stream `KeyedAsyncLock` | Test double only (ephemeral) |
 
 ---
 
@@ -128,12 +131,13 @@ async def on_ledger_event(request):
 ### 4.1 `DaprStateLedgerStorage` ([`src/dapr_ledger/dapr_state.py`](../src/dapr_ledger/dapr_state.py))
 
 All keys use `metadata={"partitionKey": ledger_id}`:
-- `{key_prefix}:entry:{ledger_id}:{stream_key}:{version:010d}` — **immutable** **Entry** JSON (write-once; no `"published"` field; compact envelope keys `aid`, `lid`, `lmv`, `sk`, `v`, `sv`, `acr`, `act`, `n`, `ts`, `ph`, `p`, `eh`, `kid`, `alg`, `sig` with default `sv=0`, `acr=false`, and `ph=null` omitted)
-- `{key_prefix}:head:{ledger_id}:{stream_key}` — `{"version": v, "entry_hash": h}`
-- `{key_prefix}:streams:{ledger_id}` — JSON list of all **Stream** keys (cached in-process via `_known_streams` so steady-state appends never read it)
-- `{key_prefix}:pub-cursor:{ledger_id}:{stream_key}` — `{"published_through": N}` (plus optional `"extra": [...]` for out-of-order marks, folded automatically)
-- `{key_prefix}:pub-lease:{ledger_id}:{stream_key}` — `{"owner": worker_id, "expires_at": epoch_s}` (short ETag lease, 15s default TTL)
-- `{key_prefix}:snapshot:{ledger_id}:{stream_key}` — latest `StreamSnapshot`
+
+- `{key_prefix}:entry:{ledger_id}:{stream_key}:{version:010d}`: immutable entry JSON (write-once, no `"published"` field, compact envelope keys `aid`, `lid`, `lmv`, `sk`, `v`, `sv`, `acr`, `act`, `n`, `ts`, `ph`, `p`, `eh`, `kid`, `alg`, `sig` with default `sv=0`, `acr=false`, and `ph=null` omitted)
+- `{key_prefix}:head:{ledger_id}:{stream_key}`: `{"version": v, "entry_hash": h}`
+- `{key_prefix}:streams:{ledger_id}`: JSON list of all stream keys (cached in-process with `_known_streams` so steady-state appends never read it)
+- `{key_prefix}:pub-cursor:{ledger_id}:{stream_key}`: `{"published_through": N}` (plus optional `"extra": [...]` for out-of-order marks, folded automatically)
+- `{key_prefix}:pub-lease:{ledger_id}:{stream_key}`: `{"owner": worker_id, "expires_at": epoch_s}` (short ETag lease, 15s default TTL)
+- `{key_prefix}:snapshot:{ledger_id}:{stream_key}`: newest `StreamSnapshot`
 
 ```mermaid
 flowchart LR
@@ -143,11 +147,12 @@ flowchart LR
     Mark["mark_published()"] -->|"single CAS advance"| Cur
 ```
 
-**How it works:**
-- `append_entry()` reads `head` (and `streams` only on genesis or unseen streams) and commits `entry` + `head` in a single `/transaction` — **zero** reads or writes on `pub-cursor`, and zero `"published"` rewrites on entries.
-- `mark_published(ledger_id, stream_key, versions)` accepts an `int` or `Sequence[int]` and advances `pub-cursor:{ledger}:{stream}` in a single ETag CAS (up to 10 retries) using `PublishCursor.advance()`, folding any contiguous out-of-order `"extra"` versions into `published_through`.
-- `list_unpublished()` bulk-gets `head` + `pub-cursor` for the target streams (`stream_keys` minus `exclude_streams`), selects behind versions round-robin when `limit` is set, and fetches entry docs in chunks via `state_bulk_get`.
-- `try_acquire_stream_lease()` is stateless on all adapters; `Outbox` caches owned leases in memory for `2/3 * ttl_seconds` so steady-state draining avoids redundant lease writes.
+How it works:
+
+- `append_entry()` reads `head` (and `streams` only on genesis or unseen streams) and commits `entry` and `head` in one `/transaction`. It performs zero reads or writes on `pub-cursor`, and zero `"published"` rewrites on entries.
+- `mark_published(ledger_id, stream_key, versions)` accepts an `int` or `Sequence[int]`. It advances `pub-cursor:{ledger}:{stream}` in one ETag CAS (up to 10 retries) with `PublishCursor.advance()`, folding any contiguous out-of-order `"extra"` versions into `published_through`.
+- `list_unpublished()` bulk-gets `head` and `pub-cursor` for the target streams (`stream_keys` minus `exclude_streams`). It selects behind versions round-robin when `limit` is set, and fetches entry docs in chunks with `state_bulk_get`.
+- `try_acquire_stream_lease()` is stateless on all adapters. `Outbox` caches owned leases in memory for `2/3 * ttl_seconds` so steady-state draining avoids redundant lease writes.
 
 ```python
 # DaprStateLedgerStorage pseudocode
@@ -196,10 +201,11 @@ async def list_unpublished(ledger_id, limit=None, stream_keys=None, exclude_stre
 ### 4.2 `PostgresLedgerStorage` ([`src/dapr_ledger/postgres.py`](../src/dapr_ledger/postgres.py))
 
 Tables:
-- `{schema}.{prefix}_entries` — `PRIMARY KEY (ledger_id, stream_key, version)`, index `(ledger_id, stream_key, version DESC)` (`SELECT, INSERT` only)
-- `{schema}.{prefix}_snapshots` — `PRIMARY KEY (ledger_id, stream_key, version)` (`SELECT, INSERT` only)
-- `{schema}.{prefix}_stream_heads` — `PRIMARY KEY (ledger_id, stream_key)`, updated **only by `append_entry()`** inside the same ACID transaction as `_entries` (`SELECT, INSERT, UPDATE`)
-- `{schema}.{prefix}_pub_cursors` — `PRIMARY KEY (ledger_id, stream_key)`, stores `(published_through, extra, lease_owner, lease_expires_at)`, updated **only by the background worker / `flush()`** (`SELECT, INSERT, UPDATE`)
+
+- `{schema}.{prefix}_entries`: `PRIMARY KEY (ledger_id, stream_key, version)`, index `(ledger_id, stream_key, version DESC)` (`SELECT, INSERT` only)
+- `{schema}.{prefix}_snapshots`: `PRIMARY KEY (ledger_id, stream_key, version)` (`SELECT, INSERT` only)
+- `{schema}.{prefix}_stream_heads`: `PRIMARY KEY (ledger_id, stream_key)`, updated only by `append_entry()` inside the same ACID transaction as `_entries` (`SELECT, INSERT, UPDATE`)
+- `{schema}.{prefix}_pub_cursors`: `PRIMARY KEY (ledger_id, stream_key)`, stores `(published_through, extra, lease_owner, lease_expires_at)`, updated only by the background worker or `flush()` (`SELECT, INSERT, UPDATE`)
 
 ```mermaid
 flowchart LR
@@ -209,11 +215,12 @@ flowchart LR
     List -->|"Compare head_version > published_through"| Cur
 ```
 
-**How it works:**
-- **Immutable audit tables:** `grant_append_only_role_sql()` keeps `_entries` and `_snapshots` strictly `SELECT, INSERT`-only while granting `SELECT, INSERT, UPDATE` (no `DELETE`) on the operational `_stream_heads` and `_pub_cursors` tables.
-- Appends and background workers update separate rows in separate tables, so there is zero lock contention between producers and drainers and zero crash window.
-- `try_acquire_stream_lease()` uses a single atomic `INSERT ... ON CONFLICT ... DO UPDATE ... WHERE lease expired RETURNING lease_owner`.
-- `list_unpublished()` joins the two O(streams) tables, applies round-robin selection via `select_unpublished_versions()`, and fetches all requested entries in a single `JOIN unnest(...)` query.
+How it works:
+
+- Immutable audit tables: `grant_append_only_role_sql()` keeps `_entries` and `_snapshots` `SELECT, INSERT`-only. It grants `SELECT, INSERT, UPDATE` (no `DELETE`) on the operational `_stream_heads` and `_pub_cursors` tables.
+- Appends and background workers update separate rows in separate tables. There is zero lock contention between producers and drainers, and zero crash window.
+- `try_acquire_stream_lease()` uses one atomic `INSERT ... ON CONFLICT ... DO UPDATE ... WHERE lease expired RETURNING lease_owner`.
+- `list_unpublished()` joins the two O(streams) tables, applies round-robin selection with `select_unpublished_versions()`, and fetches all requested entries in one `JOIN unnest(...)` query.
 
 ```python
 # PostgresLedgerStorage pseudocode
@@ -244,10 +251,11 @@ async def list_unpublished(ledger_id, limit=None, stream_keys=None, exclude_stre
 ### 4.3 `MongoLedgerStorage` ([`src/dapr_ledger/mongo.py`](../src/dapr_ledger/mongo.py))
 
 Collections:
-- `{ledger_id}` — unique index `(sk, v)` (compact **Entry** keys with default `sv=0`, `acr=false`, `ph=null` omitted; `find`, `insert` only)
-- `{ledger_id}__snapshots` — unique index `(snapshot.stream_key, snapshot.version)` (`find`, `insert` only)
-- `dapr_ledger_stream_heads` (configurable `heads_collection`) — one doc per stream `{ledger_id, stream_key, head_version, updated_at}`, unique index `(ledger_id, stream_key)` (`find`, `insert`, `update`)
-- `dapr_ledger_pub_cursors` (configurable `cursors_collection`) — one doc per stream `{ledger_id, stream_key, published_through, extra, lease_owner, lease_expires_at}`, unique index `(ledger_id, stream_key)` (`find`, `insert`, `update`)
+
+- `{ledger_id}`: unique index `(sk, v)` (compact entry keys with default `sv=0`, `acr=false`, `ph=null` omitted, `find` and `insert` only)
+- `{ledger_id}__snapshots`: unique index `(snapshot.stream_key, snapshot.version)` (`find` and `insert` only)
+- `dapr_ledger_stream_heads` (configurable `heads_collection`): one doc per stream `{ledger_id, stream_key, head_version, updated_at}`, unique index `(ledger_id, stream_key)` (`find`, `insert`, `update`)
+- `dapr_ledger_pub_cursors` (configurable `cursors_collection`): one doc per stream `{ledger_id, stream_key, published_through, extra, lease_owner, lease_expires_at}`, unique index `(ledger_id, stream_key)` (`find`, `insert`, `update`)
 
 ```mermaid
 flowchart LR
@@ -258,14 +266,15 @@ flowchart LR
     List -->|"2. Range query ($gte..$lte)"| Col
 ```
 
-**How it works:**
-- Requires no multi-document transactions (works on standalone MongoDB) and preserves `find, insert`-only permissions on `{ledger_id}` and `{ledger_id}__snapshots` (`grant_append_only_role_js()`).
-- Because MongoDB writes span two collections without transactions, `append_entry()` does a write-ahead atomic `$max` bump on `heads_collection.head_version` before `col.insert_one(serialize_stored_entry(record))`. If a process crashes or loses a race after bumping `head_version`, `list_unpublished()` self-heals the phantom head back to the actual max version in `{ledger_id}` after `orphan_grace_seconds = 60.0`.
+How it works:
+
+- Needs no multi-document transactions (works on standalone MongoDB). Keeps `find, insert`-only permissions on `{ledger_id}` and `{ledger_id}__snapshots` (`grant_append_only_role_js()`).
+- Because MongoDB writes span two collections without transactions, `append_entry()` does a write-ahead atomic `$max` bump on `heads_collection.head_version` before `col.insert_one(serialize_stored_entry(record))`. If a process crashes or loses a race after bumping `head_version`, `list_unpublished()` heals the phantom head back to the actual maximum version in `{ledger_id}` after `orphan_grace_seconds = 60.0`.
 <!-- coderabbit-ai-generated:v1 -->
 
 <!-- coderabbit-ai-generated-section:v1:974d319fa0c9edc9bb7374c7d235c14762f323b8c6dbb80584fbb580387ce668 -->
 
-- Discovery walks the existing stream-head index in key order and reads publisher cursors for the selected streams. It shares the entry limit across those streams before fetching entry documents. Each flush keeps its scan position and revisits streams with more entries after giving later streams a turn. Each scan uses the heads it encounters; a concurrent append to a stream already visited can be picked up by the next flush.
+- Discovery walks the existing stream-head index in key order and reads publisher cursors for the selected streams. It shares the entry limit across those streams before fetching entry documents. Each flush keeps its scan position and revisits streams with more entries after giving later streams a turn. Each scan uses the heads it encounters. A concurrent append to an already visited stream can wait for the next flush.
 
 <!-- /coderabbit-ai-generated:v1 -->
 
@@ -303,7 +312,7 @@ async def list_unpublished(ledger_id, limit=None, stream_keys=None, exclude_stre
 
 ### 4.4 `InMemoryLedgerStorage` ([`src/dapr_ledger/testing.py`](../src/dapr_ledger/testing.py))
 
-Stores `self.docs: dict[str, list[dict]]`, per-stream publish cursors in `self.pub_cursors: dict[tuple[str, str], dict[str, Any]]`, and stream leases in `self.leases: dict[tuple[str, str], tuple[str, float]]`, guarded by a per-`(ledger_id, stream_key)` `KeyedAsyncLock`. Intended for unit tests and ephemeral local ledgers.
+Stores `self.docs: dict[str, list[dict]]`, per-stream publish cursors in `self.pub_cursors: dict[tuple[str, str], dict[str, Any]]`, and stream leases in `self.leases: dict[tuple[str, str], tuple[str, float]]`. A per-`(ledger_id, stream_key)` `KeyedAsyncLock` guards access. Use it only for unit tests and temporary local ledgers.
 
 ```python
 # InMemoryLedgerStorage pseudocode
@@ -327,16 +336,16 @@ async def list_unpublished(ledger_id, limit=None, stream_keys=None, exclude_stre
 
 ## 5. Checkpoint Receiver Storage Backends (`CheckpointStorage`)
 
-When Dapr Pub/Sub delivers an **Entry** or **Head Attestation** to `CheckpointReceiver` ([`src/dapr_ledger/checkpoint.py`](../src/dapr_ledger/checkpoint.py)), it persists immutable **Checkpoints**, **Security Incidents**, **Halt Markers**, **Ledger Policies**, and mutable **Stream Cursors** using one of four `CheckpointStorage` adapters:
+When Dapr Pub/Sub delivers an entry or head attestation to `CheckpointReceiver` ([`src/dapr_ledger/checkpoint.py`](../src/dapr_ledger/checkpoint.py)), it saves immutable checkpoints, security incidents, halt markers, ledger policies, and mutable stream cursors. It uses one of four `CheckpointStorage` adapters:
 
 | Backend | Physical Layout | WORM / Immutability Enforcement | Cursor Concurrency | Indexing / Listing |
 |---|---|---|---|---|
-| **`AzureBlobCheckpointStorage`** ([`azure.py`](../src/dapr_ledger/azure.py)) | 3 containers: `checkpoints`, `incidents`, `receiver-state` | Azure Blob immutability policy + `upload_blob(..., overwrite=False, if_none_match="*")` | `if_none_match="*"` (create) or `MatchConditions.IfNotModified` with blob ETag | Native `list_blobs(name_starts_with=...)` + concurrent download (`16` workers) |
-| **`FileCheckpointStorage`** ([`file_storage.py`](../src/dapr_ledger/file_storage.py)) | Append-only JSONL logs (`checkpoints.jsonl`, `incidents.jsonl`, `policies.jsonl`) + `cursors/` files | `chattr +a`-compatible `O_WRONLY \| O_APPEND`, `threading.Lock` + `fcntl.flock` + `os.fsync` | `flock` on `.cursors.lock` + SHA-256 content ETag + temp file + `os.replace` | Incremental in-memory byte-offset index (`_cp_offsets`, `_inc_offsets`, `_halt_offsets`) |
-| **`DaprStateCheckpointStorage`** ([`dapr_state.py`](../src/dapr_ledger/dapr_state.py)) | Dapr State Store keys (`{prefix}:cp:...`, `cp-anchor`, `cursor`, `incident`, `halt`, `policy`) | **App-layer only** (`state_get` pre-check + `concurrency="first-write"`) | `state_save` with `concurrency="first-write"` and ETag | **Single-key JSON array CAS** (`cursors:index`, `halts:index`, `incidents:index` capped at `max_indexed_incidents=1000`) |
-| **`InMemoryCheckpointStorage`** ([`testing.py`](../src/dapr_ledger/testing.py)) | In-memory dicts (`checkpoints`, `cursors`, `incidents`, `halts`, `policies`) | Dict key existence check (`BlobAlreadyExistsError`) | UUID ETag check (`PreconditionFailedError`) | In-memory dict scan |
+| `AzureBlobCheckpointStorage` ([`azure.py`](../src/dapr_ledger/azure.py)) | 3 containers: `checkpoints`, `incidents`, `receiver-state` | Azure Blob immutability policy + `upload_blob(..., overwrite=False, if_none_match="*")` | `if_none_match="*"` (create) or `MatchConditions.IfNotModified` with blob ETag | Native `list_blobs(name_starts_with=...)` + concurrent download (`16` workers) |
+| `FileCheckpointStorage` ([`file_storage.py`](../src/dapr_ledger/file_storage.py)) | Append-only JSONL logs (`checkpoints.jsonl`, `incidents.jsonl`, `policies.jsonl`) + `cursors/` files | `chattr +a`-compatible `O_WRONLY \| O_APPEND`, `threading.Lock` + `fcntl.flock` + `os.fsync` | `flock` on `.cursors.lock` + SHA-256 content ETag + temp file + `os.replace` | Incremental in-memory byte-offset index (`_cp_offsets`, `_inc_offsets`, `_halt_offsets`) |
+| `DaprStateCheckpointStorage` ([`dapr_state.py`](../src/dapr_ledger/dapr_state.py)) | Dapr State Store keys (`{prefix}:cp:...`, `cp-anchor`, `cursor`, `incident`, `halt`, `policy`) | App-layer only (`state_get` pre-read + `concurrency="first-write"`) | `state_save` with `concurrency="first-write"` and ETag | Single-key JSON array CAS (`cursors:index`, `halts:index`, `incidents:index` capped at `max_indexed_incidents=1000`) |
+| `InMemoryCheckpointStorage` ([`testing.py`](../src/dapr_ledger/testing.py)) | In-memory dicts (`checkpoints`, `cursors`, `incidents`, `halts`, `policies`) | Dict key existence test (`BlobAlreadyExistsError`) | UUID ETag test (`PreconditionFailedError`) | In-memory dict scan |
 
-> **Note on `DaprStateCheckpointStorage`:** Like `DaprStateLedgerStorage`, it uses `_update_index_list()` (single-key JSON array ETag CAS) for `cursors:index`, `halts:index`, and `incidents:index`, so high concurrent cursor creation or incident bursts can contend on those index keys.
+> Note on `DaprStateCheckpointStorage`: Like `DaprStateLedgerStorage`, it uses `_update_index_list()` (single-key JSON array ETag CAS) for `cursors:index`, `halts:index`, and `incidents:index`. High concurrent cursor creation or incident bursts can contend on those index keys.
 
 ```mermaid
 flowchart LR
@@ -347,7 +356,7 @@ flowchart LR
     CR --> Mem["InMemoryCheckpointStorage (unit tests)"]
 ```
 
-### `CheckpointStorage` Pseudocode (`put_checkpoint_if_absent` & `put_cursor`)
+### `CheckpointStorage` Pseudocode (`put_checkpoint_if_absent` and `put_cursor`)
 
 ```python
 # AzureBlobCheckpointStorage
@@ -413,7 +422,7 @@ dapr_ledger.configure(
 
 When a write collides with an existing record (for example during a lease handover), the publisher reads the existing record back. If the signed content matches, the publisher accepts the write as idempotent (safe to repeat). If the content differs, the publisher raises `LedgerTamperedError` and does not call `mark_published`.
 
-### Cron verifier container (`dapr-ledger-checkpoint` image)
+### Cron audit container (`dapr-ledger-checkpoint` image)
 
 The distroless `dapr-ledger-checkpoint` container image keeps `/app/.venv/bin/dapr-ledger-reconcile` as a second entrypoint for scheduled jobs. Pass environment variables or CLI flags to tell the job what to read and where to write watermarks:
 
@@ -432,13 +441,13 @@ The distroless `dapr-ledger-checkpoint` container image keeps `/app/.venv/bin/da
 | How alerts and replay behave | `RECONCILE_REPLAY_AHEAD`, `RECONCILE_MAX_AHEAD_AGE_SECONDS`, `RECONCILE_FAIL_ON_AHEAD`, `RECONCILE_FULL_VERIFY`, `RECONCILE_PUBLISHER_BACKEND` | `--no-replay-ahead`, `--max-ahead-age`, `--fail-on-ahead`, `--full-verify`, `--publisher-backend` | Exit code `2` on tamper, watermark mismatch, or ahead-age breach |
 | How to stop a Dapr sidecar | `DAPR_SHUTDOWN_ON_EXIT` | `--shutdown-dapr-sidecar` | Set to `1` for one-shot jobs that run with `daprd` |
 
-Direct-WORM streams always inspect signatures, hash chains, the allowlist, and per-version diffs. Pass `--full-verify` to force the same full inspection on `CheckpointRecord` streams or to bypass incremental watermarks. The default `Dockerfile` builds with `EXTRAS=azure,fastapi`, so add `postgres` or `mongo` to `--build-arg EXTRAS=...` when the cron container connects directly to those databases.
+Direct-WORM streams always inspect signatures, hash chains, the allowlist, and per-version diffs. Pass `--full-verify` to force the same full inspection on `CheckpointRecord` streams or to bypass incremental watermarks. The default `Dockerfile` builds with `EXTRAS=azure,fastapi`. Add `postgres` or `mongo` to `--build-arg EXTRAS=...` when the cron container connects directly to those databases.
 
-### Incremental watermarked verification
+### Incremental watermarked audits
 
 High-volume deployments with hundreds of thousands of entries per year cannot scan every historical blob on every cron tick. Enable a verification watermark (the newest inspected version and hash per stream) so each tick inspects only new data:
 
-- Idle stream (`prod_head == watermark`): the job reads the newest producer entry, verifies the watermarked WORM record, and probes `watermark + 1` in WORM. It downloads zero older historical blobs (`< watermark`).
+- Idle stream (`prod_head == watermark`): the job reads the newest producer entry, inspects the watermarked WORM record, and probes `watermark + 1` in WORM. It downloads zero older historical blobs (`< watermark`).
 - Active stream (`prod_head > watermark`): the job reads producer entries from `watermark`, fetches WORM records in `(watermark, prod_head]`, probes past `prod_head`, inspects anchor continuity, and advances the watermark.
 - Deep sweep (`--full-verify`): the job bypasses the incremental path, inspects every WORM record from version `1`, and cross-matches the saved watermark.
 
