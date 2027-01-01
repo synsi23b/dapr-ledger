@@ -22,7 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Raised `MAX_NOTES_LENGTH` from `500` to `4096` (exported from `dapr_ledger`) across `LedgerEntryData`, `LedgerEntry`, `Ledger`, and `verify_chain`. About 3,000 UTF-8 plaintext bytes fit after encryption overhead, and post-encryption overflow raises `ValueError`. Upgrade `CheckpointReceiver`, `Reconciler`, and WORM verifier tools before producers write `notes` longer than 500 characters. Older verifiers reject longer notes with `notes_missing_or_invalid`.
+- Raised `MAX_NOTES_LENGTH` from `500` to `4096` (exported from `dapr_ledger`) across `LedgerEntryData`, `LedgerEntry`, `Ledger`, and `verify_chain`. About 3,000 UTF-8 plaintext bytes fit after encryption overhead, and post-encryption overflow raises `ValueError`. Upgrade `CheckpointReceiver`, `Reconciler`, and WORM verifier tools before producers write `notes` longer than 500 characters or enable encrypted notes whose stored ciphertext (`enc:v1:...`) can exceed 500 characters. The legacy 500-character limit applies to the stored `notes` string, so even plaintexts over about 314 UTF-8 bytes exceed 500 characters after encryption. Older `CheckpointReceiver` instances drop those events with `invalid_event_schema`, while older chain and WORM verifiers report `notes_missing_or_invalid`.
 - Rewrote documentation across `docs/`, `README.md`, and `playground/` in simplified English.
 
 ### Security

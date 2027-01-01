@@ -217,7 +217,7 @@ If a user-facing action for `alice` must never fail and must still leave a WORM 
 
 Immutable WORM streams cannot be edited or deleted when a GDPR deletion request arrives. `dapr-ledger` solves this with opt-in crypto-shredding. Crypto-shredding destroys a subject encryption key so stored personal data becomes unreadable. A subject is a person or account mapped to a random UUID and a dedicated encryption key. Read [Privacy and crypto-shredding](privacy-and-crypto-shredding.md) for diagrams, step-by-step decryption details, and Azure Key Vault KEK setup.
 
-Pseudonymization replaces real identifiers with random UUIDs before entries are hashed and signed. A DEK (data encryption key) encrypts personal data for one subject with AES-256-GCM. A separate mutable `SubjectStore` holds the `external_id` to `subject_id` mapping and the wrapped DEK. When you delete that single `SubjectRecord`, the personal data becomes unreadable in every entry and WORM stream. All signatures and hash chains stay valid.
+Pseudonymization replaces real identifiers with random UUIDs before entries are hashed and signed. A DEK (data encryption key) encrypts personal data for one subject with AES-256-GCM. A separate mutable `SubjectStore` holds the `external_id` to `subject_id` mapping and the wrapped DEK. When you delete that single `SubjectRecord`, the encrypted personal data becomes unreadable in every entry and WORM stream, while unselected plaintext fields remain readable in immutable ledger and WORM records. All signatures and hash chains stay valid.
 
 ### Three data zones
 
@@ -243,7 +243,7 @@ Deleting a `SubjectRecord` finishes GDPR crypto-shredding only after every backu
 Choose a `PrivacyPolicy` preset for each ledger based on what identifies a subject:
 
 - Configuration ledgers (`PrivacyPolicy.config_ledger()`): this preset pseudonymizes `actor` to an opaque `subject_id` UUID. It encrypts `notes` under the `actor` subject DEK and keeps the configuration payload readable. Erasing the operator leaves the UUID in `actor` and redacts `notes`. Configuration history stays readable and valid.
-- User ledgers (`PrivacyPolicy.user_ledger(...)`): this preset pseudonymizes both `actor` and `stream_key`. It encrypts `notes` and either `encrypt_fields` (top-level or dotted paths) or `encrypt_payload=True`. Those two arguments are mutually exclusive. Before hashing and signing, it replaces `payload[stream_key]` with `subject_id`. With `encrypt_payload=True`, it stores `{"_enc": "enc:v1j:<subject_id>:<b64url>"}`.
+- User ledgers (`PrivacyPolicy.user_ledger(...)`): this preset pseudonymizes both `actor` and `stream_key`. It encrypts `notes` and either `encrypt_fields` (top-level or dotted paths) or `encrypt_payload=True`. Those two arguments are mutually exclusive. Because `PrivacyPolicy.user_ledger(...)` defaults to `encrypt_fields=()` and `encrypt_payload=False`, unselected payload fields remain plaintext and readable in immutable ledger and WORM records after subject erasure. List every personal field in `encrypt_fields` or set `encrypt_payload=True`. Before hashing and signing, it replaces `payload[stream_key]` with `subject_id`. With `encrypt_payload=True`, it stores `{"_enc": "enc:v1j:<subject_id>:<b64url>"}`.
 
 Each encrypted value uses one subject DEK. With default `notes_subject="auto"` and `payload_subject="auto"`, ownership uses `"stream"` when `pseudonymize_stream_key=True`. Otherwise, ownership uses `"actor"`.
 
@@ -255,7 +255,11 @@ The `SubjectStore` strips leading and trailing whitespace from `external_id` and
 
 `PrivacyManager` requires an explicit `key_wrapper` so plaintext DEKs are not stored by accident. A KEK (key-encryption key) wraps each subject DEK before storage. In production, use `LocalAesKeyWrapper` and load 32-byte AES-256 KEKs from a secret store at startup (Azure Key Vault Secret, Kubernetes Secret, or Dapr Secret Store).
 
-To rotate KEKs with no downtime, initialize `LocalAesKeyWrapper(keys={"v1": old_kek, "v2": new_kek}, active_key_id="v2")`. Wrapped DEKs carry a `kw:v1:<key_id>:` prefix. New DEKs wrap under `v2`, and old records still unwrap under `v1`.
+To rotate KEKs with no downtime, run a two-phase rolling deploy. Wrapped DEKs carry a `kw:v1:<key_id>:` prefix:
+
+1. Deploy all replicas with both keys (`LocalAesKeyWrapper(keys={"v1": old_kek, "v2": new_kek}, active_key_id="v1")`).
+2. Only after every replica has both keys loaded, switch `active_key_id="v2"` and redeploy or restart so new subjects wrap under `v2`.
+3. Keep `v1` in `keys` until all `v1`-wrapped subjects are erased or re-wrapped.
 
 Do not use `NoopKeyWrapper` in production. It logs a warning and stores plaintext DEKs without encryption.
 
@@ -277,13 +281,13 @@ A missing DEK in `SubjectStore` means the subject was erased by crypto-shredding
 - Reads with `by_subject_id=True` redact the erased fields. On a typed `Ledger[TModel]`, if the model rejects the redacted dict, the read raises `SubjectShreddedError` with the redacted dict on `.entry`.
 - `verify_stream()` and `verify_all()` keep the stream status `"valid"`.
 
-An existing DEK with an AES-GCM failure or AAD mismatch means tampering or corruption. AAD (additional authenticated data) binds ciphertext to its entry metadata. In that case, safe reads raise `PrivacyError`. `verify_stream()` and `verify_all()` record `"privacy_decryption_failed"` with `status="tampered"` and continue scanning.
+An existing DEK with an AES-GCM failure or AAD mismatch means tampering or corruption. AAD (additional authenticated data) binds ciphertext to its app, ledger, stored stream, and field—not an individual entry version. On verified reads, the signed hash chain checks per-entry integrity separately. In that case, safe reads raise `PrivacyError`. `verify_stream()` and `verify_all()` record `"privacy_decryption_failed"` with `status="tampered"` and continue scanning.
 
 ### Rolling out longer notes
 
 `MAX_NOTES_LENGTH` is `4096` characters across `LedgerEntryData`, `LedgerEntry`, `Ledger`, and `verify_chain`. About 3,000 UTF-8 plaintext bytes fit in `notes` after AES-256-GCM encryption, base64url encoding, and the `enc:v1:<subject_id>:` prefix. If encrypted `notes` exceed `4096` characters, the append raises `ValueError`, even through `best_effort_append`.
 
-Upgrade `CheckpointReceiver`, `Reconciler`, and WORM verifier tools before producers write `notes` longer than 500 characters. Older verifiers reject longer notes with `notes_missing_or_invalid`.
+Upgrade `CheckpointReceiver`, `Reconciler`, and WORM verifier tools before producers write `notes` longer than 500 characters or enable encrypted notes whose stored ciphertext (`enc:v1:...`) can exceed 500 characters. The legacy 500-character limit applies to the stored `notes` string, so even plaintexts over about 314 UTF-8 bytes exceed 500 characters after encryption. Older `CheckpointReceiver` instances drop those events with `invalid_event_schema`, while older chain and WORM verifiers report `notes_missing_or_invalid`.
 
 ## Failure modes
 
