@@ -276,7 +276,7 @@ def deserialize_stream_snapshot(
     if isinstance(raw, str):
         try:
             data = json.loads(raw)
-        except ValueError as exc:
+        except (ValueError, TypeError, RecursionError) as exc:
             raise LedgerTamperedError(stream_key, ["corrupted_snapshot"]) from exc
     if isinstance(data, Mapping):
         data = dict(data)

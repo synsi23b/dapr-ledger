@@ -70,7 +70,7 @@ def _row_to_stored_entry(row: tuple[Any, ...]) -> StoredEntry:
     if isinstance(data.get("payload"), str):
         try:
             data["payload"] = json.loads(data["payload"])
-        except ValueError:
+        except (ValueError, TypeError, RecursionError):
             pass
     return deserialize_stored_entry(data)
 

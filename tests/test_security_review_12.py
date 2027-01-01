@@ -871,3 +871,87 @@ class TestFinding10JsonlUnterminatedAndIncidentKeys(unittest.TestCase):
         self.assertNotIn("../", incident_blob_name("2026-12-05T00:00:00Z", "../evil\\id:1"))
         self.assertIn("%2F", incident_blob_name("2026-12-05T00:00:00Z", "a/b"))
         self.assertIn("%2F", st._incident_key("2026-12-05T00:00:00Z", "a/b:c"))
+
+
+class TestFinding11RecursionAndValidationBounds(unittest.IsolatedAsyncioTestCase):
+    async def test_decoders_and_allowlist_catch_recursion_error(self) -> None:
+        from dapr_ledger.errors import LedgerTamperedError
+        from dapr_ledger.file_storage import IndexedJsonlLog
+        from dapr_ledger.postgres import _ENTRY_COLUMNS, _row_to_stored_entry
+        from dapr_ledger.storage import deserialize_stream_snapshot
+        from dapr_ledger.worm_readers import _decode_azure_halt_blob, _decode_azure_record_blob
+
+        with mock.patch("dapr_ledger.storage.json.loads", side_effect=RecursionError("deep")):
+            with self.assertRaises(LedgerTamperedError):
+                deserialize_stream_snapshot("{}", ledger_id="orders", stream_key="s1")
+
+        row = tuple("{}" if c == "payload" else None for c in _ENTRY_COLUMNS)
+        with mock.patch("dapr_ledger.postgres.json.loads", side_effect=RecursionError("deep")):
+            decoded = _row_to_stored_entry(row)
+        self.assertEqual(decoded["payload"], "{}")
+
+        with mock.patch(
+            "dapr_ledger.worm_readers.parse_worm_record", side_effect=RecursionError("deep")
+        ):
+            rec, issue = _decode_azure_record_blob("a/l/s/0000000001.json", b"{}")
+        self.assertIsNone(rec)
+        self.assertIsNotNone(issue)
+
+        with mock.patch(
+            "dapr_ledger.worm_readers.SecurityIncident.model_validate_json",
+            side_effect=RecursionError("deep"),
+        ):
+            inc, sid, h_issue = _decode_azure_halt_blob("halts/a/l/s.json", b"{}")
+        self.assertIsNone(inc)
+        self.assertIsNone(sid)
+        self.assertIsNotNone(h_issue)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "log.jsonl"
+            p.write_bytes(b"{}\n")
+            log = IndexedJsonlLog(
+                p,
+                label="T",
+                parse=lambda _raw: (_ for _ in ()).throw(RecursionError("deep")),
+                on_record=lambda _r, _p, _l: None,
+                on_reset=lambda: None,
+                strict=True,
+            )
+            with self.assertRaises(StorageUnavailableError):
+                log.sync()
+
+    async def test_allowlist_and_receiver_client_get_halt_fail_closed(self) -> None:
+        from dapr_ledger.models import StreamCursor
+        from dapr_ledger.receiver_client import CheckpointReceiverClient
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "allow.json"
+            p.write_text('{"apps":{}}', encoding="utf-8")
+            pol = AllowlistPolicy.from_source(
+                allowlist_path=p, strict=False, reload_interval_seconds=0
+            )
+            with mock.patch(
+                "dapr_ledger.allowlist.AllowlistConfig.model_validate_json",
+                side_effect=RecursionError("deep"),
+            ):
+                self.assertEqual(pol.active_config().apps, {})
+
+        client = CheckpointReceiverClient("http://localhost:8000")
+        bad_cursor = StreamCursor.model_construct(
+            app_id="app1",
+            ledger_id="orders",
+            stream_key="s1",
+            status="halted",
+            start_version=1,
+            last_version=1,
+            last_entry_hash="h1",
+            updated_at=12345,  # invalid datetime triggers ValidationError
+            halted_at=None,
+            halted_reason="bad",
+        )
+        client._halted_incidents_cache = {}
+        with (
+            mock.patch.object(client, "get_cursor", return_value=(bad_cursor, "e1")),
+            self.assertRaises(StorageUnavailableError),
+        ):
+            await client.get_halt("app1", "orders", "s1")

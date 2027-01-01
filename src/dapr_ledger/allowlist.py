@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import logging
 import os
 import time
@@ -81,7 +80,7 @@ class AllowlistPolicy:
             loader=(lambda _r: self._load_from_disk(path)) if path is not None else None,
             reload_interval_seconds=reload_interval_seconds,
             clock=clock,
-            error_types=(OSError, ValueError, ValidationError),
+            error_types=(OSError, ValueError, ValidationError, RecursionError),
             on_error=lambda exc: logger.warning(
                 "Failed reloading allowlist from %s; keeping last known-good policy: %s",
                 path,
@@ -115,8 +114,7 @@ class AllowlistPolicy:
             self._forbid_unsigned = True
 
     def _load_from_disk(self, path: Path) -> AllowlistConfig:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        cfg = AllowlistConfig.model_validate(data)
+        cfg = AllowlistConfig.model_validate_json(path.read_text(encoding="utf-8"))
         self._validate_config(cfg)
         return cfg
 
@@ -197,8 +195,7 @@ class AllowlistPolicy:
         raw_path = str(allowlist_path).strip() if allowlist_path is not None else ""
         if raw_path:
             path = Path(raw_path)
-            data = json.loads(path.read_text(encoding="utf-8"))
-            return AllowlistConfig.model_validate(data), path
+            return AllowlistConfig.model_validate_json(path.read_text(encoding="utf-8")), path
         return None, None
 
     @classmethod

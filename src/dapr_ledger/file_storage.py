@@ -203,7 +203,7 @@ class IndexedJsonlLog(Generic[_TRecord]):
                     lead = len(line) - len(line.lstrip())
                     try:
                         rec = self._parse(stripped)
-                    except (ValidationError, ValueError) as exc:
+                    except (ValidationError, ValueError, RecursionError) as exc:
                         if self._strict:
                             raise StorageUnavailableError(
                                 f"Corrupted line at offset {pos} in {self.path}: {exc}"
