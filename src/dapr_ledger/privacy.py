@@ -890,13 +890,8 @@ async def resolve_cutover_stream_key(
         clean = validate_identifier(new_stream_key, field_name="stream_key", disallow_system=True)
         if parse_epoch_subject_id(clean) != bs or clean == bs:
             raise ValueError(f"Cutover key {clean!r} must be an epoch key for {bs!r}")
-        if _epoch_num(bs, clean) <= _epoch_num(bs, old_stream_key) or (
-            clean != active and _epoch_num(bs, clean) < _epoch_num(bs, active)
-        ):
-            raise ValueError(
-                f"Cannot activate epoch {clean!r}: "
-                f"epoch must advance past {old_stream_key!r} and {active!r}"
-            )
+        if _epoch_num(bs, clean) < max(_epoch_num(bs, old_stream_key) + 1, _epoch_num(bs, active)):
+            raise ValueError(f"Cannot activate epoch {clean!r}: must advance past {active!r}")
         return clean, bs
     if new_stream_key is None:
         raise ValueError("new_stream_key is required for non-pseudonymized ledgers")

@@ -41,9 +41,10 @@ class CachingSubjectStore:
         if (old := self._by_sid.pop(subject_id, None)) is not None:
             self._ext_to_sid.pop(old[0].external_id, None)
 
-    def _evict_ext(self, external_id: str) -> None:
-        if (sid := self._ext_to_sid.pop(external_id, None)) is not None:
-            self._by_sid.pop(sid, None)
+    def _evict_ext(self, *external_ids: str) -> None:
+        for external_id in external_ids:
+            if (sid := self._ext_to_sid.pop(external_id, None)) is not None:
+                self._by_sid.pop(sid, None)
 
     def _store_record(self, rec: SubjectRecord) -> None:
         if (old := self._by_sid.get(rec.subject_id)) is not None:
@@ -65,37 +66,25 @@ class CachingSubjectStore:
         return entry[0]
 
     def _fresh_ext(self, external_id: str, now: float) -> SubjectRecord | None:
-        if (sid := self._ext_to_sid.get(external_id)) is None:
-            return None
-        return self._fresh_sid(sid, now)
+        sid = self._ext_to_sid.get(external_id)
+        return None if sid is None else self._fresh_sid(sid, now)
 
     def clear_cache(self) -> None:
-        """Clear all cached SubjectRecord entries and prevent in-flight reads from repopulating the
-        cache.
-        """
+        """Clear cached entries and stop in-flight reads from repopulating the cache."""
         self._generation += 1
         self._by_sid.clear()
         self._ext_to_sid.clear()
 
-    async def _mutate(
-        self,
-        op: Awaitable[_T],
-        *,
-        evict_sids: tuple[str, ...] = (),
-        evict_exts: tuple[str, ...] = (),
-    ) -> tuple[_T, bool]:
+    async def _mutate(self, op: Awaitable[_T], evict: Callable[[], None]) -> tuple[_T, bool]:
         self._generation += 1
         gen = self._generation
         try:
             res = await op
         finally:
-            is_current = self._generation == gen
+            ok = self._generation == gen
             self._generation += 1
-            for sid in evict_sids:
-                self._evict_sid(sid)
-            for ext in evict_exts:
-                self._evict_ext(ext)
-        return res, is_current
+            evict()
+        return res, ok
 
     async def __aenter__(self) -> Self:
         return self
@@ -177,7 +166,7 @@ class CachingSubjectStore:
             self._inner.set_stream_epoch(
                 subject_id, ledger_id, stream_key, expected_stream_key=expected_stream_key
             ),
-            evict_sids=(subject_id,),
+            lambda: self._evict_sid(subject_id),
         )
         if ok:
             self._store_record(rec)
@@ -188,7 +177,7 @@ class CachingSubjectStore:
     ) -> SubjectRecord | None:
         rec, ok = await self._mutate(
             self._inner.rename_external_id(old_external_id, new_external_id),
-            evict_exts=(old_external_id, new_external_id),
+            lambda: self._evict_ext(old_external_id, new_external_id),
         )
         if rec is not None and ok:
             self._store_record(rec)
@@ -196,14 +185,17 @@ class CachingSubjectStore:
 
     async def delete_by_external_id(self, external_id: str) -> str | None:
         sid, _ = await self._mutate(
-            self._inner.delete_by_external_id(external_id), evict_exts=(external_id,)
+            self._inner.delete_by_external_id(external_id),
+            lambda: self._evict_ext(external_id),
         )
         if sid is not None:
             self._evict_sid(sid)
         return sid
 
     async def delete_by_subject_id(self, subject_id: str) -> bool:
-        deleted, _ = await self._mutate(
-            self._inner.delete_by_subject_id(subject_id), evict_sids=(subject_id,)
-        )
-        return deleted
+        return (
+            await self._mutate(
+                self._inner.delete_by_subject_id(subject_id),
+                lambda: self._evict_sid(subject_id),
+            )
+        )[0]
