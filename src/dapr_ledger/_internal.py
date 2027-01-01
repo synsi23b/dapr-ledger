@@ -824,6 +824,10 @@ async def resolve_epoch_activation(
             f"Cannot activate epoch {target_stream_key!r}: "
             f"active stream is {active!r}, expected {prev!r}"
         )
+    pat = rf"{re.escape(base_subject_id)}\.e([2-9]|[1-9][0-9]+)"
+    if active and (tm := re.fullmatch(pat, target_stream_key)):
+        if (am := re.fullmatch(pat, active)) and int(tm.group(1)) <= int(am.group(1)):
+            raise ValueError(f"Cannot activate epoch {target_stream_key!r}: active is {active!r}")
     return True
 
 

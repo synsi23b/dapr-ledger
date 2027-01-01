@@ -2180,6 +2180,20 @@ class TestPrivacyLedgerEndToEnd(unittest.IsolatedAsyncioTestCase):
                 extra_payload={"user_id": f"{sid}.e4", "email": "henry@example.com"},
             )
 
+        # Direct commit_epoch_cutover with matching previous_stream_key still rejects backward e2.
+        with self.assertRaisesRegex(ValueError, "active is"):
+            await led.commit_epoch_cutover(
+                {
+                    "user_id": f"{sid}.e2",
+                    "email": "henry@example.com",
+                    "epoch_cutover": {"previous_stream_key": f"{sid}.e4"},
+                },
+                raw_stream_key=f"{sid}.e2",
+                base_subject_id=sid,
+                actor="admin",
+                notes="direct backward e2",
+            )
+
         res_e6 = await insp_e4.cutover(
             ledger=led,
             new_stream_key=f"{sid}.e6",
