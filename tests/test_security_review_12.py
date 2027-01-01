@@ -657,6 +657,41 @@ class TestFinding6DaprStateListUnpublished(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(all_items), 702)
         self.assertEqual(_sv(all_items[-1]), ("z_ok", 1))
 
+    async def test_sparse_stream_preserves_entries_below_midpoint_and_skips_extra(self) -> None:
+        class _FakeHttp:
+            def __init__(self) -> None:
+                self.data: dict[str, Any] = {}
+
+            async def state_get(self, _s: str, k: str, **_kw: Any) -> tuple[Any, str]:
+                return self.data.get(k), "e1"
+
+            async def state_bulk_get(self, _s: str, keys: list[str], **_kw: Any) -> dict[str, Any]:
+                return {k: self.data[k] for k in keys if k in self.data}
+
+        http = _FakeHttp()
+        store = DaprStateLedgerStorage(store_name="statestore", http=http)  # type: ignore[arg-type]
+        http.data["dapr-ledger:streams:orders"] = ["sparse"]
+        http.data[store.head_key("orders", "sparse")] = {"version": 1000}
+        for v in (600, 1000):
+            http.data[store.entry_key("orders", "sparse", v)] = {
+                "stream_key": "sparse",
+                "version": v,
+                "entry_hash": f"h{v}",
+            }
+
+        def _ver(e: Any) -> int:
+            return int(e["version"] if isinstance(e, dict) else e.version)
+
+        items = await store.list_unpublished("orders", stream_keys=["sparse"])
+        self.assertEqual([_ver(x) for x in items], [600, 1000])
+
+        http.data[store.pub_cursor_key("orders", "sparse")] = {
+            "published_through": 0,
+            "extra": [1000],
+        }
+        items_after_extra = await store.list_unpublished("orders", stream_keys=["sparse"])
+        self.assertEqual([_ver(x) for x in items_after_extra], [600])
+
 
 class TestFinding7DockerignoreWriterAndTerraform(unittest.TestCase):
     def test_dockerignore_excludes_terraform_and_cli_state(self) -> None:
@@ -1202,6 +1237,7 @@ class TestFinding14NumericReprAndOrphanIssues(unittest.IsolatedAsyncioTestCase):
         )
         report = await verify_decoded_batch(batch, key_resolver=NoopKeyResolver())
         self.assertFalse(report.valid)
+        self.assertEqual(report.total_streams, 1)
         self.assertEqual(len(report.streams), 1)
         self.assertEqual(report.streams[0].stream_key, "ghost")
         self.assertFalse(report.streams[0].valid)

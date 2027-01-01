@@ -993,6 +993,39 @@ class TestDaprStateEdgeCases(unittest.IsolatedAsyncioTestCase):
                 await st1.put_incident(inc_race)
             self.assertNotIn(rkey, st1._inc_meta_cache)
 
+    async def test_cold_query_incidents_pagination_with_encoded_ids(self) -> None:
+        from dapr_ledger._internal import validate_incident_query
+
+        sidecar = FakeDaprSidecar()
+        async with sidecar.client() as client:
+            writer = DaprStateCheckpointStorage("statestore", client=client)
+            ts = "2026-12-07T00:00:00Z"
+            for inc_id in ("a:b", "a:c", "a:d"):
+                await writer.put_incident(
+                    SecurityIncident(
+                        incident_id=inc_id,
+                        detected_at=ts,
+                        reason="encoded",
+                        app_id="app-a",
+                        ledger_id="orders",
+                        stream_key="s1",
+                        halted=False,
+                        raw_event={},
+                    )
+                )
+
+            cursor: str | None = None
+            seen: list[str] = []
+            while True:
+                cold = DaprStateCheckpointStorage("statestore", client=client)
+                page = await cold.query_incidents(validate_incident_query(limit=1, cursor=cursor))
+                seen.extend(inc.incident_id for inc in page.items)
+                if page.next_cursor is None:
+                    break
+                cursor = page.next_cursor
+
+            self.assertEqual(seen, ["a:d", "a:c", "a:b"])
+
 
 if __name__ == "__main__":
     unittest.main()
