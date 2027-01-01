@@ -1683,6 +1683,7 @@ class TestPrivacyLedgerEndToEnd(unittest.IsolatedAsyncioTestCase):
 
         # Empty stream returns None when transforms_payload=True.
         self.assertIsNone(await cold.get_latest("missing@example.com", by_subject_id=False))
+        self.assertIsNone(await cold.get_latest("missing-stream-id", by_subject_id=True))
 
         # Incremental read: valid v1 read first, then invalid v2 + valid v3 appended.
         w_inc = self._ledger("u_inc", stream_key="user_id", schema=None, policy=pol)
