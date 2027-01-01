@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from dapr_ledger.allowlist import AllowlistPolicy
 from dapr_ledger.azure_blob import AzureBlobCheckpointStorage
@@ -13,6 +14,7 @@ from dapr_ledger.errors import StorageUnavailableError
 from dapr_ledger.file_storage import FileCheckpointStorage
 from dapr_ledger.ledger import Ledger
 from dapr_ledger.models import AllowlistConfig, AppAllowlistEntry
+from dapr_ledger.reference.config import ReferenceConfig, insecure_settings
 from dapr_ledger.signing import LocalPemKeyResolver, LocalSigner
 from dapr_ledger.testing import (
     InMemoryCheckpointStorage,
@@ -128,3 +130,73 @@ class TestFinding1AuthoritativeLedgerEmptyCheck(unittest.IsolatedAsyncioTestCase
             await self._seed_checkpoint(cp, tmp)
             coord = WormStreamCoordinator(cp)
             self.assertFalse(await coord.is_ledger_empty("app1", "orders"))
+
+
+class TestFinding2ReferenceConfigValidation(unittest.TestCase):
+    def test_direct_construction_normalizes_and_validates(self) -> None:
+        cfg = ReferenceConfig(
+            storage_backend=" MEMORY ",
+            key_resolver_backend=" NONE ",
+            log_format=" JSON ",
+        )
+        self.assertEqual(cfg.storage_backend, "memory")
+        self.assertEqual(cfg.key_resolver_backend, "none")
+        self.assertEqual(cfg.log_format, "json")
+
+        problems = insecure_settings(
+            storage=None,
+            storage_backend=" MEMORY ",
+            auth_mode=" NONE ",
+            key_resolver_backend=" NONE ",
+        )
+        self.assertTrue(any("in-memory" in p for p in problems))
+        self.assertTrue(any("AUTH_MODE" in p for p in problems))
+        self.assertTrue(any("unsigned mode" in p for p in problems))
+
+        azure_probs = insecure_settings(
+            storage=None,
+            storage_backend="AZURE",
+            auth_mode="ENTRA",
+            key_resolver_backend="AZURE",
+        )
+        self.assertTrue(any("KEY_VAULT_ALLOWED_HOSTS" in p for p in azure_probs))
+
+    def test_rejects_invalid_backends_and_numeric_fields(self) -> None:
+        with self.assertRaises(ValueError):
+            ReferenceConfig(storage_backend="bogus")
+        with self.assertRaises(ValueError):
+            ReferenceConfig(key_resolver_backend="bogus")
+        with self.assertRaises(ValueError):
+            ReferenceConfig(log_format="xml")
+        with self.assertRaises(ValueError):
+            ReferenceConfig(startup_retry_attempts=True)
+        with self.assertRaises(ValueError):
+            ReferenceConfig(startup_retry_delay_seconds=float("nan"))
+        with self.assertRaises(ValueError):
+            ReferenceConfig(startup_retry_delay_seconds=-1.0)
+        with self.assertRaises(ValueError):
+            ReferenceConfig(startup_retry_delay_seconds=True)
+        with self.assertRaises(ValueError):
+            ReferenceConfig(port=True)
+        with self.assertRaises(ValueError):
+            ReferenceConfig(port=0)
+        with self.assertRaises(ValueError):
+            ReferenceConfig(attestation_clock_skew_seconds=float("inf"))
+        with self.assertRaises(ValueError):
+            ReferenceConfig(gap_timeout_seconds=float("nan"))
+        with self.assertRaises(ValueError):
+            ReferenceConfig(max_gap_states=False)
+        cfg = ReferenceConfig(storage_backend="memory")
+        object.__setattr__(cfg, "storage_backend", "bogus")
+        with self.assertRaises(ValueError):
+            cfg.build_storage()
+
+    def test_from_env_isolates_dapr_http_url_from_os_environ(self) -> None:
+        with mock.patch.dict(
+            "os.environ",
+            {"DAPR_HTTP_URL": "http://leaked.example:9999", "DAPR_HTTP_PORT": "9999"},
+            clear=False,
+        ):
+            cfg = ReferenceConfig.from_env({"DAPR_STATESTORE_NAME": "statestore"})
+        self.assertEqual(cfg.storage_backend, "dapr")
+        self.assertEqual(cfg.dapr_http_url, "http://localhost:3500")
