@@ -12,7 +12,12 @@ from dapr_ledger.allowlist import AllowlistPolicy
 from dapr_ledger.azure_blob import AzureBlobCheckpointStorage
 from dapr_ledger.checkpoint import CheckpointReceiver
 from dapr_ledger.dapr_state import DaprStateCheckpointStorage
-from dapr_ledger.errors import PreconditionFailedError, PrivacyError, StorageUnavailableError
+from dapr_ledger.errors import (
+    LedgerRollbackError,
+    PreconditionFailedError,
+    PrivacyError,
+    StorageUnavailableError,
+)
 from dapr_ledger.file_storage import FileCheckpointStorage
 from dapr_ledger.ledger import Ledger
 from dapr_ledger.models import AllowlistConfig, AppAllowlistEntry
@@ -23,6 +28,7 @@ from dapr_ledger.privacy_stores import (
     _dec_dapr,
     _delete_op,
 )
+from dapr_ledger.reconcile import Reconciler
 from dapr_ledger.reference.config import ReferenceConfig, insecure_settings
 from dapr_ledger.signing import LocalPemKeyResolver, LocalSigner
 from dapr_ledger.testing import (
@@ -30,6 +36,7 @@ from dapr_ledger.testing import (
     InMemoryEventPublisher,
     InMemoryLedgerStorage,
 )
+from dapr_ledger.worm import CheckpointStorageWormReader
 from dapr_ledger.worm_state import WormStreamCoordinator
 
 
@@ -455,3 +462,120 @@ class TestFinding4DaprStateSubjectStore(unittest.IsolatedAsyncioTestCase):
             PostgresSubjectStore(conninfo="postgresql://localhost/db", min_size=True)
         with self.assertRaises(ValueError):
             PostgresSubjectStore(conninfo="postgresql://localhost/db", max_size=False)
+
+
+class TestFinding5ReconcilerAndRequireEmptyReset(unittest.IsolatedAsyncioTestCase):
+    async def test_inspect_detects_vanishing_and_corrupted_producer_head(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            signer = LocalSigner(Path(tmp) / "k.pem")
+            resolver = LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
+            prod = InMemoryLedgerStorage()
+            pub = InMemoryEventPublisher()
+            cp = InMemoryCheckpointStorage()
+            policy = AllowlistPolicy(
+                AllowlistConfig(
+                    apps={"app1": AppAllowlistEntry(ledgers=["orders"], key_ids=[signer.key_id])}
+                )
+            )
+            rx = CheckpointReceiver(storage=cp, key_resolver=resolver, policy=policy)
+            ledger = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="stream_key",
+                storage=prod,
+                signer=signer,
+                publisher=pub,
+                key_resolver=resolver,
+            )
+            await ledger.append({"stream_key": "s1", "n": 1}, actor="u", notes="v1")
+            await ledger.flush()
+            await rx.handle_event(pub.events[-1].model_dump(mode="json"))
+
+            rec = Reconciler(
+                app_id="app1",
+                producer_storage=prod,
+                worm_reader=CheckpointStorageWormReader(cp),
+                key_resolver=resolver,
+            )
+            # Vanishing head: get_latest returns v2, get_history returns only v1.
+            orig_latest = prod.get_latest
+
+            async def _vanishing_latest(ledger_id: str, stream_key: str) -> Any:
+                d = await orig_latest(ledger_id, stream_key)
+                raw = d.model_dump(mode="json") if hasattr(d, "model_dump") else dict(d)
+                return {**raw, "version": 2}
+
+            with mock.patch.object(prod, "get_latest", side_effect=_vanishing_latest):
+                insp = await rec.inspect("orders", "s1")
+            self.assertEqual(insp.report.status, "tampered")
+            self.assertIn("missing_version:v2", insp.report.problems)
+
+            # Corrupted producer head: get_latest returns non-dict/bad version.
+            with mock.patch.object(prod, "get_latest", return_value={"version": "bad"}):
+                insp_bad = await rec.inspect("orders", "s1")
+            self.assertEqual(insp_bad.report.status, "tampered")
+            self.assertIn("corrupted_head", insp_bad.report.problems)
+
+    async def test_verify_producer_slice_keeps_unversioned_docs_on_reset_at_next(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            signer = LocalSigner(Path(tmp) / "k.pem")
+            resolver = LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
+            prod = InMemoryLedgerStorage()
+            pub = InMemoryEventPublisher()
+            cp = InMemoryCheckpointStorage()
+            ledger = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="stream_key",
+                storage=prod,
+                signer=signer,
+                publisher=pub,
+                key_resolver=resolver,
+            )
+            await ledger.append({"stream_key": "s1", "n": 1}, actor="u", notes="v1")
+            await ledger.append({"stream_key": "s1", "n": 2}, actor="u", notes="v2")
+            # Mark v2 as a chain reset and inject a corrupted unversioned doc.
+            prod.docs["orders"][-1]["chain_reset"] = True
+            prod.docs["orders"].append({"stream_key": "s1", "corrupted": True})
+
+            rec = Reconciler(
+                app_id="app1",
+                producer_storage=prod,
+                worm_reader=CheckpointStorageWormReader(cp),
+                key_resolver=resolver,
+            )
+            _, _, _, unversioned, _, _ = await rec._verify_producer_slice(
+                "orders",
+                "s1",
+                worm_reader=CheckpointStorageWormReader(cp),
+                worm_ver=1,
+                can_reset_ahead=True,
+                allow_reset_at_next=True,
+            )
+            self.assertTrue(unversioned)
+
+    async def test_commit_append_require_empty_never_turns_rollback_into_reset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            signer = LocalSigner(Path(tmp) / "k.pem")
+            resolver = LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
+            prod = InMemoryLedgerStorage()
+            pub = InMemoryEventPublisher()
+            ledger = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="stream_key",
+                storage=prod,
+                signer=signer,
+                publisher=pub,
+                key_resolver=resolver,
+            )
+            await ledger.append({"stream_key": "s1", "n": 1}, actor="u", notes="v1")
+            prod.docs["orders"].clear()
+
+            async def _noop_write(version: int, prev_hash: str | None, _tok: Any) -> Any:
+                raise AssertionError("write must not be called")
+
+            with self.assertRaises(LedgerRollbackError):
+                await ledger._verifier.commit_append(
+                    "s1", _noop_write, can_reset=True, require_empty=True
+                )

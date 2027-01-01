@@ -497,7 +497,7 @@ class StreamVerifier(Generic[TPayload]):
                 stream_key, can_reset=can_reset, require_empty=require_empty
             )
         except LedgerTamperedError as exc:
-            if not can_reset:
+            if not can_reset or require_empty:
                 raise
             chain_reset, token, prev_hash, tail_verified = True, None, None, True
             version = await self._resolve_reset_version(stream_key)
