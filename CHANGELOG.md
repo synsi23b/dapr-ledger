@@ -9,17 +9,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2027-01-01
+
 ### Added
 
 - Added personal data and GDPR crypto-shredding classes: `PrivacyManager`, `PrivacyPolicy` (`.config_ledger()`, `.user_ledger(...)`), `KeyWrapper`, `LocalAesKeyWrapper` (RFC 3394 AES-256-KW with `kw:v1:<key_id>:` rotation), `NoopKeyWrapper`, `SubjectRecord`, `SubjectStore`, `InMemorySubjectStore`, `PostgresSubjectStore`, `MongoSubjectStore`, `DaprStateSubjectStore`, `create_subject_store()`, `create_privacy_manager()`, `PrivacyError`, and `SubjectShreddedError` (exported from `dapr_ledger`).
 - Added `Ledger` and `LedgerRuntime` privacy integration: `privacy` on `LedgerRuntime.configure()`, `.create()`, and `LedgerRuntime.privacy`, `privacy` (`PrivacyPolicy | None`) on `LedgerRuntime.get_ledger()`, `privacy` and `privacy_policy` on `Ledger`, and `decrypt: bool = True` and `by_subject_id: bool = False` keyword arguments across read, snapshot, flush, and inspect methods.
 - Added scoped policy-only decryption, store-only `rename_subject()`, `commit_epoch_cutover()`, `BackgroundWorker` wake-flush support for pseudonymized stream keys, and per-ledger `stream_epochs` epoch cutover in `StreamInspection.cutover(new_stream_key=None)`.
 - Added `PostgresLedgerStorage.get_pool()`, `MongoLedgerStorage.database`, and `DaprClientMixin.http_client` so `SubjectStore` adapters reuse shared resources.
+- Added the `playground/privacy/` Docker Compose demo (including MongoDB testing) and live `SubjectStore` backend verification in `scripts/verify_live_backends.py`.
 - Added [docs/privacy-and-crypto-shredding.md](docs/privacy-and-crypto-shredding.md), added the `Personal data, GDPR erasure, and crypto-shredding` section to `docs/operations-and-failure-modes.md`, and documented all privacy classes, stores, and helpers in `docs/library-classes-and-usage.md`.
 
 ### Changed
 
 - Raised `MAX_NOTES_LENGTH` from `500` to `4096` (exported from `dapr_ledger`) across `LedgerEntryData`, `LedgerEntry`, `Ledger`, and `verify_chain`. About 3,000 UTF-8 plaintext bytes fit after encryption overhead, and post-encryption overflow raises `ValueError`. Upgrade `CheckpointReceiver`, `Reconciler`, and WORM verifier tools before producers write `notes` longer than 500 characters. Older verifiers reject longer notes with `notes_missing_or_invalid`.
+- Rewrote documentation across `docs/`, `README.md`, and `playground/` in simplified English.
+
+### Security
+
+- Completed twelfth-pass security review (`sec_reviews/security_review_12.md`) and landed 15 fixes:
+  - Checked authoritative WORM checkpoints (`has_ledger_checkpoints`) in `WormStreamCoordinator.is_ledger_empty`.
+  - Hardened `ReferenceConfig` direct-construction validation, `insecure_settings` normalization, and environment isolation.
+  - Validated all decrypted entries in a single pass in `Ledger.verify_all(decrypt=True)`.
+  - Guarded `DaprStateSubjectStore` deletes with ETag CAS and strict decoding.
+  - Hardened `Reconciler` and `StreamVerifier` chain-reset, unversioned document preservation, inspect head checks, rollback/prefix gaps, and `iter_history_unverified` pagination guards.
+  - Fixed `DaprStateLedgerStorage.list_unpublished` binary-search probing and empty-wave continuation.
+  - Hardened `PrivacyPolicy` (overlapping `encrypt_fields`, non-finite JSON values, deep nesting), `IndexedJsonlLog.append` (unterminated EOF lines and encoded incident keys), `AllowlistPolicy`/receiver client/decoders (`RecursionError` and `ValidationError`), FastAPI `max_event_bytes`/`Content-Length`, and `LiveStatsCollector` inputs and lock ordering.
+  - Closed CI/release gate gaps (adding `mypy` to publish workflows) and PR diff/SLOC ratchet bypasses, and hardened numeric validation, secret `repr`, CLI flags, orphan batch stream issues, playground scripts, dashboard fetches, and local healthchecks.
+  - Hardened `.dockerignore`, `DirectWormWriter` startup cleanup, and Terraform dashboard ingress defaults.
 
 ## [0.6.0] - 2026-12-31
 
