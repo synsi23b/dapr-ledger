@@ -1807,6 +1807,110 @@ class TestPrivacyLedgerEndToEnd(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(validation_errors_in_redacted_paths(ctx_only.exception, ("profile.email",)))
         self.assertTrue(validation_errors_in_redacted_paths(ctx_only.exception, ("profile",)))
 
+    async def test_discriminated_union_redacted_paths_e2e_and_direct(self) -> None:
+        from typing import Annotated, Literal
+
+        from pydantic import Field, ValidationError
+
+        from dapr_ledger._internal import (
+            _normalize_error_loc,
+            validation_errors_in_redacted_paths,
+        )
+
+        class _BranchA(BaseModel):
+            kind: Literal["a"] = "a"
+            account: int
+
+        class _BranchB(BaseModel):
+            kind: Literal["b"] = "b"
+            account: int
+
+        _Branch = Annotated[_BranchA | _BranchB, Field(discriminator="kind")]
+
+        class _UnionDoc(BaseModel):
+            user_id: str
+            profile: _Branch
+            age: int
+
+        # End-to-end: erase subject with encrypt_fields=("profile.account",).
+        pol = PrivacyPolicy.user_ledger(encrypt_fields=("profile.account",))
+        ledger = self._ledger("union_shred", stream_key="user_id", schema=_UnionDoc, policy=pol)
+        await ledger.append(
+            {"user_id": "u1", "profile": {"kind": "a", "account": 1001}, "age": 30},
+            actor="admin",
+            notes="v1",
+        )
+        sid = await self.pm.lookup_subject_id("u1")
+        assert sid is not None
+        await self.pm.erase("u1")
+        with self.assertRaises(SubjectShreddedError):
+            await ledger.get_latest(sid, by_subject_id=True)
+        vs = await ledger.verify_stream(sid, by_subject_id=True)
+        self.assertEqual(vs[0].status, "valid")
+
+        # Direct 1: ('profile', 'a', 'account') -> True with model_cls, False without.
+        with self.assertRaises(ValidationError) as ctx_union:
+            _UnionDoc.model_validate(
+                {"user_id": "u1", "profile": {"kind": "a", "account": "bad"}, "age": 30}
+            )
+        self.assertEqual(ctx_union.exception.errors()[0]["loc"], ("profile", "a", "account"))
+        self.assertTrue(
+            validation_errors_in_redacted_paths(
+                ctx_union.exception, ("profile.account",), model_cls=_UnionDoc
+            )
+        )
+        self.assertFalse(
+            validation_errors_in_redacted_paths(ctx_union.exception, ("profile.account",))
+        )
+
+        # Direct 2: discriminated union error + unrelated ('age',) error -> False.
+        with self.assertRaises(ValidationError) as ctx_mixed:
+            _UnionDoc.model_validate(
+                {"user_id": "u1", "profile": {"kind": "a", "account": "bad"}, "age": "bad"}
+            )
+        self.assertFalse(
+            validation_errors_in_redacted_paths(
+                ctx_mixed.exception, ("profile.account",), model_cls=_UnionDoc
+            )
+        )
+
+        # Direct 3: dict[str, _Branch] keeps data key 'a' (not stripped as a union label).
+        class _DictDoc(BaseModel):
+            profile: dict[str, _BranchA]
+
+        with self.assertRaises(ValidationError) as ctx_dict:
+            _DictDoc.model_validate({"profile": {"a": {"kind": "a", "account": "bad"}}})
+        self.assertEqual(ctx_dict.exception.errors()[0]["loc"], ("profile", "a", "account"))
+        self.assertFalse(
+            validation_errors_in_redacted_paths(
+                ctx_dict.exception, ("profile.account",), model_cls=_DictDoc
+            )
+        )
+
+        # Direct 4: list[Annotated[A | B, Field(discriminator="kind")]] drops branch label only.
+        class _ListDoc(BaseModel):
+            primary: _Branch
+            profiles: list[_Branch]
+
+        with self.assertRaises(ValidationError) as ctx_list:
+            _ListDoc.model_validate(
+                {
+                    "primary": {"kind": "a", "account": 1},
+                    "profiles": [{"kind": "b", "account": "bad"}],
+                }
+            )
+        self.assertEqual(ctx_list.exception.errors()[0]["loc"], ("profiles", 0, "b", "account"))
+        self.assertEqual(
+            _normalize_error_loc(
+                ctx_list.exception.errors()[0]["loc"], _ListDoc.__pydantic_core_schema__
+            ),
+            ("profiles", 0, "account"),
+        )
+        self.assertEqual(
+            _normalize_error_loc(("unknown", "field"), _UnionDoc.__pydantic_core_schema__),
+            ("unknown", "field"),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

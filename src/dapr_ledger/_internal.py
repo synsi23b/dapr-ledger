@@ -768,12 +768,55 @@ def epoch_cutover_genesis_matches(history: Sequence[Any], expected_cutover: Any)
     return getattr(payload, "epoch_cutover", None) == expected_cutover
 
 
-def validation_errors_in_redacted_paths(exc: Any, redacted_paths: Sequence[str]) -> bool:
+def _normalize_error_loc(loc: tuple[Any, ...], schema: Mapping[str, Any]) -> tuple[Any, ...]:
+    """Strip Pydantic tagged-union branch labels from an error loc using core schema."""
+    defs = {d["ref"]: d for d in schema.get("definitions", ())}
+    out: list[Any] = []
+    cur: Mapping[str, Any] = schema
+    i = 0
+    while i < len(loc):
+        kind = cur.get("type")
+        if kind == "definition-ref":
+            cur = defs[cur["schema_ref"]]
+        elif "schema" in cur:
+            cur = cur["schema"]
+        elif kind == "model-fields" and loc[i] in cur["fields"]:
+            out.append(loc[i])
+            cur = cur["fields"][loc[i]]
+            i += 1
+        elif kind == "tagged-union" and loc[i] in cur["choices"]:
+            cur = cur["choices"][loc[i]]
+            i += 1
+        elif kind in ("list", "sequence"):
+            out.append(loc[i])
+            cur = cur["items_schema"]
+            i += 1
+        elif kind == "dict":
+            out.append(loc[i])
+            cur = cur["values_schema"]
+            i += 1
+        else:
+            out.extend(loc[i:])
+            break
+    return tuple(out)
+
+
+def validation_errors_in_redacted_paths(
+    exc: Any,
+    redacted_paths: Sequence[str],
+    *,
+    model_cls: type[Any] | None = None,
+) -> bool:
     """Return True when every Pydantic ValidationError loc falls under a redacted path."""
     if not redacted_paths:
         return False
     if "" in redacted_paths:
         return True
+    schema = getattr(model_cls, "__pydantic_core_schema__", None)
     prefixes = tuple(tuple(p.split(".")) for p in redacted_paths)
     errs = exc.errors()
-    return bool(errs) and all(any(e["loc"][: len(pfx)] == pfx for pfx in prefixes) for e in errs)
+    return bool(errs) and all(
+        any(norm[: len(pfx)] == pfx for pfx in prefixes)
+        for e in errs
+        for norm in (_normalize_error_loc(e["loc"], schema) if schema is not None else e["loc"],)
+    )

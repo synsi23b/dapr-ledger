@@ -17,8 +17,8 @@ from dapr_ledger._internal import (
     utc_now_iso,
     validate_on_tamper,
     validate_pos_int,
-    validation_errors_in_redacted_paths,
 )
+from dapr_ledger._internal import validation_errors_in_redacted_paths as _errs_in_redacted
 from dapr_ledger.errors import (
     LedgerError,
     LedgerPolicyError,
@@ -810,7 +810,8 @@ class Ledger(Generic[TPayload]):
         try:
             payload = self._schemas.parse_payload(raw_sv, doc["payload"])
         except (ValidationError, UnregisteredSchemaVersionError) as exc:
-            if isinstance(exc, ValidationError) and validation_errors_in_redacted_paths(exc, red):
+            m = self._schemas.resolve(raw_sv)
+            if isinstance(exc, ValidationError) and _errs_in_redacted(exc, red, model_cls=m):
                 raise SubjectShreddedError(sk, doc.get("version"), sh, doc) from exc
             raise LedgerTamperedError(sk, [f"v{doc.get('version')}:schema_violation"]) from exc
         return LedgerEntry.model_validate({**doc, "payload": payload})
@@ -828,8 +829,7 @@ class Ledger(Generic[TPayload]):
     ) -> VerifiedLedgerEntry[TPayload]:
         reasons, status = list(item.tamper_reasons), item.status
         if u.privacy_error is not None:
-            if u.privacy_error not in reasons:
-                reasons.append(u.privacy_error)
+            reasons = list(dict.fromkeys([*reasons, u.privacy_error]))
             return VerifiedLedgerEntry(entry=raw, status="tampered", tamper_reasons=reasons)
         try:
             entry = self._decode(u.doc, u.shredded_subject_ids, sk, u.redacted_payload_paths)
