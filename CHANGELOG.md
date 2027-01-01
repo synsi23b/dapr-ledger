@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2027-01-02
+
+### Added
+
+- Added `CachingSubjectStore` (opt-in bounded LRU + finite load-time TTL wrapper with no negative caching, immediate local eviction/update on mutations, generation guard against stale in-flight reads, and sync `clear_cache()`) and opt-in `cache_ttl_seconds` (default `None`) / `cache_max_entries` arguments on `create_subject_store()` and `create_privacy_manager()`.
+- Added direct DB query and bulk-decryption helpers: `SubjectRecord.epoch_stream_keys()`, `Ledger.lookup_stream_keys()`, `Ledger.decrypt_raw_entries()`, `normalize_raw_entry()`, and `normalize_stored_entry_mapping()`.
+- Added privacy benchmark playground in `playground/benchmark_privacy/` (Docker Compose + MongoDB 8.0 comparing raw, uncached private, and cached private ledgers across `--policy fields` and `--policy payload`, with offline unit tests in `tests/test_playground_benchmark_privacy.py`).
+
+### Changed
+
+- Reused a single `SubjectRecord` lookup across single-stream `Ledger` reads (`PrivacyManager.unprotect_entries()`), reducing warm uncached private reads from 3 to 2 DB round-trips (and cached warm reads to 1).
+- Extracted internal privacy codec helpers into `dapr_ledger._privacy_codec` and updated ADR 0006, `docs/privacy-and-crypto-shredding.md`, `docs/operations-and-failure-modes.md`, and `docs/library-classes-and-usage.md`.
+
 ## [0.7.0] - 2027-01-01
 
 ### Added

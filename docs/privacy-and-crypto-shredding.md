@@ -75,6 +75,35 @@ Follow the flow in this order:
 5. Decrypt each token with AES-256-GCM and AAD. When `bind_aad=True` (the default), `PrivacyManager` rebuilds `dapr-ledger:v1:<app_id>:<ledger_id>:<stored_stream_key>:notes`, `:payload`, or `:payload.<field>`. AAD binds ciphertext to the app, ledger, stored stream, and field—not an individual entry version. Ciphertext moved from another app, ledger, stored stream, or field fails decryption. On verified reads, the signed hash chain checks per-entry integrity separately. It also maps `actor`, `stream_key`, and `payload[stream_key]` back to `external_id`.
 6. Handle erased records or decryption failures. A missing DEK means crypto-shredding. Auditor reads (`by_subject_id=True`) replace erased fields with `"[REDACTED]"`, and `verify_stream()` and `verify_all()` keep status `"valid"`. On a typed `Ledger[TModel]`, if the model rejects the redacted dict, the read raises `SubjectShreddedError` with the redacted dict on `.entry`. An existing DEK with an AES-GCM or AAD failure means tampering. Safe reads raise `PrivacyError`, and `verify_stream()` and `verify_all()` record `"privacy_decryption_failed"` with `status="tampered"`. Passing `decrypt=False` skips decryption and returns raw ciphertext.
 
+## Optional subject caching with CachingSubjectStore
+
+By default, `create_subject_store()` and `create_privacy_manager()` use no cache. Single-stream reads reuse the `SubjectRecord` fetched during stream-key resolution for that single call. When the stream owner is also the actor, a warm uncached `get_latest()` takes 2 database round-trips instead of 3.
+
+Apps that want fewer `SubjectStore` round-trips can opt in to `CachingSubjectStore`. Pass `cache_ttl_seconds` and optional `cache_max_entries` to `create_subject_store()` or `create_privacy_manager()`. You can also wrap any `SubjectStore` directly with `CachingSubjectStore(inner, ttl_seconds=300.0, max_entries=10_000)`.
+
+`CachingSubjectStore` caches `SubjectRecord` objects, not plaintext DEKs. `PrivacyManager` stays stateless and `LocalAesKeyWrapper` unwraps each wrapped DEK in RAM for each call. These rules apply:
+
+- `ttl_seconds` is finite and positive (default `300.0`). Expiry happens lazily on read from load time with no sliding refresh.
+- `max_entries` bounds memory with LRU eviction (default `10_000`).
+- Negative lookups (`None` misses) are never cached.
+- `get_or_create()` returns fresh cache hits without querying the inner store.
+- `get_many_by_subject_ids()` fetches only missing or expired IDs.
+- Local calls to `delete_by_external_id()`, `delete_by_subject_id()`, `rename_external_id()`, and `set_stream_epoch()` evict or update the local cache at once.
+- Call `clear_cache()` to drop all cached entries and prevent in-flight reads from repopulating the cache. It does not cancel those reads or discard records returned to their callers.
+
+After a batch delete, rename, or epoch cutover, other replicas can still serve stale `SubjectRecord` entries. An in-flight read or pending record-returning mutation (such as a remote `set_stream_epoch()` or `rename_external_id()`) that loaded the old record before the change can populate the cache afterward, starting a fresh `ttl_seconds` window. Restart every process that holds a `CachingSubjectStore`, call `clear_cache()` on each replica after the change commits, or wait `ttl_seconds` after pre-change reads and pending record-returning mutations finish.
+
+## Rich queries and aggregations on encrypted ledgers
+
+Ledgers are built for tamper-evident append and per-stream replay. When your app needs rich queries or aggregations, choose one of two patterns:
+
+1. Mutable read model: for queries that filter or sort by personal data, project decrypted fields into a normal mutable table or collection. Delete the user row during GDPR erasure.
+2. Direct aggregation on `encrypt_fields` ledgers: for sums and counts over non-personal fields, query the ledger table or collection directly. Use `await ledger.lookup_stream_keys(external_id)` to resolve every stored epoch key for a user. On pseudonymized streams (`pseudonymize_stream_key=True`), it returns `()` if unknown or erased, or `(subject_id, f"{subject_id}.e2", ...)` in oldest-to-newest order (after explicit forward epoch skips, candidate intermediate `.e<k>` keys are included and safely match zero rows). Without stream-key pseudonymization—including policies that encrypt fields under the actor—it returns `(clean_stream_key(external_id),)` without querying `SubjectStore`. Pass those keys to SQL `ANY(%s)` or MongoDB `$in`.
+
+When you also need encrypted fields in the query results, pass the returned rows, MongoDB compact documents (`sk`, `v`, `p`, `act`, `n`), or `StoredLedgerEntry` objects to `await ledger.decrypt_raw_entries(docs)`. The helper normalizes compact keys, bulk-decrypts policy fields in one `SubjectStore` batch, redacts erased subjects, and raises `PrivacyError` on AES-GCM or AAD corruption.
+
+When `bind_aad=True`, partial projections must include `stream_key` (or `sk`). On multi-epoch results, active epoch documents restore `stream_key` to `external_id`, while retired epoch documents keep their full stored stream key including any epoch suffix (for example, `<subject_id>` or `<subject_id>.e2`) so consumers can distinguish epochs. `decrypt_raw_entries()` does not inspect hash chains or ES256 signatures.
+
 ## Erasing, renaming, and epoch cutover
 
 Crypto-shredding deletes only one subject row in `SubjectStore`. KEK rotation adds a new KEK in RAM without touching old ledger entries or WORM checkpoints.
@@ -95,7 +124,7 @@ flowchart LR
 
 Three operations manage the subject lifecycle:
 
-- Erasure: `erase(external_id)` and `erase_by_subject_id(subject_id)` delete the `SubjectRecord` and DEK from `SubjectStore`. Because `PrivacyManager` has no cache, erasure takes effect immediately across all replicas and shreds every ledger and epoch for that subject.
+- Erasure: `erase(external_id)` and `erase_by_subject_id(subject_id)` delete the `SubjectRecord` and DEK from `SubjectStore`, shredding every ledger and epoch for that subject. With the default uncached store, erasure takes effect immediately across all replicas because `PrivacyManager` has no cache (reads already in progress can still return plaintext if they fetched the record before erasure completed). With opt-in `CachingSubjectStore`, other replicas can retain the erased subject's wrapped DEK until invalidation or expiry; see [Optional subject caching with CachingSubjectStore](#optional-subject-caching-with-cachingsubjectstore).
 - Renaming: `rename_subject(old_external_id, new_external_id)` updates only `external_id` in `SubjectStore`. It writes no ledger entry and preserves the same `subject_id`, DEK, `stream_epochs`, and continuous WORM stream chain. It returns `None` if `old_external_id` is missing and raises `ValueError` if `new_external_id` already exists.
 - Epoch cutover: an epoch cutover starts a new stream at version 1 anchored to the last valid WORM checkpoint of a halted stream. Call `StreamInspection.cutover(new_stream_key=None)` on a halted pseudonymized stream to generate `<subject_id>.e<N>` under the same DEK. With `encrypt_payload=True`, `"epoch_cutover"` stays unencrypted next to `"_enc"` so offline WORM tools can read the anchor. `commit_epoch_cutover(...)` updates `stream_epochs` for that ledger only. Cutting over an erased or unknown subject raises `PrivacyError`.
 

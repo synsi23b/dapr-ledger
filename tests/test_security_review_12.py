@@ -754,7 +754,9 @@ class TestFinding8PrivacyPolicyBounds(unittest.TestCase):
         tok = _enc_json("sid-1", dek, {"ok": True}, None)
         parsed = _split_token(tok)
         assert parsed is not None
-        with mock.patch("dapr_ledger.privacy.json.loads", side_effect=RecursionError("deep")):
+        with mock.patch(
+            "dapr_ledger._privacy_codec.json.loads", side_effect=RecursionError("deep")
+        ):
             with self.assertRaises(PrivacyError):
                 _dec_tok(parsed, dek, None, text_only=False)
 

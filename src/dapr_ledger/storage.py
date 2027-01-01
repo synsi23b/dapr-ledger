@@ -194,29 +194,17 @@ def serialize_stored_entry(record: StoredLedgerEntry) -> dict[str, Any]:
     }
 
 
-def deserialize_stored_entry(raw: Mapping[str, Any]) -> StoredEntry:
-    """Decode compact or verbose storage mapping to StoredLedgerEntry or canonical fallback dict."""
+def normalize_stored_entry_mapping(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize compact or verbose storage keys without validating the full entry model."""
     data: dict[str, Any] = {}
     for key, val in raw.items():
         if key == "_id":
             continue
         canon = _COMPACT_TO_CANON.get(key, key)
         if canon in data:
-            sk = (
-                data["stream_key"]
-                if "stream_key" in data
-                else (raw["stream_key"] if "stream_key" in raw else raw.get("sk"))
-            )
-            ver = (
-                data["version"]
-                if "version" in data
-                else (raw["version"] if "version" in raw else raw.get("v"))
-            )
-            return {
-                "stream_key": sk,
-                "version": ver,
-                "corrupted_duplicate_alias": True,
-            }
+            sk = data.get("stream_key", raw.get("stream_key", raw.get("sk")))
+            ver = data.get("version", raw.get("version", raw.get("v")))
+            return {"stream_key": sk, "version": ver, "corrupted_duplicate_alias": True}
         data[canon] = val
     if "prev_hash" not in data and "entry_hash" in data:
         data["prev_hash"] = None
@@ -225,6 +213,14 @@ def deserialize_stored_entry(raw: Mapping[str, Any]) -> StoredEntry:
             data["timestamp"] = normalize_timestamp(data["timestamp"])
         except (TypeError, ValueError):
             return data
+    return data
+
+
+def deserialize_stored_entry(raw: Mapping[str, Any]) -> StoredEntry:
+    """Decode compact or verbose storage mapping to StoredLedgerEntry or canonical fallback dict."""
+    data = normalize_stored_entry_mapping(raw)
+    if data.get("corrupted_duplicate_alias") or isinstance(data.get("timestamp"), datetime):
+        return data
     try:
         return StoredLedgerEntry.model_validate(data)
     except ValidationError:

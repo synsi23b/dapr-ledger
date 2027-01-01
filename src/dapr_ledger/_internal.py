@@ -26,7 +26,12 @@ from pathlib import Path
 from typing import Any, Generic, Literal, TypeVar, cast
 from urllib.parse import quote, unquote
 
-from dapr_ledger.models import SecurityIncident, SecurityIncidentPage, validate_identifier
+from dapr_ledger.models import (
+    LedgerEntry,
+    SecurityIncident,
+    SecurityIncidentPage,
+    validate_identifier,
+)
 
 K = TypeVar("K", bound=Hashable)
 T = TypeVar("T")
@@ -807,19 +812,23 @@ async def resolve_epoch_activation(
     base_subject_id: str,
     target_stream_key: str,
     epoch_cutover: Any,
-) -> bool:
-    """Return True if target_stream_key should be activated; raise on stale epoch."""
+) -> tuple[bool, str | None]:
+    """Return (should_activate, active_key); raise on stale or non-monotonic epoch."""
     rec = await privacy.store.get_by_subject_id(base_subject_id)
     active = None if rec is None else rec.active_stream_key(ledger_id)
     if active == target_stream_key:
-        return False
+        return False, active
     prev = epoch_cutover.get("previous_stream_key") if isinstance(epoch_cutover, Mapping) else None
     if prev is not None and active != prev:
         raise ValueError(
             f"Cannot activate epoch {target_stream_key!r}: "
             f"active stream is {active!r}, expected {prev!r}"
         )
-    return True
+    pat = rf"{re.escape(base_subject_id)}\.e([2-9]|[1-9][0-9]+)"
+    if active and (tm := re.fullmatch(pat, target_stream_key)):
+        if (am := re.fullmatch(pat, active)) and int(tm.group(1)) <= int(am.group(1)):
+            raise ValueError(f"Cannot activate epoch {target_stream_key!r}: active is {active!r}")
+    return True, active
 
 
 def _normalize_error_loc(
@@ -884,3 +893,79 @@ def validation_errors_in_redacted_paths(
             else e["loc"],
         )
     )
+
+
+def validate_stream_key_field(stream_key: str, schema: Any) -> str:
+    """Validate stream_key field name and confirm it exists on schema when provided."""
+    if not isinstance(stream_key, str) or not (clean := stream_key.strip()):
+        raise ValueError("stream_key field name is required")
+    if schema is not None and clean not in schema.model_fields:
+        raise ValueError(f"stream_key {clean!r} is not a field on schema {schema.__name__}")
+    return clean
+
+
+def clean_text(value: str, name: str, max_len: int | None = None) -> str:
+    """Strip and validate a required non-empty string field with optional max length."""
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be a string")
+    if not (clean := value.strip()):
+        raise ValueError(f"{name} is required")
+    if max_len is not None and len(clean) > max_len:
+        raise ValueError(f"{name} must be <= {max_len} characters")
+    return clean
+
+
+def clean_stream_key(stream_key: str) -> str:
+    """Strip and validate a non-system stream_key identifier."""
+    return validate_identifier(
+        clean_text(stream_key, "stream_key"), field_name="stream_key", disallow_system=True
+    )
+
+
+async def execute_epoch_cutover(
+    ledger: Any,
+    prep: Any,
+    ec: Any,
+    *,
+    raw_stream_key: str,
+    base_subject_id: str | None,
+    error_cls: type[Exception],
+) -> Any:
+    """Append or resume a v1 cutover genesis, flush it, and advance subject epoch via CAS."""
+    cfg = ledger._privacy_cfg
+    should_activate, expected_sk = (
+        await resolve_epoch_activation(
+            cfg[0], ledger.ledger_id, base_subject_id, raw_stream_key, ec
+        )
+        if base_subject_id is not None and cfg is not None
+        else (False, None)
+    )
+    raw_st = raw_stream_key if base_subject_id is not None else None
+    existing = await ledger.get_latest_unverified(raw_stream_key, decrypt=False, by_subject_id=True)
+    if existing is not None:
+        hist = (
+            await ledger.get_history(raw_stream_key, decrypt=False, by_subject_id=True)
+            if isinstance(existing, LedgerEntry) and existing.version == 1
+            else []
+        )
+        if not epoch_cutover_genesis_matches(hist, ec):
+            raise ValueError(f"Target epoch stream {raw_stream_key!r} already exists")
+        genesis = (
+            (await ledger._unprotect_typed(cfg, hist, raw_stream_key))[0]
+            if cfg is not None
+            else hist[0]
+        )
+    else:
+        genesis = await ledger._append_prepared(prep, True, True, raw_st)
+    if not await ledger.flush(stream_keys=[raw_stream_key], by_subject_id=True):
+        raise error_cls(
+            f"Epoch cutover genesis for {raw_stream_key!r} failed to flush to outbox topic"
+        )
+    if should_activate and base_subject_id is not None and cfg is not None:
+        await cfg[0].set_stream_epoch(
+            base_subject_id,
+            ledger.ledger_id,
+            raw_stream_key,
+            expected_stream_key=expected_sk,
+        )
+    return genesis

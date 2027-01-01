@@ -17,6 +17,7 @@ from _fake_dapr import FakeDaprSidecar  # noqa: E402
 from _fake_mongo import DuplicateKeyError, FakeAsyncDatabase  # noqa: E402
 
 from dapr_ledger import (  # noqa: E402
+    CachingSubjectStore,
     DaprStateLedgerStorage,
     DaprStateSubjectStore,
     InMemorySubjectStore,
@@ -813,6 +814,370 @@ class TestFactories(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(pm.store, InMemorySubjectStore)
         with self.assertRaisesRegex(TypeError, "Unsupported LedgerStorage"):
             create_subject_store(object())  # type: ignore[arg-type]
+
+        # Opt-in CachingSubjectStore wiring via factory kwargs.
+        cached_pg = create_subject_store(pg, cache_ttl_seconds=120.0, cache_max_entries=50)
+        self.assertIsInstance(cached_pg, CachingSubjectStore)
+        self.assertEqual(cached_pg.ttl_seconds, 120.0)
+        self.assertEqual(cached_pg.max_entries, 50)
+        cached_mem = create_subject_store(mem, cache_ttl_seconds=60.0)
+        self.assertIsInstance(cached_mem, CachingSubjectStore)
+        cached_pm = create_privacy_manager(
+            mem, key_wrapper=wrapper, cache_ttl_seconds=30.0, cache_max_entries=20
+        )
+        self.assertIsInstance(cached_pm.store, CachingSubjectStore)
+        self.assertEqual(cached_pm.store.ttl_seconds, 30.0)
+        self.assertEqual(cached_pm.store.max_entries, 20)
+
+
+class _SpySubjectStore:
+    def __init__(self, inner: InMemorySubjectStore) -> None:
+        self._inner = inner
+        self.calls: list[str] = []
+        self.last_many: list[str] = []
+        self.hook: Any = None
+        self.closed = False
+        self.indexed = False
+
+    async def ensure_indexes(self) -> None:
+        self.calls.append("ensure_indexes")
+        self.indexed = True
+        await self._inner.ensure_indexes()
+
+    async def close(self) -> None:
+        self.calls.append("close")
+        self.closed = True
+        await self._inner.close()
+
+    async def get_or_create(self, external_id: str, make_record: Any) -> SubjectRecord:
+        self.calls.append("get_or_create")
+        if self.hook is not None:
+            await self.hook()
+        return await self._inner.get_or_create(external_id, make_record)
+
+    async def get_by_external_id(self, external_id: str) -> SubjectRecord | None:
+        self.calls.append("get_by_external_id")
+        if self.hook is not None:
+            await self.hook()
+        return await self._inner.get_by_external_id(external_id)
+
+    async def get_by_subject_id(self, subject_id: str) -> SubjectRecord | None:
+        self.calls.append("get_by_subject_id")
+        if self.hook is not None:
+            await self.hook()
+        return await self._inner.get_by_subject_id(subject_id)
+
+    async def get_many_by_subject_ids(self, subject_ids: Any) -> dict[str, SubjectRecord]:
+        self.calls.append("get_many_by_subject_ids")
+        self.last_many = list(subject_ids)
+        if self.hook is not None:
+            await self.hook()
+        return await self._inner.get_many_by_subject_ids(subject_ids)
+
+    async def set_stream_epoch(
+        self,
+        subject_id: str,
+        ledger_id: str,
+        stream_key: str,
+        *,
+        expected_stream_key: str | None = None,
+    ) -> SubjectRecord:
+        self.calls.append("set_stream_epoch")
+        return await self._inner.set_stream_epoch(
+            subject_id, ledger_id, stream_key, expected_stream_key=expected_stream_key
+        )
+
+    async def rename_external_id(
+        self, old_external_id: str, new_external_id: str
+    ) -> SubjectRecord | None:
+        self.calls.append("rename_external_id")
+        return await self._inner.rename_external_id(old_external_id, new_external_id)
+
+    async def delete_by_external_id(self, external_id: str) -> str | None:
+        self.calls.append("delete_by_external_id")
+        return await self._inner.delete_by_external_id(external_id)
+
+    async def delete_by_subject_id(self, subject_id: str) -> bool:
+        self.calls.append("delete_by_subject_id")
+        return await self._inner.delete_by_subject_id(subject_id)
+
+
+class TestCachingSubjectStore(unittest.IsolatedAsyncioTestCase):
+    async def test_validation(self) -> None:
+        inner = InMemorySubjectStore()
+        with self.assertRaisesRegex(ValueError, "inner store is required"):
+            CachingSubjectStore(None)  # type: ignore[arg-type]
+        for bad_ttl in (None, 0, -1.0, float("nan"), float("inf"), True):
+            with self.assertRaises(ValueError):
+                CachingSubjectStore(inner, ttl_seconds=bad_ttl)  # type: ignore[arg-type]
+        for bad_max in (None, 0, -5, True):
+            with self.assertRaises(ValueError):
+                CachingSubjectStore(inner, max_entries=bad_max)  # type: ignore[arg-type]
+
+    async def test_ttl_no_sliding_refresh_lru_and_negative_caching(self) -> None:
+        now = 100.0
+        inner = InMemorySubjectStore()
+        spy = _SpySubjectStore(inner)
+        async with CachingSubjectStore(
+            spy, ttl_seconds=10.0, max_entries=2, clock=lambda: now
+        ) as cache:
+            await cache.ensure_indexes()
+            self.assertTrue(spy.indexed)
+
+            # Negative lookups are never cached.
+            self.assertIsNone(await cache.get_by_external_id("missing"))
+            self.assertIsNone(await cache.get_by_external_id("missing"))
+            self.assertIsNone(await cache.get_by_subject_id("missing-sid"))
+            self.assertEqual(spy.calls.count("get_by_external_id"), 2)
+            self.assertEqual(spy.calls.count("get_by_subject_id"), 1)
+
+            # get_or_create caches miss and serves fresh hit without calling make_record.
+            a = await cache.get_or_create("alice", lambda: _rec("sid-a", "alice"))
+            spy.calls.clear()
+            made = False
+
+            async def _should_not_run() -> SubjectRecord:
+                nonlocal made
+                made = True
+                return await _rec("sid-x", "alice")
+
+            self.assertEqual(await cache.get_or_create("alice", _should_not_run), a)
+            self.assertFalse(made)
+            self.assertEqual(spy.calls, [])
+
+            # Load-time TTL does not slide when read before expiry.
+            now = 105.0
+            self.assertEqual(await cache.get_by_subject_id("sid-a"), a)
+            self.assertEqual(await cache.get_by_external_id("alice"), a)
+            self.assertEqual(spy.calls, [])
+            now = 110.0
+            self.assertEqual(await cache.get_by_subject_id("sid-a"), a)
+            self.assertEqual(spy.calls, ["get_by_subject_id"])
+
+            # LRU eviction removes oldest entry from both maps.
+            spy.calls.clear()
+            b = await cache.get_or_create("bob", lambda: _rec("sid-b", "bob"))
+            now = 111.0
+            await cache.get_by_external_id("alice")  # touch alice so bob is LRU
+            c = await cache.get_or_create("carol", lambda: _rec("sid-c", "carol"))
+            self.assertEqual(c.subject_id, "sid-c")
+            self.assertNotIn("sid-b", cache._by_sid)
+            self.assertNotIn("bob", cache._ext_to_sid)
+            self.assertIn("sid-a", cache._by_sid)
+            self.assertEqual(b.subject_id, "sid-b")
+
+            # get_many_by_subject_ids: empty, partial miss, full hit, missing not cached.
+            spy.calls.clear()
+            self.assertEqual(await cache.get_many_by_subject_ids([]), {})
+            self.assertEqual(spy.calls, [])
+            got = await cache.get_many_by_subject_ids(["sid-a", "sid-b", "unknown", "sid-a"])
+            self.assertEqual(set(got), {"sid-a", "sid-b"})
+            self.assertEqual(spy.calls, ["get_many_by_subject_ids"])
+            self.assertEqual(spy.last_many, ["sid-b", "unknown"])
+            self.assertNotIn("unknown", cache._by_sid)
+        self.assertTrue(spy.closed)
+
+    async def test_mutations_remote_updates_and_generation_guard(self) -> None:
+        inner = InMemorySubjectStore()
+        spy = _SpySubjectStore(inner)
+        cache = CachingSubjectStore(spy, ttl_seconds=60.0, max_entries=10)
+        a = await cache.get_or_create("alice", lambda: _rec("sid-a", "alice"))
+
+        # set_stream_epoch updates cache; failure evicts stale record.
+        upd = await cache.set_stream_epoch("sid-a", "users", "sid-a.e2")
+        self.assertEqual(upd.active_stream_key("users"), "sid-a.e2")
+        spy.calls.clear()
+        cached_a = await cache.get_by_subject_id("sid-a")
+        assert cached_a is not None
+        self.assertEqual(cached_a.active_stream_key("users"), "sid-a.e2")
+        self.assertEqual(spy.calls, [])
+        with self.assertRaises(PrivacyError):
+            await cache.set_stream_epoch("sid-missing", "users", "sid-missing.e2")
+        cache._store_record(a)
+        with patch.object(inner, "set_stream_epoch", side_effect=PrivacyError("boom")):
+            with self.assertRaises(PrivacyError):
+                await cache.set_stream_epoch("sid-a", "users", "sid-a.e3")
+        self.assertNotIn("sid-a", cache._by_sid)
+
+        # rename_external_id updates cache and handles missing.
+        await cache.get_by_external_id("alice")
+        ren = await cache.rename_external_id("alice", "alice2")
+        assert ren is not None
+        self.assertIsNone(await cache.get_by_external_id("alice"))
+        spy.calls.clear()
+        self.assertEqual(await cache.get_by_external_id("alice2"), ren)
+        self.assertEqual(spy.calls, [])
+        self.assertIsNone(await cache.rename_external_id("missing", "missing2"))
+
+        # delete_by_external_id and delete_by_subject_id evict immediately (incl. missing).
+        self.assertEqual(await cache.delete_by_external_id("alice2"), "sid-a")
+        self.assertNotIn("sid-a", cache._by_sid)
+        self.assertNotIn("alice2", cache._ext_to_sid)
+        self.assertIsNone(await cache.delete_by_external_id("alice2"))
+        b = await cache.get_or_create("bob", lambda: _rec("sid-b", "bob"))
+        self.assertTrue(await cache.delete_by_subject_id(b.subject_id))
+        self.assertNotIn("sid-b", cache._by_sid)
+        self.assertFalse(await cache.delete_by_subject_id(b.subject_id))
+
+        # Remote rename (same sid, new ext) and delete+recreate (same ext, new sid).
+        cache._store_record(await _rec("sid-r1", "ext-old"))
+        cache._store_record(await _rec("sid-r1", "ext-new"))
+        self.assertNotIn("ext-old", cache._ext_to_sid)
+        self.assertEqual(cache._ext_to_sid["ext-new"], "sid-r1")
+        cache._store_record(await _rec("sid-r2", "ext-new"))
+        self.assertNotIn("sid-r1", cache._by_sid)
+        self.assertEqual(cache._ext_to_sid["ext-new"], "sid-r2")
+
+        # Generation guard prevents mid-flight reads from repopulating after clear_cache().
+        cache.clear_cache()
+
+        async def _clear_mid_flight() -> None:
+            cache.clear_cache()
+
+        await inner.get_or_create("carol", lambda: _rec("sid-c", "carol"))
+        spy.hook = _clear_mid_flight
+        await cache.get_by_external_id("carol")
+        self.assertNotIn("sid-c", cache._by_sid)
+        await cache.get_by_subject_id("sid-c")
+        self.assertNotIn("sid-c", cache._by_sid)
+        await cache.get_many_by_subject_ids(["sid-c"])
+        self.assertNotIn("sid-c", cache._by_sid)
+        await cache.get_or_create("dave", lambda: _rec("sid-d", "dave"))
+        self.assertNotIn("sid-d", cache._by_sid)
+
+    async def test_mutation_generation_guard_and_failure_eviction(self) -> None:
+        inner = InMemorySubjectStore()
+        cache = CachingSubjectStore(inner, ttl_seconds=60.0, max_entries=10)
+
+        # 1a. set_stream_epoch racing with mid-flight clear_cache()
+        await cache.get_or_create("alice", lambda: _rec("sid-a", "alice"))
+        orig_set_epoch = inner.set_stream_epoch
+
+        async def _epoch_with_clear(
+            subject_id: str,
+            ledger_id: str,
+            stream_key: str,
+            *,
+            expected_stream_key: str | None = None,
+        ) -> SubjectRecord:
+            rec = await orig_set_epoch(
+                subject_id, ledger_id, stream_key, expected_stream_key=expected_stream_key
+            )
+            cache.clear_cache()
+            return rec
+
+        with patch.object(inner, "set_stream_epoch", side_effect=_epoch_with_clear):
+            upd = await cache.set_stream_epoch("sid-a", "users", "sid-a.e2")
+        self.assertEqual(upd.active_stream_key("users"), "sid-a.e2")
+        self.assertNotIn("sid-a", cache._by_sid)
+        self.assertNotIn("alice", cache._ext_to_sid)
+
+        # 1b. set_stream_epoch racing with mid-flight delete_by_subject_id()
+        await cache.get_by_subject_id("sid-a")
+        self.assertIn("sid-a", cache._by_sid)
+
+        async def _epoch_with_delete(
+            subject_id: str,
+            ledger_id: str,
+            stream_key: str,
+            *,
+            expected_stream_key: str | None = None,
+        ) -> SubjectRecord:
+            rec = await orig_set_epoch(
+                subject_id, ledger_id, stream_key, expected_stream_key=expected_stream_key
+            )
+            self.assertTrue(await cache.delete_by_subject_id(subject_id))
+            return rec
+
+        with patch.object(inner, "set_stream_epoch", side_effect=_epoch_with_delete):
+            upd2 = await cache.set_stream_epoch("sid-a", "users", "sid-a.e3")
+        self.assertEqual(upd2.active_stream_key("users"), "sid-a.e3")
+        self.assertNotIn("sid-a", cache._by_sid)
+        self.assertNotIn("alice", cache._ext_to_sid)
+        self.assertIsNone(await cache.get_by_subject_id("sid-a"))
+
+        # 2a. rename_external_id racing with mid-flight clear_cache()
+        await cache.get_or_create("bob", lambda: _rec("sid-b", "bob"))
+        orig_rename = inner.rename_external_id
+
+        async def _rename_with_clear(old_ext: str, new_ext: str) -> SubjectRecord | None:
+            rec = await orig_rename(old_ext, new_ext)
+            cache.clear_cache()
+            return rec
+
+        with patch.object(inner, "rename_external_id", side_effect=_rename_with_clear):
+            ren = await cache.rename_external_id("bob", "bob2")
+        assert ren is not None
+        self.assertEqual(ren.external_id, "bob2")
+        self.assertNotIn("bob", cache._ext_to_sid)
+        self.assertNotIn("bob2", cache._ext_to_sid)
+        self.assertNotIn("sid-b", cache._by_sid)
+
+        # 2b. rename_external_id racing with overlapping delete_by_external_id()
+        await cache.get_by_external_id("bob2")
+        self.assertIn("bob2", cache._ext_to_sid)
+
+        async def _rename_with_delete(old_ext: str, new_ext: str) -> SubjectRecord | None:
+            rec = await orig_rename(old_ext, new_ext)
+            self.assertEqual(await cache.delete_by_external_id(new_ext), "sid-b")
+            return rec
+
+        with patch.object(inner, "rename_external_id", side_effect=_rename_with_delete):
+            ren2 = await cache.rename_external_id("bob2", "bob3")
+        assert ren2 is not None
+        self.assertEqual(ren2.external_id, "bob3")
+        self.assertNotIn("bob2", cache._ext_to_sid)
+        self.assertNotIn("bob3", cache._ext_to_sid)
+        self.assertNotIn("sid-b", cache._by_sid)
+        self.assertIsNone(await cache.get_by_external_id("bob3"))
+
+        # 3. Backend exceptions preserve original error, evict entries, and bump _generation by 2.
+        await cache.get_or_create("u1", lambda: _rec("sid-1", "u1"))
+        gen = cache._generation
+        err1 = RuntimeError("epoch fail")
+        with patch.object(inner, "set_stream_epoch", side_effect=err1):
+            with self.assertRaises(RuntimeError) as ctx1:
+                await cache.set_stream_epoch("sid-1", "users", "sid-1.e2")
+        self.assertIs(ctx1.exception, err1)
+        self.assertNotIn("sid-1", cache._by_sid)
+        self.assertNotIn("u1", cache._ext_to_sid)
+        self.assertEqual(cache._generation, gen + 2)
+
+        await cache.get_or_create("u-old", lambda: _rec("sid-old", "u-old"))
+        await cache.get_or_create("u-new", lambda: _rec("sid-new", "u-new"))
+        gen = cache._generation
+        err2 = RuntimeError("rename fail")
+        with patch.object(inner, "rename_external_id", side_effect=err2):
+            with self.assertRaises(RuntimeError) as ctx2:
+                await cache.rename_external_id("u-old", "u-new")
+        self.assertIs(ctx2.exception, err2)
+        self.assertNotIn("sid-old", cache._by_sid)
+        self.assertNotIn("u-old", cache._ext_to_sid)
+        self.assertNotIn("sid-new", cache._by_sid)
+        self.assertNotIn("u-new", cache._ext_to_sid)
+        self.assertEqual(cache._generation, gen + 2)
+
+        await cache.get_or_create("u-de", lambda: _rec("sid-de", "u-de"))
+        gen = cache._generation
+        err3 = RuntimeError("delete ext fail")
+        with patch.object(inner, "delete_by_external_id", side_effect=err3):
+            with self.assertRaises(RuntimeError) as ctx3:
+                await cache.delete_by_external_id("u-de")
+        self.assertIs(ctx3.exception, err3)
+        self.assertNotIn("sid-de", cache._by_sid)
+        self.assertNotIn("u-de", cache._ext_to_sid)
+        self.assertEqual(cache._generation, gen + 2)
+
+        await cache.get_or_create("u-ds", lambda: _rec("sid-ds", "u-ds"))
+        gen = cache._generation
+        err4 = RuntimeError("delete sid fail")
+        with patch.object(inner, "delete_by_subject_id", side_effect=err4):
+            with self.assertRaises(RuntimeError) as ctx4:
+                await cache.delete_by_subject_id("sid-ds")
+        self.assertIs(ctx4.exception, err4)
+        self.assertNotIn("sid-ds", cache._by_sid)
+        self.assertNotIn("u-ds", cache._ext_to_sid)
+        self.assertEqual(cache._generation, gen + 2)
 
 
 if __name__ == "__main__":

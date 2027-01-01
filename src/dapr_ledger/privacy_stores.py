@@ -31,10 +31,12 @@ from dapr_ledger.privacy import (
     SubjectRecord,
     SubjectStore,
 )
+from dapr_ledger.privacy_cache import CachingSubjectStore as CachingSubjectStore
 from dapr_ledger.storage import LedgerStorage
 from dapr_ledger.testing import InMemoryLedgerStorage
 
 __all__ = [
+    "CachingSubjectStore",
     "DaprStateSubjectStore",
     "MongoSubjectStore",
     "PostgresSubjectStore",
@@ -822,21 +824,47 @@ class DaprStateSubjectStore(DaprClientMixin):
         )
 
 
-def create_subject_store(storage: LedgerStorage, **kwargs: Any) -> SubjectStore:
+def create_subject_store(
+    storage: LedgerStorage,
+    *,
+    cache_ttl_seconds: float | None = None,
+    cache_max_entries: int = 10_000,
+    **kwargs: Any,
+) -> SubjectStore:
     """Create a SubjectStore matching the given LedgerStorage backend."""
+    store: SubjectStore
     if isinstance(storage, PostgresLedgerStorage):
-        return PostgresSubjectStore(storage, **kwargs)
-    if isinstance(storage, MongoLedgerStorage):
-        return MongoSubjectStore(storage, **kwargs)
-    if isinstance(storage, DaprStateLedgerStorage):
-        return DaprStateSubjectStore(storage, **kwargs)
-    if isinstance(storage, InMemoryLedgerStorage):
-        return InMemorySubjectStore()
-    raise TypeError(f"Unsupported LedgerStorage type: {type(storage).__name__}")
+        store = PostgresSubjectStore(storage, **kwargs)
+    elif isinstance(storage, MongoLedgerStorage):
+        store = MongoSubjectStore(storage, **kwargs)
+    elif isinstance(storage, DaprStateLedgerStorage):
+        store = DaprStateSubjectStore(storage, **kwargs)
+    elif isinstance(storage, InMemoryLedgerStorage):
+        store = InMemorySubjectStore()
+    else:
+        raise TypeError(f"Unsupported LedgerStorage type: {type(storage).__name__}")
+    if cache_ttl_seconds is not None:
+        return CachingSubjectStore(
+            store, ttl_seconds=cache_ttl_seconds, max_entries=cache_max_entries
+        )
+    return store
 
 
 def create_privacy_manager(
-    storage: LedgerStorage, *, key_wrapper: KeyWrapper, **kwargs: Any
+    storage: LedgerStorage,
+    *,
+    key_wrapper: KeyWrapper,
+    cache_ttl_seconds: float | None = None,
+    cache_max_entries: int = 10_000,
+    **kwargs: Any,
 ) -> PrivacyManager:
     """Create a PrivacyManager backed by a SubjectStore matching the LedgerStorage backend."""
-    return PrivacyManager(create_subject_store(storage, **kwargs), key_wrapper=key_wrapper)
+    return PrivacyManager(
+        create_subject_store(
+            storage,
+            cache_ttl_seconds=cache_ttl_seconds,
+            cache_max_entries=cache_max_entries,
+            **kwargs,
+        ),
+        key_wrapper=key_wrapper,
+    )

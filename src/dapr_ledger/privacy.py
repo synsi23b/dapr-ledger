@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
-import json
 import logging
 import os
 import re
@@ -12,21 +10,75 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Literal, Protocol, cast
 
-from cryptography.exceptions import InvalidTag
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.keywrap import InvalidUnwrap, aes_key_unwrap, aes_key_wrap
 
+from dapr_ledger._privacy_codec import (
+    _NONCE_SIZE as _NONCE_SIZE,
+)
+from dapr_ledger._privacy_codec import (
+    _TAG_SIZE as _TAG_SIZE,
+)
+from dapr_ledger._privacy_codec import (
+    _TEXT_TOKEN_PREFIX as _TEXT_TOKEN_PREFIX,
+)
+from dapr_ledger._privacy_codec import (
+    _aad_bytes as _aad_bytes,
+)
+from dapr_ledger._privacy_codec import (
+    _apply_env as _apply_env,
+)
+from dapr_ledger._privacy_codec import (
+    _collect_tokens as _collect_tokens,
+)
+from dapr_ledger._privacy_codec import (
+    _dec_tok as _dec_tok,
+)
+from dapr_ledger._privacy_codec import (
+    _enc_fields as _enc_fields,
+)
+from dapr_ledger._privacy_codec import (
+    _enc_json as _enc_json,
+)
+from dapr_ledger._privacy_codec import (
+    _enc_pl as _enc_pl,
+)
+from dapr_ledger._privacy_codec import (
+    _enc_tok as _enc_tok,
+)
+from dapr_ledger._privacy_codec import (
+    _join_aad as _join_aad,
+)
+from dapr_ledger._privacy_codec import (
+    _normalize_encrypt_fields as _normalize_encrypt_fields,
+)
+from dapr_ledger._privacy_codec import (
+    _set_cloned,
+)
+from dapr_ledger._privacy_codec import (
+    _split_token as _split_token,
+)
+from dapr_ledger._privacy_codec import (
+    _Tok as _Tok,
+)
+from dapr_ledger._privacy_codec import (
+    is_encrypted_token as is_encrypted_token,
+)
+from dapr_ledger._privacy_codec import (
+    parse_token_subject_id as parse_token_subject_id,
+)
 from dapr_ledger.errors import PrivacyError
-from dapr_ledger.models import MAX_NOTES_LENGTH, validate_identifier
+from dapr_ledger.models import (
+    MAX_NOTES_LENGTH,
+    LedgerEntryData,
+    StoredLedgerEntry,
+    validate_identifier,
+)
+from dapr_ledger.storage import StoredEntry, normalize_stored_entry_mapping
 
 logger = logging.getLogger(__name__)
 
 _DEK_SIZE = 32
-_NONCE_SIZE = 12
-_TAG_SIZE = 16
 _KW_PREFIX = b"kw:v1:"
-_TEXT_TOKEN_PREFIX = "enc:v1:"  # noqa: S105
-_JSON_TOKEN_PREFIX = "enc:v1j:"  # noqa: S105
 _KEY_ID_RE = re.compile(r"\A[A-Za-z0-9._-]{1,64}\Z")
 _EPOCH_RE = re.compile(r"\A(.+)\.e([2-9]|[1-9][0-9]+)\Z")
 _SUBJECT_MODES = ("auto", "actor", "stream")
@@ -35,7 +87,6 @@ _SHREDDED = object()
 
 SubjectMode = Literal["auto", "actor", "stream"]
 ResolvedSubject = Literal["actor", "stream"]
-_Tok = tuple[str, str, str]
 _AnyMap = Mapping[str, Any]
 _Cache = dict[str, bytes]
 _Aad = str | bytes | None
@@ -53,53 +104,15 @@ def parse_epoch_subject_id(stream_key: str) -> str:
     return m.group(1) if (m := _EPOCH_RE.fullmatch(stream_key)) is not None else stream_key
 
 
+def _epoch_num(base_subject_id: str, key: str) -> int:
+    m = _EPOCH_RE.fullmatch(key)
+    return int(m.group(2)) if m is not None and m.group(1) == base_subject_id else 1
+
+
 def next_epoch_stream_key(base_subject_id: str, *existing_keys: str) -> str:
     """Return the next epoch key <base_subject_id>.e<N> strictly after all existing_keys."""
-    epochs = [
-        int(m.group(2))
-        for k in existing_keys
-        if parse_epoch_subject_id(k) == base_subject_id and (m := _EPOCH_RE.fullmatch(k))
-    ]
+    epochs = [_epoch_num(base_subject_id, k) for k in existing_keys]
     return f"{base_subject_id}.e{max(epochs, default=1) + 1}"
-
-
-def _split_token(token: Any) -> _Tok | None:
-    if not isinstance(token, str):
-        return None
-    for prefix in (_TEXT_TOKEN_PREFIX, _JSON_TOKEN_PREFIX):
-        if token.startswith(prefix):
-            parts = token[len(prefix) :].split(":")
-            return (prefix, parts[0], parts[1]) if len(parts) == 2 and all(parts) else None
-    return None
-
-
-def parse_token_subject_id(token: Any) -> str | None:
-    """Return the embedded subject_id for a valid enc:v1:/enc:v1j: token string, else None."""
-    return None if (p := _split_token(token)) is None else p[1]
-
-
-def is_encrypted_token(value: Any) -> bool:
-    """Return True when value matches the enc:v1: or enc:v1j: ciphertext token syntax."""
-    return parse_token_subject_id(value) is not None
-
-
-def _normalize_encrypt_fields(fields: Sequence[str]) -> tuple[str, ...]:
-    if isinstance(fields, (str, bytes, bytearray)) or not isinstance(fields, Sequence):
-        raise ValueError("encrypt_fields must be a sequence of field path strings")
-    result: dict[str, None] = {}
-    for item in fields:
-        if not isinstance(item, str) or item != item.strip() or not all(item.split(".")):
-            raise ValueError(f"Invalid encrypt_fields path: {item!r}")
-        result[item] = None
-    ordered = sorted(result)
-    for i, a in enumerate(ordered):
-        prefix = a + "."
-        for b in ordered[i + 1 :]:
-            if b.startswith(prefix):
-                raise ValueError(f"Overlapping encrypt_fields paths: {a!r} and {b!r}")
-            if not b.startswith(a):
-                break
-    return tuple(result)
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,6 +130,30 @@ class SubjectRecord:
     def active_stream_key(self, ledger_id: str) -> str:
         """Return the active stored stream key for ledger_id (base subject_id by default)."""
         return self.stream_epochs.get(ledger_id, self.subject_id)
+
+    def epoch_stream_keys(self, ledger_id: str) -> tuple[str, ...]:
+        """Return stored stream keys for ledger_id in oldest-to-newest epoch order."""
+        active = self.active_stream_key(ledger_id)
+        if active == self.subject_id:
+            return (self.subject_id,)
+        if (m := _EPOCH_RE.fullmatch(active)) is not None and m.group(1) == self.subject_id:
+            return (
+                self.subject_id,
+                *(f"{self.subject_id}.e{i}" for i in range(2, int(m.group(2)) + 1)),
+            )
+        return (self.subject_id, active)
+
+
+def normalize_raw_entry(raw: StoredEntry | Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize a StoredLedgerEntry, LedgerEntryData, or raw DB doc into canonical keys."""
+    if isinstance(raw, (StoredLedgerEntry, LedgerEntryData)):
+        return raw.model_dump(mode="json")
+    if not isinstance(raw, Mapping):
+        raise TypeError(f"Expected StoredEntry or mapping, got {type(raw).__name__}")
+    doc = normalize_stored_entry_mapping(raw)
+    if doc.get("corrupted_duplicate_alias"):
+        raise ValueError("Raw entry contains both compact and canonical key aliases")
+    return doc
 
 
 _RecMap = Mapping[str, SubjectRecord]
@@ -400,105 +437,6 @@ class InMemorySubjectStore:
                 return False
             self._by_ext.pop(rec.external_id, None)
             return True
-
-
-def _aad_bytes(aad: str | bytes | None) -> bytes | None:
-    return aad.encode("utf-8") if isinstance(aad, str) else aad
-
-
-def _join_aad(base: str | None, suffix: str) -> bytes | None:
-    return None if base is None else f"{base}{suffix}".encode()
-
-
-def _enc_tok(prefix: str, sid: str, dek: bytes, raw: bytes, aad: bytes | None) -> str:
-    nonce = os.urandom(_NONCE_SIZE)
-    body = base64.urlsafe_b64encode(nonce + AESGCM(dek).encrypt(nonce, raw, aad)).rstrip(b"=")
-    return f"{prefix}{sid}:{body.decode('ascii')}"
-
-
-def _enc_json(sid: str, dek: bytes, value: Any, aad: bytes | None) -> str:
-    raw = json.dumps(value, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode(
-        "utf-8"
-    )
-    return _enc_tok(_JSON_TOKEN_PREFIX, sid, dek, raw, aad)
-
-
-def _dec_tok(parsed: _Tok, dek: bytes, aad: bytes | None, text_only: bool) -> Any:
-    prefix, _, body = parsed
-    if text_only and prefix != _TEXT_TOKEN_PREFIX:
-        raise PrivacyError("Expected enc:v1: text token")
-    try:
-        raw = base64.b64decode(body + "=" * (-len(body) % 4), altchars=b"-_", validate=True)
-        if len(raw) < _NONCE_SIZE + _TAG_SIZE:
-            raise PrivacyError("Ciphertext token is truncated")
-        text = AESGCM(dek).decrypt(raw[:_NONCE_SIZE], raw[_NONCE_SIZE:], aad).decode("utf-8")
-        return text if prefix == _TEXT_TOKEN_PREFIX else json.loads(text)
-    except (InvalidTag, ValueError, RecursionError) as exc:
-        raise PrivacyError("Failed to decrypt privacy token") from exc
-
-
-def _enc_pl(sid: str, dek: bytes, pl: _AnyMap, aad: bytes | None) -> dict[str, Any]:
-    tok = _enc_json(sid, dek, {k: v for k, v in pl.items() if k != "epoch_cutover"}, aad)
-    return (
-        {"_enc": tok, "epoch_cutover": pl["epoch_cutover"]}
-        if "epoch_cutover" in pl
-        else {"_enc": tok}
-    )
-
-
-def _apply_env(env: dict[str, Any], val: Any, shredded: bool, redacted: Any) -> Any:
-    has_cut = "epoch_cutover" in env
-    if shredded:
-        return {"_enc": redacted, "epoch_cutover": env["epoch_cutover"]} if has_cut else redacted
-    return (
-        {**val, "epoch_cutover": env["epoch_cutover"]} if has_cut and isinstance(val, dict) else val
-    )
-
-
-def _walk_parent(root: _AnyMap, segs: list[str], *, strict: bool, path: str = "") -> Any:
-    cur: Any = root
-    for idx, seg in enumerate(segs[:-1]):
-        if not isinstance(cur, Mapping) or seg not in cur or cur[seg] is None:
-            return None
-        if strict and not isinstance(cur[seg], dict):
-            raise ValueError(
-                f"Path {path!r} intermediate {'.'.join(segs[: idx + 1])!r} is not a dict"
-            )
-        cur = cur[seg]
-    return (
-        cur if isinstance(cur, Mapping) and segs[-1] in cur and cur[segs[-1]] is not None else None
-    )
-
-
-def _set_cloned(clones: dict[tuple[str, ...], dict[str, Any]], segs: list[str], val: Any) -> None:
-    par = clones[()]
-    for idx, seg in enumerate(segs[:-1]):
-        pref = tuple(segs[: idx + 1])
-        if pref not in clones:
-            par[seg] = clones[pref] = dict(par[seg])
-        par = clones[pref]
-    par[segs[-1]] = val
-
-
-def _collect_tokens(data: _AnyMap, fields: Sequence[str]) -> list[tuple[str, _Tok]]:
-    out: list[tuple[str, _Tok]] = []
-    for path in fields:
-        segs = path.split(".")
-        par = _walk_parent(data, segs, strict=False)
-        if par is not None and (tok := _split_token(par[segs[-1]])) is not None:
-            out.append((path, tok))
-    return out
-
-
-def _enc_fields(
-    sid: str, dek: bytes, data: _AnyMap, fields: Sequence[str], base: str | None
-) -> dict[str, Any]:
-    clones: dict[tuple[str, ...], dict[str, Any]] = {(): dict(data)}
-    for path in fields:
-        segs = path.split(".")
-        if (par := _walk_parent(clones[()], segs, strict=True, path=path)) is not None:
-            _set_cloned(clones, segs, _enc_json(sid, dek, par[segs[-1]], _join_aad(base, path)))
-    return clones[()]
 
 
 def _collect_sids(policy: PrivacyPolicy, docs: Sequence[_AnyMap]) -> set[str]:
@@ -841,10 +779,24 @@ class PrivacyManager:
         stream_key_field: str,
         docs: Sequence[Mapping[str, Any]],
         tolerant: bool = False,
+        prefetched_records: _RecMap | None = None,
+        require_stream_key: bool = False,
     ) -> list[UnprotectedEntry]:
         """Batch-unprotect stored entries using one bulk SubjectStore lookup."""
+        if (
+            require_stream_key
+            and policy.bind_aad
+            and any(not isinstance(d.get("stream_key"), str) or not d["stream_key"] for d in docs)
+        ):
+            raise ValueError("stream_key (or 'sk') is required when privacy bind_aad=True")
         p, sids = policy, _collect_sids(policy, docs)
-        recs = await self._store.get_many_by_subject_ids(sids) if sids else {}
+        recs: dict[str, SubjectRecord] = (
+            {s: prefetched_records[s] for s in sids if s in prefetched_records}
+            if prefetched_records
+            else {}
+        )
+        if missing := sids - recs.keys():
+            recs.update(await self._store.get_many_by_subject_ids(missing))
         cache: _Cache = {}
         ap = f"dapr-ledger:v1:{app_id}:{ledger_id}:" if p.bind_aad else None
         out: list[UnprotectedEntry] = []
@@ -932,11 +884,14 @@ async def resolve_cutover_stream_key(
         bs = parse_epoch_subject_id(old_stream_key)
         if (rec := await privacy.store.get_by_subject_id(bs)) is None:
             raise PrivacyError(f"Cannot cut over erased or unknown subject {bs!r}")
+        active = rec.active_stream_key(ledger_id)
         if new_stream_key is None:
-            return next_epoch_stream_key(bs, old_stream_key, rec.active_stream_key(ledger_id)), bs
+            return next_epoch_stream_key(bs, old_stream_key, active), bs
         clean = validate_identifier(new_stream_key, field_name="stream_key", disallow_system=True)
         if parse_epoch_subject_id(clean) != bs or clean == bs:
             raise ValueError(f"Cutover key {clean!r} must be an epoch key for {bs!r}")
+        if _epoch_num(bs, clean) < max(_epoch_num(bs, old_stream_key) + 1, _epoch_num(bs, active)):
+            raise ValueError(f"Cannot activate epoch {clean!r}: must advance past {active!r}")
         return clean, bs
     if new_stream_key is None:
         raise ValueError("new_stream_key is required for non-pseudonymized ledgers")
