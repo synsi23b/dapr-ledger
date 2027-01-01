@@ -12,12 +12,17 @@ from dapr_ledger.allowlist import AllowlistPolicy
 from dapr_ledger.azure_blob import AzureBlobCheckpointStorage
 from dapr_ledger.checkpoint import CheckpointReceiver
 from dapr_ledger.dapr_state import DaprStateCheckpointStorage
-from dapr_ledger.errors import StorageUnavailableError
+from dapr_ledger.errors import PreconditionFailedError, PrivacyError, StorageUnavailableError
 from dapr_ledger.file_storage import FileCheckpointStorage
 from dapr_ledger.ledger import Ledger
 from dapr_ledger.models import AllowlistConfig, AppAllowlistEntry
-from dapr_ledger.privacy import NoopKeyWrapper, PrivacyManager, PrivacyPolicy
-from dapr_ledger.privacy_stores import InMemorySubjectStore
+from dapr_ledger.privacy import InMemorySubjectStore, NoopKeyWrapper, PrivacyManager, PrivacyPolicy
+from dapr_ledger.privacy_stores import (
+    DaprStateSubjectStore,
+    PostgresSubjectStore,
+    _dec_dapr,
+    _delete_op,
+)
 from dapr_ledger.reference.config import ReferenceConfig, insecure_settings
 from dapr_ledger.signing import LocalPemKeyResolver, LocalSigner
 from dapr_ledger.testing import (
@@ -301,3 +306,152 @@ class TestFinding3LedgerVerifyAllDecrypt(unittest.IsolatedAsyncioTestCase):
             wiped = await ledger.verify_all(decrypt=True)
             wiped_by_key = {s.stream_key: s for s in wiped}
             self.assertEqual(wiped_by_key[ok_s.stream_key].status, "tampered")
+
+
+class _CasStateHttp:
+    def __init__(self) -> None:
+        self.items: dict[str, tuple[Any, str]] = {}
+        self.tx_calls: list[list[dict[str, Any]]] = []
+        self.before_tx: Any = None
+        self.seq = 0
+
+    def _next_etag(self) -> str:
+        self.seq += 1
+        return f"e{self.seq}"
+
+    async def state_get(self, _store: str, key: str, **_kw: Any) -> tuple[Any, str | None]:
+        return self.items.get(key, (None, None))
+
+    async def state_transaction(self, _store: str, ops: list[dict[str, Any]], **_kw: Any) -> None:
+        self.tx_calls.append(ops)
+        if self.before_tx is not None:
+            hook = self.before_tx
+            self.before_tx = None
+            hook(self)
+        for op in ops:
+            req = op["request"]
+            key = req["key"]
+            if "etag" in req:
+                cur = self.items.get(key)
+                if cur is None or cur[1] != req["etag"]:
+                    raise PreconditionFailedError(f"etag mismatch for {key}")
+        for op in ops:
+            key = op["request"]["key"]
+            if op["operation"] == "delete":
+                self.items.pop(key, None)
+            else:
+                self.items[key] = (op["request"]["value"], self._next_etag())
+
+
+class TestFinding4DaprStateSubjectStore(unittest.IsolatedAsyncioTestCase):
+    async def test_delete_op_sets_first_write_strong_options_with_etag(self) -> None:
+        self.assertEqual(_delete_op("k"), {"operation": "delete", "request": {"key": "k"}})
+        self.assertEqual(
+            _delete_op("k", "e1"),
+            {
+                "operation": "delete",
+                "request": {
+                    "key": "k",
+                    "etag": "e1",
+                    "options": {"concurrency": "first-write", "consistency": "strong"},
+                },
+            },
+        )
+
+    async def test_delete_by_subject_id_retries_on_concurrent_rename(self) -> None:
+        http = _CasStateHttp()
+        store = DaprStateSubjectStore(store_name="statestore", http=http)  # type: ignore[arg-type]
+        ext1_k = store._ext_key("alice")
+        ext2_k = store._ext_key("alice-new")
+        id_k = store._id_key("sid-1")
+        http.items[ext1_k] = ({"subject_id": "sid-1"}, "e1")
+        http.items[id_k] = (
+            {"external_id": "alice", "wrapped_dek": "YWJj", "stream_epochs": {}},
+            "e1",
+        )
+
+        def _race_rename(h: _CasStateHttp) -> None:
+            h.items.pop(ext1_k)
+            h.items[ext2_k] = ({"subject_id": "sid-1"}, "e2")
+            h.items[id_k] = (
+                {"external_id": "alice-new", "wrapped_dek": "YWJj", "stream_epochs": {}},
+                "e2",
+            )
+
+        http.before_tx = _race_rename
+        self.assertTrue(await store.delete_by_subject_id("sid-1"))
+        self.assertEqual(http.items, {})
+        self.assertEqual(len(http.tx_calls), 2)
+        self.assertFalse(await store.delete_by_subject_id("sid-1"))
+
+    async def test_delete_by_external_id_retries_on_recreate_and_exhausts_retries(self) -> None:
+        http = _CasStateHttp()
+        store = DaprStateSubjectStore(store_name="statestore", http=http)  # type: ignore[arg-type]
+        ext_k = store._ext_key("bob")
+        id1_k = store._id_key("sid-1")
+        id2_k = store._id_key("sid-2")
+        http.items[ext_k] = ({"subject_id": "sid-1"}, "e1")
+        http.items[id1_k] = (
+            {"external_id": "bob", "wrapped_dek": "YWJj", "stream_epochs": {}},
+            "e1",
+        )
+
+        def _race_recreate(h: _CasStateHttp) -> None:
+            h.items.pop(id1_k)
+            h.items[ext_k] = ({"subject_id": "sid-2"}, "e2")
+            h.items[id2_k] = (
+                {"external_id": "bob", "wrapped_dek": "ZGVm", "stream_epochs": {}},
+                "e2",
+            )
+
+        http.before_tx = _race_recreate
+        self.assertEqual(await store.delete_by_external_id("bob"), "sid-2")
+        self.assertEqual(http.items, {})
+        self.assertIsNone(await store.delete_by_external_id("bob"))
+
+        # Exhausted retries raise StorageUnavailableError on both delete methods.
+        http.items[ext_k] = ({"subject_id": "sid-3"}, "e1")
+        http.items[id1_k] = (
+            {"external_id": "bob", "wrapped_dek": "YWJj", "stream_epochs": {}},
+            "e1",
+        )
+        with mock.patch.object(
+            http, "state_transaction", side_effect=PreconditionFailedError("conflict")
+        ):
+            with self.assertRaises(StorageUnavailableError):
+                await store.delete_by_external_id("bob")
+            http.items[id1_k] = (
+                {"external_id": "bob", "wrapped_dek": "YWJj", "stream_epochs": {}},
+                "e1",
+            )
+            with self.assertRaises(StorageUnavailableError):
+                await store.delete_by_subject_id("sid-1")
+
+    async def test_corrupted_dapr_records_raise_privacy_error_and_pg_bool_rejected(self) -> None:
+        for bad in (
+            {"external_id": 123, "wrapped_dek": "YWJj"},
+            {"external_id": "a", "wrapped_dek": 123},
+            {"external_id": "a", "wrapped_dek": "YWJj", "stream_epochs": "bad"},
+            {"external_id": "a", "wrapped_dek": "!!!not-base64!!!"},
+            {},
+        ):
+            with self.assertRaises(PrivacyError):
+                _dec_dapr("sid-1", bad)
+
+        http = _CasStateHttp()
+        store = DaprStateSubjectStore(store_name="statestore", http=http)  # type: ignore[arg-type]
+        ext_k = store._ext_key("bad")
+        id_k = store._id_key("sid-bad")
+        http.items[ext_k] = ({"subject_id": 999}, "e1")
+        http.items[id_k] = ({"external_id": 999}, "e1")
+        with self.assertRaises(PrivacyError):
+            await store.get_by_external_id("bad")
+        with self.assertRaises(PrivacyError):
+            await store.delete_by_external_id("bad")
+        with self.assertRaises(PrivacyError):
+            await store.delete_by_subject_id("sid-bad")
+
+        with self.assertRaises(ValueError):
+            PostgresSubjectStore(conninfo="postgresql://localhost/db", min_size=True)
+        with self.assertRaises(ValueError):
+            PostgresSubjectStore(conninfo="postgresql://localhost/db", max_size=False)

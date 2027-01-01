@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
 import hashlib
 import json
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
@@ -10,6 +11,7 @@ from typing import Any, Self
 
 import httpx2
 
+from dapr_ledger._internal import validate_pos_int
 from dapr_ledger.dapr_http import (
     ENV_API_TOKEN,
     ApiTokenArg,
@@ -18,7 +20,7 @@ from dapr_ledger.dapr_http import (
     first_write_item,
 )
 from dapr_ledger.dapr_state import DEFAULT_KEY_PREFIX, DaprStateLedgerStorage
-from dapr_ledger.errors import PreconditionFailedError, PrivacyError
+from dapr_ledger.errors import PreconditionFailedError, PrivacyError, StorageUnavailableError
 from dapr_ledger.models import validate_identifier
 from dapr_ledger.mongo import MongoLedgerStorage, _require_duplicate_key_error
 from dapr_ledger.postgres import PostgresLedgerStorage, _require_psycopg, _validate_pg_ident
@@ -109,12 +111,24 @@ def _enc_dapr(external_id: str, rec: SubjectRecord) -> dict[str, Any]:
 
 
 def _dec_dapr(subject_id: str, raw: Mapping[str, Any]) -> SubjectRecord:
-    return SubjectRecord(
-        subject_id,
-        str(raw["external_id"]),
-        base64.b64decode(raw["wrapped_dek"].encode("ascii")),
-        dict(raw.get("stream_epochs") or {}),
-    )
+    try:
+        ext_id = raw["external_id"]
+        if not isinstance(ext_id, str) or not ext_id:
+            raise TypeError("external_id must be a non-empty string")
+        raw_dek = raw["wrapped_dek"]
+        if not isinstance(raw_dek, str):
+            raise TypeError("wrapped_dek must be a base64 string")
+        epochs_raw = raw.get("stream_epochs") or {}
+        if not isinstance(epochs_raw, Mapping):
+            raise TypeError("stream_epochs must be a mapping")
+        return SubjectRecord(
+            subject_id,
+            ext_id,
+            base64.b64decode(raw_dek.encode("ascii"), validate=True),
+            dict(epochs_raw),
+        )
+    except (KeyError, TypeError, ValueError, binascii.Error) as exc:
+        raise PrivacyError(f"Corrupted subject record for {subject_id!r}: {exc}") from exc
 
 
 def _upsert_op(key: str, value: Any, etag: str | None = None) -> dict[str, Any]:
@@ -122,7 +136,15 @@ def _upsert_op(key: str, value: Any, etag: str | None = None) -> dict[str, Any]:
 
 
 def _delete_op(key: str, etag: str | None = None) -> dict[str, Any]:
-    req: dict[str, Any] = {"key": key} if etag is None else {"key": key, "etag": etag}
+    req: dict[str, Any] = (
+        {"key": key}
+        if etag is None
+        else {
+            "key": key,
+            "etag": etag,
+            "options": {"concurrency": "first-write", "consistency": "strong"},
+        }
+    )
     return {"operation": "delete", "request": req}
 
 
@@ -152,7 +174,9 @@ class PostgresSubjectStore:
         else:
             if pool is None and (not conninfo or not conninfo.strip()):
                 raise ValueError("Either storage, conninfo, or pool is required")
-            if min_size < 1 or max_size < min_size:
+            validate_pos_int("min_size", min_size)
+            validate_pos_int("max_size", max_size)
+            if max_size < min_size:
                 raise ValueError("Pool sizes must satisfy 1 <= min_size <= max_size")
             sch, pfx, tbl = _pg_idents(schema, table_prefix)
             self._storage = None
@@ -588,7 +612,13 @@ class DaprStateSubjectStore(DaprClientMixin):
 
     async def get_by_external_id(self, external_id: str) -> SubjectRecord | None:
         ext_val, _ = await self._get(self._ext_key(external_id))
-        return None if ext_val is None else await self.get_by_subject_id(str(ext_val["subject_id"]))
+        if ext_val is None:
+            return None
+        if not isinstance(ext_val, Mapping) or not isinstance(
+            sid := ext_val.get("subject_id"), str
+        ):
+            raise PrivacyError(f"Corrupted subject index for {external_id!r}")
+        return await self.get_by_subject_id(sid)
 
     async def get_by_subject_id(self, subject_id: str) -> SubjectRecord | None:
         id_val, _ = await self._get(self._id_key(subject_id))
@@ -662,22 +692,57 @@ class DaprStateSubjectStore(DaprClientMixin):
 
     async def delete_by_external_id(self, external_id: str) -> str | None:
         ext_key = self._ext_key(external_id)
-        ext_val, _ = await self._get(ext_key)
-        if ext_val is None:
-            return None
-        sid = str(ext_val["subject_id"])
-        ops = [_delete_op(ext_key), _delete_op(self._id_key(sid))]
-        await self._http.state_transaction(self.store_name, ops, metadata=self._meta)
-        return sid
+        for attempt in range(_MAX_CAS_ATTEMPTS):
+            ext_val, ext_etag = await self._get(ext_key)
+            if ext_val is None:
+                return None
+            if not isinstance(ext_val, Mapping) or not isinstance(
+                sid := ext_val.get("subject_id"), str
+            ):
+                raise PrivacyError(f"Corrupted subject index for {external_id!r}")
+            id_key = self._id_key(sid)
+            id_val, id_etag = await self._get(id_key)
+            ops = [_delete_op(ext_key, ext_etag)]
+            if isinstance(id_val, Mapping) and id_val.get("external_id") == external_id:
+                ops.append(_delete_op(id_key, id_etag))
+            try:
+                await self._http.state_transaction(self.store_name, ops, metadata=self._meta)
+                return sid
+            except PreconditionFailedError as exc:
+                if attempt == _MAX_CAS_ATTEMPTS - 1:
+                    raise StorageUnavailableError(
+                        f"Subject {external_id!r} delete exhausted CAS retries"
+                    ) from exc
+        raise StorageUnavailableError(  # pragma: no cover
+            f"Subject {external_id!r} delete exhausted CAS retries"
+        )
 
     async def delete_by_subject_id(self, subject_id: str) -> bool:
         id_key = self._id_key(subject_id)
-        id_val, _ = await self._get(id_key)
-        if id_val is None:
-            return False
-        ops = [_delete_op(self._ext_key(str(id_val["external_id"]))), _delete_op(id_key)]
-        await self._http.state_transaction(self.store_name, ops, metadata=self._meta)
-        return True
+        for attempt in range(_MAX_CAS_ATTEMPTS):
+            id_val, id_etag = await self._get(id_key)
+            if id_val is None:
+                return False
+            if not isinstance(id_val, Mapping) or not isinstance(
+                ext_id := id_val.get("external_id"), str
+            ):
+                raise PrivacyError(f"Corrupted subject record for {subject_id!r}")
+            ext_key = self._ext_key(ext_id)
+            ext_val, ext_etag = await self._get(ext_key)
+            ops = [_delete_op(id_key, id_etag)]
+            if isinstance(ext_val, Mapping) and ext_val.get("subject_id") == subject_id:
+                ops.insert(0, _delete_op(ext_key, ext_etag))
+            try:
+                await self._http.state_transaction(self.store_name, ops, metadata=self._meta)
+                return True
+            except PreconditionFailedError as exc:
+                if attempt == _MAX_CAS_ATTEMPTS - 1:
+                    raise StorageUnavailableError(
+                        f"Subject {subject_id!r} delete exhausted CAS retries"
+                    ) from exc
+        raise StorageUnavailableError(  # pragma: no cover
+            f"Subject {subject_id!r} delete exhausted CAS retries"
+        )
 
 
 def create_subject_store(storage: LedgerStorage, **kwargs: Any) -> SubjectStore:
