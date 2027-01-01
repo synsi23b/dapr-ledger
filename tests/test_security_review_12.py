@@ -21,7 +21,16 @@ from dapr_ledger.errors import (
 from dapr_ledger.file_storage import FileCheckpointStorage
 from dapr_ledger.ledger import Ledger
 from dapr_ledger.models import AllowlistConfig, AppAllowlistEntry
-from dapr_ledger.privacy import InMemorySubjectStore, NoopKeyWrapper, PrivacyManager, PrivacyPolicy
+from dapr_ledger.privacy import (
+    InMemorySubjectStore,
+    NoopKeyWrapper,
+    PrivacyManager,
+    PrivacyPolicy,
+    _dec_tok,
+    _enc_json,
+    _normalize_encrypt_fields,
+    _split_token,
+)
 from dapr_ledger.privacy_stores import (
     DaprStateSubjectStore,
     PostgresSubjectStore,
@@ -678,3 +687,28 @@ class TestFinding7DockerignoreWriterAndTerraform(unittest.TestCase):
         self.assertIn('variable "dashboard_allowed_cidrs"', vars_tf)
         self.assertIn("external_enabled           = var.dashboard_external_enabled", main_tf)
         self.assertIn('dynamic "ip_security_restriction"', main_tf)
+
+
+class TestFinding8PrivacyPolicyBounds(unittest.TestCase):
+    def test_overlapping_encrypt_fields_rejected(self) -> None:
+        self.assertEqual(_normalize_encrypt_fields(("a", "ab", "c")), ("a", "ab", "c"))
+        with self.assertRaises(ValueError):
+            _normalize_encrypt_fields(("user", "user.email"))
+        with self.assertRaises(ValueError):
+            _normalize_encrypt_fields(("a.b.c", "a"))
+
+    def test_enc_json_rejects_nan_and_inf(self) -> None:
+        dek = b"\x00" * 32
+        with self.assertRaises(ValueError):
+            _enc_json("sid-1", dek, {"x": float("nan")}, None)
+        with self.assertRaises(ValueError):
+            _enc_json("sid-1", dek, {"x": float("inf")}, None)
+
+    def test_dec_tok_maps_recursion_error_to_privacy_error(self) -> None:
+        dek = b"\x00" * 32
+        tok = _enc_json("sid-1", dek, {"ok": True}, None)
+        parsed = _split_token(tok)
+        assert parsed is not None
+        with mock.patch("dapr_ledger.privacy.json.loads", side_effect=RecursionError("deep")):
+            with self.assertRaises(PrivacyError):
+                _dec_tok(parsed, dek, None, text_only=False)
