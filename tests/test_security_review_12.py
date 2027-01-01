@@ -1,0 +1,130 @@
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+
+from dapr_ledger.allowlist import AllowlistPolicy
+from dapr_ledger.azure_blob import AzureBlobCheckpointStorage
+from dapr_ledger.checkpoint import CheckpointReceiver
+from dapr_ledger.dapr_state import DaprStateCheckpointStorage
+from dapr_ledger.errors import StorageUnavailableError
+from dapr_ledger.file_storage import FileCheckpointStorage
+from dapr_ledger.ledger import Ledger
+from dapr_ledger.models import AllowlistConfig, AppAllowlistEntry
+from dapr_ledger.signing import LocalPemKeyResolver, LocalSigner
+from dapr_ledger.testing import (
+    InMemoryCheckpointStorage,
+    InMemoryEventPublisher,
+    InMemoryLedgerStorage,
+)
+from dapr_ledger.worm_state import WormStreamCoordinator
+
+
+class _FakeAsyncBlobIter:
+    def __init__(self, items: list[Any], error: Exception | None = None) -> None:
+        self._items = items
+        self._error = error
+
+    def __aiter__(self) -> _FakeAsyncBlobIter:
+        self._idx = 0
+        return self
+
+    async def __anext__(self) -> Any:
+        if self._error is not None:
+            raise self._error
+        if self._idx >= len(self._items):
+            raise StopAsyncIteration
+        item = self._items[self._idx]
+        self._idx += 1
+        return item
+
+
+class _FakeContainerClient:
+    def __init__(self, names: list[str], error: Exception | None = None) -> None:
+        self._names = names
+        self._error = error
+
+    def list_blobs(self, *, name_starts_with: str = "") -> _FakeAsyncBlobIter:
+        matched = [n for n in self._names if n.startswith(name_starts_with)]
+        return _FakeAsyncBlobIter(matched, error=self._error)
+
+
+class _FakeBlobServiceClient:
+    def __init__(self, names: list[str], error: Exception | None = None) -> None:
+        self._container = _FakeContainerClient(names, error=error)
+
+    def get_container_client(self, _name: str) -> _FakeContainerClient:
+        return self._container
+
+
+class TestFinding1AuthoritativeLedgerEmptyCheck(unittest.IsolatedAsyncioTestCase):
+    async def _seed_checkpoint(self, cp: Any, tmp: str) -> None:
+        signer = LocalSigner(Path(tmp) / "k.pem")
+        resolver = LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
+        prod = InMemoryLedgerStorage()
+        pub = InMemoryEventPublisher()
+        policy = AllowlistPolicy(
+            AllowlistConfig(
+                apps={"app1": AppAllowlistEntry(ledgers=["orders"], key_ids=[signer.key_id])}
+            )
+        )
+        rx = CheckpointReceiver(storage=cp, key_resolver=resolver, policy=policy)
+        ledger = Ledger(
+            app_id="app1",
+            ledger_id="orders",
+            stream_key="stream_key",
+            storage=prod,
+            signer=signer,
+            publisher=pub,
+        )
+        await ledger.append({"stream_key": "s1", "n": 1}, actor="tester", notes="seed")
+        await ledger.flush()
+        await rx.handle_event(pub.events[-1].model_dump(mode="json"))
+
+    async def test_is_ledger_empty_checks_worm_checkpoints_when_cursors_wiped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cp = InMemoryCheckpointStorage()
+            await self._seed_checkpoint(cp, tmp)
+            # Wipe all mutable cursors while leaving WORM checkpoints intact.
+            cp.cursors.clear()
+            coord = WormStreamCoordinator(cp)
+            self.assertTrue(await cp.has_ledger_checkpoints("app1", "orders"))
+            self.assertFalse(await cp.has_ledger_checkpoints("app1", "other"))
+            self.assertFalse(await coord.is_ledger_empty("app1", "orders"))
+            self.assertTrue(await coord.is_ledger_empty("app1", "other"))
+
+    async def test_file_checkpoint_storage_has_ledger_checkpoints(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cp = FileCheckpointStorage(Path(tmp) / "store")
+            self.assertFalse(await cp.has_ledger_checkpoints("app1", "orders"))
+            await self._seed_checkpoint(cp, tmp)
+            self.assertTrue(await cp.has_ledger_checkpoints("app1", "orders"))
+            self.assertFalse(await cp.has_ledger_checkpoints("app1", "other"))
+
+    async def test_azure_blob_has_ledger_checkpoints(self) -> None:
+        svc = _FakeBlobServiceClient(["app1/orders/s1/0000000001.json"])
+        cp = AzureBlobCheckpointStorage(blob_service_client=svc)
+        self.assertTrue(await cp.has_ledger_checkpoints("app1", "orders"))
+        self.assertFalse(await cp.has_ledger_checkpoints("app1", "other"))
+
+        err_svc = _FakeBlobServiceClient([], error=RuntimeError("boom"))
+        err_cp = AzureBlobCheckpointStorage(blob_service_client=err_svc)
+        with self.assertRaises(StorageUnavailableError):
+            await err_cp.has_ledger_checkpoints("app1", "orders")
+
+    async def test_base_checkpoint_storage_default_returns_false(self) -> None:
+        cp = DaprStateCheckpointStorage(store_name="statestore", http=object())  # type: ignore[arg-type]
+        self.assertFalse(await cp.has_ledger_checkpoints("app1", "orders"))
+
+    async def test_is_ledger_empty_fallback_when_has_ledger_checkpoints_false(self) -> None:
+        class _NoPrefixScanMemory(InMemoryCheckpointStorage):
+            async def has_ledger_checkpoints(self, app_id: str, ledger_id: str) -> bool:
+                return False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cp = _NoPrefixScanMemory()
+            await self._seed_checkpoint(cp, tmp)
+            coord = WormStreamCoordinator(cp)
+            self.assertFalse(await coord.is_ledger_empty("app1", "orders"))

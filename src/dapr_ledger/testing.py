@@ -47,6 +47,7 @@ from dapr_ledger.storage import (
     policy_blob_name,
     resolve_unpublished_filter,
     select_latest_checkpoint_blob,
+    stream_blob_prefix,
     validate_append_continuity,
     validate_lease_request,
 )
@@ -273,6 +274,10 @@ class InMemoryCheckpointStorage(BaseCheckpointStorage):
             return None
         best_ver, best_name = selected
         return best_ver, self.checkpoints[best_name]
+
+    async def has_ledger_checkpoints(self, app_id: str, ledger_id: str) -> bool:
+        prefix = stream_blob_prefix(app_id, ledger_id)
+        return any(name.startswith(prefix) for name in self.checkpoints)
 
     async def put_checkpoint_if_absent(self, record: CheckpointRecord) -> None:
         name = checkpoint_blob_name(

@@ -445,6 +445,7 @@ class CheckpointStorage(WormStreamReader, Protocol):
     async def get_ledger_policy(
         self, app_id: str, ledger_id: str
     ) -> frozenset[LedgerPolicyMarker]: ...
+    async def has_ledger_checkpoints(self, app_id: str, ledger_id: str) -> bool: ...
 
 
 def encode_storage_segment(segment: str) -> str:
@@ -582,6 +583,10 @@ class BaseCheckpointStorage(ABC):
 
     async def ensure_containers(self) -> None:
         return None
+
+    async def has_ledger_checkpoints(self, app_id: str, ledger_id: str) -> bool:
+        """Return True when authoritative WORM Checkpoints exist for this Ledger."""
+        return False
 
     @abstractmethod
     async def put_checkpoint_if_absent(self, record: CheckpointRecord) -> None: ...

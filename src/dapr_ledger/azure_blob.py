@@ -197,6 +197,18 @@ class AzureBlobClient:
         raw, _ = await self.download_blob_with_etag(container_name, blob_name, label=label)
         return raw
 
+    async def has_blob_with_prefix(
+        self, container_name: str, prefix: str, *, label: str = "blobs"
+    ) -> bool:
+        """Return True if at least one blob exists with the given `prefix`."""
+        container = self._service.get_container_client(container_name)
+        try:
+            async for _ in container.list_blobs(name_starts_with=prefix):
+                return True
+        except Exception as exc:
+            raise StorageUnavailableError(f"Failed checking {label}: {exc}") from exc
+        return False
+
     async def list_blob_names(
         self,
         container_name: str,
@@ -379,6 +391,12 @@ class AzureBlobCheckpointStorage(BaseCheckpointStorage):
             self._state_container,
         ):
             await self._blobs.ensure_container(container_name)
+
+    async def has_ledger_checkpoints(self, app_id: str, ledger_id: str) -> bool:
+        prefix = stream_blob_prefix(app_id, ledger_id)
+        return await self._blobs.has_blob_with_prefix(
+            self._checkpoints_container, prefix, label="checkpoints"
+        )
 
     async def _raw_get_checkpoint(
         self, app_id: str, ledger_id: str, stream_key: str, version: int

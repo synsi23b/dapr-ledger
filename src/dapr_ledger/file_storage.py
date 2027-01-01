@@ -369,6 +369,16 @@ class FileCheckpointStorage(BaseCheckpointStorage):
             version,
         )
 
+    def _has_ledger_checkpoints_sync(self, app_id: str, ledger_id: str) -> bool:
+        with self._lock:
+            self._cp_log.sync()
+            return any(a == app_id and ldg == ledger_id for a, ldg, _, _ in self._cp_offsets)
+
+    async def has_ledger_checkpoints(self, app_id: str, ledger_id: str) -> bool:
+        return await self._run_io(
+            "checking ledger checkpoints", self._has_ledger_checkpoints_sync, app_id, ledger_id
+        )
+
     def _get_latest_checkpoint_sync(
         self, app_id: str, ledger_id: str, stream_key: str
     ) -> tuple[int, bytes] | None:

@@ -830,6 +830,8 @@ class WormStreamCoordinator(WormStreamView):
 
     async def is_ledger_empty(self, app_id: str, ledger_id: str) -> bool:
         """Return True iff Ledger has zero halted Streams and zero Checkpoint-backed Streams."""
+        if await self._storage.has_ledger_checkpoints(app_id, ledger_id):
+            return False
         for c in await self.list_cursors(app_id=app_id, ledger_id=ledger_id):
             if c.status == "halted":
                 return False
