@@ -26,3 +26,7 @@ ledger_ids         = ["ledger_alpha", "ledger_beta"]
 streams_per_ledger = 20
 replica_rps        = 5.0
 writer_concurrency = 4
+
+# Optional dashboard external ingress (disabled by default; restrict with CIDRs when enabled)
+# dashboard_external_enabled = true
+# dashboard_allowed_cidrs    = ["203.0.113.0/24"]

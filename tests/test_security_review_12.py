@@ -637,3 +637,44 @@ class TestFinding6DaprStateListUnpublished(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(_sv(all_items[0]), ("s_reset", 500))
         self.assertEqual(len(all_items), 702)
         self.assertEqual(_sv(all_items[-1]), ("z_ok", 1))
+
+
+class TestFinding7DockerignoreWriterAndTerraform(unittest.TestCase):
+    def test_dockerignore_excludes_terraform_and_cli_state(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        lines = {
+            ln.strip() for ln in (root / ".dockerignore").read_text(encoding="utf-8").splitlines()
+        }
+        for pat in (
+            "**/.terraform",
+            "**/*.tfstate",
+            "**/*.tfstate.*",
+            "**/terraform.tfvars",
+            ".dapr-ledger-cli",
+        ):
+            self.assertIn(pat, lines)
+
+    def test_writer_startup_cleanup_uses_close_and_suppresses_secondary_errors(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        src = (root / "playground" / "loadtest_direct_worm" / "writer.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn("self._runtime.aclose()", src)
+        self.assertIn("await self._runtime.close()", src)
+        self.assertIn("with contextlib.suppress(Exception):", src)
+
+    def test_terraform_dashboard_ingress_defaults_private_with_cidr_allowlist(self) -> None:
+        tf_dir = (
+            Path(__file__).resolve().parents[1]
+            / "playground"
+            / "loadtest_direct_worm"
+            / "terraform"
+            / "compute"
+        )
+        vars_tf = (tf_dir / "variables.tf").read_text(encoding="utf-8")
+        main_tf = (tf_dir / "main.tf").read_text(encoding="utf-8")
+        self.assertIn('variable "dashboard_external_enabled"', vars_tf)
+        self.assertIn("default     = false", vars_tf)
+        self.assertIn('variable "dashboard_allowed_cidrs"', vars_tf)
+        self.assertIn("external_enabled           = var.dashboard_external_enabled", main_tf)
+        self.assertIn('dynamic "ip_security_restriction"', main_tf)

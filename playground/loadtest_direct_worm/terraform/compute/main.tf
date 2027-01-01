@@ -302,10 +302,19 @@ resource "azurerm_container_app" "dashboard" {
   }
 
   ingress {
-    external_enabled           = true
+    external_enabled           = var.dashboard_external_enabled
     allow_insecure_connections = false
     target_port                = 8000
     transport                  = "auto"
+
+    dynamic "ip_security_restriction" {
+      for_each = var.dashboard_allowed_cidrs
+      content {
+        name             = "allow-${ip_security_restriction.key}"
+        action           = "Allow"
+        ip_address_range = ip_security_restriction.value
+      }
+    }
 
     traffic_weight {
       percentage      = 100
