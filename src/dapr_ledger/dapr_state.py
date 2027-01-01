@@ -13,6 +13,7 @@ from dapr_ledger._internal import (
     IncidentIndexEntry,
     build_cached_incident_index,
     cache_incident_index_entry,
+    encode_incident_key_part,
     find_first_present_versions,
     incident_index_entry,
     validate_pos_int,
@@ -706,8 +707,8 @@ class DaprStateCheckpointStorage(DaprClientMixin, BaseCheckpointStorage):
         return f"{self.key_prefix}:cursors:index"
 
     def _incident_key(self, detected_at: str, incident_id: str) -> str:
-        safe_ts = detected_at.replace(":", "-")
-        return f"{self.key_prefix}:incident:{safe_ts}:{incident_id}"
+        t = encode_incident_key_part(detected_at.replace(":", "-"), safe="-.+")
+        return f"{self.key_prefix}:incident:{t}:{encode_incident_key_part(incident_id)}"
 
     def _incidents_index_key(self) -> str:
         return f"{self.key_prefix}:incidents:index"

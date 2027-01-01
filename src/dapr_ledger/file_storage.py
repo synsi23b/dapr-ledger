@@ -223,10 +223,12 @@ class IndexedJsonlLog(Generic[_TRecord]):
             _flock_ex(fd)
             try:
                 self.sync()
-                if precheck is not None:
-                    precheck()
                 st = os.fstat(fd)
                 size = st.st_size
+                if size > self._indexed_size and self._strict:
+                    raise StorageUnavailableError(f"Unterminated trailing line in {self.path}")
+                if precheck is not None:
+                    precheck()
                 prefix = b"\n" if _needs_leading_newline(self.path, size) else b""
                 payload = prefix + body + b"\n"
                 _write_all(fd, payload)

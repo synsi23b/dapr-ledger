@@ -817,3 +817,57 @@ class TestFinding9StreamVerifierAndPagination(unittest.IsolatedAsyncioTestCase):
                 ]
             self.assertEqual(len(items), 1)
             self.assertEqual(calls, 1)
+
+
+class TestFinding10JsonlUnterminatedAndIncidentKeys(unittest.TestCase):
+    def test_indexed_jsonl_log_rejects_unterminated_eof_in_strict_mode(self) -> None:
+        from dapr_ledger.file_storage import IndexedJsonlLog
+
+        with tempfile.TemporaryDirectory() as tmp:
+            strict_path = Path(tmp) / "policies.jsonl"
+            strict_path.write_bytes(b'{"partial": true')
+            strict_log = IndexedJsonlLog(
+                strict_path,
+                label="Policy",
+                parse=lambda raw: raw,
+                on_record=lambda _r, _p, _l: None,
+                on_reset=lambda: None,
+                strict=True,
+            )
+            strict_log.sync()
+            with self.assertRaises(StorageUnavailableError):
+                strict_log.append(b'{"ok": true}')
+
+            # Non-strict mode prepends newline rather than merging onto unterminated line.
+            lenient_path = Path(tmp) / "events.jsonl"
+            lenient_path.write_bytes(b'{"partial": true')
+            lenient_log = IndexedJsonlLog(
+                lenient_path,
+                label="Event",
+                parse=lambda raw: raw,
+                on_record=lambda _r, _p, _l: None,
+                on_reset=lambda: None,
+                strict=False,
+            )
+            lenient_log.sync()
+            lenient_log.append(b'{"ok": true}')
+            self.assertEqual(
+                lenient_path.read_bytes(),
+                b'{"partial": true\n{"ok": true}\n',
+            )
+
+    def test_incident_blob_name_and_dapr_key_encode_separators_only(self) -> None:
+        from dapr_ledger.storage import incident_blob_name
+
+        st = DaprStateCheckpointStorage(store_name="statestore", http=object())  # type: ignore[arg-type]
+        self.assertEqual(
+            incident_blob_name("2026-12-05T00:00:00.123456+00:00", "inc-ttl"),
+            "incidents/2026-12-05T00-00-00.123456+00-00_inc-ttl.json",
+        )
+        self.assertEqual(
+            st._incident_key("2026-12-05T00:00:00Z", "inc_a"),
+            "dapr-ledger-cp:incident:2026-12-05T00-00-00Z:inc_a",
+        )
+        self.assertNotIn("../", incident_blob_name("2026-12-05T00:00:00Z", "../evil\\id:1"))
+        self.assertIn("%2F", incident_blob_name("2026-12-05T00:00:00Z", "a/b"))
+        self.assertIn("%2F", st._incident_key("2026-12-05T00:00:00Z", "a/b:c"))

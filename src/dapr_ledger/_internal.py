@@ -580,6 +580,11 @@ def decode_incident_metadata(
     )
 
 
+def encode_incident_key_part(value: str, *, safe: str = "-._~") -> str:
+    """Percent-encode an incident timestamp or ID component for safe storage keys."""
+    return quote(value, safe=safe)
+
+
 def parse_incident_key_parts(
     storage_key: str, *, prefix: str, sep: str, suffix: str = ""
 ) -> tuple[str, str, bool] | None:

@@ -492,8 +492,8 @@ def cursor_blob_name(app_id: str, ledger_id: str, stream_key: str) -> str:
 
 
 def incident_blob_name(detected_at: str, incident_id: str) -> str:
-    safe_ts = detected_at.replace(":", "-")
-    return f"incidents/{safe_ts}_{incident_id}.json"
+    safe_ts = quote(detected_at.replace(":", "-"), safe="-.+")
+    return f"incidents/{safe_ts}_{quote(incident_id, safe='-._~')}.json"
 
 
 def halt_blob_name(app_id: str, ledger_id: str, stream_key: str) -> str:
