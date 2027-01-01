@@ -2094,6 +2094,108 @@ class TestPrivacyLedgerEndToEnd(unittest.IsolatedAsyncioTestCase):
             await resolve_epoch_activation(self.pm, "users", sid, f"{sid}.e4", "not-a-mapping")
         )
 
+    async def test_epoch_cutover_concurrent_race_prevents_overwrite(self) -> None:
+        u_pol = PrivacyPolicy.user_ledger(encrypt_payload=True)
+        led = self._ledger("users", stream_key="user_id", schema=_EpochSchema, policy=u_pol)
+        await led.append(
+            {"user_id": "ivan@example.com", "email": "ivan@example.com"},
+            actor="admin",
+            notes="v1",
+        )
+        await self._flush_to_receiver(led)
+        sid = await self.pm.lookup_subject_id("ivan@example.com")
+        assert sid is not None
+
+        reconciler = Reconciler(
+            app_id="app1",
+            producer_storage=self.storage,
+            worm_reader=self.cp_storage,
+            key_resolver=self.resolver,
+            policy=self.allowlist,
+        )
+        insp = await reconciler.inspect("users", sid)
+
+        both_checked = asyncio.Event()
+        release_e2 = asyncio.Event()
+        orig_set = self.pm.store.set_stream_epoch
+        arrived = 0
+
+        async def _gated_set(
+            subject_id: str,
+            ledger_id: str,
+            stream_key: str,
+            *,
+            expected_stream_key: str | None = None,
+        ) -> Any:
+            nonlocal arrived
+            arrived += 1
+            if arrived == 2:
+                both_checked.set()
+            await both_checked.wait()
+            if stream_key.endswith(".e2"):
+                await release_e2.wait()
+            res = await orig_set(
+                subject_id,
+                ledger_id,
+                stream_key,
+                expected_stream_key=expected_stream_key,
+            )
+            if stream_key.endswith(".e3"):
+                release_e2.set()
+            return res
+
+        with patch.object(self.pm.store, "set_stream_epoch", side_effect=_gated_set):
+            t_e2 = asyncio.create_task(
+                insp.cutover(
+                    ledger=led,
+                    new_stream_key=f"{sid}.e2",
+                    actor="admin",
+                    notes="cutover e2",
+                    extra_payload={"user_id": f"{sid}.e2", "email": "ivan@example.com"},
+                )
+            )
+            t_e3 = asyncio.create_task(
+                insp.cutover(
+                    ledger=led,
+                    new_stream_key=f"{sid}.e3",
+                    actor="admin",
+                    notes="cutover e3",
+                    extra_payload={"user_id": f"{sid}.e3", "email": "ivan@example.com"},
+                )
+            )
+            results = await asyncio.gather(t_e2, t_e3, return_exceptions=True)
+
+        self.assertIsInstance(results[0], ValueError)
+        self.assertIn("Cannot activate epoch", str(results[0]))
+        self.assertNotIsInstance(results[1], BaseException)
+
+        rec = await self.pm.lookup_subject("ivan@example.com")
+        assert rec is not None
+        self.assertEqual(rec.active_stream_key("users"), f"{sid}.e3")
+        next_entry = await led.append(
+            {"user_id": "ivan@example.com", "email": "ivan@example.com"},
+            actor="admin",
+            notes="after race",
+        )
+        self.assertEqual(next_entry.version, 2)
+        stored_e3 = await self.storage.get_latest("users", f"{sid}.e3")
+        assert stored_e3 is not None
+        self.assertEqual(stored_e3.version, 2)
+
+        # Direct InMemorySubjectStore CAS branches (match, mismatch, missing).
+        ok_rec = await self.pm.store.set_stream_epoch(
+            sid, "users", f"{sid}.e4", expected_stream_key=f"{sid}.e3"
+        )
+        self.assertEqual(ok_rec.active_stream_key("users"), f"{sid}.e4")
+        with self.assertRaisesRegex(ValueError, "Cannot activate epoch"):
+            await self.pm.store.set_stream_epoch(
+                sid, "users", f"{sid}.e5", expected_stream_key=f"{sid}.e3"
+            )
+        with self.assertRaises(PrivacyError):
+            await self.pm.store.set_stream_epoch(
+                "missing", "users", "missing.e2", expected_stream_key="missing"
+            )
+
     async def test_epoch_cutover_resumed_genesis_returns_caller_facing_entry(self) -> None:
         class _EncNotesSchema(BaseModel):
             user_id: str

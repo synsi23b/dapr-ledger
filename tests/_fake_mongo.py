@@ -171,6 +171,12 @@ class FakeAsyncCollection:
             if not isinstance(cur, dict):
                 return self._matches_field(None, cond), None
             cur = cur.get(part)
+        if isinstance(cur, list) and isinstance(cond, dict) and "$elemMatch" in cond:
+            sub_filt = cond["$elemMatch"]
+            for pos, el in enumerate(cur):
+                if isinstance(el, dict) and self._matches(el, sub_filt):
+                    return True, pos
+            return False, None
         return self._matches_field(cur, cond), None
 
     def _match_with_pos(self, doc: dict[str, Any], filt: dict[str, Any]) -> tuple[bool, int | None]:

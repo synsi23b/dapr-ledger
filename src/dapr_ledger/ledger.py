@@ -4,7 +4,7 @@ import base64
 import inspect
 import logging
 import uuid
-from collections.abc import AsyncIterator, Callable, Iterable, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from typing import Any, Generic, Literal, TypeVar
 
 from pydantic import BaseModel, ValidationError
@@ -424,14 +424,10 @@ class Ledger(Generic[TPayload]):
     ) -> LedgerEntry[TPayload]:
         """Append v1 cutover genesis, flush it, and advance subject epoch if pseudonymized."""
         prep = self._prepare(payload, actor, notes, raw_stream_key, True)
-        cfg = self._privacy_cfg
+        cfg, ec = self._privacy_cfg, payload.get("epoch_cutover")
         should_activate = (
             await resolve_epoch_activation(
-                cfg[0],
-                self.ledger_id,
-                base_subject_id,
-                raw_stream_key,
-                payload.get("epoch_cutover"),
+                cfg[0], self.ledger_id, base_subject_id, raw_stream_key, ec
             )
             if base_subject_id is not None and cfg is not None
             else False
@@ -446,7 +442,7 @@ class Ledger(Generic[TPayload]):
                 if isinstance(existing, LedgerEntry) and existing.version == 1
                 else []
             )
-            if not epoch_cutover_genesis_matches(hist, payload.get("epoch_cutover")):
+            if not epoch_cutover_genesis_matches(hist, ec):
                 raise ValueError(f"Target epoch stream {raw_stream_key!r} already exists")
             genesis = (
                 (await self._unprotect_typed(cfg, hist, raw_stream_key))[0]
@@ -460,7 +456,14 @@ class Ledger(Generic[TPayload]):
                 f"Epoch cutover genesis for {raw_stream_key!r} failed to flush to outbox topic"
             )
         if should_activate and base_subject_id is not None and cfg is not None:
-            await cfg[0].set_stream_epoch(base_subject_id, self.ledger_id, raw_stream_key)
+            await cfg[0].set_stream_epoch(
+                base_subject_id,
+                self.ledger_id,
+                raw_stream_key,
+                expected_stream_key=ec.get("previous_stream_key")
+                if isinstance(ec, Mapping)
+                else None,
+            )
         return genesis
 
     def validate_payload(self, payload: Any) -> tuple[Any, dict[str, Any]]:
