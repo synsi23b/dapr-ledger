@@ -674,7 +674,7 @@ class Ledger(Generic[TPayload]):
                 if isinstance(rv, int) and not isinstance(rv, bool):
                     last_ver = rv
                 yield item
-            if len(page_docs) < page_size or last_ver is None:
+            if len(page_docs) < page_size or last_ver is None or last_ver < cursor_ver:
                 break
             cursor_ver = last_ver + 1
 

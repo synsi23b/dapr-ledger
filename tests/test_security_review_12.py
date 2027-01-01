@@ -712,3 +712,108 @@ class TestFinding8PrivacyPolicyBounds(unittest.TestCase):
         with mock.patch("dapr_ledger.privacy.json.loads", side_effect=RecursionError("deep")):
             with self.assertRaises(PrivacyError):
                 _dec_tok(parsed, dek, None, text_only=False)
+
+
+class TestFinding9StreamVerifierAndPagination(unittest.IsolatedAsyncioTestCase):
+    async def test_confirm_or_raise_verify_stream_empty_and_iter_prefix(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            signer = LocalSigner(Path(tmp) / "k.pem")
+            resolver = LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
+            prod = InMemoryLedgerStorage()
+            pub = InMemoryEventPublisher()
+            ledger = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="stream_key",
+                storage=prod,
+                signer=signer,
+                publisher=pub,
+                key_resolver=resolver,
+            )
+            e1 = await ledger.append({"stream_key": "s1", "n": 1}, actor="u", notes="v1")
+            e2 = await ledger.append({"stream_key": "s1", "n": 2}, actor="u", notes="v2")
+            e3 = await ledger.append({"stream_key": "s1", "n": 3}, actor="u", notes="v3")
+
+            # _confirm_or_raise rejects when higher head exists but anchor v2 vanished.
+            ledger._verifier._remember_head("s1", (2, e2.entry_hash))
+            with mock.patch.object(
+                prod,
+                "get_history",
+                return_value=[{"stream_key": "s1", "version": 3, "entry_hash": e3.entry_hash}],
+            ):
+                with self.assertRaises(LedgerRollbackError) as ctx:
+                    await ledger._verifier._confirm_or_raise(
+                        "s1",
+                        (1, e1.entry_hash),
+                        fallback_known=((2, e2.entry_hash),),
+                    )
+            self.assertIn("rollback:known_v2_missing", ctx.exception.reasons)
+
+            # _verify_iter_prefix passes max_version=min_version - 1.
+            seen_max: list[int | None] = []
+            orig_hist = prod.get_history
+
+            async def _capture_hist(
+                ledger_id: str,
+                stream_key: str,
+                *,
+                min_version: int = 1,
+                max_version: int | None = None,
+                limit: int | None = None,
+            ) -> list[Any]:
+                seen_max.append(max_version)
+                return await orig_hist(
+                    ledger_id,
+                    stream_key,
+                    min_version=min_version,
+                    max_version=max_version,
+                    limit=limit,
+                )
+
+            with mock.patch.object(prod, "get_history", side_effect=_capture_hist):
+                prev_hash = await ledger._verifier._verify_iter_prefix(
+                    "s1", (1, e1.entry_hash), min_version=3
+                )
+            self.assertEqual(prev_hash, e2.entry_hash)
+            self.assertEqual(seen_max, [2])
+
+            # verify_stream reports tampered with anchor_violations on wiped known stream.
+            prod.docs["orders"].clear()
+            res = await ledger._verifier.verify_stream("s1")
+            self.assertEqual(len(res), 1)
+            self.assertEqual(res[0].status, "tampered")
+            self.assertTrue(any("rollback:known_v" in r for r in res[0].tamper_reasons))
+
+    async def test_iter_history_unverified_breaks_on_non_advancing_page(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            signer = LocalSigner(Path(tmp) / "k.pem")
+            resolver = LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
+            prod = InMemoryLedgerStorage()
+            pub = InMemoryEventPublisher()
+            ledger = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="stream_key",
+                storage=prod,
+                signer=signer,
+                publisher=pub,
+                key_resolver=resolver,
+            )
+            calls = 0
+
+            async def _stale_page(*_args: Any, **_kwargs: Any) -> list[dict[str, Any]]:
+                nonlocal calls
+                calls += 1
+                if calls > 2:
+                    raise AssertionError("infinite loop detected")
+                return [{"stream_key": "s1", "version": 1, "payload": {}}]
+
+            with mock.patch.object(prod, "get_history", side_effect=_stale_page):
+                items = [
+                    x
+                    async for x in ledger.iter_history_unverified(
+                        "s1", min_version=5, page_size=1, decrypt=False
+                    )
+                ]
+            self.assertEqual(len(items), 1)
+            self.assertEqual(calls, 1)
