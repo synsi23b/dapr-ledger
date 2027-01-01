@@ -6,6 +6,8 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from pydantic import BaseModel
+
 from dapr_ledger.allowlist import AllowlistPolicy
 from dapr_ledger.azure_blob import AzureBlobCheckpointStorage
 from dapr_ledger.checkpoint import CheckpointReceiver
@@ -14,6 +16,8 @@ from dapr_ledger.errors import StorageUnavailableError
 from dapr_ledger.file_storage import FileCheckpointStorage
 from dapr_ledger.ledger import Ledger
 from dapr_ledger.models import AllowlistConfig, AppAllowlistEntry
+from dapr_ledger.privacy import NoopKeyWrapper, PrivacyManager, PrivacyPolicy
+from dapr_ledger.privacy_stores import InMemorySubjectStore
 from dapr_ledger.reference.config import ReferenceConfig, insecure_settings
 from dapr_ledger.signing import LocalPemKeyResolver, LocalSigner
 from dapr_ledger.testing import (
@@ -200,3 +204,100 @@ class TestFinding2ReferenceConfigValidation(unittest.TestCase):
             cfg = ReferenceConfig.from_env({"DAPR_STATESTORE_NAME": "statestore"})
         self.assertEqual(cfg.storage_backend, "dapr")
         self.assertEqual(cfg.dapr_http_url, "http://localhost:3500")
+
+
+class _OrderPayload(BaseModel):
+    stream_key: str
+    amount: int
+
+
+class TestFinding3LedgerVerifyAllDecrypt(unittest.IsolatedAsyncioTestCase):
+    async def test_verify_all_decrypt_validates_all_and_defers_hwm(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            signer = LocalSigner(Path(tmp) / "k.pem")
+            resolver = LocalPemKeyResolver(inline_pems={signer.key_id: signer.public_pem})
+            store = InMemoryLedgerStorage()
+            subjects = InMemorySubjectStore()
+            pm = PrivacyManager(subjects, key_wrapper=NoopKeyWrapper())
+            privacy = PrivacyPolicy(
+                pseudonymize_stream_key=True,
+                encrypt_fields=("amount",),
+            )
+            pub = InMemoryEventPublisher()
+            ledger = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="stream_key",
+                storage=store,
+                signer=signer,
+                publisher=pub,
+                key_resolver=resolver,
+                schema=_OrderPayload,
+                privacy=pm,
+                privacy_policy=privacy,
+            )
+            raw_ledger = Ledger(
+                app_id="app1",
+                ledger_id="orders",
+                stream_key="stream_key",
+                storage=store,
+                signer=signer,
+                publisher=pub,
+                key_resolver=resolver,
+                privacy=pm,
+                privacy_policy=privacy,
+            )
+            await raw_ledger.append(
+                {"stream_key": "bad", "amount": "not-an-int"},
+                actor="u",
+                notes="v1",
+            )
+            await raw_ledger.append(
+                {"stream_key": "bad", "amount": "still-bad"},
+                actor="u",
+                notes="v2",
+            )
+            await raw_ledger.append(
+                {"stream_key": "shred", "amount": 42},
+                actor="u",
+                notes="ok",
+            )
+            await pm.erase("shred")
+
+            history_calls: dict[str, int] = {}
+            orig_get_history = store.get_history
+
+            async def _counting_history(ledger_id: str, stream_key: str, **kw: Any) -> list[Any]:
+                history_calls[stream_key] = history_calls.get(stream_key, 0) + 1
+                return await orig_get_history(ledger_id, stream_key, **kw)
+
+            store.get_history = _counting_history  # type: ignore[method-assign]
+            summaries = await ledger.verify_all(decrypt=True)
+            by_key = {s.stream_key: s for s in summaries}
+
+            self.assertEqual(sum(history_calls.values()), 2)
+            tampered_keys = [k for k, s in by_key.items() if s.status == "tampered"]
+            valid_keys = [k for k, s in by_key.items() if s.status == "valid"]
+            self.assertEqual(len(tampered_keys), 1)
+            self.assertEqual(len(valid_keys), 1)
+            bad_s = by_key[tampered_keys[0]]
+            ok_s = by_key[valid_keys[0]]
+            self.assertIn("v1:schema_violation", bad_s.tamper_reasons)
+            self.assertIn("v2:schema_violation", bad_s.tamper_reasons)
+            self.assertNotIn(bad_s.stream_key, ledger._verifier._verified_heads)
+            self.assertIn(ok_s.stream_key, ledger._verifier._verified_heads)
+
+            # Exercise invalid_entry_envelope branch in Ledger.verify_all(decrypt=True).
+            with mock.patch.object(ledger, "_decode", side_effect=ValueError("bad envelope")):
+                env_summaries = await ledger.verify_all(decrypt=True)
+            env_by_key = {s.stream_key: s for s in env_summaries}
+            self.assertEqual(env_by_key[ok_s.stream_key].status, "tampered")
+            self.assertIn("v1:invalid_entry_envelope", env_by_key[ok_s.stream_key].tamper_reasons)
+
+            # Wiped previously-verified stream produces empty docs row in verify_all(decrypt=True).
+            store.docs["orders"] = [
+                d for d in store.docs["orders"] if d.get("stream_key") != ok_s.stream_key
+            ]
+            wiped = await ledger.verify_all(decrypt=True)
+            wiped_by_key = {s.stream_key: s for s in wiped}
+            self.assertEqual(wiped_by_key[ok_s.stream_key].status, "tampered")

@@ -794,12 +794,13 @@ class StreamVerifier(Generic[TPayload]):
             out[-1].status = "tampered"
         return out
 
-    async def verify_all(self) -> list[StreamSummary[TPayload]]:
-        """Non-throwing Ledger-wide audit returning StreamSummary per observed Stream."""
+    async def _verify_all_entries(
+        self, *, remember_heads: bool = True
+    ) -> list[tuple[StreamSummary[TPayload], list[dict[str, Any]], StreamHeadRef | None]]:
         self._schema()
         initial_known = dict(self._known_heads)
         keys = await self._storage.list_stream_keys(self._ledger_id)
-        summaries: list[StreamSummary[TPayload]] = []
+        rows: list[tuple[StreamSummary[TPayload], list[dict[str, Any]], StreamHeadRef | None]] = []
         for stream_key in sorted(set(keys) | set(initial_known)):
             docs = await self._storage.get_history(self._ledger_id, stream_key)
             anchors = collect_anchors(
@@ -807,12 +808,16 @@ class StreamVerifier(Generic[TPayload]):
             )
             if not docs:
                 if anchors:
-                    summaries.append(
-                        StreamSummary(
-                            stream_key=stream_key,
-                            latest_version=None,
-                            status="tampered",
-                            tamper_reasons=anchor_violations(anchors, head=None),
+                    rows.append(
+                        (
+                            StreamSummary(
+                                stream_key=stream_key,
+                                latest_version=None,
+                                status="tampered",
+                                tamper_reasons=anchor_violations(anchors, head=None),
+                            ),
+                            [],
+                            None,
                         )
                     )
                 continue
@@ -841,11 +846,15 @@ class StreamVerifier(Generic[TPayload]):
                 status="valid" if not reasons else "tampered",
                 tamper_reasons=reasons,
             )
-            if summary.status == "valid" and latest_head is not None:
+            if remember_heads and summary.status == "valid" and latest_head is not None:
                 self._remember_head(stream_key, latest_head)
                 self._remember_verified_head(stream_key, latest_head)
-            summaries.append(summary)
-        return summaries
+            rows.append((summary, [i.doc for i in verified], latest_head))
+        return rows
+
+    async def verify_all(self) -> list[StreamSummary[TPayload]]:
+        """Non-throwing Ledger-wide audit returning StreamSummary per observed Stream."""
+        return [s for s, _, _ in await self._verify_all_entries(remember_heads=True)]
 
     async def guard_heads(self, observed: Mapping[str, StreamHeadRef]) -> None:
         """Verify observed Stream heads against in-process HWMs, raising LedgerRollbackError."""
