@@ -11,7 +11,7 @@ from pydantic import BaseModel
 from dapr_ledger.allowlist import AllowlistPolicy
 from dapr_ledger.azure_blob import AzureBlobCheckpointStorage
 from dapr_ledger.checkpoint import CheckpointReceiver
-from dapr_ledger.dapr_state import DaprStateCheckpointStorage
+from dapr_ledger.dapr_state import DaprStateCheckpointStorage, DaprStateLedgerStorage
 from dapr_ledger.errors import (
     LedgerRollbackError,
     PreconditionFailedError,
@@ -579,3 +579,61 @@ class TestFinding5ReconcilerAndRequireEmptyReset(unittest.IsolatedAsyncioTestCas
                 await ledger._verifier.commit_append(
                     "s1", _noop_write, can_reset=True, require_empty=True
                 )
+
+
+class TestFinding6DaprStateListUnpublished(unittest.IsolatedAsyncioTestCase):
+    async def test_binary_search_finds_entries_below_tail_window_and_continues_empty_wave(
+        self,
+    ) -> None:
+        class _FakeHttp:
+            def __init__(self) -> None:
+                self.data: dict[str, Any] = {}
+
+            async def state_get(self, _s: str, k: str, **_kw: Any) -> tuple[Any, str]:
+                return self.data.get(k), "e1"
+
+            async def state_bulk_get(self, _s: str, keys: list[str], **_kw: Any) -> dict[str, Any]:
+                return {k: self.data[k] for k in keys if k in self.data}
+
+        http = _FakeHttp()
+        store = DaprStateLedgerStorage(store_name="statestore", http=http)  # type: ignore[arg-type]
+        # Contiguous chain-reset stream v500..v1200 (starts below head - 499 = 701).
+        http.data["dapr-ledger:streams:orders"] = ["a_extra", "s_reset", "z_ok"]
+        http.data[store.head_key("orders", "a_extra")] = {"version": 2}
+        http.data[store.pub_cursor_key("orders", "a_extra")] = {
+            "published_through": 0,
+            "extra": [1, 2],
+        }
+        http.data[store.head_key("orders", "s_reset")] = {"version": 1200}
+        for v in range(500, 1201):
+            http.data[store.entry_key("orders", "s_reset", v)] = {
+                "stream_key": "s_reset",
+                "version": v,
+                "entry_hash": f"h{v}",
+            }
+        http.data[store.head_key("orders", "z_ok")] = {"version": 1}
+        http.data[store.entry_key("orders", "z_ok", 1)] = {
+            "stream_key": "z_ok",
+            "version": 1,
+            "entry_hash": "hz1",
+        }
+
+        def _sv(e: Any) -> tuple[str, int]:
+            return (
+                (e["stream_key"], e["version"])
+                if isinstance(e, dict)
+                else (e.stream_key, e.version)
+            )
+
+        # limit=1 hits 'a_extra' (all in extra -> empty wave) and must continue instead of [].
+        one = await store.list_unpublished("orders", limit=1)
+        self.assertEqual([_sv(x) for x in one], [("z_ok", 1)])
+
+        # Direct scan of 's_reset' must find v500 (below head - 499 = 701).
+        reset_one = await store.list_unpublished("orders", stream_keys=["s_reset"], limit=1)
+        self.assertEqual([_sv(x) for x in reset_one], [("s_reset", 500)])
+
+        all_items = await store.list_unpublished("orders", limit=None)
+        self.assertEqual(_sv(all_items[0]), ("s_reset", 500))
+        self.assertEqual(len(all_items), 702)
+        self.assertEqual(_sv(all_items[-1]), ("z_ok", 1))

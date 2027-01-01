@@ -13,6 +13,7 @@ from dapr_ledger._internal import (
     IncidentIndexEntry,
     build_cached_incident_index,
     cache_incident_index_entry,
+    find_first_present_versions,
     incident_index_entry,
     validate_pos_int,
 )
@@ -328,16 +329,17 @@ class DaprStateLedgerStorage(DaprClientMixin, LedgerStorage):
         empty_streams: list[list[Any]],
         meta: dict[str, str],
     ) -> list[list[Any]]:
-        probe_keys = [self.entry_key(ledger_id, st[0], st[1]) for st in empty_streams]
-        probed = await self._http.state_bulk_get(
-            self.store_name, probe_keys, metadata=meta, chunk_size=_SCAN_WAVE_SIZE
-        )
-        recovered: list[list[Any]] = []
-        for st, pkey in zip(empty_streams, probe_keys, strict=True):
-            if isinstance(probed.get(pkey), dict):
-                st[2] = max(st[2], st[1] - _SCAN_WAVE_SIZE + 1)
-                recovered.append(st)
-        return recovered
+        async def _probe(pairs: list[tuple[Any, int]]) -> list[bool]:
+            keys = [self.entry_key(ledger_id, st[0], v) for st, v in pairs]
+            got = await self._http.state_bulk_get(
+                self.store_name, keys, metadata=meta, chunk_size=_SCAN_WAVE_SIZE
+            )
+            return [isinstance(got.get(k), dict) for k in keys]
+
+        hits = await find_first_present_versions([(s, s[2], s[1]) for s in empty_streams], _probe)
+        for st, first_ver in hits:
+            st[2] = first_ver
+        return [st for st, _ in hits]
 
     def _process_wave_results(
         self,
@@ -408,7 +410,8 @@ class DaprStateLedgerStorage(DaprClientMixin, LedgerStorage):
             )
             wave_keys, wave_spans = self._collect_wave_keys(ledger_id, wave_active, wave_size)
             if not wave_keys:
-                break
+                active = next_active
+                continue
             fetched = await self._http.state_bulk_get(
                 self.store_name, wave_keys, metadata=meta, chunk_size=_SCAN_WAVE_SIZE
             )
