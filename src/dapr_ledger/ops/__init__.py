@@ -57,6 +57,15 @@ from dapr_ledger.ops.diagnostics import (
 from dapr_ledger.ops.diagnostics import (
     StreamForensicView as StreamForensicView,
 )
+from dapr_ledger.ops.governance_ops import (
+    ChainResetPolicyView as ChainResetPolicyView,
+)
+from dapr_ledger.ops.governance_ops import (
+    GovernanceOpsService as GovernanceOpsService,
+)
+from dapr_ledger.ops.governance_ops import (
+    SnapshotStatusRow as SnapshotStatusRow,
+)
 from dapr_ledger.ops.privacy_ops import (
     KekInventoryView as KekInventoryView,
 )
@@ -75,6 +84,15 @@ from dapr_ledger.ops.privacy_ops import (
 from dapr_ledger.ops.privacy_ops import (
     SubjectEpochStreamInfo as SubjectEpochStreamInfo,
 )
+from dapr_ledger.ops.recovery_ops import (
+    RecoveryExecuteResponse as RecoveryExecuteResponse,
+)
+from dapr_ledger.ops.recovery_ops import (
+    RecoveryOpsService as RecoveryOpsService,
+)
+from dapr_ledger.ops.recovery_ops import (
+    RecoveryPlanResponse as RecoveryPlanResponse,
+)
 from dapr_ledger.ops.registry import (
     AppResources as AppResources,
 )
@@ -83,6 +101,15 @@ from dapr_ledger.ops.registry import (
 )
 from dapr_ledger.ops.registry import (
     OpsTransports as OpsTransports,
+)
+from dapr_ledger.ops.scheduler import (
+    OpsScheduler as OpsScheduler,
+)
+from dapr_ledger.ops.scheduler import (
+    SchedulerStats as SchedulerStats,
+)
+from dapr_ledger.ops.scheduler import (
+    format_ops_prometheus_metrics as format_ops_prometheus_metrics,
 )
 from dapr_ledger.ops.tokens import (
     ConfirmationTokenManager as ConfirmationTokenManager,
@@ -109,10 +136,12 @@ __all__ = [
     "AppHealthSummary",
     "AppResources",
     "CapabilityConfig",
+    "ChainResetPolicyView",
     "CommandCenterConfig",
     "ConfirmationTokenManager",
     "DiagnosticsService",
     "FleetOverview",
+    "GovernanceOpsService",
     "IssuedConfirmationToken",
     "KekInventoryView",
     "LedgerStreamsPage",
@@ -122,12 +151,18 @@ __all__ = [
     "OpsAuditConfig",
     "OpsAuditPayload",
     "OpsAuditTrail",
+    "OpsScheduler",
     "OpsTransports",
     "PrivacyExecuteResponse",
     "PrivacyOpsService",
     "PrivacyPlanResponse",
+    "RecoveryExecuteResponse",
+    "RecoveryOpsService",
+    "RecoveryPlanResponse",
     "ReportStoreConfig",
     "RoleConfig",
+    "SchedulerStats",
+    "SnapshotStatusRow",
     "StreamDiagnosticRow",
     "StreamForensicView",
     "SubjectDetailView",
@@ -136,6 +171,7 @@ __all__ = [
     "VerifiedPlanToken",
     "WormBrowserService",
     "compute_plan_digest",
+    "format_ops_prometheus_metrics",
     "insecure_ops_settings",
     "resolve_kek_wrapper",
 ]
