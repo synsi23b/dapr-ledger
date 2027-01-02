@@ -1,0 +1,168 @@
+name: dapr-ledger-command-center
+
+# Local multi-app Mode B Command Center playground (no Dapr sidecar, no Key Vault):
+#   - MongoDB 8.0 (app_alpha_db, app_beta_db, ops_audit_db)
+#   - Azurite Blob Storage (separate locked-style containers per app + ops-audit + mutable reconcile-state)
+#   - dapr-ledger-ops Web UI & API at http://127.0.0.1:8150/ui (AUTH_MODE=local HS256 dev JWTs)
+#   - producer seeds sample encrypted Mode B records across app-alpha and app-beta
+#   - demo runs the full 8-step two-admin API walkthrough (`docker compose --profile demo run --rm demo`)
+
+x-cc-image: &cc-image
+  image: ${COMMAND_CENTER_IMAGE:-dapr-ledger-command-center:local}
+  build:
+    context: ../..
+    dockerfile: playground/command-center/Dockerfile
+    args:
+      DAPR_LEDGER_SPEC: ${DAPR_LEDGER_SPEC:-/tmp/dapr-ledger-src[azure,fastapi,mongo]}
+
+x-hardening: &hardening
+  read_only: true
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  tmpfs:
+    - /tmp
+
+x-common-env: &common-env
+  APP_ALPHA_MONGO_URI: ${APP_ALPHA_MONGO_URI:-mongodb://mongo:27017}
+  APP_BETA_MONGO_URI: ${APP_BETA_MONGO_URI:-mongodb://mongo:27017}
+  OPS_AUDIT_MONGO_URI: ${OPS_AUDIT_MONGO_URI:-mongodb://mongo:27017}
+  # Public well-known Azurite local emulator connection string (dev only).
+  AZURE_STORAGE_CONNECTION_STRING: "DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://azurite:10000/devstoreaccount1;"
+  # Deterministic 32-byte base64 KEKs for local playground only (never use in production).
+  APP_ALPHA_KEK_V1: ${APP_ALPHA_KEK_V1:-bG9jYWwtZGV2LWtlay1hbHBoYS12MS0zMi1ieXRlcyE=}
+  APP_ALPHA_KEK_V2: ${APP_ALPHA_KEK_V2:-bG9jYWwtZGV2LWtlay1hbHBoYS12Mi0zMi1ieXRlcyE=}
+  APP_BETA_KEK_V1: ${APP_BETA_KEK_V1:-bG9jYWwtZGV2LWtlay1iZXRhLS12MS0zMi1ieXRlcyE=}
+  APP_BETA_KEK_V2: ${APP_BETA_KEK_V2:-bG9jYWwtZGV2LWtlay1iZXRhLS12Mi0zMi1ieXRlcyE=}
+  DEV_JWT_SECRET: ${DEV_JWT_SECRET:-local-dev-ops-jwt-secret-32bytes}
+  DEV_JWT_AUDIENCE: ${DEV_JWT_AUDIENCE:-dapr-ledger-ops-local}
+  DEV_JWT_ISSUER: ${DEV_JWT_ISSUER:-https://dev-local-issuer}
+
+services:
+  mongo:
+    image: mongo:8.0
+    restart: unless-stopped
+    volumes:
+      - cc-mongo:/data/db
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "env",
+          "HOME=/tmp",
+          "XDG_CONFIG_HOME=/tmp",
+          "XDG_DATA_HOME=/tmp",
+          "mongosh",
+          "--norc",
+          "--quiet",
+          "--eval",
+          "db.runCommand({ ping: 1 }).ok",
+        ]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  azurite:
+    image: mcr.microsoft.com/azure-storage/azurite:latest
+    restart: unless-stopped
+    command:
+      [
+        "azurite-blob",
+        "--blobHost",
+        "0.0.0.0",
+        "--blobPort",
+        "10000",
+        "--location",
+        "/data",
+        "--skipApiVersionCheck",
+        "--silent",
+      ]
+    volumes:
+      - cc-azurite:/data
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "require('net').connect(10000,'127.0.0.1').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))",
+        ]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  producer:
+    <<: [*cc-image, *hardening]
+    command: ["python", "/app/command-center/producer.py"]
+    restart: "no"
+    environment:
+      <<: *common-env
+    depends_on:
+      mongo:
+        condition: service_healthy
+      azurite:
+        condition: service_healthy
+
+  ops:
+    <<: [*cc-image, *hardening]
+    command: ["dapr-ledger-ops"]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${OPS_PORT:-8150}:8000"
+    environment:
+      <<: *common-env
+      OPS_CONFIG_PATH: /app/command-center/ops-config.json
+      OPS_CONFIRM_TOKEN_SECRET: ${OPS_CONFIRM_TOKEN_SECRET:-local-dev-ops-confirm-secret-32b}
+      AUTH_MODE: local
+      DAPR_LEDGER_INSECURE_DEV: "1"
+      OPS_ENABLE_PRIVACY_WRITE: "true"
+      OPS_ENABLE_RECOVERY_WRITE: "true"
+      OPS_ENABLE_DECRYPT_VIEW: "true"
+      OPS_ENABLE_ON_DEMAND_VERIFY: "true"
+      OPS_ENABLE_SCHEDULER: "true"
+      OPS_REQUIRE_DUAL_APPROVAL: "true"
+      HOST: "0.0.0.0"
+      PORT: "8000"
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.build_opener(urllib.request.ProxyHandler({})).open('http://127.0.0.1:8000/health', timeout=2)",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+      start_period: 5s
+    depends_on:
+      mongo:
+        condition: service_healthy
+      azurite:
+        condition: service_healthy
+      producer:
+        condition: service_completed_successfully
+
+  demo:
+    <<: [*cc-image, *hardening]
+    profiles:
+      - demo
+    command: ["python", "/app/command-center/demo.py"]
+    restart: "no"
+    environment:
+      <<: *common-env
+      OPS_BASE_URL: http://ops:8000
+      CACHE_EPOCH_WAIT_SECONDS: "2.5"
+    depends_on:
+      ops:
+        condition: service_healthy
+      mongo:
+        condition: service_healthy
+      azurite:
+        condition: service_healthy
+
+volumes:
+  cc-mongo:
+  cc-azurite:

@@ -91,7 +91,7 @@ Apps that want fewer `SubjectStore` round-trips can opt in to `CachingSubjectSto
 - Local calls to `delete_by_external_id()`, `delete_by_subject_id()`, `rename_external_id()`, and `set_stream_epoch()` evict or update the local cache at once.
 - Call `clear_cache()` to drop all cached entries and prevent in-flight reads from repopulating the cache. It does not cancel those reads or discard records returned to their callers.
 
-After a batch delete, rename, or epoch cutover, other replicas can still serve stale `SubjectRecord` entries. An in-flight read or pending record-returning mutation (such as a remote `set_stream_epoch()` or `rename_external_id()`) that loaded the old record before the change can populate the cache afterward, starting a fresh `ttl_seconds` window. Restart every process that holds a `CachingSubjectStore`, call `clear_cache()` on each replica after the change commits, or wait `ttl_seconds` after pre-change reads and pending record-returning mutations finish.
+After a batch delete, rename, or epoch cutover, other replicas can still serve stale `SubjectRecord` entries unless cross-replica invalidation is enabled. Pass `cache_epoch_poll_interval_seconds=5.0` (with `cache_ttl_seconds`) to `create_subject_store()` or `create_privacy_manager()`, or pass `epoch_poll_interval_seconds=5.0` directly to `CachingSubjectStore(...)`. The store polls the monotonic `cache_epoch` counter in `subjects_meta` (`<subjects_collection>_meta` on MongoDB, `<table_prefix>_subjects_meta` on PostgreSQL) and calls `clear_cache()` automatically whenever a remote admin action or `dapr-ledger-ops` calls `bump_cache_epoch()`. Without epoch polling, restart every process that holds a `CachingSubjectStore`, call `clear_cache()` on each replica after the change commits, or wait `ttl_seconds` after pre-change reads and pending record-returning mutations finish.
 
 ## Rich queries and aggregations on encrypted ledgers
 
@@ -124,11 +124,13 @@ flowchart LR
 
 Three operations manage the subject lifecycle:
 
-- Erasure: `erase(external_id)` and `erase_by_subject_id(subject_id)` delete the `SubjectRecord` and DEK from `SubjectStore`, shredding every ledger and epoch for that subject. With the default uncached store, erasure takes effect immediately across all replicas because `PrivacyManager` has no cache (reads already in progress can still return plaintext if they fetched the record before erasure completed). With opt-in `CachingSubjectStore`, other replicas can retain the erased subject's wrapped DEK until invalidation or expiry; see [Optional subject caching with CachingSubjectStore](#optional-subject-caching-with-cachingsubjectstore).
+- Erasure: `erase(external_id)` and `erase_by_subject_id(subject_id)` delete the `SubjectRecord` and DEK from `SubjectStore`, shredding every ledger and epoch for that subject. With the default uncached store, erasure takes effect immediately across all replicas because `PrivacyManager` has no cache (reads already in progress can still return plaintext if they fetched the record before erasure completed). With opt-in `CachingSubjectStore`, other replicas can retain the erased subject's wrapped DEK until invalidation (via `cache_epoch` polling) or expiry; see [Optional subject caching with CachingSubjectStore](#optional-subject-caching-with-cachingsubjectstore).
 - Renaming: `rename_subject(old_external_id, new_external_id)` updates only `external_id` in `SubjectStore`. It writes no ledger entry and preserves the same `subject_id`, DEK, `stream_epochs`, and continuous WORM stream chain. It returns `None` if `old_external_id` is missing and raises `ValueError` if `new_external_id` already exists.
 - Epoch cutover: an epoch cutover starts a new stream at version 1 anchored to the last valid WORM checkpoint of a halted stream. Call `StreamInspection.cutover(new_stream_key=None)` on a halted pseudonymized stream to generate `<subject_id>.e<N>` under the same DEK. With `encrypt_payload=True`, `"epoch_cutover"` stays unencrypted next to `"_enc"` so offline WORM tools can read the anchor. `commit_epoch_cutover(...)` updates `stream_epochs` for that ledger only. Cutting over an erased or unknown subject raises `PrivacyError`.
 
 On `list_streams()` and `verify_all()`, the active epoch shows `external_id`. Retired epochs stay visible under `<subject_id>` or `<subject_id>.e<k>`.
+
+For production teams that want rename, erasure, and KEK re-wrapping removed from business apps, run [`dapr-ledger-ops`](command-center.md). With `OPS_REQUIRE_DUAL_APPROVAL=true` (default), operators submit immediate or scheduled change requests (`scheduled_for`) that require a second distinct admin to approve. Pending rename requests encrypt `new_external_id` under the subject's own DEK (`by_subject_id=True`, AAD-bound to `app_id` and `request_id`), hide it from API responses, and scrub it on every terminal state (`executed`, `failed`, `rejected`, `cancelled`, `expired`), while `ops_audit` logs only opaque `subject_id` UUIDs.
 
 ## Storing KEKs in Azure Key Vault and rotating them
 
@@ -176,7 +178,11 @@ Every wrapped DEK in `SubjectStore` starts with `kw:v1:<key_id>:`. Rotate from `
 1. Create a new 32-byte base64 secret (`privacy-kek-v2`) in Azure Key Vault.
 2. First deploy all replicas with both keys (`LocalAesKeyWrapper(keys={"v1": old_kek, "v2": new_kek}, active_key_id="v1")`) while keeping `active_key_id="v1"`.
 3. Only after every replica has both keys loaded, switch `active_key_id="v2"` and redeploy or restart your pods so new subjects wrap under `v2`.
-4. Keep `v1` in `keys` until all `v1`-wrapped subjects are erased or re-wrapped.
+4. Inventory existing subjects and run resumable CAS batch re-wrapping with `dapr_ledger.privacy_admin` (or via the `dapr-ledger-ops` Command Center UI/API):
+   - `await get_kek_inventory(store)` counts wrapped DEKs per `key_id` prefix without unwrapping.
+   - `await rewrap_subject_deks(store, wrapper, source_key_id="v1", batch_size=200, dry_run=False)` re-wraps one batch to `wrapper.active_key_id` using CAS conflict detection and reports `remaining_source_count`.
+   - Call `await bump_cache_epoch(store)` after re-wrapping batches (handled automatically by `dapr-ledger-ops`) so polling `CachingSubjectStore` replicas refresh.
+5. Keep `v1` in `keys` until `get_kek_inventory()` reports zero `v1`-wrapped subjects (all erased or re-wrapped).
 
 You never re-encrypt ledger entries or WORM checkpoints during KEK rotation. Those records use each subject DEK, not the KEK. Changing `active_key_id` wraps only newly created subjects under `v2`. `dapr-ledger` does not re-wrap existing `v1` rows automatically and does not hot-reload KEKs at runtime. Remove `v1` from `keys` only after every `v1` subject is erased or re-wrapped. Removing `v1` early causes `PrivacyError` (`Unknown KEK key_id: 'v1'`).
 

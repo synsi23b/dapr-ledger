@@ -1,0 +1,138 @@
+{
+  "apps": [
+    {
+      "app_id": "app-alpha",
+      "display_name": "App Alpha (Mode B Unsigned + Privacy)",
+      "ledgers": [
+        {
+          "ledger_id": "user_profiles",
+          "stream_key_field": "user_id",
+          "privacy_policy": "user_ledger",
+          "encrypt_notes": true,
+          "encrypt_fields": ["email", "full_name"],
+          "encrypt_payload": false,
+          "redacted_text": "[REDACTED]",
+          "schema_version": 0,
+          "on_tamper": "halt"
+        },
+        {
+          "ledger_id": "app_events",
+          "stream_key_field": "id",
+          "privacy_policy": "none"
+        }
+      ],
+      "storage_backend": "mongo",
+      "mongo_uri_env": "APP_ALPHA_MONGO_URI",
+      "mongo_db": "app_alpha_db",
+      "mongo_auth_mode": "uri",
+      "mongo_max_pool_size": 10,
+      "mongo_heads_collection": "dapr_ledger_stream_heads",
+      "mongo_cursors_collection": "dapr_ledger_pub_cursors",
+      "worm_source": "azure",
+      "azure_connection_string_env": "AZURE_STORAGE_CONNECTION_STRING",
+      "checkpoints_container": "checkpoints-app-alpha",
+      "incidents_container": "incidents-app-alpha",
+      "watermark_backend": "azure",
+      "watermark_container": "reconcile-state",
+      "key_resolver_backend": "none",
+      "signer_mode": "none",
+      "allowlist_json": "{\"apps\":{\"app-alpha\":{\"ledgers\":[\"user_profiles\",\"app_events\"],\"allow_unsigned\":true}}}",
+      "privacy_enabled": true,
+      "subjects_collection": "dapr_ledger_subjects",
+      "kek_env_vars": {
+        "v1": "APP_ALPHA_KEK_V1",
+        "v2": "APP_ALPHA_KEK_V2"
+      },
+      "active_kek_id": "v2",
+      "verify_interval_seconds": 60.0,
+      "full_verify_interval_seconds": 300.0,
+      "max_ahead_age_seconds": 600.0
+    },
+    {
+      "app_id": "app-beta",
+      "display_name": "App Beta (Mode B Unsigned + Recovery)",
+      "ledgers": [
+        {
+          "ledger_id": "user_profiles",
+          "stream_key_field": "user_id",
+          "privacy_policy": "user_ledger",
+          "encrypt_notes": true,
+          "encrypt_fields": ["email", "full_name"],
+          "encrypt_payload": false,
+          "redacted_text": "[REDACTED]",
+          "schema_version": 0,
+          "on_tamper": "halt"
+        }
+      ],
+      "storage_backend": "mongo",
+      "mongo_uri_env": "APP_BETA_MONGO_URI",
+      "mongo_db": "app_beta_db",
+      "mongo_auth_mode": "uri",
+      "mongo_max_pool_size": 10,
+      "mongo_heads_collection": "dapr_ledger_stream_heads",
+      "mongo_cursors_collection": "dapr_ledger_pub_cursors",
+      "worm_source": "azure",
+      "azure_connection_string_env": "AZURE_STORAGE_CONNECTION_STRING",
+      "checkpoints_container": "checkpoints-app-beta",
+      "incidents_container": "incidents-app-beta",
+      "watermark_backend": "azure",
+      "watermark_container": "reconcile-state",
+      "key_resolver_backend": "none",
+      "signer_mode": "none",
+      "allowlist_json": "{\"apps\":{\"app-beta\":{\"ledgers\":[\"user_profiles\"],\"allow_unsigned\":true}}}",
+      "privacy_enabled": true,
+      "subjects_collection": "dapr_ledger_subjects",
+      "kek_env_vars": {
+        "v1": "APP_BETA_KEK_V1",
+        "v2": "APP_BETA_KEK_V2"
+      },
+      "active_kek_id": "v2",
+      "verify_interval_seconds": 60.0,
+      "full_verify_interval_seconds": 300.0,
+      "max_ahead_age_seconds": 600.0
+    }
+  ],
+  "roles": {
+    "read_role": "ops-read",
+    "privacy_role": "ops-privacy",
+    "admin_role": "ops-admin"
+  },
+  "capabilities": {
+    "enable_privacy_write": true,
+    "enable_recovery_write": true,
+    "enable_decrypt_view": true,
+    "enable_on_demand_verify": true,
+    "enable_scheduler": true,
+    "require_dual_approval": true
+  },
+  "audit": {
+    "enabled": true,
+    "app_id": "dapr-ledger-ops",
+    "ledger_id": "ops_audit",
+    "storage_backend": "mongo",
+    "mongo_uri_env": "OPS_AUDIT_MONGO_URI",
+    "mongo_db": "ops_audit_db",
+    "mongo_auth_mode": "uri",
+    "worm_backend": "azure",
+    "azure_connection_string_env": "AZURE_STORAGE_CONNECTION_STRING",
+    "worm_container": "ops-audit"
+  },
+  "reports": {
+    "backend": "azure",
+    "azure_connection_string_env": "AZURE_STORAGE_CONNECTION_STRING",
+    "container": "reconcile-state",
+    "max_runs_per_app": 200
+  },
+  "change_requests": {
+    "backend": "azure",
+    "azure_connection_string_env": "AZURE_STORAGE_CONNECTION_STRING",
+    "container": "reconcile-state",
+    "approval_ttl_seconds": 604800.0,
+    "poll_interval_seconds": 5.0
+  },
+  "confirm_token_secret_env": "OPS_CONFIRM_TOKEN_SECRET",
+  "confirm_token_ttl_seconds": 300.0,
+  "host": "0.0.0.0",
+  "port": 8000,
+  "log_format": "json"
+}

@@ -474,3 +474,12 @@ The cron job exits with code `2` when the saved watermark disagrees with WORM st
 2. Inspect audit logs for the watermark container or file to identify who changed it.
 3. Restrict write access on the watermark store to the cron job identity only.
 4. If you intentionally started a new WORM generation, rotate or clear the watermark store for that generation.
+
+### Using `dapr-ledger-ops` (Command Center) for Mode B Day-2 operations
+
+For multi-app Mode B deployments where operators should not use `az` CLI or database shells, run the `dapr-ledger-ops` Command Center alongside (or instead of) external cron jobs. See [Command Center (`dapr-ledger-ops`)](command-center.md) for configuration, RBAC roles, and step-by-step playbooks.
+
+- **Surface external cron runs in the UI**: set `RECONCILE_SAVE_REPORTS=1` on `dapr-ledger-reconcile` jobs (and optionally `RECONCILE_REPORT_CONTAINER` or `RECONCILE_REPORT_DIR`). Run reports persist to the shared `reconcile-state` container (or report directory) and show up alongside optional built-in `OpsScheduler` runs.
+- **No-restart cache invalidation (`cache_epoch`)**: after subject rename, GDPR erasure, KEK re-wrap, or pseudonymized epoch cutover, `dapr-ledger-ops` bumps `cache_epoch` in `subjects_meta`. Producer apps configured with `cache_epoch_poll_interval_seconds` (on `create_privacy_manager` / `create_subject_store`) or `epoch_poll_interval_seconds` (on `CachingSubjectStore`) evict stale cached records automatically without restarting pods.
+- **Dual-approval subject workflows**: with `OPS_REQUIRE_DUAL_APPROVAL=true` (default), rename, erasure, and KEK re-wrap mutations require a second distinct admin to approve a pending change request (`403` on self-approval/self-rejection). Omit `scheduled_for` to execute immediately on approval, or set a future UTC timestamp for grace periods. All recovery mutations (`restore`, `replay-ahead`, `cutover`, `watermarks/reset`) use plan-then-execute single-use HMAC confirmation tokens and append to the WORM-flushed `ops_audit` trail.
+

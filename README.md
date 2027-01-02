@@ -18,6 +18,7 @@
 | [Checkpoint receiver server](docs/checkpoint-receiver.md) | Mode A security model, event state machine, Linux `chattr +a`, and environment variables |
 | [Storage backends and Pub/Sub](docs/storage-backends-and-pubsub.md) | Outbox design, table DDL, Direct-to-WORM publishers, and cron configuration |
 | [Hardening on Azure Container Apps](docs/aca-hardening-guide.md) | ACA deployment without Easy Auth and Direct-to-WORM cron job identities |
+| [Command center](docs/command-center.md) | Multi-app Day-2 `dapr-ledger-ops` Web UI, dual-approval privacy lifecycle, recovery playbooks, and role scripts |
 | [GLOSSARY.md](GLOSSARY.md) | Project domain terms |
 
 ## Architecture
@@ -29,7 +30,7 @@ Choose Mode A when you need real-time inspection, a central read API, or a dashb
 | Message broker | Required (for example Azure Service Bus or Kafka) | None |
 | Receiver service | Always-on `CheckpointReceiver` | None (uses a scheduled `dapr-ledger-reconcile` job) |
 | Verification timing | Real time on every delivered event | Scheduled on each cron run |
-| Read API and dashboard | Included (`/checkpoints`, `/incidents`, `/metrics`, `/dashboard`) | None (inspect reports from the cron job or CLI) |
+| Read API and dashboard | Included (`/checkpoints`, `/incidents`, `/metrics`, `/dashboard`) | Optional via `dapr-ledger-ops` (`/ui`, `/api/*`, `/metrics/prometheus`), or inspect cron reports/CLI |
 | Best for | Shared multi-app platforms that need live APIs | Small or cost-sensitive deployments |
 
 ### Mode A: Pub/Sub and CheckpointReceiver
@@ -336,6 +337,10 @@ The `dapr-ledger-checkpoint` container image includes `/app/.venv/bin/dapr-ledge
 
 The default `Dockerfile` builds with `EXTRAS=azure,fastapi`. If the cron container connects directly to PostgreSQL or MongoDB, build with `--build-arg EXTRAS=azure,fastapi,postgres` or `--build-arg EXTRAS=azure,fastapi,mongo`. Read [Storage backends and Pub/Sub](docs/storage-backends-and-pubsub.md#6-direct-to-worm-publishing-and-scheduled-cron-verification) for the full cron environment variable table.
 
+### Day-2 Command Center (`dapr-ledger-ops`)
+
+The same image also ships `/app/.venv/bin/dapr-ledger-ops` (build with `--build-arg EXTRAS=azure,fastapi,mongo` or `postgres`) to manage multiple apps from one Web UI (`/ui`) and REST API (`/api/*`). It centralizes WORM browsing, dual-approval subject rename/GDPR erasure/KEK re-wrapping, rollback restore, epoch cutover, watermark resets, and a GDPR-safe `ops_audit` trail. Set `RECONCILE_SAVE_REPORTS=1` on external `dapr-ledger-reconcile` jobs so cron runs surface in the UI. Read [Command center](docs/command-center.md) for the full reference.
+
 ### Pre-start restore, offline audits, and topic subscribers
 
 In Mode A, run `python -m dapr_ledger.reconcile --json` before producer pods start. If a producer database must be rebuilt from WORM storage, scale producer replicas to zero and run `RECONCILE_MODE=restore python -m dapr_ledger.reconcile --json`. For offline audits with public keys only, call `verify_checkpoint_chain`, `verify_worm_jsonl`, `verify_worm_azure_blob`, or `dapr_ledger.worm.verify_worm_dapr_state` (or run `dapr-ledger-cli verify-worm`). To consume ledger events in a downstream Python app, mount `LedgerSubscriber` with `DaprPubSubRoute` and `mount_dapr_pubsub`. Read [Operations and failure modes](docs/operations-and-failure-modes.md) and [Library classes and usage](docs/library-classes-and-usage.md) for full examples.
@@ -344,7 +349,7 @@ In Mode A, run `python -m dapr_ledger.reconcile --json` before producer pods sta
 
 Use [`tools/ledger-cli`](tools/ledger-cli/README.md) (`dapr-ledger-cli`) to run append, read, `verify`, and attest operations against a Dapr sidecar. It also supports `receiver checkpoints`, `verify-worm`, `reconcile`, and attack simulations such as forks, bad signatures, and storage rollbacks.
 
-Run local Docker or Podman Compose projects from [`playground`](playground/README.md). The [basic project](playground/basic/README.md) starts Redis, the receiver, Dapr sidecars, a producer, and `cli`. The [load-test project](playground/loadtest/README.md) runs a Redis-free ramped scale-out across multiple worker replicas with MongoDB, RabbitMQ, Azurite, and Lowkey Vault. You can also run the [direct-to-WORM load test](playground/loadtest_direct_worm/README.md), the [benchmark](playground/benchmark/README.md), the [failure-modes lab](playground/failure-modes/README.md) (`fm1`–`fm9`), and the [privacy playground](playground/privacy/README.md).
+Run local Docker or Podman Compose projects from [`playground`](playground/README.md). The [basic project](playground/basic/README.md) starts Redis, the receiver, Dapr sidecars, a producer, and `cli`. The [load-test project](playground/loadtest/README.md) runs a Redis-free ramped scale-out across multiple worker replicas with MongoDB, RabbitMQ, Azurite, and Lowkey Vault. You can also run the [direct-to-WORM load test](playground/loadtest_direct_worm/README.md), the [benchmark](playground/benchmark/README.md), the [failure-modes lab](playground/failure-modes/README.md) (`fm1`–`fm9`), the [privacy playground](playground/privacy/README.md), and the [Command Center playground](playground/command-center/README.md).
 
 ## License
 

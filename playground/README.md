@@ -11,6 +11,7 @@ The playground holds local Compose projects for Docker or Podman. Each project i
 | Privacy benchmark | [`benchmark_privacy`](benchmark_privacy/README.md) | `timeit` micro-benchmark comparing raw `Ledger`, uncached private `Ledger`, and cached private `Ledger` (`CachingSubjectStore`) on MongoDB 8.0. | MongoDB `27020` |
 | Failure modes | [`failure-modes`](failure-modes/README.md) | Interactive wizard and per-fault Compose stacks (`fm1`–`fm9`) reproducing and fixing every failure mode from the operations manual. | receiver `8201`–`8209`, Dapr `3601`–`3609` |
 | Privacy / Crypto-Shredding | [`privacy`](privacy/README.md) | End-to-end GDPR crypto-shredding demo on MongoDB 8.0, Dapr Pub/Sub, and `CheckpointReceiver`: least-privilege `ledger_app` user, `encrypt_fields`, `encrypt_payload`, `config_ledger`, `rename_subject`, epoch cutover, crypto-shredding, and WORM inspection after erasure. | receiver `8150`, Dapr `3550`, MongoDB `27019` |
+| Command Center | [`command-center`](command-center/README.md) | Multi-app Mode B `dapr-ledger-ops` Day-2 Command Center on MongoDB 8.0 and Azurite: separate WORM containers, WORM decrypt view, two-admin rename/erase/rewrap, rollback restore, `.e2` cutover, `cache_epoch` invalidation, and `ops_audit` verification. | ops `8150` |
 
 Do not use these playground values in production. These projects use `AUTH_MODE=insecure-headers` and `DAPR_LEDGER_INSECURE_DEV=1` only for local tests.
 
@@ -48,6 +49,11 @@ cd playground/failure-modes
 # Privacy / crypto-shredding walkthrough (MongoDB 8.0 + Dapr + CheckpointReceiver)
 cd playground/privacy
 ./run_demo.sh
+
+# Command Center walkthrough (Mode B multi-app dapr-ledger-ops on MongoDB 8.0 + Azurite)
+cd playground/command-center
+docker compose up --build -d
+docker compose --profile demo run --rm demo
 ```
 
 ## Testing a published release
