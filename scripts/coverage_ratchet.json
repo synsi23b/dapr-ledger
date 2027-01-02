@@ -32,6 +32,7 @@
         "src/dapr_ledger/ops/audit.py": 100.0,
         "src/dapr_ledger/ops/config.py": 100.0,
         "src/dapr_ledger/ops/diagnostics.py": 100.0,
+        "src/dapr_ledger/ops/privacy_ops.py": 100.0,
         "src/dapr_ledger/ops/registry.py": 100.0,
         "src/dapr_ledger/ops/tokens.py": 100.0,
         "src/dapr_ledger/ops/worm_browser.py": 100.0,

@@ -57,6 +57,24 @@ from dapr_ledger.ops.diagnostics import (
 from dapr_ledger.ops.diagnostics import (
     StreamForensicView as StreamForensicView,
 )
+from dapr_ledger.ops.privacy_ops import (
+    KekInventoryView as KekInventoryView,
+)
+from dapr_ledger.ops.privacy_ops import (
+    PrivacyExecuteResponse as PrivacyExecuteResponse,
+)
+from dapr_ledger.ops.privacy_ops import (
+    PrivacyOpsService as PrivacyOpsService,
+)
+from dapr_ledger.ops.privacy_ops import (
+    PrivacyPlanResponse as PrivacyPlanResponse,
+)
+from dapr_ledger.ops.privacy_ops import (
+    SubjectDetailView as SubjectDetailView,
+)
+from dapr_ledger.ops.privacy_ops import (
+    SubjectEpochStreamInfo as SubjectEpochStreamInfo,
+)
 from dapr_ledger.ops.registry import (
     AppResources as AppResources,
 )
@@ -96,6 +114,7 @@ __all__ = [
     "DiagnosticsService",
     "FleetOverview",
     "IssuedConfirmationToken",
+    "KekInventoryView",
     "LedgerStreamsPage",
     "ManagedAppConfig",
     "ManagedAppRegistry",
@@ -104,10 +123,15 @@ __all__ = [
     "OpsAuditPayload",
     "OpsAuditTrail",
     "OpsTransports",
+    "PrivacyExecuteResponse",
+    "PrivacyOpsService",
+    "PrivacyPlanResponse",
     "ReportStoreConfig",
     "RoleConfig",
     "StreamDiagnosticRow",
     "StreamForensicView",
+    "SubjectDetailView",
+    "SubjectEpochStreamInfo",
     "TokenError",
     "VerifiedPlanToken",
     "WormBrowserService",
