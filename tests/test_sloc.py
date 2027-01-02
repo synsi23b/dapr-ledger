@@ -20,7 +20,7 @@ OPS_DIR = SRC_DIR / "ops"
 MAX_CORE_SLOC = 10500
 MAX_ADAPTER_SLOC = 14500
 MAX_REFERENCE_SLOC = 2000
-MAX_OPS_SLOC = 4800
+MAX_OPS_SLOC = 6800
 
 # Uniform per-file SLOC ceiling for all modules under src/dapr_ledger/.
 # Keeps individual modules focused and encourages splitting instead of piling on.

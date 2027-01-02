@@ -30,6 +30,8 @@
         "src/dapr_ledger/mongo.py": 99.5,
         "src/dapr_ledger/ops/__init__.py": 100.0,
         "src/dapr_ledger/ops/audit.py": 100.0,
+        "src/dapr_ledger/ops/change_request_store.py": 100.0,
+        "src/dapr_ledger/ops/change_requests.py": 100.0,
         "src/dapr_ledger/ops/config.py": 100.0,
         "src/dapr_ledger/ops/diagnostics.py": 100.0,
         "src/dapr_ledger/ops/governance_ops.py": 100.0,

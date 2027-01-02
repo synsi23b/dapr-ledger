@@ -132,6 +132,32 @@ def _require_privacy_write(capabilities: CapabilityConfig) -> None:
         raise PermissionError("OPS_ENABLE_PRIVACY_WRITE is disabled")
 
 
+def _require_inline_privacy_write(capabilities: CapabilityConfig) -> None:
+    _require_privacy_write(capabilities)
+    if capabilities.require_dual_approval:
+        raise PermissionError(
+            "OPS_REQUIRE_DUAL_APPROVAL is enabled; submit a subject change request "
+            "for second-admin approval instead"
+        )
+
+
+def _provenance_summary(
+    *,
+    requested_by: str,
+    approved_by: str,
+    request_id: str,
+    scheduled_for: str | None,
+    executed_by: str,
+) -> dict[str, Any]:
+    return {
+        "requested_by": requested_by,
+        "approved_by": approved_by,
+        "request_id": request_id,
+        "scheduled_for": scheduled_for,
+        "executed_by": executed_by,
+    }
+
+
 def _require_non_blank_reason(reason: str) -> str:
     if not isinstance(reason, str) or not (cleaned := reason.strip()):
         raise ValueError("reason must be a non-empty string")
@@ -287,7 +313,7 @@ class PrivacyOpsService:
         actor: str,
         roles: Sequence[str],
         reason: str,
-        plan_digest: str,
+        plan_digest: str | None,
         summary: dict[str, Any],
     ) -> str | None:
         if self._audit_trail is None:
@@ -449,20 +475,33 @@ class PrivacyOpsService:
             plan_digest=issued.plan_digest,
         )
 
+    async def _do_rename(
+        self, app_id: str, *, store: SubjectStore, privacy: PrivacyManager,
+        rec: SubjectRecord, new_n: str, reason: str, actor: str, roles: Sequence[str],
+        plan_digest: str | None, extra: dict[str, Any] | None = None,
+    ) -> PrivacyExecuteResponse:  # fmt: skip
+        renamed_sid = await privacy.rename_subject(rec.external_id, new_n)
+        if renamed_sid is None:
+            raise FileNotFoundError("Subject not found")
+        new_epoch = await bump_cache_epoch(store)
+        result = {"subject_id": renamed_sid, "ledger_count": len(rec.stream_epochs)}
+        audit_hash = await self._record_audit(
+            action=_ACTION_RENAME, app_id=app_id, target_ref=renamed_sid,
+            actor=actor, roles=roles, reason=reason, plan_digest=plan_digest,
+            summary={**result, "cache_epoch": new_epoch, **(extra or {})},
+        )  # fmt: skip
+        return PrivacyExecuteResponse(
+            action=_ACTION_RENAME, app_id=app_id, target_ref=renamed_sid,
+            result=result, cache_epoch=new_epoch, audit_entry_hash=audit_hash,
+        )  # fmt: skip
+
     async def execute_rename(
-        self,
-        app_id: str,
-        old_external_id: str,
-        new_external_id: str,
-        *,
-        confirm_token: str,
-        reason: str,
-        actor: str,
-        roles: Sequence[str] = (),
-    ) -> PrivacyExecuteResponse:
+        self, app_id: str, old_external_id: str, new_external_id: str, *,
+        confirm_token: str, reason: str, actor: str, roles: Sequence[str] = (),
+    ) -> PrivacyExecuteResponse:  # fmt: skip
         """Execute a confirmed rename, bump cache_epoch, and write a GDPR-safe audit entry."""
         _, store, privacy = _require_privacy_app(self._registry, app_id)
-        _require_privacy_write(self._capabilities)
+        _require_inline_privacy_write(self._capabilities)
         clean_reason = _require_non_blank_reason(reason)
         old_n = normalize_external_id(old_external_id)
         new_n = normalize_external_id(new_external_id)
@@ -472,37 +511,38 @@ class PrivacyOpsService:
         if rec is None:
             raise FileNotFoundError("Subject not found")
         verified = self._tokens.consume(
-            confirm_token,
-            actor=actor,
-            action=_ACTION_RENAME,
-            app_id=app_id,
-            target=rec.subject_id,
+            confirm_token, actor=actor, action=_ACTION_RENAME, app_id=app_id, target=rec.subject_id
         )
         _verify_plan_digest(verified.plan_digest, _rename_digest(rec.subject_id, old_n, new_n))
-        renamed_sid = await privacy.rename_subject(old_n, new_n)
-        if renamed_sid is None:
-            raise FileNotFoundError("Subject not found")
-        new_epoch = await bump_cache_epoch(store)
-        ledger_count = len(rec.stream_epochs)
-        result = {"subject_id": renamed_sid, "ledger_count": ledger_count}
-        audit_hash = await self._record_audit(
-            action=_ACTION_RENAME,
-            app_id=app_id,
-            target_ref=renamed_sid,
-            actor=actor,
-            roles=roles,
-            reason=clean_reason,
-            plan_digest=verified.plan_digest,
-            summary={**result, "cache_epoch": new_epoch},
-        )
-        return PrivacyExecuteResponse(
-            action=_ACTION_RENAME,
-            app_id=app_id,
-            target_ref=renamed_sid,
-            result=result,
-            cache_epoch=new_epoch,
-            audit_entry_hash=audit_hash,
-        )
+        return await self._do_rename(
+            app_id, store=store, privacy=privacy, rec=rec, new_n=new_n,
+            reason=clean_reason, actor=actor, roles=roles, plan_digest=verified.plan_digest,
+        )  # fmt: skip
+
+    async def apply_approved_rename(
+        self, app_id: str, subject_id: str, new_external_id: str, *,
+        reason: str, requested_by: str, approved_by: str, request_id: str,
+        scheduled_for: str | None, executed_by: str, roles: Sequence[str] = (),
+    ) -> PrivacyExecuteResponse:  # fmt: skip
+        """Execute a dual-approved subject rename without exposing plaintext emails in audit."""
+        _, store, privacy = _require_privacy_app(self._registry, app_id)
+        _require_privacy_write(self._capabilities)
+        clean_reason = _require_non_blank_reason(reason)
+        rec = await _resolve_subject(store, external_id=None, subject_id=subject_id)
+        new_n = normalize_external_id(new_external_id)
+        if rec.external_id == new_n:
+            raise ValueError("new_external_id must differ from old_external_id")
+        if await store.get_by_external_id(new_n) is not None:
+            raise ValueError("Target external_id already exists")
+        extra = _provenance_summary(
+            requested_by=requested_by, approved_by=approved_by,
+            request_id=request_id, scheduled_for=scheduled_for, executed_by=executed_by,
+        )  # fmt: skip
+        return await self._do_rename(
+            app_id, store=store, privacy=privacy, rec=rec, new_n=new_n,
+            reason=clean_reason, actor=executed_by, roles=roles,
+            plan_digest=_rename_digest(rec.subject_id, rec.external_id, new_n), extra=extra,
+        )  # fmt: skip
 
     async def plan_erase(
         self,
@@ -558,32 +598,12 @@ class PrivacyOpsService:
             plan_digest=issued.plan_digest,
         )
 
-    async def execute_erase(
-        self,
-        app_id: str,
-        *,
-        subject_id: str,
-        confirm_token: str,
-        reason: str,
-        actor: str,
-        roles: Sequence[str] = (),
-    ) -> PrivacyExecuteResponse:
-        """Execute confirmed GDPR erasure, bump cache_epoch, and write GDPR-safe audit entry."""
-        _, store, privacy = _require_privacy_app(self._registry, app_id)
-        _require_privacy_write(self._capabilities)
-        clean_reason = _require_non_blank_reason(reason)
-        sid = subject_id.strip() if isinstance(subject_id, str) else ""
-        if not sid:
-            raise ValueError("subject_id must be a non-empty string")
-        verified = self._tokens.consume(
-            confirm_token,
-            actor=actor,
-            action=_ACTION_ERASE,
-            app_id=app_id,
-            target=sid,
-        )
-        detail = await self.get_subject_detail(app_id, subject_id=sid)
-        _verify_plan_digest(verified.plan_digest, _erase_digest(detail))
+    async def _do_erase(
+        self, app_id: str, *, store: SubjectStore, privacy: PrivacyManager,
+        detail: SubjectDetailView, reason: str, actor: str, roles: Sequence[str],
+        plan_digest: str | None, extra: dict[str, Any] | None = None,
+    ) -> PrivacyExecuteResponse:  # fmt: skip
+        sid = detail.subject_id
         erased = await privacy.erase_by_subject_id(sid)
         new_epoch = await bump_cache_epoch(store)
         result = {
@@ -593,23 +613,55 @@ class PrivacyOpsService:
             "total_entries": detail.total_entries,
         }
         audit_hash = await self._record_audit(
-            action=_ACTION_ERASE,
-            app_id=app_id,
-            target_ref=sid,
-            actor=actor,
-            roles=roles,
-            reason=clean_reason,
-            plan_digest=verified.plan_digest,
-            summary={**result, "cache_epoch": new_epoch},
-        )
+            action=_ACTION_ERASE, app_id=app_id, target_ref=sid,
+            actor=actor, roles=roles, reason=reason, plan_digest=plan_digest,
+            summary={**result, "cache_epoch": new_epoch, **(extra or {})},
+        )  # fmt: skip
         return PrivacyExecuteResponse(
-            action=_ACTION_ERASE,
-            app_id=app_id,
-            target_ref=sid,
-            result=result,
-            cache_epoch=new_epoch,
-            audit_entry_hash=audit_hash,
+            action=_ACTION_ERASE, app_id=app_id, target_ref=sid,
+            result=result, cache_epoch=new_epoch, audit_entry_hash=audit_hash,
+        )  # fmt: skip
+
+    async def execute_erase(
+        self, app_id: str, *, subject_id: str, confirm_token: str, reason: str,
+        actor: str, roles: Sequence[str] = (),
+    ) -> PrivacyExecuteResponse:  # fmt: skip
+        """Execute confirmed GDPR erasure, bump cache_epoch, and write GDPR-safe audit entry."""
+        _, store, privacy = _require_privacy_app(self._registry, app_id)
+        _require_inline_privacy_write(self._capabilities)
+        clean_reason = _require_non_blank_reason(reason)
+        sid = subject_id.strip() if isinstance(subject_id, str) else ""
+        if not sid:
+            raise ValueError("subject_id must be a non-empty string")
+        verified = self._tokens.consume(
+            confirm_token, actor=actor, action=_ACTION_ERASE, app_id=app_id, target=sid
         )
+        detail = await self.get_subject_detail(app_id, subject_id=sid)
+        _verify_plan_digest(verified.plan_digest, _erase_digest(detail))
+        return await self._do_erase(
+            app_id, store=store, privacy=privacy, detail=detail,
+            reason=clean_reason, actor=actor, roles=roles, plan_digest=verified.plan_digest,
+        )  # fmt: skip
+
+    async def apply_approved_erase(
+        self, app_id: str, subject_id: str, *, reason: str, requested_by: str,
+        approved_by: str, request_id: str, scheduled_for: str | None,
+        executed_by: str, roles: Sequence[str] = (),
+    ) -> PrivacyExecuteResponse:  # fmt: skip
+        """Execute a dual-approved GDPR erasure without exposing plaintext emails in audit."""
+        _, store, privacy = _require_privacy_app(self._registry, app_id)
+        _require_privacy_write(self._capabilities)
+        clean_reason = _require_non_blank_reason(reason)
+        detail = await self.get_subject_detail(app_id, subject_id=subject_id)
+        extra = _provenance_summary(
+            requested_by=requested_by, approved_by=approved_by,
+            request_id=request_id, scheduled_for=scheduled_for, executed_by=executed_by,
+        )  # fmt: skip
+        return await self._do_erase(
+            app_id, store=store, privacy=privacy, detail=detail,
+            reason=clean_reason, actor=executed_by, roles=roles,
+            plan_digest=_erase_digest(detail), extra=extra,
+        )  # fmt: skip
 
     async def plan_rewrap(
         self,
@@ -672,70 +724,82 @@ class PrivacyOpsService:
             plan_digest=issued.plan_digest,
         )
 
-    async def execute_rewrap(
-        self,
-        app_id: str,
-        *,
-        source_key_id: str | None = None,
-        batch_size: int = 200,
-        confirm_token: str,
-        reason: str,
-        actor: str,
-        roles: Sequence[str] = (),
-    ) -> PrivacyExecuteResponse:
-        """Execute one CAS-safe batch of KEK re-wrapping and audit the result."""
-        app, store, _ = _require_privacy_app(self._registry, app_id)
-        _require_privacy_write(self._capabilities)
-        clean_reason = _require_non_blank_reason(reason)
-        wrapper = _require_local_kek_wrapper(app)
-        validate_pos_int("batch_size", batch_size)
+    async def _do_rewrap(
+        self, app_id: str, *, store: SubjectStore, wrapper: LocalAesKeyWrapper,
+        source_key_id: str | None, batch_size: int, reason: str, actor: str,
+        roles: Sequence[str], plan_digest: str | None, extra: dict[str, Any] | None = None,
+    ) -> PrivacyExecuteResponse:  # fmt: skip
         target_key_id = wrapper.active_key_id
         target = f"kek:{source_key_id or 'any'}->{target_key_id}"
-        verified = self._tokens.consume(
-            confirm_token,
-            actor=actor,
-            action=_ACTION_REWRAP,
-            app_id=app_id,
-            target=target,
-        )
-        _verify_plan_digest(
-            verified.plan_digest, _rewrap_digest(source_key_id, target_key_id, batch_size)
-        )
         res = await rewrap_subject_deks(
             store, wrapper, source_key_id=source_key_id, batch_size=batch_size, dry_run=False
         )
         new_epoch = (
             await bump_cache_epoch(store) if res.rewrapped > 0 else await get_cache_epoch(store)
         )
-        safe_to_retire_source = (
+        safe_to_retire = (
             source_key_id is not None
             and source_key_id != target_key_id
             and res.remaining_source_count == 0
         )
         result = {
-            "scanned": res.scanned,
-            "rewrapped": res.rewrapped,
-            "skipped": res.skipped,
-            "conflicts": res.conflicts,
-            "target_key_id": res.target_key_id,
+            "scanned": res.scanned, "rewrapped": res.rewrapped, "skipped": res.skipped,
+            "conflicts": res.conflicts, "target_key_id": res.target_key_id,
             "remaining_source_count": res.remaining_source_count,
-            "safe_to_retire_source": safe_to_retire_source,
-        }
+            "safe_to_retire_source": safe_to_retire,
+        }  # fmt: skip
         audit_hash = await self._record_audit(
-            action=_ACTION_REWRAP,
-            app_id=app_id,
-            target_ref=target,
-            actor=actor,
-            roles=roles,
-            reason=clean_reason,
-            plan_digest=verified.plan_digest,
-            summary={**result, "cache_epoch": new_epoch},
-        )
+            action=_ACTION_REWRAP, app_id=app_id, target_ref=target,
+            actor=actor, roles=roles, reason=reason, plan_digest=plan_digest,
+            summary={**result, "cache_epoch": new_epoch, **(extra or {})},
+        )  # fmt: skip
         return PrivacyExecuteResponse(
-            action=_ACTION_REWRAP,
-            app_id=app_id,
-            target_ref=target,
-            result=result,
-            cache_epoch=new_epoch,
-            audit_entry_hash=audit_hash,
+            action=_ACTION_REWRAP, app_id=app_id, target_ref=target,
+            result=result, cache_epoch=new_epoch, audit_entry_hash=audit_hash,
+        )  # fmt: skip
+
+    async def execute_rewrap(
+        self, app_id: str, *, source_key_id: str | None = None, batch_size: int = 200,
+        confirm_token: str, reason: str, actor: str, roles: Sequence[str] = (),
+    ) -> PrivacyExecuteResponse:  # fmt: skip
+        """Execute one CAS-safe batch of KEK re-wrapping and audit the result."""
+        app, store, _ = _require_privacy_app(self._registry, app_id)
+        _require_inline_privacy_write(self._capabilities)
+        clean_reason = _require_non_blank_reason(reason)
+        wrapper = _require_local_kek_wrapper(app)
+        validate_pos_int("batch_size", batch_size)
+        target_key_id = wrapper.active_key_id
+        target = f"kek:{source_key_id or 'any'}->{target_key_id}"
+        verified = self._tokens.consume(
+            confirm_token, actor=actor, action=_ACTION_REWRAP, app_id=app_id, target=target
         )
+        _verify_plan_digest(
+            verified.plan_digest, _rewrap_digest(source_key_id, target_key_id, batch_size)
+        )
+        return await self._do_rewrap(
+            app_id, store=store, wrapper=wrapper, source_key_id=source_key_id,
+            batch_size=batch_size, reason=clean_reason, actor=actor, roles=roles,
+            plan_digest=verified.plan_digest,
+        )  # fmt: skip
+
+    async def apply_approved_rewrap(
+        self, app_id: str, *, source_key_id: str | None, batch_size: int, reason: str,
+        requested_by: str, approved_by: str, request_id: str, scheduled_for: str | None,
+        executed_by: str, roles: Sequence[str] = (),
+    ) -> PrivacyExecuteResponse:  # fmt: skip
+        """Execute one dual-approved batch of KEK re-wrapping with provenance auditing."""
+        app, store, _ = _require_privacy_app(self._registry, app_id)
+        _require_privacy_write(self._capabilities)
+        clean_reason = _require_non_blank_reason(reason)
+        wrapper = _require_local_kek_wrapper(app)
+        validate_pos_int("batch_size", batch_size)
+        extra = _provenance_summary(
+            requested_by=requested_by, approved_by=approved_by,
+            request_id=request_id, scheduled_for=scheduled_for, executed_by=executed_by,
+        )  # fmt: skip
+        return await self._do_rewrap(
+            app_id, store=store, wrapper=wrapper, source_key_id=source_key_id,
+            batch_size=batch_size, reason=clean_reason, actor=executed_by, roles=roles,
+            plan_digest=_rewrap_digest(source_key_id, wrapper.active_key_id, batch_size),
+            extra=extra,
+        )  # fmt: skip

@@ -20,9 +20,13 @@ from dapr_ledger.errors import StorageUnavailableError
 from dapr_ledger.mongo import MongoLedgerStorage
 from dapr_ledger.ops import (
     AppResources,
+    AzureBlobChangeRequestStore,
     CapabilityConfig,
+    ChangeRequestStoreConfig,
     CommandCenterConfig,
     ConfirmationTokenManager,
+    FileChangeRequestStore,
+    InMemoryChangeRequestStore,
     ManagedAppConfig,
     ManagedAppRegistry,
     ManagedLedgerConfig,
@@ -270,10 +274,22 @@ class TestOpsConfig(unittest.TestCase):
         with self.assertRaises(ValueError):
             OpsAuditConfig(app_id="bad/id")
         self.assertEqual(ReportStoreConfig(backend="memory").max_runs_per_app, 200)
+        with self.assertRaisesRegex(ValueError, "environment variable name"):
+            ChangeRequestStoreConfig(azure_connection_string_env="AccountKey=secret;")
+        with self.assertRaisesRegex(ValueError, "approval_ttl_seconds"):
+            ChangeRequestStoreConfig(approval_ttl_seconds=0)
+        with self.assertRaisesRegex(ValueError, "poll_interval_seconds"):
+            ChangeRequestStoreConfig(poll_interval_seconds=True)
+        cr_defaults = ChangeRequestStoreConfig()
+        self.assertEqual(cr_defaults.backend, "none")
+        self.assertEqual(cr_defaults.approval_ttl_seconds, 7 * 86400.0)
+        self.assertEqual(cr_defaults.poll_interval_seconds, 30.0)
 
     def test_command_center_config_from_env_and_helpers(self) -> None:
         empty = CommandCenterConfig.from_env({})
         self.assertEqual(empty.apps, ())
+        self.assertTrue(empty.capabilities.require_dual_approval)
+        self.assertIsNone(empty.roles.effective_approver_role)
         with self.assertRaises(KeyError):
             empty.app_config("missing")
 
@@ -286,12 +302,14 @@ class TestOpsConfig(unittest.TestCase):
             "OIDC_AUDIENCE": "ops",
             "READ_ROLE": "ledger.read",
             "PRIVACY_ROLE": "ledger.privacy",
+            "APPROVER_ROLE": "ledger.approver",
             "ADMIN_ROLE": "ledger.admin",
             "OPS_ENABLE_PRIVACY_WRITE": "true",
             "OPS_ENABLE_RECOVERY_WRITE": "yes",
             "OPS_ENABLE_DECRYPT_VIEW": "1",
             "OPS_ENABLE_ON_DEMAND_VERIFY": "true",
             "OPS_ENABLE_SCHEDULER": "false",
+            "OPS_REQUIRE_DUAL_APPROVAL": "false",
             "OPS_CONFIRM_TOKEN_SECRET_ENV": "CONFIRM_SECRET",
             "HOST": "127.0.0.1",
             "PORT": "9090",
@@ -302,9 +320,13 @@ class TestOpsConfig(unittest.TestCase):
         self.assertEqual(cfg.app_config("svc-a").app_id, "svc-a")
         self.assertEqual(cfg.auth.mode, "oidc")
         self.assertEqual(cfg.roles.privacy_role, "ledger.privacy")
+        self.assertEqual(cfg.roles.approver_role, "ledger.approver")
+        self.assertEqual(cfg.roles.effective_approver_role, "ledger.approver")
+        self.assertEqual(RoleConfig(privacy_role="priv").effective_approver_role, "priv")
         self.assertTrue(cfg.capabilities.enable_privacy_write)
         self.assertTrue(cfg.capabilities.enable_recovery_write)
         self.assertFalse(cfg.capabilities.enable_scheduler)
+        self.assertFalse(cfg.capabilities.require_dual_approval)
         self.assertEqual(cfg.confirm_token_secret_env, "CONFIRM_SECRET")
         self.assertEqual((cfg.host, cfg.port, cfg.log_format), ("127.0.0.1", 9090, "json"))
         self.assertTrue(cfg.insecure_dev)
@@ -386,12 +408,13 @@ class TestOpsConfig(unittest.TestCase):
             auth=AuthConfig(mode="local"),
         )
         problems = insecure_ops_settings(unsafe)
-        self.assertEqual(len(problems), 6)
+        self.assertEqual(len(problems), 7)
         joined = "\n".join(problems)
         self.assertIn("AUTH_MODE=local", joined)
         self.assertIn("privacy_role", joined)
         self.assertIn("admin_role", joined)
         self.assertIn("persistent ops audit trail", joined)
+        self.assertIn("durable change_requests store", joined)
         self.assertIn("in-memory storage", joined)
         self.assertIn("key_vault_allowed_hosts", joined)
 
@@ -416,9 +439,25 @@ class TestOpsConfig(unittest.TestCase):
                 mongo_db="ops",
                 mongo_uri_env="OPS_MONGO_URI",
             ),
+            change_requests=ChangeRequestStoreConfig(backend="azure"),
             auth=AuthConfig(mode="entra"),
         )
         self.assertEqual(insecure_ops_settings(safe), [])
+        self.assertEqual(
+            insecure_ops_settings(
+                safe.model_copy(
+                    update={
+                        "capabilities": CapabilityConfig(
+                            enable_privacy_write=True,
+                            enable_recovery_write=True,
+                            require_dual_approval=False,
+                        ),
+                        "change_requests": ChangeRequestStoreConfig(backend="none"),
+                    }
+                )
+            ),
+            [],
+        )
 
 
 class TestConfirmationTokens(unittest.TestCase):
@@ -1100,6 +1139,63 @@ class TestManagedAppRegistry(unittest.IsolatedAsyncioTestCase):
             text=True,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    async def test_build_change_request_store_backends(self) -> None:
+        # none
+        async with ManagedAppRegistry(CommandCenterConfig()) as reg_none:
+            self.assertIsNone(reg_none.build_change_request_store())
+
+        # injected
+        inj = InMemoryChangeRequestStore()
+        async with ManagedAppRegistry(
+            CommandCenterConfig(change_requests=ChangeRequestStoreConfig(backend="memory")),
+            transports=OpsTransports(change_request_store=inj),
+        ) as reg_inj:
+            self.assertIs(reg_inj.build_change_request_store(), inj)
+
+        # memory (cached)
+        async with ManagedAppRegistry(
+            CommandCenterConfig(change_requests=ChangeRequestStoreConfig(backend="memory"))
+        ) as reg_mem:
+            s1 = reg_mem.build_change_request_store()
+            self.assertIsInstance(s1, InMemoryChangeRequestStore)
+            self.assertIs(reg_mem.build_change_request_store(), s1)
+
+        # file (missing dir raises, valid dir works)
+        async with ManagedAppRegistry(
+            CommandCenterConfig(change_requests=ChangeRequestStoreConfig(backend="file"))
+        ) as reg_file_err:
+            with self.assertRaisesRegex(ValueError, "request_dir"):
+                reg_file_err.build_change_request_store()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            async with ManagedAppRegistry(
+                CommandCenterConfig(
+                    change_requests=ChangeRequestStoreConfig(
+                        backend="file", request_dir=Path(tmp) / "reqs"
+                    )
+                )
+            ) as reg_file:
+                self.assertIsInstance(reg_file.build_change_request_store(), FileChangeRequestStore)
+
+        # azure (reuses pooled blob client)
+        az_client = AzureBlobClient(blob_service_client=FakeBlobServiceClient())
+        async with ManagedAppRegistry(
+            CommandCenterConfig(
+                change_requests=ChangeRequestStoreConfig(
+                    backend="azure",
+                    azure_account_url="https://cr.blob.core.windows.net",
+                    container="ops-state",
+                )
+            ),
+            transports=OpsTransports(
+                blob_clients_by_url={"https://cr.blob.core.windows.net": az_client}
+            ),
+        ) as reg_az:
+            store = reg_az.build_change_request_store()
+            self.assertIsInstance(store, AzureBlobChangeRequestStore)
+            assert isinstance(store, AzureBlobChangeRequestStore)
+            self.assertIs(store._blobs, az_client)
 
 
 if __name__ == "__main__":

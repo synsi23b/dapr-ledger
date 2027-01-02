@@ -28,10 +28,12 @@ _CAPABILITY_ENV_MAP: tuple[tuple[str, str], ...] = (
     ("enable_decrypt_view", "OPS_ENABLE_DECRYPT_VIEW"),
     ("enable_on_demand_verify", "OPS_ENABLE_ON_DEMAND_VERIFY"),
     ("enable_scheduler", "OPS_ENABLE_SCHEDULER"),
+    ("require_dual_approval", "OPS_REQUIRE_DUAL_APPROVAL"),
 )
 _ROLE_ENV_MAP: tuple[tuple[str, str], ...] = (
     ("read_role", "READ_ROLE"),
     ("privacy_role", "PRIVACY_ROLE"),
+    ("approver_role", "APPROVER_ROLE"),
     ("admin_role", "ADMIN_ROLE"),
 )
 
@@ -55,6 +57,13 @@ def _validate_opt_pos_float_raw(value: Any, *, field_name: str) -> float | None:
     if not math.isfinite(value) or value <= 0:
         raise ValueError(f"{field_name} must be finite and > 0")
     return float(value)
+
+
+def _validate_pos_float_raw(value: Any, *, field_name: str) -> float:
+    checked = _validate_opt_pos_float_raw(value, field_name=field_name)
+    if checked is None:
+        raise ValueError(f"{field_name} must be finite and > 0")
+    return checked
 
 
 class ManagedLedgerConfig(BaseModel):
@@ -271,6 +280,7 @@ class CapabilityConfig(BaseModel):
     enable_decrypt_view: bool = False
     enable_on_demand_verify: bool = False
     enable_scheduler: bool = False
+    require_dual_approval: bool = True
 
 
 class RoleConfig(BaseModel):
@@ -280,7 +290,13 @@ class RoleConfig(BaseModel):
 
     read_role: str | None = None
     privacy_role: str | None = None
+    approver_role: str | None = None
     admin_role: str | None = None
+
+    @property
+    def effective_approver_role(self) -> str | None:
+        """Return approver_role when configured, falling back to privacy_role."""
+        return self.approver_role or self.privacy_role
 
 
 class OpsAuditConfig(BaseModel):
@@ -369,6 +385,30 @@ class ReportStoreConfig(BaseModel):
         return _validate_env_var_name(value, field_name="azure_connection_string_env")
 
 
+class ChangeRequestStoreConfig(BaseModel):
+    """Persistence settings for scheduled and dual-approval subject change requests."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    backend: Literal["azure", "file", "memory", "none"] = "none"
+    azure_account_url: str | None = None
+    azure_connection_string_env: str | None = None
+    container: str = "reconcile-state"
+    request_dir: Path | None = None
+    approval_ttl_seconds: float = 7 * 86400.0
+    poll_interval_seconds: float = 30.0
+
+    @field_validator("azure_connection_string_env")
+    @classmethod
+    def _check_conn_env(cls, value: str | None) -> str | None:
+        return _validate_env_var_name(value, field_name="azure_connection_string_env")
+
+    @field_validator("approval_ttl_seconds", "poll_interval_seconds", mode="before")
+    @classmethod
+    def _check_pos_floats(cls, value: Any, info: ValidationInfo) -> float:
+        return _validate_pos_float_raw(value, field_name=str(info.field_name))
+
+
 def _load_raw_ops_config(env: Mapping[str, str]) -> dict[str, Any]:
     raw_json = env.get("OPS_CONFIG_JSON", "").strip()
     raw_path = env.get("OPS_CONFIG_PATH", "").strip()
@@ -431,6 +471,7 @@ class CommandCenterConfig(BaseModel):
     roles: RoleConfig = Field(default_factory=RoleConfig)
     audit: OpsAuditConfig = Field(default_factory=OpsAuditConfig)
     reports: ReportStoreConfig = Field(default_factory=ReportStoreConfig)
+    change_requests: ChangeRequestStoreConfig = Field(default_factory=ChangeRequestStoreConfig)
     auth: AuthConfig = Field(default_factory=AuthConfig)
     confirm_token_secret_env: str | None = None
     confirm_token_ttl_seconds: float = 300.0
@@ -447,10 +488,7 @@ class CommandCenterConfig(BaseModel):
     @field_validator("confirm_token_ttl_seconds", mode="before")
     @classmethod
     def _check_ttl(cls, value: Any) -> float:
-        checked = _validate_opt_pos_float_raw(value, field_name="confirm_token_ttl_seconds")
-        if checked is None:
-            raise ValueError("confirm_token_ttl_seconds must be finite and > 0")
-        return checked
+        return _validate_pos_float_raw(value, field_name="confirm_token_ttl_seconds")
 
     @model_validator(mode="after")
     def _check_unique_apps(self) -> CommandCenterConfig:
@@ -523,6 +561,15 @@ def insecure_ops_settings(cfg: CommandCenterConfig) -> list[str]:
     ):
         problems.append(
             "persistent ops audit trail is required when write capabilities are enabled"
+        )
+    if (
+        caps.enable_privacy_write
+        and caps.require_dual_approval
+        and cfg.change_requests.backend in ("none", "memory")
+    ):
+        problems.append(
+            "durable change_requests store (azure or file) is required when "
+            "enable_privacy_write and require_dual_approval are enabled"
         )
     for app in cfg.apps:
         if app.storage_backend == "memory":

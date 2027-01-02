@@ -12,8 +12,29 @@ from dapr_ledger.ops.audit import (
 from dapr_ledger.ops.audit import (
     OpsAuditTrail as OpsAuditTrail,
 )
+from dapr_ledger.ops.change_request_store import (
+    AzureBlobChangeRequestStore as AzureBlobChangeRequestStore,
+)
+from dapr_ledger.ops.change_request_store import (
+    ChangeRequestStore as ChangeRequestStore,
+)
+from dapr_ledger.ops.change_request_store import (
+    FileChangeRequestStore as FileChangeRequestStore,
+)
+from dapr_ledger.ops.change_request_store import (
+    InMemoryChangeRequestStore as InMemoryChangeRequestStore,
+)
+from dapr_ledger.ops.change_request_store import (
+    SubjectChangeRequest as SubjectChangeRequest,
+)
+from dapr_ledger.ops.change_requests import (
+    SubjectChangeRequestService as SubjectChangeRequestService,
+)
 from dapr_ledger.ops.config import (
     CapabilityConfig as CapabilityConfig,
+)
+from dapr_ledger.ops.config import (
+    ChangeRequestStoreConfig as ChangeRequestStoreConfig,
 )
 from dapr_ledger.ops.config import (
     CommandCenterConfig as CommandCenterConfig,
@@ -135,13 +156,18 @@ __all__ = [
     "PRIVACY_AUDIT_ACTIONS",
     "AppHealthSummary",
     "AppResources",
+    "AzureBlobChangeRequestStore",
     "CapabilityConfig",
     "ChainResetPolicyView",
+    "ChangeRequestStore",
+    "ChangeRequestStoreConfig",
     "CommandCenterConfig",
     "ConfirmationTokenManager",
     "DiagnosticsService",
+    "FileChangeRequestStore",
     "FleetOverview",
     "GovernanceOpsService",
+    "InMemoryChangeRequestStore",
     "IssuedConfirmationToken",
     "KekInventoryView",
     "LedgerStreamsPage",
@@ -165,6 +191,8 @@ __all__ = [
     "SnapshotStatusRow",
     "StreamDiagnosticRow",
     "StreamForensicView",
+    "SubjectChangeRequest",
+    "SubjectChangeRequestService",
     "SubjectDetailView",
     "SubjectEpochStreamInfo",
     "TokenError",

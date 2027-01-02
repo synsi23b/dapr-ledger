@@ -10,6 +10,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
+from dapr_ledger.ops.change_requests import SubjectChangeRequestService
 from dapr_ledger.ops.diagnostics import FleetOverview
 from dapr_ledger.ops.recovery_ops import RecoveryOpsService
 from dapr_ledger.ops.registry import AppResources, ManagedAppRegistry
@@ -41,6 +42,8 @@ class SchedulerStats:
     runs_completed: int = 0
     runs_failed: int = 0
     lock_skipped: int = 0
+    requests_executed: int = 0
+    requests_failed: int = 0
     last_run_at: dict[str, str] = field(default_factory=dict)
     last_full_verify_at: dict[str, str] = field(default_factory=dict)
     last_ok: dict[str, bool] = field(default_factory=dict)
@@ -52,6 +55,7 @@ class OpsScheduler:
     def __init__(
         self, registry: ManagedAppRegistry, recovery_ops: RecoveryOpsService,
         report_store: VerificationReportStore | None = None, *,
+        change_requests: SubjectChangeRequestService | None = None,
         poll_interval_seconds: float = 10.0, lock_ttl_seconds: float = 300.0,
         clock: Callable[[], datetime] | None = None, owner_id: str | None = None,
     ) -> None:  # fmt: skip
@@ -62,6 +66,7 @@ class OpsScheduler:
             recovery_ops,
             report_store,
         )
+        self._change_requests = change_requests
         self._clock: Callable[[], datetime] = (
             (lambda: datetime.now(UTC)) if clock is None else clock
         )
@@ -153,8 +158,22 @@ class OpsScheduler:
                     app.config.watermark_container, blob_name, self._owner_id
                 )
 
+    async def _run_due_change_requests(self) -> None:
+        if self._change_requests is None:
+            return
+        try:
+            outcomes = await self._change_requests.execute_due_requests()
+            for req in outcomes:
+                if req.status == "executed":
+                    self.stats.requests_executed += 1
+                else:
+                    self.stats.requests_failed += 1
+        except Exception:
+            logger.exception("Scheduled change-request execution failed")
+            self.stats.requests_failed += 1
+
     async def run_once(self) -> SchedulerStats:
-        """Evaluate every managed app once and execute due verification runs."""
+        """Evaluate every managed app once and execute due verification runs and requests."""
         self.stats.ticks += 1
         now = _to_utc(self._clock())
         for app_id, app in self._registry.apps.items():
@@ -167,6 +186,7 @@ class OpsScheduler:
                 continue
             async with lock:
                 await self._run_app_locked(app_id, app, full_verify=full_verify, now=now)
+        await self._run_due_change_requests()
         return self.stats
 
 
@@ -242,5 +262,19 @@ def format_ops_prometheus_metrics(
             "counter",
             "Runs skipped due to locks.",
             stats.lock_skipped,
+        )
+        _metric(
+            lines,
+            "dapr_ledger_ops_scheduler_requests_executed_total",
+            "counter",
+            "Change requests executed.",
+            stats.requests_executed,
+        )
+        _metric(
+            lines,
+            "dapr_ledger_ops_scheduler_requests_failed_total",
+            "counter",
+            "Change requests failed.",
+            stats.requests_failed,
         )
     return "\n".join(lines) + "\n"

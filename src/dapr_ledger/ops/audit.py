@@ -15,7 +15,17 @@ from dapr_ledger.signing import KeyResolver, Signer
 from dapr_ledger.storage import LedgerStorage
 
 PRIVACY_AUDIT_ACTIONS: frozenset[str] = frozenset(
-    {"subject_rename", "subject_erase", "kek_rewrap", "decrypt_read"}
+    {
+        "subject_rename",
+        "subject_erase",
+        "kek_rewrap",
+        "decrypt_read",
+        "subject_request_created",
+        "subject_request_approved",
+        "subject_request_rejected",
+        "subject_request_cancelled",
+        "subject_request_failed",
+    }
 )
 FORBIDDEN_PRIVACY_SUMMARY_KEYS: frozenset[str] = frozenset(
     {

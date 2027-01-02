@@ -250,6 +250,7 @@ async def _make_env(
     key_wrapper: Any | None = None,
     watermark_store: Any | None = None,
     enable_privacy_write: bool = True,
+    require_dual_approval: bool = False,
     with_audit: bool = True,
     privacy_enabled: bool = True,
     with_extra_ledgers: bool = True,
@@ -275,7 +276,10 @@ async def _make_env(
                 with_extra_ledgers=with_extra_ledgers,
             ),
         ),
-        capabilities=CapabilityConfig(enable_privacy_write=enable_privacy_write),
+        capabilities=CapabilityConfig(
+            enable_privacy_write=enable_privacy_write,
+            require_dual_approval=require_dual_approval,
+        ),
     )
     audit = (
         OpsAuditTrail(storage=InMemoryLedgerStorage(), publisher=InMemoryEventPublisher())
@@ -950,6 +954,71 @@ class TestPrivacyOpsMutations(unittest.IsolatedAsyncioTestCase):
                 )
         finally:
             await reg_noop.close()
+
+    async def test_dual_approval_blocks_inline_executes_and_approved_guards(self) -> None:
+        wrapper = LocalAesKeyWrapper(keys={"v1": _KEK_V1, "v2": _KEK_V2}, active_key_id="v2")
+        reg, svc, _, _, _, store = await _make_env(
+            key_wrapper=wrapper,
+            enable_privacy_write=True,
+            require_dual_approval=True,
+        )
+        try:
+            pm = PrivacyManager(store, key_wrapper=wrapper)
+            rec = await pm.resolve_subject("alice@example.com")
+            await pm.resolve_subject("taken@example.com")
+            for coro in (
+                svc.execute_rename(
+                    "app-a",
+                    "alice@example.com",
+                    "alice2@example.com",
+                    confirm_token="tok",
+                    reason="r",
+                    actor="a",
+                ),
+                svc.execute_erase(
+                    "app-a",
+                    subject_id=rec.subject_id,
+                    confirm_token="tok",
+                    reason="r",
+                    actor="a",
+                ),
+                svc.execute_rewrap(
+                    "app-a",
+                    source_key_id="v1",
+                    confirm_token="tok",
+                    reason="r",
+                    actor="a",
+                ),
+            ):
+                with self.assertRaisesRegex(PermissionError, "OPS_REQUIRE_DUAL_APPROVAL"):
+                    await coro
+
+            with self.assertRaisesRegex(ValueError, "must differ"):
+                await svc.apply_approved_rename(
+                    "app-a",
+                    rec.subject_id,
+                    "alice@example.com",
+                    reason="r",
+                    requested_by="a",
+                    approved_by="b",
+                    request_id="rq-1",
+                    scheduled_for=None,
+                    executed_by="b",
+                )
+            with self.assertRaisesRegex(ValueError, "already exists"):
+                await svc.apply_approved_rename(
+                    "app-a",
+                    rec.subject_id,
+                    "taken@example.com",
+                    reason="r",
+                    requested_by="a",
+                    approved_by="b",
+                    request_id="rq-2",
+                    scheduled_for=None,
+                    executed_by="b",
+                )
+        finally:
+            await reg.close()
 
 
 class TestPrivacyOpsBackendParity(unittest.IsolatedAsyncioTestCase):

@@ -1070,10 +1070,19 @@ class TestGovernanceAndScheduler(unittest.IsolatedAsyncioTestCase):
         self.assertIn("dapr_ledger_ops_verify_age_seconds{", no_stats)
         self.assertNotIn("scheduler_ticks_total", no_stats)
 
-        stats = SchedulerStats(ticks=4, runs_completed=3, runs_failed=1, lock_skipped=2)
+        stats = SchedulerStats(
+            ticks=4,
+            runs_completed=3,
+            runs_failed=1,
+            lock_skipped=2,
+            requests_executed=5,
+            requests_failed=1,
+        )
         with_stats = format_ops_prometheus_metrics(overview, stats)
         self.assertIn("dapr_ledger_ops_scheduler_ticks_total 4", with_stats)
         self.assertIn("dapr_ledger_ops_scheduler_runs_completed_total 3", with_stats)
         self.assertIn("dapr_ledger_ops_scheduler_runs_failed_total 1", with_stats)
         self.assertIn("dapr_ledger_ops_scheduler_lock_skipped_total 2", with_stats)
+        self.assertIn("dapr_ledger_ops_scheduler_requests_executed_total 5", with_stats)
+        self.assertIn("dapr_ledger_ops_scheduler_requests_failed_total 1", with_stats)
         self.assertTrue(with_stats.endswith("\n"))

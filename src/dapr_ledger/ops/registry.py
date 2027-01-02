@@ -14,6 +14,12 @@ from dapr_ledger.dapr_http import DaprHttpClient, resolve_dapr_api_token, resolv
 from dapr_ledger.dapr_state import DaprStateLedgerStorage
 from dapr_ledger.mongo import MongoAuthConfig, MongoLedgerStorage, open_async_mongo_client
 from dapr_ledger.ops.audit import OpsAuditTrail
+from dapr_ledger.ops.change_request_store import (
+    AzureBlobChangeRequestStore,
+    ChangeRequestStore,
+    FileChangeRequestStore,
+    InMemoryChangeRequestStore,
+)
 from dapr_ledger.ops.config import (
     CommandCenterConfig,
     ManagedAppConfig,
@@ -99,6 +105,7 @@ class OpsTransports:
     key_wrappers_by_app: Mapping[str, KeyWrapper] = field(default_factory=dict)
     audit_storage: LedgerStorage | None = None
     audit_publisher: EventPublisher | None = None
+    change_request_store: ChangeRequestStore | None = None
     mongo_client_factory: Callable[..., Any] | None = None
     postgres_pool_factory: Callable[..., Any] | None = None
     azure_credential: Any = None
@@ -142,6 +149,7 @@ class ManagedAppRegistry:
         self._blob_pool: dict[tuple[str | None, str | None], AzureBlobClient] = {}
         self._close_fns: list[_CloseFn] = []
         self._audit_trail: OpsAuditTrail | None = None
+        self._change_request_store: ChangeRequestStore | None = None
         self._opened = False
 
     @property
@@ -184,6 +192,7 @@ class ManagedAppRegistry:
         self._apps.clear()
         self._blob_pool.clear()
         self._audit_trail = None
+        self._change_request_store = None
         self._opened = False
         first_exc: BaseException | None = None
         for close_fn in close_fns:
@@ -636,3 +645,30 @@ class ManagedAppRegistry:
         )
         self._audit_trail = trail
         return trail
+
+    def build_change_request_store(self) -> ChangeRequestStore | None:
+        """Build (and cache) the ChangeRequestStore sharing pooled Azure Blob clients."""
+        if self._transports.change_request_store is not None:
+            return self._transports.change_request_store
+        cr = self._config.change_requests
+        if cr.backend == "none":
+            return None
+        if self._change_request_store is not None:
+            return self._change_request_store
+        if cr.backend == "memory":
+            store: ChangeRequestStore = InMemoryChangeRequestStore()
+        elif cr.backend == "file":
+            if cr.request_dir is None:
+                raise ValueError(
+                    "change_requests.request_dir is required when change_requests.backend='file'"
+                )
+            store = FileChangeRequestStore(cr.request_dir)
+        else:
+            blobs = self._get_blob_client(
+                account_url=cr.azure_account_url,
+                conn_str_env=cr.azure_connection_string_env,
+                label="change_requests azure",
+            )
+            store = AzureBlobChangeRequestStore(blobs=blobs, container_name=cr.container)
+        self._change_request_store = store
+        return store
