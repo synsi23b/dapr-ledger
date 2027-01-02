@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import logging
 import time
 from collections.abc import Awaitable, Callable, Collection
 from types import TracebackType
@@ -8,6 +10,7 @@ from typing import Self, TypeVar, cast
 from dapr_ledger._internal import BoundedLRUMap, validate_pos_float, validate_pos_int
 from dapr_ledger.privacy import SubjectRecord, SubjectStore
 
+logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
 _MakeRec = Callable[[], Awaitable[SubjectRecord]]
 
@@ -24,11 +27,28 @@ class CachingSubjectStore:
         ttl_seconds: float = 300.0,
         max_entries: int = 10_000,
         clock: Callable[[], float] = time.monotonic,
+        epoch_poll_interval_seconds: float | None = None,
+        epoch_reader: Callable[[], Awaitable[int]] | None = None,
     ) -> None:
         if inner is None:
             raise ValueError("inner store is required")
         self.ttl_seconds = cast(float, validate_pos_float("ttl_seconds", ttl_seconds))
         self.max_entries = cast(int, validate_pos_int("max_entries", max_entries))
+        self.epoch_poll_interval_seconds = validate_pos_float(
+            "epoch_poll_interval_seconds", epoch_poll_interval_seconds, allow_none=True
+        )
+        if self.epoch_poll_interval_seconds is not None:
+            if epoch_reader is None:
+                candidate = getattr(inner, "get_cache_epoch", None)
+                if not callable(candidate):
+                    raise ValueError(
+                        "epoch_reader is required when inner store does not define get_cache_epoch"
+                    )
+                self._epoch_reader: Callable[[], Awaitable[int]] | None = candidate
+            else:
+                self._epoch_reader = epoch_reader
+        else:
+            self._epoch_reader = None
         self._inner = inner
         self._clock = clock
         self._by_sid: BoundedLRUMap[str, tuple[SubjectRecord, float]] = BoundedLRUMap(
@@ -36,6 +56,64 @@ class CachingSubjectStore:
         )
         self._ext_to_sid: dict[str, str] = {}
         self._generation = 0
+        self._epoch_lock = asyncio.Lock()
+        self._known_epoch: int | None = None
+        self._last_epoch_check: float | None = None
+
+    @property
+    def inner(self) -> SubjectStore:
+        """Return the wrapped SubjectStore."""
+        return self._inner
+
+    @property
+    def known_cache_epoch(self) -> int | None:
+        """Return the highest observed remote cache epoch, or None if not yet polled."""
+        return self._known_epoch
+
+    async def get_cache_epoch(self) -> int:
+        """Read the remote cache epoch from epoch_reader or the wrapped store."""
+        reader = self._epoch_reader or getattr(self._inner, "get_cache_epoch", None)
+        if not callable(reader):
+            raise NotImplementedError("Inner SubjectStore does not support cache epochs")
+        return int(await reader())
+
+    async def bump_cache_epoch(self) -> int:
+        """Bump the wrapped store's cache epoch and invalidate this local cache."""
+        bumper = getattr(self._inner, "bump_cache_epoch", None)
+        if not callable(bumper):
+            raise NotImplementedError("Inner SubjectStore does not support cache epochs")
+        new_epoch = int(await bumper())
+        self.clear_cache()
+        self._known_epoch = max(self._known_epoch or 0, new_epoch)
+        self._last_epoch_check = self._clock()
+        return new_epoch
+
+    async def _maybe_sync_epoch(self) -> None:
+        interval = self.epoch_poll_interval_seconds
+        reader = self._epoch_reader
+        if reader is None or interval is None:
+            return
+        if (
+            self._last_epoch_check is not None
+            and (self._clock() - self._last_epoch_check) < interval
+        ):
+            return
+        async with self._epoch_lock:
+            if (
+                self._last_epoch_check is not None
+                and (self._clock() - self._last_epoch_check) < interval
+            ):
+                return
+            try:
+                remote = int(await reader())
+            except Exception as exc:
+                logger.warning("Failed polling subject cache epoch; keeping TTL fallback: %s", exc)
+                self._last_epoch_check = self._clock()
+                return
+            if self._known_epoch is not None and remote > self._known_epoch:
+                self.clear_cache()
+            self._known_epoch = max(self._known_epoch or 0, remote)
+            self._last_epoch_check = self._clock()
 
     def _evict_sid(self, subject_id: str) -> None:
         if (old := self._by_sid.pop(subject_id, None)) is not None:
@@ -110,6 +188,7 @@ class CachingSubjectStore:
         await self._inner.ensure_indexes()
 
     async def get_or_create(self, external_id: str, make_record: _MakeRec) -> SubjectRecord:
+        await self._maybe_sync_epoch()
         if (cached := self._fresh_ext(external_id, self._clock())) is not None:
             return cached
         gen = self._generation
@@ -119,6 +198,7 @@ class CachingSubjectStore:
         return rec
 
     async def get_by_external_id(self, external_id: str) -> SubjectRecord | None:
+        await self._maybe_sync_epoch()
         if (cached := self._fresh_ext(external_id, self._clock())) is not None:
             return cached
         gen = self._generation
@@ -128,6 +208,7 @@ class CachingSubjectStore:
         return rec
 
     async def get_by_subject_id(self, subject_id: str) -> SubjectRecord | None:
+        await self._maybe_sync_epoch()
         if (cached := self._fresh_sid(subject_id, self._clock())) is not None:
             return cached
         gen = self._generation
@@ -139,6 +220,7 @@ class CachingSubjectStore:
     async def get_many_by_subject_ids(
         self, subject_ids: Collection[str]
     ) -> dict[str, SubjectRecord]:
+        await self._maybe_sync_epoch()
         if not subject_ids:
             return {}
         now = self._clock()

@@ -1,26 +1,29 @@
 from __future__ import annotations
 
 import asyncio
-import base64
-import binascii
-import hashlib
 import json
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from types import TracebackType
 from typing import Any, Self
 
-import httpx2
-
 from dapr_ledger._internal import validate_pos_int
-from dapr_ledger.dapr_http import (
-    ENV_API_TOKEN,
-    ApiTokenArg,
-    DaprClientMixin,
-    DaprHttpClient,
-    first_write_item,
+from dapr_ledger._privacy_dapr import (
+    DaprStateSubjectStore as DaprStateSubjectStore,
 )
-from dapr_ledger.dapr_state import DEFAULT_KEY_PREFIX, DaprStateLedgerStorage
-from dapr_ledger.errors import PreconditionFailedError, PrivacyError, StorageUnavailableError
+from dapr_ledger._privacy_dapr import (
+    _dec_dapr as _dec_dapr,
+)
+from dapr_ledger._privacy_dapr import (
+    _delete_op as _delete_op,
+)
+from dapr_ledger._privacy_dapr import (
+    _enc_dapr as _enc_dapr,
+)
+from dapr_ledger._privacy_dapr import (
+    _upsert_op as _upsert_op,
+)
+from dapr_ledger.dapr_state import DaprStateLedgerStorage
+from dapr_ledger.errors import PrivacyError
 from dapr_ledger.models import validate_identifier
 from dapr_ledger.mongo import MongoLedgerStorage, _require_duplicate_key_error
 from dapr_ledger.postgres import PostgresLedgerStorage, _require_psycopg, _validate_pg_ident
@@ -45,7 +48,6 @@ __all__ = [
 ]
 
 _MakeRec = Callable[[], Awaitable[SubjectRecord]]
-_MAX_CAS_ATTEMPTS = 5
 _PG_SEL_EXT = (
     "SELECT subject_id, external_id, wrapped_dek, stream_epochs FROM {tbl} WHERE external_id = %s"
 )
@@ -78,12 +80,22 @@ _PG_RENAME = (
 )
 _PG_DEL_EXT = "DELETE FROM {tbl} WHERE external_id = %s RETURNING subject_id"
 _PG_DEL_ID = "DELETE FROM {tbl} WHERE subject_id = %s RETURNING subject_id"
+_PG_GET_CACHE_EPOCH = "SELECT epoch FROM {meta} WHERE key = 'cache_epoch'"
+_PG_BUMP_CACHE_EPOCH = (
+    "INSERT INTO {meta} (key, epoch, updated_at) VALUES ('cache_epoch', 1, NOW()) "
+    "ON CONFLICT (key) DO UPDATE SET epoch = {meta}.epoch + 1, updated_at = NOW() "
+    "RETURNING epoch"
+)
 
 
 def _pg_idents(schema: str, table_prefix: str) -> tuple[str, str, str]:
     sch = _validate_pg_ident(schema, label="schema")
     pfx = _validate_pg_ident(table_prefix, label="table_prefix")
     return sch, pfx, _validate_pg_ident(f"{pfx}_subjects", label="table_name")
+
+
+def _pg_meta_table(table_prefix: str) -> str:
+    return _validate_pg_ident(f"{table_prefix}_subjects_meta", label="meta_table_name")
 
 
 def _pg_row(row: Sequence[Any]) -> SubjectRecord:
@@ -108,52 +120,6 @@ def _mongo_rec(doc: Mapping[str, Any]) -> SubjectRecord:
     return SubjectRecord(
         str(doc["subject_id"]), str(doc["external_id"]), bytes(doc["wrapped_dek"]), epochs
     )
-
-
-def _enc_dapr(external_id: str, rec: SubjectRecord) -> dict[str, Any]:
-    return {
-        "external_id": external_id,
-        "wrapped_dek": base64.b64encode(rec.wrapped_dek).decode("ascii"),
-        "stream_epochs": dict(rec.stream_epochs),
-    }
-
-
-def _dec_dapr(subject_id: str, raw: Mapping[str, Any]) -> SubjectRecord:
-    try:
-        ext_id = raw["external_id"]
-        if not isinstance(ext_id, str) or not ext_id:
-            raise TypeError("external_id must be a non-empty string")
-        raw_dek = raw["wrapped_dek"]
-        if not isinstance(raw_dek, str):
-            raise TypeError("wrapped_dek must be a base64 string")
-        epochs_raw = raw.get("stream_epochs") or {}
-        if not isinstance(epochs_raw, Mapping):
-            raise TypeError("stream_epochs must be a mapping")
-        return SubjectRecord(
-            subject_id,
-            ext_id,
-            base64.b64decode(raw_dek.encode("ascii"), validate=True),
-            dict(epochs_raw),
-        )
-    except (KeyError, TypeError, ValueError, binascii.Error) as exc:
-        raise PrivacyError(f"Corrupted subject record for {subject_id!r}: {exc}") from exc
-
-
-def _upsert_op(key: str, value: Any, etag: str | None = None) -> dict[str, Any]:
-    return {"operation": "upsert", "request": first_write_item(key, value, etag)}
-
-
-def _delete_op(key: str, etag: str | None = None) -> dict[str, Any]:
-    req: dict[str, Any] = (
-        {"key": key}
-        if etag is None
-        else {
-            "key": key,
-            "etag": etag,
-            "options": {"concurrency": "first-write", "consistency": "strong"},
-        }
-    )
-    return {"operation": "delete", "request": req}
 
 
 class PostgresSubjectStore:
@@ -192,14 +158,16 @@ class PostgresSubjectStore:
             self._pool = pool
             self._owns_pool, self._pool_opened = pool is None, pool is not None
         self.schema, self.table_prefix, self.subjects_table = sch, pfx, tbl
+        self.subjects_meta_table = _pg_meta_table(pfx)
         self._min_size, self._max_size = min_size, max_size
         self._pool_lock = asyncio.Lock()
         self._auto_create_tables, self._tables_ensured = auto_create_tables, False
 
     @staticmethod
     def schema_ddl(*, schema: str = "public", table_prefix: str = "dapr_ledger") -> str:
-        """Return idempotent DDL creating the mutable subjects table."""
-        sch, _, tbl = _pg_idents(schema, table_prefix)
+        """Return idempotent DDL creating the mutable subjects and subjects_meta tables."""
+        sch, pfx, tbl = _pg_idents(schema, table_prefix)
+        meta_tbl = _pg_meta_table(pfx)
         return (
             f'CREATE TABLE IF NOT EXISTS "{sch}"."{tbl}" (\n'
             "  subject_id TEXT PRIMARY KEY,\n"
@@ -207,6 +175,11 @@ class PostgresSubjectStore:
             "  wrapped_dek BYTEA NOT NULL,\n"
             "  stream_epochs JSONB NOT NULL DEFAULT '{}'::jsonb,\n"
             "  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()\n"
+            ");\n"
+            f'CREATE TABLE IF NOT EXISTS "{sch}"."{meta_tbl}" (\n'
+            "  key TEXT PRIMARY KEY,\n"
+            "  epoch BIGINT NOT NULL DEFAULT 0,\n"
+            "  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()\n"
             ");"
         )
 
@@ -214,13 +187,15 @@ class PostgresSubjectStore:
     def grant_role_sql(
         role_name: str, *, schema: str = "public", table_prefix: str = "dapr_ledger"
     ) -> str:
-        """Grant SELECT/INSERT/UPDATE/DELETE exclusively on the mutable subjects table."""
+        """Grant CRUD on subjects and SELECT on subjects_meta exclusively."""
         role = _validate_pg_ident(role_name, label="role_name")
-        sch, _, tbl = _pg_idents(schema, table_prefix)
+        sch, pfx, tbl = _pg_idents(schema, table_prefix)
+        meta_tbl = _pg_meta_table(pfx)
         return (
             f'GRANT USAGE ON SCHEMA "{sch}" TO "{role}";\n'
-            f'REVOKE ALL ON TABLE "{sch}"."{tbl}" FROM "{role}";\n'
-            f'GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE "{sch}"."{tbl}" TO "{role}";'
+            f'REVOKE ALL ON TABLE "{sch}"."{tbl}", "{sch}"."{meta_tbl}" FROM "{role}";\n'
+            f'GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE "{sch}"."{tbl}" TO "{role}";\n'
+            f'GRANT SELECT ON TABLE "{sch}"."{meta_tbl}" TO "{role}";'
         )
 
     async def _get_pool(self) -> Any:
@@ -289,13 +264,32 @@ class PostgresSubjectStore:
             return await cur.fetchone()
 
     async def ensure_indexes(self) -> None:
-        """Create the subjects table if it does not already exist."""
+        """Create the subjects and subjects_meta tables if they do not already exist."""
         pool = await self._get_pool()
         ddl = self.schema_ddl(schema=self.schema, table_prefix=self.table_prefix)
         async with pool.connection() as conn:
             async with conn.transaction():
                 await conn.execute(ddl)
         self._tables_ensured = True
+
+    async def get_cache_epoch(self) -> int:
+        """Return the current subject cache invalidation epoch."""
+        pool, sql, _, _ = await self._ready()
+        meta = sql.Identifier(self.schema, self.subjects_meta_table)
+        stmt = sql.SQL(_PG_GET_CACHE_EPOCH).format(meta=meta)
+        async with pool.connection() as conn:
+            row = await (await conn.execute(stmt, ())).fetchone()
+        return int(row[0]) if row is not None else 0
+
+    async def bump_cache_epoch(self) -> int:
+        """Atomically increment and return the subject cache invalidation epoch."""
+        pool, sql, _, _ = await self._ready()
+        meta = sql.Identifier(self.schema, self.subjects_meta_table)
+        stmt = sql.SQL(_PG_BUMP_CACHE_EPOCH).format(meta=meta)
+        async with pool.connection() as conn:
+            cur = await PostgresLedgerStorage._execute_write(conn, stmt, ())
+            row = await cur.fetchone()
+        return int(row[0]) if row is not None else 1
 
     async def get_or_create(self, external_id: str, make_record: _MakeRec) -> SubjectRecord:
         pool, sql, _, tbl = await self._ready()
@@ -418,6 +412,9 @@ class MongoSubjectStore:
         self.collection_name = validate_identifier(
             collection, field_name="collection", is_ledger_id=True
         )
+        self.meta_collection_name = validate_identifier(
+            f"{self.collection_name}_meta", field_name="meta_collection", is_ledger_id=True
+        )
         self._owns_db = False
         self._auto_create_indexes, self._indexed = auto_create_indexes, False
 
@@ -448,8 +445,8 @@ class MongoSubjectStore:
             f"db.getSiblingDB({json.dumps(db_name)}).createRole({json.dumps(role_doc, indent=2)});"
         )
 
-    def _collection(self) -> Any:
-        col = self._db[self.collection_name]
+    def _collection(self, name: str | None = None) -> Any:
+        col = self._db[self.collection_name if name is None else name]
         if callable(getattr(col, "with_options", None)):
             try:
                 from pymongo import ReadPreference
@@ -485,6 +482,22 @@ class MongoSubjectStore:
         await col.create_index([("external_id", 1)], unique=True)
         await col.create_index([("subject_id", 1)], unique=True)
         self._indexed = True
+
+    async def get_cache_epoch(self) -> int:
+        """Return the current subject cache invalidation epoch."""
+        doc = await self._collection(self.meta_collection_name).find_one({"_id": "cache_epoch"})
+        return int(doc.get("epoch", 0)) if doc is not None else 0
+
+    async def bump_cache_epoch(self) -> int:
+        """Atomically increment and return the subject cache invalidation epoch."""
+        _, after = _dup_err_and_after()
+        doc = await self._collection(self.meta_collection_name).find_one_and_update(
+            {"_id": "cache_epoch"},
+            {"$inc": {"epoch": 1}},
+            upsert=True,
+            return_document=after,
+        )
+        return int(doc["epoch"])
 
     async def get_or_create(self, external_id: str, make_record: _MakeRec) -> SubjectRecord:
         col = await self._ready_col()
@@ -613,225 +626,17 @@ class MongoSubjectStore:
         return bool(res.deleted_count > 0)
 
 
-class DaprStateSubjectStore(DaprClientMixin):
-    """Transactional Dapr State Store SubjectStore partitioned under `{prefix}:subjects`."""
-
-    def __init__(
-        self,
-        storage: DaprStateLedgerStorage | None = None,
-        *,
-        store_name: str = "statestore",
-        dapr_http_url: str | None = None,
-        api_token: ApiTokenArg = ENV_API_TOKEN,
-        key_prefix: str = DEFAULT_KEY_PREFIX,
-        timeout_seconds: float = 5.0,
-        client: httpx2.AsyncClient | None = None,
-        transport: httpx2.AsyncBaseTransport | None = None,
-        http: DaprHttpClient | None = None,
-    ) -> None:
-        if storage is not None:
-            if any(x is not None for x in (dapr_http_url, client, transport, http)):
-                raise ValueError(
-                    "Pass either storage or dapr_http_url/client/transport/http, not both"
-                )
-            self.store_name, self.key_prefix = storage.store_name, storage.key_prefix
-            self._init_dapr_client(http=storage.http_client)
-        else:
-            self.store_name, self.key_prefix = store_name, key_prefix
-            self._init_dapr_client(
-                dapr_http_url=dapr_http_url,
-                api_token=api_token,
-                timeout_seconds=timeout_seconds,
-                client=client,
-                transport=transport,
-                http=http,
-            )
-        self._meta = {"partitionKey": f"{self.key_prefix}:subjects"}
-
-    def _ext_key(self, external_id: str) -> str:
-        digest = hashlib.sha256(external_id.encode("utf-8")).hexdigest()
-        return f"{self.key_prefix}:subject-ext:{digest}"
-
-    def _id_key(self, subject_id: str) -> str:
-        return f"{self.key_prefix}:subject-id:{subject_id}"
-
-    async def _get(self, key: str) -> tuple[Any | None, str | None]:
-        return await self._http.state_get(self.store_name, key, metadata=self._meta)
-
-    async def ensure_indexes(self) -> None:
-        """No-op because Dapr state stores do not require index setup."""
-        return None
-
-    async def get_or_create(self, external_id: str, make_record: _MakeRec) -> SubjectRecord:
-        if (existing := await self.get_by_external_id(external_id)) is not None:
-            return existing
-        cand = await make_record()
-        ops = [
-            _upsert_op(self._ext_key(external_id), {"subject_id": cand.subject_id}),
-            _upsert_op(self._id_key(cand.subject_id), _enc_dapr(external_id, cand)),
-        ]
-        try:
-            await self._http.state_transaction(self.store_name, ops, metadata=self._meta)
-        except PreconditionFailedError:
-            if (winner := await self.get_by_external_id(external_id)) is None:
-                raise PrivacyError(f"Failed to resolve subject {external_id!r}") from None
-            return winner
-        return SubjectRecord(cand.subject_id, external_id, cand.wrapped_dek, cand.stream_epochs)
-
-    async def get_by_external_id(self, external_id: str) -> SubjectRecord | None:
-        ext_val, _ = await self._get(self._ext_key(external_id))
-        if ext_val is None:
-            return None
-        if not isinstance(ext_val, Mapping) or not isinstance(
-            sid := ext_val.get("subject_id"), str
-        ):
-            raise PrivacyError(f"Corrupted subject index for {external_id!r}")
-        return await self.get_by_subject_id(sid)
-
-    async def get_by_subject_id(self, subject_id: str) -> SubjectRecord | None:
-        id_val, _ = await self._get(self._id_key(subject_id))
-        return _dec_dapr(subject_id, id_val) if id_val is not None else None
-
-    async def get_many_by_subject_ids(
-        self, subject_ids: Collection[str]
-    ) -> dict[str, SubjectRecord]:
-        if not subject_ids:
-            return {}
-        unique_ids = list(set(subject_ids))
-        keys = [self._id_key(sid) for sid in unique_ids]
-        fetched = await self._http.state_bulk_get(self.store_name, keys, metadata=self._meta)
-        return {
-            sid: _dec_dapr(sid, raw)
-            for sid, key in zip(unique_ids, keys, strict=True)
-            if (raw := fetched.get(key)) is not None
-        }
-
-    async def set_stream_epoch(
-        self,
-        subject_id: str,
-        ledger_id: str,
-        stream_key: str,
-        *,
-        expected_stream_key: str | None = None,
-    ) -> SubjectRecord:
-        id_key = self._id_key(subject_id)
-        for attempt in range(_MAX_CAS_ATTEMPTS):
-            raw, etag = await self._get(id_key)
-            if raw is None:
-                raise PrivacyError(f"Subject {subject_id!r} not found or erased")
-            active = (raw.get("stream_epochs") or {}).get(ledger_id, subject_id)
-            if expected_stream_key is not None and active != expected_stream_key:
-                raise ValueError(
-                    f"Cannot activate epoch {stream_key!r}: "
-                    f"active stream is {active!r}, expected {expected_stream_key!r}"
-                )
-            updated = {
-                **raw,
-                "stream_epochs": {**(raw.get("stream_epochs") or {}), ledger_id: stream_key},
-            }
-            try:
-                await self._http.state_save(
-                    self.store_name, [first_write_item(id_key, updated, etag)], metadata=self._meta
-                )
-                return _dec_dapr(subject_id, updated)
-            except PreconditionFailedError:
-                if attempt == _MAX_CAS_ATTEMPTS - 1:
-                    raise
-        raise PrivacyError(f"Subject {subject_id!r} update exhausted retries")  # pragma: no cover
-
-    async def rename_external_id(
-        self, old_external_id: str, new_external_id: str
-    ) -> SubjectRecord | None:
-        if old_external_id == new_external_id:
-            return await self.get_by_external_id(old_external_id)
-        old_key, new_key = self._ext_key(old_external_id), self._ext_key(new_external_id)
-        old_val, old_etag = await self._get(old_key)
-        if old_val is None:
-            return None
-        if (await self._get(new_key))[0] is not None:
-            raise ValueError(f"Subject external_id {new_external_id!r} already exists")
-        sid = str(old_val["subject_id"])
-        id_key = self._id_key(sid)
-        id_val, id_etag = await self._get(id_key)
-        if id_val is None:
-            return None
-        updated = {**id_val, "external_id": new_external_id}
-        ops = [
-            _delete_op(old_key, old_etag),
-            _upsert_op(new_key, {"subject_id": sid}),
-            _upsert_op(id_key, updated, id_etag),
-        ]
-        try:
-            await self._http.state_transaction(self.store_name, ops, metadata=self._meta)
-        except PreconditionFailedError as exc:
-            if (await self._get(new_key))[0] is not None:
-                raise ValueError(f"Subject external_id {new_external_id!r} already exists") from exc
-            raise
-        return _dec_dapr(sid, updated)
-
-    async def delete_by_external_id(self, external_id: str) -> str | None:
-        ext_key = self._ext_key(external_id)
-        for attempt in range(_MAX_CAS_ATTEMPTS):
-            ext_val, ext_etag = await self._get(ext_key)
-            if ext_val is None:
-                return None
-            if not isinstance(ext_val, Mapping) or not isinstance(
-                sid := ext_val.get("subject_id"), str
-            ):
-                raise PrivacyError(f"Corrupted subject index for {external_id!r}")
-            id_key = self._id_key(sid)
-            id_val, id_etag = await self._get(id_key)
-            ops = [_delete_op(ext_key, ext_etag)]
-            if isinstance(id_val, Mapping) and id_val.get("external_id") == external_id:
-                ops.append(_delete_op(id_key, id_etag))
-            try:
-                await self._http.state_transaction(self.store_name, ops, metadata=self._meta)
-                return sid
-            except PreconditionFailedError as exc:
-                if attempt == _MAX_CAS_ATTEMPTS - 1:
-                    raise StorageUnavailableError(
-                        f"Subject {external_id!r} delete exhausted CAS retries"
-                    ) from exc
-        raise StorageUnavailableError(  # pragma: no cover
-            f"Subject {external_id!r} delete exhausted CAS retries"
-        )
-
-    async def delete_by_subject_id(self, subject_id: str) -> bool:
-        id_key = self._id_key(subject_id)
-        for attempt in range(_MAX_CAS_ATTEMPTS):
-            id_val, id_etag = await self._get(id_key)
-            if id_val is None:
-                return False
-            if not isinstance(id_val, Mapping) or not isinstance(
-                ext_id := id_val.get("external_id"), str
-            ):
-                raise PrivacyError(f"Corrupted subject record for {subject_id!r}")
-            ext_key = self._ext_key(ext_id)
-            ext_val, ext_etag = await self._get(ext_key)
-            ops = [_delete_op(id_key, id_etag)]
-            if isinstance(ext_val, Mapping) and ext_val.get("subject_id") == subject_id:
-                ops.insert(0, _delete_op(ext_key, ext_etag))
-            try:
-                await self._http.state_transaction(self.store_name, ops, metadata=self._meta)
-                return True
-            except PreconditionFailedError as exc:
-                if attempt == _MAX_CAS_ATTEMPTS - 1:
-                    raise StorageUnavailableError(
-                        f"Subject {subject_id!r} delete exhausted CAS retries"
-                    ) from exc
-        raise StorageUnavailableError(  # pragma: no cover
-            f"Subject {subject_id!r} delete exhausted CAS retries"
-        )
-
-
 def create_subject_store(
     storage: LedgerStorage,
     *,
     cache_ttl_seconds: float | None = None,
     cache_max_entries: int = 10_000,
+    cache_epoch_poll_interval_seconds: float | None = None,
     **kwargs: Any,
 ) -> SubjectStore:
     """Create a SubjectStore matching the given LedgerStorage backend."""
+    if cache_epoch_poll_interval_seconds is not None and cache_ttl_seconds is None:
+        raise ValueError("cache_epoch_poll_interval_seconds requires cache_ttl_seconds")
     store: SubjectStore
     if isinstance(storage, PostgresLedgerStorage):
         store = PostgresSubjectStore(storage, **kwargs)
@@ -844,8 +649,17 @@ def create_subject_store(
     else:
         raise TypeError(f"Unsupported LedgerStorage type: {type(storage).__name__}")
     if cache_ttl_seconds is not None:
+        epoch_reader = (
+            getattr(store, "get_cache_epoch", None)
+            if cache_epoch_poll_interval_seconds is not None
+            else None
+        )
         return CachingSubjectStore(
-            store, ttl_seconds=cache_ttl_seconds, max_entries=cache_max_entries
+            store,
+            ttl_seconds=cache_ttl_seconds,
+            max_entries=cache_max_entries,
+            epoch_poll_interval_seconds=cache_epoch_poll_interval_seconds,
+            epoch_reader=epoch_reader,
         )
     return store
 
@@ -856,6 +670,7 @@ def create_privacy_manager(
     key_wrapper: KeyWrapper,
     cache_ttl_seconds: float | None = None,
     cache_max_entries: int = 10_000,
+    cache_epoch_poll_interval_seconds: float | None = None,
     **kwargs: Any,
 ) -> PrivacyManager:
     """Create a PrivacyManager backed by a SubjectStore matching the LedgerStorage backend."""
@@ -864,6 +679,7 @@ def create_privacy_manager(
             storage,
             cache_ttl_seconds=cache_ttl_seconds,
             cache_max_entries=cache_max_entries,
+            cache_epoch_poll_interval_seconds=cache_epoch_poll_interval_seconds,
             **kwargs,
         ),
         key_wrapper=key_wrapper,

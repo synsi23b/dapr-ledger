@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import logging
+import time
 from collections.abc import Sequence
 from typing import Any, Self, cast
 
@@ -14,6 +16,7 @@ from dapr_ledger._internal import (
     cache_incident_index_entry,
     close_resources,
     encode_incident_metadata,
+    validate_pos_float,
     validate_pos_int,
 )
 from dapr_ledger.errors import (
@@ -340,6 +343,163 @@ class AzureBlobClient:
             if is_blob_conflict(exc):
                 raise PreconditionFailedError(f"{label} ETag conflict for {blob_name}") from exc
             raise StorageUnavailableError(f"Failed writing {label}: {exc}") from exc
+
+    async def delete_blob(
+        self,
+        container_name: str,
+        blob_name: str,
+        *,
+        label: str = "blob",
+        ignore_missing: bool = True,
+    ) -> bool:
+        """Delete a blob, returning True if deleted or False if missing with ignore_missing."""
+        blob = self._service.get_blob_client(container_name, blob_name)
+        try:
+            await blob.delete_blob()
+            return True
+        except Exception as exc:
+            if ignore_missing and is_azure_error(exc, "ResourceNotFoundError"):
+                return False
+            raise StorageUnavailableError(f"Failed deleting {label}: {exc}") from exc
+
+    @staticmethod
+    def _blob_summary(props: Any) -> dict[str, Any]:
+        lm = getattr(props, "last_modified", None)
+        if lm is None:
+            lm_iso: str | None = None
+        elif hasattr(lm, "isoformat"):
+            lm_iso = str(lm.isoformat())
+        else:
+            lm_iso = str(lm)
+        etag = getattr(props, "etag", None)
+        return {
+            "name": props.name,
+            "size": getattr(props, "size", None),
+            "last_modified": lm_iso,
+            "etag": str(etag) if etag is not None else None,
+        }
+
+    async def walk_prefix(
+        self,
+        container_name: str,
+        prefix: str = "",
+        *,
+        delimiter: str = "/",
+        limit: int = 200,
+        label: str = "blobs",
+        ignore_missing_container: bool = True,
+    ) -> tuple[list[str], list[dict[str, Any]], bool]:
+        """Walk virtual folders and blobs under prefix, returning (prefixes, blobs, truncated)."""
+        validate_pos_int("limit", limit)
+        container = self._service.get_container_client(container_name)
+        prefixes: list[str] = []
+        blobs: list[dict[str, Any]] = []
+        seen_prefixes: set[str] = set()
+        truncated = False
+
+        def _record_prefix(name: str) -> bool:
+            if name in seen_prefixes:
+                return True
+            if len(prefixes) + len(blobs) >= limit:
+                return False
+            seen_prefixes.add(name)
+            prefixes.append(name)
+            return True
+
+        try:
+            walker = getattr(container, "walk_blobs", None)
+            if callable(walker):
+                async for item in walker(name_starts_with=prefix, delimiter=delimiter):
+                    name = item.name
+                    if type(item).__name__ == "BlobPrefix" or (
+                        bool(delimiter) and name.endswith(delimiter)
+                    ):
+                        if not _record_prefix(name):
+                            truncated = True
+                            break
+                    elif len(prefixes) + len(blobs) >= limit:
+                        truncated = True
+                        break
+                    else:
+                        blobs.append(self._blob_summary(item))
+            else:
+                async for item in container.list_blobs(name_starts_with=prefix):
+                    name = item.name
+                    rest = name[len(prefix) :] if name.startswith(prefix) else name
+                    if delimiter and delimiter in rest:
+                        if not _record_prefix(prefix + rest.split(delimiter, 1)[0] + delimiter):
+                            truncated = True
+                            break
+                    elif len(prefixes) + len(blobs) >= limit:
+                        truncated = True
+                        break
+                    else:
+                        blobs.append(self._blob_summary(item))
+        except Exception as exc:
+            if ignore_missing_container and is_azure_error(exc, "ResourceNotFoundError"):
+                return [], [], False
+            raise StorageUnavailableError(f"Failed listing {label}: {exc}") from exc
+        return prefixes, blobs, truncated
+
+    async def try_acquire_lock_blob(
+        self,
+        container_name: str,
+        blob_name: str,
+        owner: str,
+        *,
+        ttl_seconds: float = 120.0,
+        now: float | None = None,
+    ) -> bool:
+        """Acquire or renew an ETag-guarded advisory lock blob."""
+        if not isinstance(owner, str) or not owner.strip():
+            raise ValueError("owner is required")
+        validate_pos_float("ttl_seconds", ttl_seconds)
+        ts = time.time() if now is None else now
+        raw, etag = await self.download_blob_with_etag(container_name, blob_name, label="lock blob")
+        if raw is not None:
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                data = None
+            if isinstance(data, dict):
+                cur_owner = data.get("owner")
+                exp = data.get("expires_at")
+                if (
+                    cur_owner != owner
+                    and isinstance(exp, (int, float))
+                    and not isinstance(exp, bool)
+                    and exp > ts
+                ):
+                    return False
+        payload = json.dumps({"owner": owner, "expires_at": ts + ttl_seconds}).encode("utf-8")
+        try:
+            await self.upload_blob_with_etag(
+                container_name, blob_name, payload, etag, label="lock blob"
+            )
+            return True
+        except PreconditionFailedError:
+            return False
+
+    async def release_lock_blob(self, container_name: str, blob_name: str, owner: str) -> None:
+        """Release an advisory lock blob only if currently owned by owner."""
+        raw, etag = await self.download_blob_with_etag(container_name, blob_name, label="lock blob")
+        if raw is None:
+            return
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return
+        if not isinstance(data, dict) or data.get("owner") != owner:
+            return
+        blob = self._service.get_blob_client(container_name, blob_name)
+        try:
+            if etag is not None:
+                await blob.delete_blob(etag=etag, match_condition=if_not_modified_match_condition())
+            else:
+                await blob.delete_blob()
+        except Exception as exc:
+            if not is_azure_error(exc, "ResourceNotFoundError") and not is_blob_conflict(exc):
+                raise StorageUnavailableError(f"Failed releasing lock blob: {exc}") from exc
 
 
 class AzureBlobCheckpointStorage(BaseCheckpointStorage):

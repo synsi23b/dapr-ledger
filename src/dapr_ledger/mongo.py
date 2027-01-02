@@ -1,15 +1,18 @@
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import logging
 import math
+import os
 import time
 from collections import deque
-from collections.abc import AsyncIterator, Callable, Collection, Iterable, Sequence
-from typing import Any
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterable, Sequence
+from dataclasses import dataclass
+from typing import Any, Literal
 
-from dapr_ledger._internal import validate_pos_int
+from dapr_ledger._internal import close_resource, validate_pos_int
 from dapr_ledger.errors import ConcurrentWriteError
 from dapr_ledger.models import StoredLedgerEntry, StreamSnapshot, validate_identifier
 from dapr_ledger.storage import (
@@ -666,3 +669,158 @@ class MongoLedgerStorage(LedgerStorage):
             if isinstance(sk, str) and isinstance(doc, dict):
                 heads[sk] = deserialize_stored_entry(doc)
         return {sk: heads[sk] for sk in sorted(heads)}
+
+
+@dataclass(frozen=True, slots=True)
+class MongoAuthConfig:
+    """Authentication configuration for async MongoDB clients (URI, Azure OIDC, or IMDS)."""
+
+    mode: Literal["uri", "azure-oidc", "azure-imds"] = "uri"
+    token_resource: str | None = None
+    managed_identity_client_id: str | None = None
+    max_pool_size: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.mode not in ("uri", "azure-oidc", "azure-imds"):
+            raise ValueError(
+                f"Unsupported MongoDB auth mode {self.mode!r}; "
+                "expected 'uri', 'azure-oidc', or 'azure-imds'"
+            )
+        if self.mode in ("azure-oidc", "azure-imds") and (
+            not isinstance(self.token_resource, str) or not self.token_resource.strip()
+        ):
+            raise ValueError(f"token_resource is required for MongoDB auth mode {self.mode!r}")
+        validate_pos_int("max_pool_size", self.max_pool_size, allow_none=True)
+
+
+def _normalize_oidc_scope(token_resource: str) -> str:
+    clean = token_resource.strip().rstrip("/")
+    if not clean:
+        raise ValueError("token_resource must be non-empty")
+    return clean if clean.endswith("/.default") else f"{clean}/.default"
+
+
+def build_azure_mongo_oidc_callback(
+    *,
+    token_resource: str,
+    managed_identity_client_id: str | None = None,
+    credential: Any = None,
+) -> tuple[Any, Any]:
+    """Build a pymongo OIDCCallback backed by Azure Identity DefaultAzureCredential."""
+    try:
+        from pymongo.auth_oidc import OIDCCallback, OIDCCallbackContext, OIDCCallbackResult
+    except ImportError as exc:
+        raise ImportError(
+            'MongoDB Azure OIDC requires the "mongo" extra: pip install "dapr-ledger[mongo]"'
+        ) from exc
+    scope = _normalize_oidc_scope(token_resource)
+    owned_credential: Any = None
+    cred = credential
+    if cred is None:
+        try:
+            from azure.identity import DefaultAzureCredential
+        except ImportError as exc:
+            raise ImportError(
+                'MongoDB Azure OIDC requires the "azure" extra: pip install "dapr-ledger[azure]"'
+            ) from exc
+        cred_kwargs: dict[str, Any] = {}
+        cid = (managed_identity_client_id or "").strip()
+        if cid:
+            cred_kwargs["managed_identity_client_id"] = cid
+        cred = DefaultAzureCredential(**cred_kwargs)
+        owned_credential = cred
+
+    class _AzureOidcCallback(OIDCCallback):
+        def fetch(self, context: OIDCCallbackContext) -> OIDCCallbackResult:
+            del context
+            tok = cred.get_token(scope)
+            return OIDCCallbackResult(access_token=tok.token)
+
+    return _AzureOidcCallback(), owned_credential
+
+
+async def _close_credential(cred: Any) -> None:
+    close_fn = getattr(cred, "close", None)
+    if not callable(close_fn):
+        return
+    if inspect.iscoroutinefunction(close_fn):
+        await close_fn()
+        return
+    res = await asyncio.to_thread(close_fn)
+    if inspect.isawaitable(res):
+        await res
+
+
+def _build_mongo_client_kwargs(cfg: MongoAuthConfig, credential: Any) -> tuple[dict[str, Any], Any]:
+    kwargs: dict[str, Any] = {}
+    if cfg.max_pool_size is not None:
+        kwargs["maxPoolSize"] = cfg.max_pool_size
+    if cfg.mode == "azure-oidc":
+        callback, owned_credential = build_azure_mongo_oidc_callback(
+            token_resource=cfg.token_resource or "",
+            managed_identity_client_id=cfg.managed_identity_client_id,
+            credential=credential,
+        )
+        kwargs["authMechanism"] = "MONGODB-OIDC"
+        kwargs["authMechanismProperties"] = {"OIDC_CALLBACK": callback}
+        return kwargs, owned_credential
+    if cfg.mode == "azure-imds":
+        kwargs["authMechanism"] = "MONGODB-OIDC"
+        kwargs["authMechanismProperties"] = {
+            "ENVIRONMENT": "azure",
+            "TOKEN_RESOURCE": (cfg.token_resource or "").strip(),
+        }
+        cid = (cfg.managed_identity_client_id or os.environ.get("AZURE_CLIENT_ID") or "").strip()
+        if cid:
+            kwargs["username"] = cid
+    return kwargs, None
+
+
+def open_async_mongo_client(
+    uri: str,
+    *,
+    auth: MongoAuthConfig | None = None,
+    client_factory: Callable[..., Any] | None = None,
+    credential: Any = None,
+) -> tuple[Any, Callable[[], Awaitable[None]]]:
+    """Open an AsyncMongoClient using URI, Azure OIDC callback, or Azure IMDS federation."""
+    if not isinstance(uri, str) or not uri.strip():
+        raise ValueError("uri must be a non-empty string")
+    cfg = MongoAuthConfig() if auth is None else auth
+    factory = client_factory
+    if factory is None:
+        try:
+            from pymongo import AsyncMongoClient
+        except ImportError as exc:
+            raise ImportError(
+                'MongoDB support requires the "mongo" extra: pip install "dapr-ledger[mongo]"'
+            ) from exc
+        factory = AsyncMongoClient
+    kwargs, owned_credential = _build_mongo_client_kwargs(cfg, credential)
+    try:
+        client = factory(uri.strip(), **kwargs)
+    except BaseException:
+        close_fn = getattr(owned_credential, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception as exc:
+                logger.debug("Ignoring credential close error after Mongo client init: %s", exc)
+        raise
+
+    async def _close() -> None:
+        first_exc: BaseException | None = None
+        try:
+            await close_resource(client)
+        except BaseException as exc:
+            first_exc = exc
+        if owned_credential is not None:
+            try:
+                await _close_credential(owned_credential)
+            except BaseException as exc:
+                if first_exc is None:
+                    first_exc = exc
+        if first_exc is not None:
+            raise first_exc
+
+    return client, _close

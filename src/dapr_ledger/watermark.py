@@ -349,6 +349,10 @@ class WatermarkStore(Protocol):
         self, app_id: str, ledger_id: str
     ) -> dict[str, VerificationWatermark]: ...
 
+    async def delete_watermark(self, app_id: str, ledger_id: str, stream_key: str) -> bool: ...
+
+    async def clear_watermarks(self, app_id: str, ledger_id: str) -> int: ...
+
     async def close(self) -> None: ...
 
 
@@ -374,6 +378,9 @@ class _BaseWatermarkStore(ABC):
     async def _raw_list_watermarks(
         self, app_id: str, ledger_id: str
     ) -> Iterable[tuple[Any, Any]]: ...
+
+    @abstractmethod
+    async def _raw_delete_watermark(self, app_id: str, ledger_id: str, stream_key: str) -> bool: ...
 
     async def get_watermark(
         self, app_id: str, ledger_id: str, stream_key: str
@@ -434,6 +441,22 @@ class _BaseWatermarkStore(ABC):
             out[sk_clean] = wm
         return {sk: out[sk] for sk in sorted(out)}
 
+    async def delete_watermark(self, app_id: str, ledger_id: str, stream_key: str) -> bool:
+        app_c = validate_identifier(app_id, field_name="app_id")
+        ldg_c = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
+        sk_c = validate_identifier(stream_key, field_name="stream_key")
+        return await self._raw_delete_watermark(app_c, ldg_c, sk_c)
+
+    async def clear_watermarks(self, app_id: str, ledger_id: str) -> int:
+        app_c = validate_identifier(app_id, field_name="app_id")
+        ldg_c = validate_identifier(ledger_id, field_name="ledger_id", is_ledger_id=True)
+        existing = await self.list_watermarks(app_c, ldg_c)
+        removed = 0
+        for sk in existing:
+            if await self._raw_delete_watermark(app_c, ldg_c, sk):
+                removed += 1
+        return removed
+
     async def close(self) -> None:
         return None
 
@@ -483,6 +506,9 @@ class InMemoryWatermarkStore(_BaseWatermarkStore):
         return [
             (key, wm) for key, wm in self._items.items() if key[0] == app_id and key[1] == ledger_id
         ]
+
+    async def _raw_delete_watermark(self, app_id: str, ledger_id: str, stream_key: str) -> bool:
+        return self._items.pop((app_id, ledger_id, stream_key), None) is not None
 
 
 class FileWatermarkStore(_BaseWatermarkStore):
@@ -585,6 +611,26 @@ class FileWatermarkStore(_BaseWatermarkStore):
         except OSError as exc:
             raise StorageUnavailableError(f"Failed listing watermark file: {exc}") from exc
 
+    def _delete_sync(self, app_id: str, ledger_id: str, stream_key: str) -> bool:
+        map_key = _watermark_map_key(app_id, ledger_id, stream_key)
+
+        def _op() -> bool:
+            wms = self._load_unlocked(label_stream=stream_key)
+            if map_key not in wms:
+                return False
+            del wms[map_key]
+            payload = json.dumps({"format_version": 1, "watermarks": wms}, sort_keys=True)
+            atomic_write_bytes(self.path, payload.encode("utf-8"))
+            return True
+
+        return self._with_lock(_op)
+
+    async def _raw_delete_watermark(self, app_id: str, ledger_id: str, stream_key: str) -> bool:
+        try:
+            return await asyncio.to_thread(self._delete_sync, app_id, ledger_id, stream_key)
+        except OSError as exc:
+            raise StorageUnavailableError(f"Failed deleting watermark file: {exc}") from exc
+
 
 class AzureBlobWatermarkStore(_BaseWatermarkStore):
     """Mutable Azure Blob Storage adapter storing per-stream verification watermarks."""
@@ -671,6 +717,14 @@ class AzureBlobWatermarkStore(_BaseWatermarkStore):
             label="Azure watermarks",
             sort=True,
             ignore_missing_container=True,
+        )
+
+    async def _raw_delete_watermark(self, app_id: str, ledger_id: str, stream_key: str) -> bool:
+        return await self._blobs.delete_blob(
+            self._container_name,
+            self._watermark_storage_key(app_id, ledger_id, stream_key),
+            label="Azure watermark",
+            ignore_missing=True,
         )
 
     async def close(self) -> None:
@@ -788,3 +842,27 @@ class DaprStateWatermarkStore(DaprClientMixin, _BaseWatermarkStore):
         keys = [self._wm_key(app_id, ledger_id, sk) for sk in sorted(valid_keys)]
         values = await self._http.state_bulk_get(self.store_name, keys)
         return [(key, values.get(key)) for key in keys]
+
+    async def _unregister_stream(self, app_id: str, ledger_id: str, stream_key: str) -> None:
+        idx_key = self._streams_key(app_id, ledger_id)
+
+        def _rm(raw: Any) -> list[str] | None:
+            current = _parse_dapr_stream_index(raw)
+            return sorted(current - {stream_key}) if stream_key in current else None
+
+        try:
+            await self._http.state_update_cas(
+                self.store_name, idx_key, _rm, max_retries=_MAX_CAS_RETRIES
+            )
+        except PreconditionFailedError:
+            raise StorageUnavailableError(
+                f"Dapr watermark index update conflict: {idx_key}"
+            ) from None
+
+    async def _raw_delete_watermark(self, app_id: str, ledger_id: str, stream_key: str) -> bool:
+        key = self._wm_key(app_id, ledger_id, stream_key)
+        raw, _ = await self._http.state_get(self.store_name, key)
+        if raw is not None:
+            await self._http.state_delete(self.store_name, key)
+        await self._unregister_stream(app_id, ledger_id, stream_key)
+        return raw is not None

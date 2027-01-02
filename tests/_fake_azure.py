@@ -91,6 +91,25 @@ class FakeBlobClient:
             self._service.metadata[(self._container, self._name)] = dict(metadata)
         return {"etag": new_etag}
 
+    async def delete_blob(
+        self,
+        *,
+        etag: str | None = None,
+        match_condition: Any = None,
+    ) -> None:
+        if self._service.fail_next is not None:
+            err = self._service.fail_next
+            self._service.fail_next = None
+            raise err
+        bucket = self._service.containers.get(self._container, {})
+        if self._name not in bucket:
+            raise ResourceNotFoundError(self._name)
+        _, cur_etag = _unwrap_blob_entry(bucket[self._name])
+        if etag is not None and cur_etag != etag:
+            raise ResourceModifiedError(self._name)
+        del bucket[self._name]
+        self._service.metadata.pop((self._container, self._name), None)
+
 
 class FakeContainerClient:
     """In-memory Azure ContainerClient supporting create_container and list_blobs."""
@@ -111,13 +130,20 @@ class FakeContainerClient:
         with_meta = bool(include and "metadata" in include)
         for blob_name in sorted(bucket):
             if blob_name.startswith(name_starts_with):
+                data, etag = _unwrap_blob_entry(bucket[blob_name])
+                lm = self._service.last_modified.get((self._name, blob_name))
                 if with_meta:
                     yield SimpleNamespace(
                         name=blob_name,
+                        size=len(data),
+                        etag=etag,
+                        last_modified=lm,
                         metadata=self._service.metadata.get((self._name, blob_name)),
                     )
                 else:
-                    yield SimpleNamespace(name=blob_name)
+                    yield SimpleNamespace(
+                        name=blob_name, size=len(data), etag=etag, last_modified=lm
+                    )
 
     async def walk_blobs(self, *, name_starts_with: str = "", delimiter: str = "/"):
         bucket = self._service.containers.get(self._name, {})
@@ -132,7 +158,13 @@ class FakeContainerClient:
                     seen_prefixes.add(prefix)
                     yield SimpleNamespace(name=prefix)
             else:
-                yield SimpleNamespace(name=blob_name)
+                data, etag = _unwrap_blob_entry(bucket[blob_name])
+                yield SimpleNamespace(
+                    name=blob_name,
+                    size=len(data),
+                    etag=etag,
+                    last_modified=self._service.last_modified.get((self._name, blob_name)),
+                )
 
 
 class FakeBlobServiceClient:
@@ -150,6 +182,7 @@ class FakeBlobServiceClient:
             {k: dict(v) for k, v in containers.items()} if containers is not None else {}
         )
         self.metadata: dict[tuple[str, str], dict[str, str]] = {}
+        self.last_modified: dict[tuple[str, str], Any] = {}
         self.closed = False
         self.fail_next: Exception | None = None
         self.on_create_container = on_create_container

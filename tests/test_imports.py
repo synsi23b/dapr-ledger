@@ -49,6 +49,7 @@ CORE_MODULES: frozenset[str] = frozenset(
 # and test doubles. Adapter modules may import core modules, never reference/.
 ADAPTER_MODULES: frozenset[str] = frozenset(
     {
+        "_privacy_dapr.py",
         "_reconcile_eval.py",
         "azure.py",
         "azure_blob.py",
@@ -58,10 +59,12 @@ ADAPTER_MODULES: frozenset[str] = frozenset(
         "file_storage.py",
         "mongo.py",
         "postgres.py",
+        "privacy_admin.py",
         "privacy_stores.py",
         "receiver_client.py",
         "reconcile.py",
         "reconcile_io.py",
+        "storage_ops.py",
         "subscriber.py",
         "testing.py",
         "watermark.py",

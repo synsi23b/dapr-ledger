@@ -315,6 +315,13 @@ class TestPostgresSubjectStore(unittest.IsolatedAsyncioTestCase):
                 await failing.ensure_indexes()
             self.assertTrue(failing_pool.closed)
 
+        ext_fail_pool = _FakePgPool(fail_open=True)
+        ext_failing = PostgresSubjectStore(pool=ext_fail_pool)
+        ext_failing._pool_opened = False
+        with self.assertRaisesRegex(RuntimeError, "connect failed"):
+            await ext_failing.ensure_indexes()
+        self.assertFalse(ext_fail_pool.closed)
+
     async def test_crud_concurrency_epoch_rename_and_errors(self) -> None:
         pool = _FakePgPool(autocommit=False)
         store = PostgresSubjectStore(pool=pool)

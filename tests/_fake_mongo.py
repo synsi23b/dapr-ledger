@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import math
+import re
 from typing import Any
 
 try:
@@ -111,6 +112,14 @@ class FakeAsyncCollection:
                     return False
                 elif op == "$nin" and doc_val in value:
                     return False
+                elif op == "$regex":
+                    if not isinstance(doc_val, str):
+                        return False
+                    flags = re.IGNORECASE if "i" in str(cond.get("$options", "")) else 0
+                    if re.search(value, doc_val, flags) is None:
+                        return False
+                elif op == "$options":
+                    continue
                 elif op in ("$gt", "$gte", "$lt", "$lte"):
                     if not isinstance(doc_val, type(value)) or isinstance(doc_val, bool):
                         return False
@@ -254,6 +263,10 @@ class FakeAsyncCollection:
         for k, v in (update.get("$max") or {}).items():
             if is_insert or k not in doc or v > doc[k]:
                 doc[k] = copy.deepcopy(v)
+        for k, v in (update.get("$inc") or {}).items():
+            cur = self._get_field(doc, k)
+            base = cur if isinstance(cur, (int, float)) and not isinstance(cur, bool) else 0
+            self._set_field(doc, k, base + v)
 
     def _build_upsert_doc(self, filt: dict[str, Any], update: dict[str, Any]) -> dict[str, Any]:
         new_doc = {
@@ -346,7 +359,7 @@ class FakeAsyncCollection:
             return UpdateResult(0)
         new_doc = self._build_upsert_doc(filt, update)
         self._check_unique(new_doc, use_fallback=True)
-        new_doc["_id"] = f"oid-{len(self.docs) + 1}"
+        new_doc.setdefault("_id", f"oid-{len(self.docs) + 1}")
         self.docs.append(new_doc)
         return UpdateResult(0)
 
@@ -374,7 +387,7 @@ class FakeAsyncCollection:
             return None
         new_doc = self._build_upsert_doc(filt, update)
         self._check_unique(new_doc, use_fallback=True)
-        new_doc["_id"] = f"oid-{len(self.docs) + 1}"
+        new_doc.setdefault("_id", f"oid-{len(self.docs) + 1}")
         self.docs.append(new_doc)
         return copy.deepcopy(new_doc) if return_document else None
 
@@ -393,6 +406,9 @@ class FakeAsyncCollection:
 
     async def delete_many(self, filt: dict[str, Any]) -> None:
         self.docs = [d for d in self.docs if not self._matches(d, filt)]
+
+    async def count_documents(self, filt: dict[str, Any]) -> int:
+        return sum(1 for d in self.docs if self._matches(d, filt))
 
     async def distinct(self, field: str) -> list[Any]:
         return list({d[field] for d in self.docs if field in d})

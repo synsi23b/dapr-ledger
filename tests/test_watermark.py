@@ -1945,6 +1945,63 @@ class TestIncrementalReconcilerAndCLI(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(fork_res.ledgers[0].streams[0].status, "fork_detected")
 
 
+class TestWatermarkDeletion(unittest.IsolatedAsyncioTestCase):
+    async def test_delete_and_clear_all_backends(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = FakeBlobServiceClient(containers={"reconcile-state": {}})
+            sidecar = FakeDaprSidecar("statestore")
+            stores: list[tuple[str, Any]] = [
+                ("memory", InMemoryWatermarkStore()),
+                ("file", FileWatermarkStore(Path(tmp) / "wm.json")),
+                ("azure", AzureBlobWatermarkStore(blob_service_client=svc)),
+                (
+                    "dapr",
+                    DaprStateWatermarkStore(
+                        "statestore", http=DaprHttpClient(client=sidecar.client())
+                    ),
+                ),
+            ]
+            for name, store in stores:
+                with self.subTest(backend=name):
+                    async with store:
+                        await store.put_watermark(_wm(1, "h1", stream_key="s1"))
+                        await store.put_watermark(_wm(2, "h2", stream_key="s2"))
+                        await store.put_watermark(_wm(1, "h3", ledger_id="other", stream_key="s1"))
+                        self.assertFalse(await store.delete_watermark("app1", "orders", "missing"))
+                        self.assertTrue(await store.delete_watermark("app1", "orders", "s1"))
+                        self.assertIsNone(await store.get_watermark("app1", "orders", "s1"))
+                        self.assertEqual(await store.clear_watermarks("app1", "orders"), 1)
+                        self.assertEqual(await store.clear_watermarks("app1", "orders"), 0)
+                        self.assertEqual(await store.list_watermarks("app1", "orders"), {})
+                        # Other ledger untouched.
+                        self.assertIsNotNone(await store.get_watermark("app1", "other", "s1"))
+
+            # File OSError maps to StorageUnavailableError.
+            bad_file = FileWatermarkStore(Path(tmp) / "wm_err.json")
+            await bad_file.put_watermark(_wm(1, "h1", stream_key="s1"))
+            with patch("dapr_ledger.watermark.atomic_write_bytes", side_effect=OSError("ro")):
+                with self.assertRaises(StorageUnavailableError):
+                    await bad_file.delete_watermark("app1", "orders", "s1")
+
+            # Dapr index CAS conflict maps to StorageUnavailableError.
+            from dapr_ledger.errors import PreconditionFailedError
+
+            dapr_store = DaprStateWatermarkStore(
+                "statestore", http=DaprHttpClient(client=FakeDaprSidecar().client())
+            )
+            with patch.object(
+                dapr_store._http, "state_update_cas", side_effect=PreconditionFailedError("busy")
+            ):
+                with self.assertRaises(StorageUnavailableError):
+                    await dapr_store.delete_watermark("app1", "orders", "s1")
+
+            # clear_watermarks skips returning count for concurrently vanished item.
+            mem = InMemoryWatermarkStore()
+            await mem.put_watermark(_wm(1, "h1", stream_key="s1"))
+            with patch.object(mem, "_raw_delete_watermark", return_value=False):
+                self.assertEqual(await mem.clear_watermarks("app1", "orders"), 0)
+
+
 async def _noop_async(*_args: Any, **_kwargs: Any) -> None:
     return None
 

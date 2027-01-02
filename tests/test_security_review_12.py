@@ -348,6 +348,14 @@ class _CasStateHttp:
     async def state_get(self, _store: str, key: str, **_kw: Any) -> tuple[Any, str | None]:
         return self.items.get(key, (None, None))
 
+    async def state_update_cas(self, _store: str, key: str, mutate: Any, **_kw: Any) -> bool:
+        raw, _ = self.items.get(key, (None, None))
+        updated = mutate(raw)
+        if updated is None:
+            return False
+        self.items[key] = (updated, self._next_etag())
+        return True
+
     async def state_transaction(self, _store: str, ops: list[dict[str, Any]], **_kw: Any) -> None:
         self.tx_calls.append(ops)
         if self.before_tx is not None:

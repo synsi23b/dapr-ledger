@@ -1810,5 +1810,139 @@ class TestAzureKeyVaultSignerRotation(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen, ["a", "z", "b"])
 
 
+class TestAzureBlobOps(unittest.IsolatedAsyncioTestCase):
+    async def test_delete_walk_and_lock_blob(self) -> None:
+        from datetime import UTC, datetime
+
+        from _fake_azure import ResourceModifiedError
+
+        svc = _FakeBlobServiceClient(
+            containers={
+                "c1": {
+                    "app/l1/s1/0001.json": b"one",
+                    "app/l1/s2/0001.json": b"two",
+                    "app/l2/s1/0001.json": b"three",
+                    "app/root.json": b"root",
+                }
+            }
+        )
+        svc.last_modified[("c1", "app/root.json")] = datetime(2027, 1, 1, tzinfo=UTC)
+        client = AzureBlobClient(blob_service_client=svc)
+
+        # delete_blob: existing, missing ignored, missing raised, unexpected error.
+        self.assertTrue(await client.delete_blob("c1", "app/root.json"))
+        self.assertFalse(await client.delete_blob("c1", "app/root.json"))
+        with self.assertRaises(StorageUnavailableError):
+            await client.delete_blob("c1", "app/root.json", ignore_missing=False)
+        svc.fail_next = RuntimeError("net down")
+        with self.assertRaises(StorageUnavailableError):
+            await client.delete_blob("c1", "app/l1/s1/0001.json")
+
+        # walk_prefix via walk_blobs (with truncation and duplicate prefix handling).
+        svc.containers["c1"]["app/root.json"] = b"root"
+        svc.containers["c1"]["app/none.json"] = b"n"
+        svc.containers["c1"]["app/str.json"] = b"s"
+        svc.last_modified[("c1", "app/str.json")] = "2027-01-02"
+        prefixes, blobs, truncated = await client.walk_prefix("c1", "app/", limit=10)
+        self.assertEqual(prefixes, ["app/l1/", "app/l2/"])
+        self.assertEqual(len(blobs), 3)
+        by_name = {b["name"]: b for b in blobs}
+        self.assertEqual(by_name["app/root.json"]["size"], 4)
+        self.assertEqual(by_name["app/root.json"]["last_modified"], "2027-01-01T00:00:00+00:00")
+        self.assertIsNone(by_name["app/none.json"]["last_modified"])
+        self.assertEqual(by_name["app/str.json"]["last_modified"], "2027-01-02")
+        self.assertFalse(truncated)
+
+        p_lim, b_lim, trunc_lim = await client.walk_prefix("c1", "app/", limit=2)
+        self.assertEqual(p_lim, ["app/l1/", "app/l2/"])
+        self.assertEqual(b_lim, [])
+        self.assertTrue(trunc_lim)
+
+        p_lim1, _, trunc_lim1 = await client.walk_prefix("c1", "app/", limit=1)
+        self.assertEqual(p_lim1, ["app/l1/"])
+        self.assertTrue(trunc_lim1)
+
+        with self.assertRaises(ValueError):
+            await client.walk_prefix("c1", "app/", limit=0)
+
+        # walk_prefix fallback when container lacks walk_blobs.
+        orig_get_cc = svc.get_container_client
+
+        class _NoWalkCC:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+
+            async def list_blobs(self, **kw: Any) -> Any:
+                async for item in self._inner.list_blobs(**kw):
+                    yield item
+
+        with patch.object(
+            svc, "get_container_client", side_effect=lambda n: _NoWalkCC(orig_get_cc(n))
+        ):
+            fp, fb, ft = await client.walk_prefix("c1", "app/", limit=10)
+            self.assertEqual(fp, ["app/l1/", "app/l2/"])
+            self.assertEqual(
+                [b["name"] for b in fb], ["app/none.json", "app/root.json", "app/str.json"]
+            )
+            self.assertFalse(ft)
+            _, _, ft2 = await client.walk_prefix("c1", "app/", limit=1)
+            self.assertTrue(ft2)
+            _, _, ft3 = await client.walk_prefix("c1", "app/", limit=2)
+            self.assertTrue(ft3)
+
+        # Missing container returns empty or raises when ignore_missing_container=False.
+        class _MissingCC:
+            async def walk_blobs(self, **_kw: Any) -> Any:
+                raise ResourceNotFoundError("no container")
+                yield  # pragma: no cover
+
+        with patch.object(svc, "get_container_client", return_value=_MissingCC()):
+            self.assertEqual(await client.walk_prefix("missing"), ([], [], False))
+            with self.assertRaises(StorageUnavailableError):
+                await client.walk_prefix("missing", ignore_missing_container=False)
+
+        # Advisory lock blob acquire, contention, renew, expiry, bad JSON, release.
+        with self.assertRaises(ValueError):
+            await client.try_acquire_lock_blob("c1", "locks/l1", "   ")
+        self.assertTrue(await client.try_acquire_lock_blob("c1", "locks/l1", "owner-a", now=100.0))
+        self.assertFalse(await client.try_acquire_lock_blob("c1", "locks/l1", "owner-b", now=110.0))
+        self.assertTrue(await client.try_acquire_lock_blob("c1", "locks/l1", "owner-a", now=110.0))
+        self.assertTrue(await client.try_acquire_lock_blob("c1", "locks/l1", "owner-b", now=300.0))
+
+        # ETag conflict on acquire returns False.
+        with patch.object(
+            client, "upload_blob_with_etag", side_effect=PreconditionFailedError("etag")
+        ):
+            self.assertFalse(
+                await client.try_acquire_lock_blob("c1", "locks/l2", "owner-a", now=1.0)
+            )
+
+        # Release: non-owner is no-op, missing is no-op, bad JSON is no-op, owner deletes.
+        await client.release_lock_blob("c1", "locks/missing", "owner-a")
+        await client.release_lock_blob("c1", "locks/l1", "owner-a")
+        self.assertIn("locks/l1", svc.containers["c1"])
+        svc.containers["c1"]["locks/bad"] = b"{not-json"
+        self.assertTrue(await client.try_acquire_lock_blob("c1", "locks/bad", "owner-x", now=1.0))
+        svc.containers["c1"]["locks/bad2"] = b"{not-json"
+        await client.release_lock_blob("c1", "locks/bad2", "owner-x")
+        await client.release_lock_blob("c1", "locks/l1", "owner-b")
+        self.assertNotIn("locks/l1", svc.containers["c1"])
+
+        # Release with None etag or conflict vs unexpected error.
+        svc.containers["c1"]["locks/noetag"] = b'{"owner": "owner-a"}'
+        with patch.object(
+            client, "download_blob_with_etag", return_value=(b'{"owner":"owner-a"}', None)
+        ):
+            await client.release_lock_blob("c1", "locks/noetag", "owner-a")
+        svc.containers["c1"]["locks/conf"] = b'{"owner": "owner-a"}'
+        with patch.object(
+            _FakeBlobClient, "delete_blob", side_effect=ResourceModifiedError("race")
+        ):
+            await client.release_lock_blob("c1", "locks/conf", "owner-a")
+        with patch.object(_FakeBlobClient, "delete_blob", side_effect=RuntimeError("fatal")):
+            with self.assertRaises(StorageUnavailableError):
+                await client.release_lock_blob("c1", "locks/conf", "owner-a")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -955,5 +955,270 @@ class TestCompactEntryStorageCodec(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await storage.list_stream_heads("orders"), {})
 
 
+class TestMongoAzureOidc(unittest.IsolatedAsyncioTestCase):
+    async def test_auth_config_callback_and_open_async_mongo_client(self) -> None:
+        from types import ModuleType, SimpleNamespace
+
+        from dapr_ledger.mongo import (
+            MongoAuthConfig,
+            _close_credential,
+            _normalize_oidc_scope,
+            build_azure_mongo_oidc_callback,
+            open_async_mongo_client,
+        )
+
+        # Validation.
+        with self.assertRaises(ValueError):
+            MongoAuthConfig(mode="bad")  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            MongoAuthConfig(mode="azure-oidc")
+        with self.assertRaises(ValueError):
+            MongoAuthConfig(mode="azure-imds", token_resource="   ")
+        with self.assertRaises(ValueError):
+            MongoAuthConfig(max_pool_size=0)
+        with self.assertRaises(ValueError):
+            _normalize_oidc_scope("   ")
+        self.assertEqual(
+            _normalize_oidc_scope("https://ossrdbms-aad.database.windows.net/"),
+            "https://ossrdbms-aad.database.windows.net/.default",
+        )
+        self.assertEqual(_normalize_oidc_scope("https://x/.default"), "https://x/.default")
+
+        with self.assertRaises(ValueError):
+            open_async_mongo_client("   ")
+
+        # URI mode with max_pool_size.
+        captured: list[tuple[str, dict[str, Any]]] = []
+
+        class _FakeClient:
+            def __init__(self, uri: str, **kw: Any) -> None:
+                captured.append((uri, kw))
+                self.closed = False
+
+            async def close(self) -> None:
+                self.closed = True
+
+        cli, closer = open_async_mongo_client(
+            "mongodb://host/db",
+            auth=MongoAuthConfig(mode="uri", max_pool_size=25),
+            client_factory=_FakeClient,
+        )
+        self.assertEqual(captured[-1], ("mongodb://host/db", {"maxPoolSize": 25}))
+        await closer()
+        self.assertTrue(cli.closed)
+
+        # azure-oidc with injected credential (not closed by closer).
+        seen_scopes: list[str] = []
+
+        class _Cred:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def get_token(self, scope: str) -> Any:
+                seen_scopes.append(scope)
+                return SimpleNamespace(token="jwt-token")
+
+            def close(self) -> None:
+                self.closed = True
+
+        injected = _Cred()
+        cb, owned = build_azure_mongo_oidc_callback(
+            token_resource="https://cosmos.azure.com", credential=injected
+        )
+        self.assertIsNone(owned)
+        res = cb.fetch(None)
+        self.assertEqual(res.access_token, "jwt-token")
+        self.assertEqual(seen_scopes, ["https://cosmos.azure.com/.default"])
+
+        _, oidc_closer = open_async_mongo_client(
+            "mongodb+srv://cluster",
+            auth=MongoAuthConfig(mode="azure-oidc", token_resource="https://cosmos.azure.com"),
+            client_factory=_FakeClient,
+            credential=injected,
+        )
+        self.assertEqual(captured[-1][1]["authMechanism"], "MONGODB-OIDC")
+        self.assertIn("OIDC_CALLBACK", captured[-1][1]["authMechanismProperties"])
+        await oidc_closer()
+        self.assertFalse(injected.closed)
+
+        # azure-oidc with owned DefaultAzureCredential (sync close + init error cleanup).
+        created_creds: list[Any] = []
+
+        class _FakeDefaultCred:
+            def __init__(self, **kw: Any) -> None:
+                self.kw = kw
+                self.closed = False
+                created_creds.append(self)
+
+            def get_token(self, scope: str) -> Any:
+                return SimpleNamespace(token=f"tok:{scope}")
+
+            def close(self) -> None:
+                self.closed = True
+
+        fake_az_id = ModuleType("azure.identity")
+        fake_az_id.DefaultAzureCredential = _FakeDefaultCred  # type: ignore[attr-defined]
+        with patch.dict(sys.modules, {"azure.identity": fake_az_id}):
+            _, owned_closer = open_async_mongo_client(
+                "mongodb+srv://cluster",
+                auth=MongoAuthConfig(
+                    mode="azure-oidc",
+                    token_resource="https://cosmos.azure.com",
+                    managed_identity_client_id="mi-123",
+                ),
+                client_factory=_FakeClient,
+            )
+            self.assertEqual(created_creds[-1].kw, {"managed_identity_client_id": "mi-123"})
+            await owned_closer()
+            self.assertTrue(created_creds[-1].closed)
+
+            def _boom_factory(_uri: str, **_kw: Any) -> Any:
+                raise RuntimeError("init fail")
+
+            with self.assertRaisesRegex(RuntimeError, "init fail"):
+                open_async_mongo_client(
+                    "mongodb+srv://cluster",
+                    auth=MongoAuthConfig(
+                        mode="azure-oidc", token_resource="https://cosmos.azure.com"
+                    ),
+                    client_factory=_boom_factory,
+                )
+            self.assertTrue(created_creds[-1].closed)
+
+            # Error during credential close inside init cleanup is ignored cleanly.
+            class _BadCloseCred(_FakeDefaultCred):
+                def close(self) -> None:
+                    raise OSError("close err")
+
+            fake_az_id.DefaultAzureCredential = _BadCloseCred  # type: ignore[attr-defined]
+            with self.assertRaisesRegex(RuntimeError, "init fail"):
+                open_async_mongo_client(
+                    "mongodb+srv://cluster",
+                    auth=MongoAuthConfig(
+                        mode="azure-oidc", token_resource="https://cosmos.azure.com"
+                    ),
+                    client_factory=_boom_factory,
+                )
+
+            # Close errors from client and credential propagate first error.
+            class _ErrClient:
+                async def close(self) -> None:
+                    raise RuntimeError("client close boom")
+
+            class _ErrCred(_FakeDefaultCred):
+                def close(self) -> None:
+                    raise RuntimeError("cred close boom")
+
+            fake_az_id.DefaultAzureCredential = _ErrCred  # type: ignore[attr-defined]
+            _, err_closer = open_async_mongo_client(
+                "mongodb+srv://cluster",
+                auth=MongoAuthConfig(mode="azure-oidc", token_resource="https://cosmos.azure.com"),
+                client_factory=lambda *_a, **_k: _ErrClient(),
+            )
+            with self.assertRaisesRegex(RuntimeError, "client close boom"):
+                await err_closer()
+
+            _, ok_err_cred_closer = open_async_mongo_client(
+                "mongodb+srv://cluster",
+                auth=MongoAuthConfig(mode="azure-oidc", token_resource="https://cosmos.azure.com"),
+                client_factory=_FakeClient,
+            )
+            with self.assertRaisesRegex(RuntimeError, "cred close boom"):
+                await ok_err_cred_closer()
+
+        # _close_credential handles no close, async close, and sync returning awaitable.
+        await _close_credential(object())
+        async_closed = False
+
+        class _AsyncCred:
+            async def close(self) -> None:
+                nonlocal async_closed
+                async_closed = True
+
+        await _close_credential(_AsyncCred())
+        self.assertTrue(async_closed)
+
+        fut_closed = False
+
+        class _SyncRetAwaitable:
+            def close(self) -> Any:
+                async def _fin() -> None:
+                    nonlocal fut_closed
+                    fut_closed = True
+
+                return _fin()
+
+        await _close_credential(_SyncRetAwaitable())
+        self.assertTrue(fut_closed)
+
+        # Init failure when owned credential has no close() still propagates original error.
+        class _NoCloseCred:
+            def get_token(self, scope: str) -> Any:
+                return SimpleNamespace(token=f"tok:{scope}")
+
+        fake_az_id.DefaultAzureCredential = _NoCloseCred  # type: ignore[attr-defined]
+        with patch.dict(sys.modules, {"azure.identity": fake_az_id}):
+            with self.assertRaisesRegex(RuntimeError, "init fail"):
+                open_async_mongo_client(
+                    "mongodb+srv://cluster",
+                    auth=MongoAuthConfig(
+                        mode="azure-oidc", token_resource="https://cosmos.azure.com"
+                    ),
+                    client_factory=lambda *_a, **_k: (_ for _ in ()).throw(
+                        RuntimeError("init fail")
+                    ),
+                )
+
+        # azure-imds mode with env client_id and without any client_id.
+        with patch.dict("os.environ", {"AZURE_CLIENT_ID": "env-mi"}, clear=False):
+            _, imds_closer = open_async_mongo_client(
+                "mongodb+srv://cluster",
+                auth=MongoAuthConfig(mode="azure-imds", token_resource="https://cosmos.azure.com"),
+                client_factory=_FakeClient,
+            )
+            self.assertEqual(captured[-1][1]["username"], "env-mi")
+            self.assertEqual(
+                captured[-1][1]["authMechanismProperties"],
+                {"ENVIRONMENT": "azure", "TOKEN_RESOURCE": "https://cosmos.azure.com"},
+            )
+            await imds_closer()
+        with patch.dict("os.environ", {"AZURE_CLIENT_ID": ""}, clear=False):
+            _, imds_no_id_closer = open_async_mongo_client(
+                "mongodb+srv://cluster",
+                auth=MongoAuthConfig(mode="azure-imds", token_resource="https://cosmos.azure.com"),
+                client_factory=_FakeClient,
+            )
+            self.assertNotIn("username", captured[-1][1])
+            await imds_no_id_closer()
+
+        # Default factory uses pymongo.AsyncMongoClient.
+        fake_pymongo = ModuleType("pymongo")
+        fake_pymongo.AsyncMongoClient = _FakeClient  # type: ignore[attr-defined]
+        with patch.dict(sys.modules, {"pymongo": fake_pymongo}):
+            _, def_closer = open_async_mongo_client("mongodb://default")
+            await def_closer()
+
+        # ImportError guards for optional deps.
+        real_import = __import__
+
+        def _hide(target: str) -> Any:
+            def _imp(name: str, *a: Any, **kw: Any) -> Any:
+                if name == target:
+                    raise ImportError("missing")
+                return real_import(name, *a, **kw)
+
+            return _imp
+
+        with patch("builtins.__import__", side_effect=_hide("pymongo.auth_oidc")):
+            with self.assertRaises(ImportError):
+                build_azure_mongo_oidc_callback(token_resource="https://x")
+        with patch("builtins.__import__", side_effect=_hide("azure.identity")):
+            with self.assertRaises(ImportError):
+                build_azure_mongo_oidc_callback(token_resource="https://x")
+        with patch("builtins.__import__", side_effect=_hide("pymongo")):
+            with self.assertRaises(ImportError):
+                open_async_mongo_client("mongodb://x")
+
+
 if __name__ == "__main__":
     unittest.main()

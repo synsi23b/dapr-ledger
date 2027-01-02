@@ -2730,5 +2730,136 @@ class TestQueryHelpersAndReuse(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(red[0]["payload"]["email"], "[REDACTED]")
 
 
+class TestCacheEpochAndKeyWrapperProps(unittest.IsolatedAsyncioTestCase):
+    async def test_key_wrapper_properties_and_inmemory_epoch(self) -> None:
+        w = LocalAesKeyWrapper(keys={"k1": b"1" * 32, "k2": b"2" * 32}, active_key_id="k2")
+        self.assertEqual(w.active_key_id, "k2")
+        self.assertEqual(w.key_ids, ("k1", "k2"))
+
+        store = InMemorySubjectStore()
+        self.assertEqual(await store.get_cache_epoch(), 0)
+        self.assertEqual(await store.bump_cache_epoch(), 1)
+        self.assertEqual(await store.get_cache_epoch(), 1)
+
+    async def test_caching_store_epoch_polling_race_and_fallback(self) -> None:
+        now = 10.0
+        inner = InMemorySubjectStore()
+        w = LocalAesKeyWrapper(b"k" * 32)
+        dek = await w.wrap(b"d" * 32)
+        await inner.get_or_create("alice", lambda: _mk_rec("sid-a", "alice", dek))
+
+        # Validation: inner without get_cache_epoch requires explicit epoch_reader.
+        with self.assertRaisesRegex(ValueError, "epoch_reader"):
+            CachingSubjectStore(object(), epoch_poll_interval_seconds=1.0)  # type: ignore[arg-type]
+
+        # When interval is None, get/bump delegate to inner (or raise NotImplementedError).
+        plain = CachingSubjectStore(object(), ttl_seconds=60.0)  # type: ignore[arg-type]
+        with self.assertRaises(NotImplementedError):
+            await plain.get_cache_epoch()
+        with self.assertRaises(NotImplementedError):
+            await plain.bump_cache_epoch()
+
+        no_poll = CachingSubjectStore(inner, ttl_seconds=60.0, clock=lambda: now)
+        self.assertIs(no_poll.inner, inner)
+        self.assertIsNone(no_poll.known_cache_epoch)
+        self.assertEqual(await no_poll.get_cache_epoch(), 0)
+        self.assertEqual(await no_poll.bump_cache_epoch(), 1)
+        self.assertEqual(no_poll.known_cache_epoch, 1)
+
+        # Polling syncs remote epoch, skips before interval, clears on bump, handles errors.
+        cache = CachingSubjectStore(
+            inner,
+            ttl_seconds=60.0,
+            epoch_poll_interval_seconds=5.0,
+            clock=lambda: now,
+        )
+        r1 = await cache.get_by_external_id("alice")
+        assert r1 is not None
+        self.assertEqual(cache.known_cache_epoch, 1)
+        self.assertIn("sid-a", cache._by_sid)
+
+        # Remote epoch bumps while within interval -> cached hit remains.
+        await inner.bump_cache_epoch()
+        await inner.rename_external_id("alice", "alice2")
+        now = 12.0
+        self.assertEqual(await cache.get_by_subject_id("sid-a"), r1)
+
+        # Interval elapsed -> sync sees epoch 2 > 1 and invalidates cache.
+        now = 15.0
+        r2 = await cache.get_by_subject_id("sid-a")
+        assert r2 is not None
+        self.assertEqual(r2.external_id, "alice2")
+        self.assertEqual(cache.known_cache_epoch, 2)
+
+        # Transient error during poll logs warning, updates last_epoch_check, serves cache.
+        now = 25.0
+        with patch.object(cache, "_epoch_reader", side_effect=RuntimeError("db down")):
+            self.assertEqual(await cache.get_by_external_id("alice2"), r2)
+        self.assertEqual(cache._last_epoch_check, 25.0)
+
+        # Double-check inside _epoch_lock skips redundant read.
+        now = 35.0
+        polls = 0
+
+        async def _slow_reader() -> int:
+            nonlocal polls
+            polls += 1
+            await asyncio.sleep(0.01)
+            return await inner.get_cache_epoch()
+
+        cache._epoch_reader = _slow_reader
+        await asyncio.gather(
+            cache.get_by_external_id("alice2"),
+            cache.get_many_by_subject_ids(["sid-a"]),
+        )
+        self.assertEqual(polls, 1)
+
+        # In-flight read race: epoch sync clears cache while task A is awaiting inner read.
+        cache.clear_cache()
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        orig_get = inner.get_by_subject_id
+
+        async def _slow_get(sid: str) -> SubjectRecord | None:
+            entered.set()
+            await release.wait()
+            return await orig_get(sid)
+
+        with patch.object(inner, "get_by_subject_id", side_effect=_slow_get):
+            t_read = asyncio.create_task(cache.get_by_subject_id("sid-a"))
+            await entered.wait()
+            await inner.bump_cache_epoch()
+            now = 50.0
+            # Trigger epoch sync from another task.
+            await cache.get_many_by_subject_ids([])
+            release.set()
+            await t_read
+        # Stale in-flight read did NOT repopulate cache.
+        self.assertNotIn("sid-a", cache._by_sid)
+
+        # Also test explicit epoch_reader passed to constructor + get_or_create hook.
+        calls = 0
+
+        async def _ext_reader() -> int:
+            nonlocal calls
+            calls += 1
+            return 5
+
+        c_ext = CachingSubjectStore(
+            inner,
+            ttl_seconds=60.0,
+            epoch_poll_interval_seconds=1.0,
+            epoch_reader=_ext_reader,
+            clock=lambda: now,
+        )
+        await c_ext.get_or_create("bob", lambda: _mk_rec("sid-b", "bob", dek))
+        self.assertEqual(calls, 1)
+        self.assertEqual(c_ext.known_cache_epoch, 5)
+
+
+async def _mk_rec(sid: str, ext: str, dek: bytes) -> SubjectRecord:
+    return SubjectRecord(sid, ext, dek, {})
+
+
 if __name__ == "__main__":
     unittest.main()

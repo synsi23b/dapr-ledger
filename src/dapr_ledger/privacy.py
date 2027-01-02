@@ -277,6 +277,16 @@ class LocalAesKeyWrapper:
         self._keys = {kid: _validate_kek(kid, raw) for kid, raw in keys.items()}
         self._active_key_id = active_key_id
 
+    @property
+    def active_key_id(self) -> str:
+        """Return the active KEK key_id used for wrapping new DEKs."""
+        return self._active_key_id
+
+    @property
+    def key_ids(self) -> tuple[str, ...]:
+        """Return all configured KEK key_ids."""
+        return tuple(self._keys)
+
     async def wrap(self, plaintext_dek: bytes) -> bytes:
         wrapped = aes_key_wrap(self._keys[self._active_key_id], _validate_dek(plaintext_dek))
         return _KW_PREFIX + self._active_key_id.encode("ascii") + b":" + wrapped
@@ -343,6 +353,16 @@ class InMemorySubjectStore:
         self._lock = asyncio.Lock()
         self._by_sid: dict[str, SubjectRecord] = {}
         self._by_ext: dict[str, str] = {}
+        self._cache_epoch: int = 0
+
+    async def get_cache_epoch(self) -> int:
+        async with self._lock:
+            return self._cache_epoch
+
+    async def bump_cache_epoch(self) -> int:
+        async with self._lock:
+            self._cache_epoch += 1
+            return self._cache_epoch
 
     async def __aenter__(self) -> InMemorySubjectStore:
         return self
