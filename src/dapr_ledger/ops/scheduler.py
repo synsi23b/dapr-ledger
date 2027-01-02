@@ -58,6 +58,7 @@ class OpsScheduler:
         change_requests: SubjectChangeRequestService | None = None,
         poll_interval_seconds: float = 10.0, lock_ttl_seconds: float = 300.0,
         clock: Callable[[], datetime] | None = None, owner_id: str | None = None,
+        verify_enabled: bool = True,
     ) -> None:  # fmt: skip
         self._poll_interval = _pos_finite("poll_interval_seconds", poll_interval_seconds)
         self._lock_ttl = _pos_finite("lock_ttl_seconds", lock_ttl_seconds)
@@ -67,6 +68,7 @@ class OpsScheduler:
             report_store,
         )
         self._change_requests = change_requests
+        self._verify_enabled = verify_enabled
         self._clock: Callable[[], datetime] = (
             (lambda: datetime.now(UTC)) if clock is None else clock
         )
@@ -176,16 +178,17 @@ class OpsScheduler:
         """Evaluate every managed app once and execute due verification runs and requests."""
         self.stats.ticks += 1
         now = _to_utc(self._clock())
-        for app_id, app in self._registry.apps.items():
-            full_verify = await self._due_mode(app_id, app, now)
-            if full_verify is None:
-                continue
-            lock = self._app_locks.setdefault(app_id, asyncio.Lock())
-            if lock.locked():
-                self.stats.lock_skipped += 1
-                continue
-            async with lock:
-                await self._run_app_locked(app_id, app, full_verify=full_verify, now=now)
+        if self._verify_enabled:
+            for app_id, app in self._registry.apps.items():
+                full_verify = await self._due_mode(app_id, app, now)
+                if full_verify is None:
+                    continue
+                lock = self._app_locks.setdefault(app_id, asyncio.Lock())
+                if lock.locked():
+                    self.stats.lock_skipped += 1
+                    continue
+                async with lock:
+                    await self._run_app_locked(app_id, app, full_verify=full_verify, now=now)
         await self._run_due_change_requests()
         return self.stats
 

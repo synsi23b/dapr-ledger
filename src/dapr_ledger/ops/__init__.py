@@ -132,6 +132,18 @@ from dapr_ledger.ops.scheduler import (
 from dapr_ledger.ops.scheduler import (
     format_ops_prometheus_metrics as format_ops_prometheus_metrics,
 )
+from dapr_ledger.ops.server import (
+    create_ops_app as create_ops_app,
+)
+from dapr_ledger.ops.server import (
+    load_ui_template as load_ui_template,
+)
+from dapr_ledger.ops.server import (
+    main as ops_main,
+)
+from dapr_ledger.ops.server import (
+    render_ui_response as render_ui_response,
+)
 from dapr_ledger.ops.tokens import (
     ConfirmationTokenManager as ConfirmationTokenManager,
 )
@@ -199,7 +211,11 @@ __all__ = [
     "VerifiedPlanToken",
     "WormBrowserService",
     "compute_plan_digest",
+    "create_ops_app",
     "format_ops_prometheus_metrics",
     "insecure_ops_settings",
+    "load_ui_template",
+    "ops_main",
+    "render_ui_response",
     "resolve_kek_wrapper",
 ]

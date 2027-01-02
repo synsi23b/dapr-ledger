@@ -170,6 +170,8 @@ for forbidden in ('pip', 'setuptools', 'wheel', 'hatchling', 'pymongo', 'psycopg
 assert 'httpx2' in dists and importlib.util.find_spec('httpx') is None
 from dapr_ledger.reference.app import load_dashboard_template
 assert '__CSP_NONCE__' in load_dashboard_template()
+from dapr_ledger.ops.server import load_ui_template
+assert '__CSP_NONCE__' in load_ui_template()
 with httpx2.Client() as c:
     assert c is not None
 assert ssl.create_default_context().cert_store_stats()['x509_ca'] > 50
@@ -184,6 +186,12 @@ print('Container hardening invariants OK')
 
   echo "==> Verifying distroless reconcile entrypoint"
   "${CONTAINER_RUNTIME}" run --rm --entrypoint /app/.venv/bin/dapr-ledger-reconcile "${APP_IMAGE}" --help >/dev/null
+
+  echo "==> Verifying distroless ops entrypoint fails closed without config"
+  if "${CONTAINER_RUNTIME}" run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --entrypoint /app/.venv/bin/dapr-ledger-ops "${APP_IMAGE}" 2>/dev/null; then
+    echo "ERROR: dapr-ledger-ops must fail closed without production config" >&2
+    exit 1
+  fi
 
   echo "==> Verifying fail-closed startup & read-only runtime smoke test"
   if "${CONTAINER_RUNTIME}" run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true "${APP_IMAGE}" 2>/dev/null; then

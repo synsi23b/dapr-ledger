@@ -73,7 +73,7 @@ RUN rm -rf \
         /python/cpython-*/lib/python*/site-packages/pip* \
     && find /app/.venv/bin -maxdepth 1 -mindepth 1 \
         ! -name 'python' ! -name 'python3' ! -name 'python3.*' \
-        ! -name 'dapr-ledger-checkpoint' ! -name 'dapr-ledger-reconcile' \
+        ! -name 'dapr-ledger-checkpoint' ! -name 'dapr-ledger-reconcile' ! -name 'dapr-ledger-ops' \
         -delete \
     && chmod -R a+rX,go-w /python /app/.venv
 

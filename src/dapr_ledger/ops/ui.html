@@ -1,0 +1,1316 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>dapr-ledger-ops · Command Center</title>
+  <style nonce="__CSP_NONCE__">
+    :root {
+      --bg: #0b1220;
+      --bg-elev: #111b2e;
+      --bg-elev-2: #16233b;
+      --bg-hover: #1c2c4a;
+      --border: #233554;
+      --border-strong: #2f466e;
+      --text: #e6edf7;
+      --text-muted: #93a4bd;
+      --text-dim: #6c7f9b;
+      --accent: #22d3ee;
+      --accent-dim: #24a1c1;
+      --accent-soft: rgba(34, 211, 238, 0.14);
+      --ok: #10b981;
+      --ok-soft: rgba(16, 185, 129, 0.15);
+      --warn: #f59e0b;
+      --warn-soft: rgba(245, 158, 11, 0.16);
+      --bad: #ef4444;
+      --bad-soft: rgba(239, 68, 68, 0.16);
+      --shadow: 0 12px 32px rgba(3, 7, 18, 0.45);
+      --radius: 8px;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Helvetica, Arial, sans-serif;
+    }
+
+    html[data-theme="light"] {
+      --bg: #f1f5f9;
+      --bg-elev: #ffffff;
+      --bg-elev-2: #f8fafc;
+      --bg-hover: #eef2f7;
+      --border: #cbd5e1;
+      --border-strong: #94a3b8;
+      --text: #0f172a;
+      --text-muted: #475569;
+      --text-dim: #64748b;
+      --accent: #0891b2;
+      --accent-dim: #0e7490;
+      --accent-soft: rgba(8, 145, 178, 0.12);
+      --ok: #059669;
+      --ok-soft: rgba(5, 150, 105, 0.12);
+      --warn: #d97706;
+      --warn-soft: rgba(217, 119, 6, 0.14);
+      --bad: #dc2626;
+      --bad-soft: rgba(220, 38, 38, 0.12);
+      --shadow: 0 12px 32px rgba(15, 23, 42, 0.12);
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; padding: 0;
+      background: var(--bg); color: var(--text);
+      font-family: var(--sans); font-size: 13px; line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+    }
+    [hidden] { display: none !important; }
+    .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+    .muted { color: var(--text-muted); }
+    .dim { color: var(--text-dim); font-size: 11px; }
+
+    .topbar {
+      position: sticky; top: 0; z-index: 20;
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 10px; padding: 10px 18px;
+      background: var(--bg-elev); border-bottom: 1px solid var(--border);
+    }
+    .topbar-left, .topbar-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 14px; }
+    .brand-icon { width: 22px; height: 22px; color: var(--accent); flex-shrink: 0; }
+    .brand-sub { color: var(--text-dim); font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; }
+
+    .nav-tabs {
+      display: flex; align-items: center; gap: 3px; flex-wrap: wrap;
+      background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius); padding: 3px;
+    }
+    .nav-tab {
+      background: transparent; border: 0; color: var(--text-muted);
+      padding: 5px 10px; border-radius: 5px; cursor: pointer; font-size: 12px; font-weight: 600;
+    }
+    .nav-tab:hover { color: var(--text); background: var(--bg-hover); }
+    .nav-tab.active { background: var(--accent-soft); color: var(--accent); }
+
+    select, input[type="text"], input[type="number"], input[type="password"], input[type="datetime-local"], textarea {
+      background: var(--bg); color: var(--text);
+      border: 1px solid var(--border); border-radius: 6px;
+      padding: 5px 8px; font-size: 12px; font-family: inherit;
+    }
+    textarea { font-family: var(--mono); width: 100%; min-height: 76px; resize: vertical; }
+    select:focus, input:focus, textarea:focus, button:focus-visible {
+      outline: 2px solid var(--accent); outline-offset: 1px;
+    }
+
+    .btn {
+      display: inline-flex; align-items: center; gap: 5px;
+      background: var(--bg-elev-2); color: var(--text);
+      border: 1px solid var(--border); border-radius: 6px;
+      padding: 5px 10px; font-size: 12px; font-weight: 600; cursor: pointer;
+    }
+    .btn:hover:not(:disabled) { background: var(--bg-hover); border-color: var(--border-strong); }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-primary { background: var(--accent); color: #06101b; border-color: var(--accent); }
+    .btn-primary:hover:not(:disabled) { background: var(--accent-dim); border-color: var(--accent-dim); }
+    .btn-warn { background: var(--warn-soft); color: var(--warn); border-color: var(--warn); }
+    .btn-bad { background: var(--bad-soft); color: var(--bad); border-color: var(--bad); }
+    .btn-ok { background: var(--ok-soft); color: var(--ok); border-color: var(--ok); }
+    .btn-sm { padding: 3px 7px; font-size: 11px; }
+
+    .pill {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 2px 8px; border-radius: 999px;
+      font-size: 10px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase;
+      border: 1px solid transparent; white-space: nowrap;
+    }
+    .pill-ok { background: var(--ok-soft); color: var(--ok); border-color: rgba(16, 185, 129, 0.35); }
+    .pill-warn { background: var(--warn-soft); color: var(--warn); border-color: rgba(245, 158, 11, 0.35); }
+    .pill-bad { background: var(--bad-soft); color: var(--bad); border-color: rgba(239, 68, 68, 0.35); }
+    .pill-accent { background: var(--accent-soft); color: var(--accent); border-color: rgba(34, 211, 238, 0.35); }
+    .pill-neutral { background: var(--bg-elev-2); color: var(--text-muted); border-color: var(--border); }
+
+    .container {
+      max-width: 1480px; margin: 0 auto; padding: 16px 18px 40px;
+      display: flex; flex-direction: column; gap: 14px;
+    }
+    .panel {
+      background: var(--bg-elev); border: 1px solid var(--border);
+      border-radius: var(--radius); padding: 14px;
+    }
+    .panel-head {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 10px; flex-wrap: wrap; margin-bottom: 10px;
+    }
+    .panel-title { font-size: 13px; font-weight: 700; margin: 0; }
+    .grid { display: grid; gap: 12px; }
+    .grid-kpi { grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); }
+    .grid-cards { grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); }
+    .grid-2 { grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); }
+    .kpi {
+      background: var(--bg-elev); border: 1px solid var(--border);
+      border-radius: var(--radius); padding: 12px 14px;
+    }
+    .kpi-label { color: var(--text-dim); font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; }
+    .kpi-val { font-size: 22px; font-weight: 700; margin-top: 3px; font-variant-numeric: tabular-nums; }
+    .card {
+      background: var(--bg-elev-2); border: 1px solid var(--border);
+      border-radius: var(--radius); padding: 12px; cursor: pointer;
+    }
+    .card:hover { border-color: var(--accent-dim); background: var(--bg-hover); }
+    .card.active { border-color: var(--accent); }
+
+    .banner {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 10px 14px; border-radius: var(--radius); border: 1px solid var(--border);
+      background: var(--bg-elev-2);
+    }
+    .banner-ok { background: var(--ok-soft); border-color: var(--ok); color: var(--ok); }
+    .banner-warn { background: var(--warn-soft); border-color: var(--warn); color: var(--warn); }
+    .banner-bad { background: var(--bad-soft); border-color: var(--bad); color: var(--bad); }
+
+    .table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 6px; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { background: var(--bg-elev-2); color: var(--text-muted); font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; white-space: nowrap; }
+    tr:last-child td { border-bottom: 0; }
+    tbody tr:hover { background: var(--bg-hover); }
+
+    .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .form-grid { display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); }
+    .field { display: flex; flex-direction: column; gap: 3px; }
+    .field label { font-size: 11px; color: var(--text-muted); font-weight: 600; }
+    .codebox {
+      background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
+      padding: 10px; font-family: var(--mono); font-size: 11px;
+      white-space: pre-wrap; word-break: break-word; max-height: 360px; overflow: auto;
+    }
+    .kek-bar { display: flex; height: 18px; border-radius: 6px; overflow: hidden; border: 1px solid var(--border); background: var(--bg); }
+    .kek-seg { height: 100%; min-width: 6px; }
+
+    .crumbs { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; font-family: var(--mono); font-size: 12px; }
+    .crumb { background: transparent; border: 0; color: var(--accent); cursor: pointer; padding: 2px 4px; border-radius: 4px; }
+    .crumb:hover { background: var(--accent-soft); }
+
+    .subtabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border); margin-bottom: 10px; }
+    .subtab {
+      background: transparent; border: 0; border-bottom: 2px solid transparent;
+      color: var(--text-muted); padding: 6px 10px; cursor: pointer; font-weight: 600; font-size: 12px;
+    }
+    .subtab.active { color: var(--accent); border-bottom-color: var(--accent); }
+
+    .drawer-backdrop, .modal-backdrop {
+      position: fixed; inset: 0; background: rgba(2, 6, 23, 0.65); z-index: 50;
+      display: flex; justify-content: flex-end;
+    }
+    .modal-backdrop { justify-content: center; align-items: center; }
+    .drawer {
+      width: min(760px, 96vw); height: 100%; background: var(--bg-elev);
+      border-left: 1px solid var(--border-strong); padding: 18px; overflow-y: auto;
+      box-shadow: var(--shadow); display: flex; flex-direction: column; gap: 12px;
+    }
+    .modal {
+      width: min(460px, 94vw); background: var(--bg-elev);
+      border: 1px solid var(--border-strong); border-radius: var(--radius);
+      padding: 18px; box-shadow: var(--shadow); display: flex; flex-direction: column; gap: 12px;
+    }
+    .split { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); }
+    .toast {
+      position: fixed; bottom: 16px; right: 16px; z-index: 60;
+      max-width: 460px; padding: 10px 14px; border-radius: var(--radius);
+      border: 1px solid var(--border-strong); background: var(--bg-elev-2);
+      box-shadow: var(--shadow); font-size: 12px;
+    }
+    .divider { border: 0; border-top: 1px solid var(--border); margin: 10px 0; }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand">
+        <svg class="brand-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <path d="M12 2l8 4v6c0 5-3.5 9-8 10-4.5-1-8-5-8-10V6l8-4z"/>
+          <path d="M9 12l2 2 4-4"/>
+        </svg>
+        <span>dapr-ledger-ops</span>
+        <span class="brand-sub">Command Center</span>
+      </div>
+      <nav class="nav-tabs" id="mainTabs" role="tablist">
+        <button class="nav-tab active" data-tab="fleet" role="tab">Fleet &amp; Ledgers</button>
+        <button class="nav-tab" data-tab="worm" role="tab">WORM Browser</button>
+        <button class="nav-tab" data-tab="privacy" role="tab">Privacy &amp; Subjects</button>
+        <button class="nav-tab" data-tab="recovery" role="tab">Recovery &amp; Governance</button>
+        <button class="nav-tab" data-tab="audit" role="tab">Ops Audit Trail</button>
+      </nav>
+    </div>
+    <div class="topbar-right">
+      <select id="appSwitcher" aria-label="Managed application"></select>
+      <span id="actorBadges" class="row"></span>
+      <button class="btn btn-sm" id="refreshBtn">Refresh</button>
+      <button class="btn btn-sm" id="authBtn">Auth Token</button>
+      <button class="btn btn-sm" id="themeBtn" aria-label="Toggle theme">Light</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="globalBanner" class="banner banner-warn" hidden></div>
+
+    <!-- TAB 1: Fleet & Ledgers -->
+    <section id="tab-fleet" class="grid" style="gap:14px;">
+      <div id="fleetKpis" class="grid grid-kpi"></div>
+      <div class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title">Managed Applications</h2>
+          <span class="dim" id="fleetGeneratedAt"></span>
+        </div>
+        <div id="appCards" class="grid grid-cards"></div>
+      </div>
+      <div class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title">Ledger Streams</h2>
+          <div class="row">
+            <select id="ledgerSelect" aria-label="Ledger"></select>
+            <select id="streamFilter" aria-label="Stream status filter">
+              <option value="">All statuses</option>
+              <option value="behind">Behind (unpublished)</option>
+              <option value="leased">Active lease</option>
+              <option value="snapshot_gap">Snapshot gap (&ge;100)</option>
+              <option value="no_watermark">No watermark</option>
+              <option value="retired_epoch">Retired epoch</option>
+            </select>
+            <input type="text" id="streamSearch" placeholder="Search stream / subject / ID...">
+            <button class="btn btn-sm" id="streamLoadBtn">Load</button>
+          </div>
+        </div>
+        <div id="streamsTableWrap" class="table-wrap"></div>
+        <div class="row" style="justify-content:space-between; margin-top:8px;">
+          <span class="dim" id="streamPageInfo"></span>
+          <div class="row">
+            <button class="btn btn-sm" id="streamPrevBtn">Prev</button>
+            <button class="btn btn-sm" id="streamNextBtn">Next</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: WORM Browser -->
+    <section id="tab-worm" class="grid" style="gap:14px;" hidden>
+      <div class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title">WORM Object Browser</h2>
+          <div class="crumbs" id="wormBreadcrumbs"></div>
+        </div>
+        <div id="wormListWrap" class="table-wrap"></div>
+      </div>
+      <div class="panel" id="wormBlobPanel" hidden>
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title mono" id="wormBlobTitle"></h2>
+            <div class="dim mono" id="wormBlobMeta"></div>
+          </div>
+          <div class="row">
+            <button class="btn btn-sm btn-warn" id="wormDecryptBtn" hidden>Decrypt (Audit-Logged)</button>
+            <button class="btn btn-sm" id="wormCloseBtn">Close</button>
+          </div>
+        </div>
+        <div class="subtabs" id="wormViewTabs">
+          <button class="subtab active" data-wview="pretty">Pretty JSON</button>
+          <button class="subtab" data-wview="raw">Raw Wire</button>
+          <button class="subtab" data-wview="compare">WORM vs DB</button>
+          <button class="subtab" data-wview="decrypted" id="wormDecryptedTab" hidden>Decrypted</button>
+        </div>
+        <div id="wormViewBody"></div>
+      </div>
+    </section>
+
+    <!-- TAB 3: Privacy & Subjects -->
+    <section id="tab-privacy" class="grid" style="gap:14px;" hidden>
+      <div class="banner banner-warn" id="privacyDisabledBanner" hidden></div>
+      <div class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title">KEK Key Inventory</h2>
+          <button class="btn btn-sm" id="kekRefreshBtn">Refresh</button>
+        </div>
+        <div id="kekInventoryBody" class="muted">Select a privacy-enabled app.</div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title">Subject Directory</h2>
+          <div class="row">
+            <input type="text" id="subjectQuery" placeholder="Search external ID / subject ID...">
+            <input type="text" id="subjectKekFilter" placeholder="Filter KEK key_id...">
+            <button class="btn btn-sm" id="subjectSearchBtn">Search</button>
+          </div>
+        </div>
+        <div id="subjectsTableWrap" class="table-wrap"></div>
+      </div>
+
+      <div class="panel" id="privacyOpsPanel">
+        <div class="panel-head">
+          <h2 class="panel-title">Subject Lifecycle Actions</h2>
+          <div class="row" id="privacyModeBadges"></div>
+        </div>
+        <div class="subtabs" id="privacyActionTabs">
+          <button class="subtab active" data-paction="rename">Rename Subject</button>
+          <button class="subtab" data-paction="erase">GDPR Erase</button>
+          <button class="subtab" data-paction="rewrap">Batch KEK Re-wrap</button>
+        </div>
+        <div id="privacyFormArea"></div>
+        <div id="privacyPlanResult" style="margin-top:10px;"></div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title">Approvals &amp; Scheduled Queue</h2>
+          <div class="row">
+            <select id="crStatusFilter" aria-label="Change request status">
+              <option value="">All statuses</option>
+              <option value="pending_approval">Pending approval</option>
+              <option value="approved">Approved (scheduled)</option>
+              <option value="executed">Executed</option>
+              <option value="failed">Failed</option>
+              <option value="rejected">Rejected</option>
+              <option value="cancelled">Cancelled</option>
+              <option value="expired">Expired</option>
+            </select>
+            <button class="btn btn-sm" id="crRefreshBtn">Refresh</button>
+          </div>
+        </div>
+        <div id="crTableWrap" class="table-wrap"></div>
+      </div>
+    </section>
+
+    <!-- TAB 4: Recovery & Governance -->
+    <section id="tab-recovery" class="grid" style="gap:14px;" hidden>
+      <div class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title">Verification Runs &amp; On-Demand Trigger</h2>
+          <div class="row">
+            <label class="dim"><input type="checkbox" id="verifyFullChk"> Full verify</label>
+            <button class="btn btn-sm btn-primary" id="runVerifyBtn">Run Verify</button>
+          </div>
+        </div>
+        <div id="runsTableWrap" class="table-wrap"></div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title">Guided 2-Step Recovery Wizards</h2>
+          <span id="recoveryCapBadge"></span>
+        </div>
+        <div class="subtabs" id="recoveryWizardTabs">
+          <button class="subtab active" data-rwiz="restore">WORM Restore</button>
+          <button class="subtab" data-rwiz="replay">Replay-Ahead</button>
+          <button class="subtab" data-rwiz="cutover">Epoch Cutover</button>
+          <button class="subtab" data-rwiz="watermark">Watermark Reset</button>
+        </div>
+        <div id="recoveryWizardForm"></div>
+        <div id="recoveryWizardPlan" style="margin-top:10px;"></div>
+      </div>
+
+      <div class="grid grid-2">
+        <div class="panel">
+          <div class="panel-head">
+            <h2 class="panel-title">Mode B Chain-Reset Policy</h2>
+            <div class="row">
+              <select id="govLedgerSelect" aria-label="Governance ledger"></select>
+              <button class="btn btn-sm" id="copyAllowlistBtn">Copy Allowlist JSON</button>
+            </div>
+          </div>
+          <div id="chainResetBody" class="muted">Loading...</div>
+        </div>
+        <div class="panel">
+          <div class="panel-head">
+            <h2 class="panel-title">Snapshot Manager</h2>
+            <div class="row">
+              <input type="number" id="snapMinGap" value="100" min="0" style="width:82px;" aria-label="Min snapshot gap">
+              <button class="btn btn-sm btn-warn" id="createSnapsBtn">Create Snapshots</button>
+            </div>
+          </div>
+          <div id="snapshotsTableWrap" class="table-wrap"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 5: Ops Audit Trail -->
+    <section id="tab-audit" class="grid" style="gap:14px;" hidden>
+      <div class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title">Immutable Ops Audit Trail</h2>
+          <div class="row">
+            <input type="text" id="auditAppFilter" placeholder="Filter app_id...">
+            <input type="text" id="auditActionFilter" placeholder="Filter action...">
+            <button class="btn btn-sm" id="auditLoadBtn">Filter</button>
+            <button class="btn btn-sm btn-primary" id="auditVerifyBtn">Verify Audit Chain</button>
+          </div>
+        </div>
+        <div id="auditVerifyBanner" class="banner" style="margin-bottom:10px;" hidden></div>
+        <div id="auditTableWrap" class="table-wrap"></div>
+      </div>
+    </section>
+  </main>
+
+  <div class="drawer-backdrop" id="drawerBackdrop" hidden>
+    <aside class="drawer" role="dialog" aria-modal="true">
+      <div class="panel-head">
+        <h2 class="panel-title mono" id="drawerTitle"></h2>
+        <button class="btn btn-sm" id="drawerCloseBtn">Close</button>
+      </div>
+      <div id="drawerBody"></div>
+    </aside>
+  </div>
+
+  <div class="modal-backdrop" id="authModalBackdrop" hidden>
+    <div class="modal" role="dialog" aria-modal="true">
+      <div class="panel-head">
+        <h2 class="panel-title">Operator Bearer Token</h2>
+        <button class="btn btn-sm" id="authCloseBtn">Close</button>
+      </div>
+      <p class="muted" style="margin:0;">Stored in <span class="mono">sessionStorage</span> for this tab only. Sent as <span class="mono">Authorization: Bearer &lt;token&gt;</span>.</p>
+      <input type="password" id="authTokenInput" placeholder="Paste JWT or Entra access token...">
+      <div class="row" style="justify-content:flex-end;">
+        <button class="btn btn-sm" id="authClearBtn">Clear</button>
+        <button class="btn btn-sm btn-primary" id="authSaveBtn">Save &amp; Connect</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" hidden></div>
+
+  <script nonce="__CSP_NONCE__">
+    (() => {
+      "use strict";
+      const TOKEN_KEY = "dapr_ledger_ops_token";
+      const THEME_KEY = "dapr_ledger_ops_theme";
+      const state = {
+        me: null,
+        appId: "",
+        ledgerId: "",
+        tab: "fleet",
+        streamOffset: 0,
+        streamLimit: 50,
+        wormPrefix: "",
+        wormBlob: null,
+        wormView: "pretty",
+        privacyAction: "rename",
+        recoveryWizard: "restore",
+        allowlistSnippet: "",
+        lastPlan: null,
+      };
+
+      const $ = (id) => document.getElementById(id);
+      const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => (
+        { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]
+      ));
+      const pretty = (v) => JSON.stringify(v, null, 2);
+      const enc = (v) => encodeURIComponent(String(v ?? ""));
+
+      let toastTimer = null;
+      function toast(msg, kind = "") {
+        const el = $("toast");
+        el.textContent = msg;
+        el.className = "toast" + (kind ? ` banner-${kind}` : "");
+        el.hidden = false;
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => { el.hidden = true; }, 4500);
+      }
+
+      function showBanner(msg, kind = "warn") {
+        const el = $("globalBanner");
+        if (!msg) { el.hidden = true; return; }
+        el.className = `banner banner-${kind}`;
+        el.textContent = msg;
+        el.hidden = false;
+      }
+
+      function hasRole(roleName) {
+        if (!roleName) return true;
+        return Boolean(state.me && state.me.roles.includes(roleName));
+      }
+      function canPrivacyWrite() {
+        return Boolean(state.me && state.me.capabilities.enable_privacy_write && hasRole(state.me.effective_roles.privacy_role));
+      }
+      function canApprove() {
+        return Boolean(state.me && state.me.capabilities.enable_privacy_write && hasRole(state.me.effective_roles.approver_role));
+      }
+      function canRecoveryWrite() {
+        return Boolean(state.me && state.me.capabilities.enable_recovery_write && hasRole(state.me.effective_roles.admin_role));
+      }
+      function canDecrypt() {
+        return Boolean(state.me && state.me.capabilities.enable_decrypt_view && hasRole(state.me.effective_roles.privacy_role));
+      }
+      function canVerify() {
+        if (!state.me) return false;
+        const c = state.me.capabilities;
+        const r = state.me.effective_roles;
+        return (c.enable_recovery_write && hasRole(r.admin_role)) || (c.enable_on_demand_verify && hasRole(r.read_role));
+      }
+      function currentAppMeta() {
+        return state.me ? state.me.apps.find((a) => a.app_id === state.appId) || null : null;
+      }
+
+      async function api(path, opts = {}) {
+        const headers = Object.assign({ Accept: "application/json" }, opts.headers || {});
+        const token = sessionStorage.getItem(TOKEN_KEY);
+        if (token) headers.Authorization = `Bearer ${token}`;
+        if (opts.body !== undefined) {
+          headers["Content-Type"] = "application/json";
+        }
+        const resp = await fetch(path, {
+          method: opts.method || "GET",
+          headers,
+          body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+        });
+        const text = await resp.text();
+        let data = null;
+        try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+        if (resp.status === 401) {
+          $("authModalBackdrop").hidden = false;
+          throw new Error(data && data.detail ? data.detail : "Authentication required (401)");
+        }
+        if (!resp.ok) {
+          const detail = data && typeof data === "object" && data.detail ? data.detail : `HTTP ${resp.status}`;
+          throw new Error(String(detail));
+        }
+        return data;
+      }
+
+      function statusPill(ok, label) {
+        const cls = ok === true ? "pill-ok" : ok === false ? "pill-bad" : "pill-warn";
+        return `<span class="pill ${cls}">${esc(label)}</span>`;
+      }
+
+      function openDrawer(title, html) {
+        $("drawerTitle").textContent = title;
+        $("drawerBody").innerHTML = html;
+        $("drawerBackdrop").hidden = false;
+      }
+      function closeDrawer() { $("drawerBackdrop").hidden = true; }
+
+      function applyTheme(t) {
+        document.documentElement.setAttribute("data-theme", t);
+        $("themeBtn").textContent = t === "dark" ? "Light" : "Dark";
+        localStorage.setItem(THEME_KEY, t);
+      }
+
+      function renderActorBadges() {
+        if (!state.me) return;
+        const r = state.me.roles;
+        const parts = [`<span class="pill pill-neutral mono">${esc(state.me.actor)}</span>`];
+        for (const role of r) parts.push(`<span class="pill pill-accent">${esc(role)}</span>`);
+        if (state.me.dual_approval_required) {
+          parts.push(`<span class="pill pill-warn">dual-approval</span>`);
+        }
+        $("actorBadges").innerHTML = parts.join("");
+      }
+
+      function populateSelectors() {
+        const appSel = $("appSwitcher");
+        const apps = state.me ? state.me.apps : [];
+        if (!apps.find((a) => a.app_id === state.appId)) state.appId = apps[0] ? apps[0].app_id : "";
+        appSel.innerHTML = apps.map((a) =>
+          `<option value="${esc(a.app_id)}"${a.app_id === state.appId ? " selected" : ""}>${esc(a.display_name || a.app_id)}</option>`
+        ).join("");
+        const meta = currentAppMeta();
+        const ledgers = meta ? meta.ledgers : [];
+        if (!ledgers.includes(state.ledgerId)) state.ledgerId = ledgers[0] || "";
+        const opts = ledgers.map((l) => `<option value="${esc(l)}"${l === state.ledgerId ? " selected" : ""}>${esc(l)}</option>`).join("");
+        $("ledgerSelect").innerHTML = opts;
+        $("govLedgerSelect").innerHTML = opts;
+      }
+
+      function switchTab(tab) {
+        state.tab = tab;
+        for (const btn of document.querySelectorAll("#mainTabs .nav-tab")) {
+          btn.classList.toggle("active", btn.dataset.tab === tab);
+        }
+        for (const id of ["fleet", "worm", "privacy", "recovery", "audit"]) {
+          $(`tab-${id}`).hidden = id !== tab;
+        }
+        refreshActiveTab();
+      }
+
+      async function refreshActiveTab() {
+        if (!state.me) return;
+        try {
+          if (state.tab === "fleet") await loadFleet();
+          else if (state.tab === "worm") await loadWorm(state.wormPrefix);
+          else if (state.tab === "privacy") await loadPrivacy();
+          else if (state.tab === "recovery") await loadRecovery();
+          else if (state.tab === "audit") await loadAudit();
+          showBanner("");
+        } catch (err) {
+          showBanner(err.message, "bad");
+        }
+      }
+
+      async function loadFleet() {
+        const ov = await api("/api/overview");
+        $("fleetGeneratedAt").textContent = `Updated ${ov.generated_at}`;
+        $("fleetKpis").innerHTML = [
+          ["Healthy Apps", ov.healthy_apps, "var(--ok)"],
+          ["Degraded Apps", ov.degraded_apps, ov.degraded_apps > 0 ? "var(--bad)" : "var(--text)"],
+          ["Unpublished Lag", ov.total_unpublished, ov.total_unpublished > 0 ? "var(--warn)" : "var(--text)"],
+          ["Audit Streams", ov.audit_enabled ? ov.audit_stream_count : "off", "var(--accent)"],
+        ].map(([k, v, c]) => `<div class="kpi"><div class="kpi-label">${esc(k)}</div><div class="kpi-val" style="color:${c}">${esc(v)}</div></div>`).join("");
+
+        $("appCards").innerHTML = ov.apps.map((a) => `
+          <div class="card${a.app_id === state.appId ? " active" : ""}" data-select-app="${esc(a.app_id)}">
+            <div class="row" style="justify-content:space-between;">
+              <strong>${esc(a.display_name || a.app_id)}</strong>
+              ${statusPill(a.ok, a.ok ? "healthy" : "degraded")}
+            </div>
+            <div class="dim mono" style="margin:4px 0;">${esc(a.app_id)} · ${esc(a.storage_backend)} · worm=${esc(a.worm_source)}</div>
+            <div class="row" style="margin-top:6px;">
+              <span class="pill pill-neutral">${esc(a.ledger_count)} ledgers</span>
+              <span class="pill pill-neutral">${esc(a.total_streams)} streams</span>
+              <span class="pill ${a.total_unpublished > 0 ? "pill-warn" : "pill-ok"}">${esc(a.total_unpublished)} lag</span>
+              ${a.verify_overdue ? `<span class="pill pill-bad">verify overdue</span>` : ""}
+              ${a.privacy_enabled ? `<span class="pill pill-accent">privacy</span>` : ""}
+            </div>
+          </div>`).join("") || `<div class="muted">No managed apps configured.</div>`;
+
+        await loadStreams();
+      }
+
+      async function loadStreams() {
+        if (!state.appId || !state.ledgerId) { $("streamsTableWrap").innerHTML = ""; return; }
+        const q = new URLSearchParams({ limit: String(state.streamLimit), offset: String(state.streamOffset) });
+        const sf = $("streamFilter").value;
+        const sr = $("streamSearch").value.trim();
+        if (sf) q.set("status_filter", sf);
+        if (sr) q.set("search", sr);
+        const page = await api(`/api/apps/${enc(state.appId)}/ledgers/${enc(state.ledgerId)}/streams?${q}`);
+        $("streamPageInfo").textContent = `${page.items.length} of ${page.total} streams (offset ${page.offset}, total unpublished ${page.total_unpublished})`;
+        $("streamPrevBtn").disabled = page.offset <= 0;
+        $("streamNextBtn").disabled = !page.has_more;
+        if (!page.items.length) {
+          $("streamsTableWrap").innerHTML = `<div class="muted" style="padding:12px;">No streams match filters.</div>`;
+          return;
+        }
+        $("streamsTableWrap").innerHTML = `<table><thead><tr>
+          <th>Stream Key</th><th>Head</th><th>Pub</th><th>Lag</th><th>Lease</th><th>Watermark</th><th>Snap Gap</th><th>Epoch</th><th>Hint</th><th></th>
+        </tr></thead><tbody>${page.items.map((r) => `<tr>
+          <td class="mono">${esc(r.stream_key)}${r.external_id ? `<div class="dim">${esc(r.external_id)}</div>` : ""}</td>
+          <td class="mono">${esc(r.head_version)}</td>
+          <td class="mono">${esc(r.published_through)}</td>
+          <td class="mono">${r.unpublished_count > 0 ? `<span class="pill pill-warn">${esc(r.unpublished_count)}</span>` : "0"}</td>
+          <td>${r.lease_active ? `<span class="pill pill-warn">${esc(r.lease_owner || "leased")}</span>` : `<span class="dim">idle</span>`}</td>
+          <td class="mono">${esc(r.watermark_version ?? "—")}</td>
+          <td class="mono">${esc(r.snapshot_gap)}</td>
+          <td>${r.epoch_label ? `<span class="pill ${r.epoch_label === "active" ? "pill-ok" : "pill-neutral"}">${esc(r.epoch_label)}</span>` : "—"}</td>
+          <td><span class="pill ${r.in_sync_hint === "in_sync" ? "pill-ok" : r.in_sync_hint === "rollback_suspected" ? "pill-bad" : "pill-neutral"}">${esc(r.in_sync_hint)}</span></td>
+          <td><button class="btn btn-sm" data-inspect-stream="${esc(r.stream_key)}">Inspect</button></td>
+        </tr>`).join("")}</tbody></table>`;
+      }
+
+      async function inspectStream(streamKey) {
+        const view = await api(`/api/apps/${enc(state.appId)}/ledgers/${enc(state.ledgerId)}/streams/${enc(streamKey)}/inspect`);
+        const recs = view.recommended_actions.map((a) =>
+          `<button class="btn btn-sm btn-warn" data-jump-action="${esc(a.action)}" data-jump-stream="${esc(view.stream_key)}">${esc(a.label)}</button>`
+        ).join("");
+        const html = `
+          <div class="row">${statusPill(view.ok, view.status)} <span class="dim mono">producer v${esc(view.producer_head_version ?? "—")} · worm v${esc(view.worm_head_version ?? "—")}</span></div>
+          ${recs ? `<div class="row" style="margin-top:8px;">${recs}</div>` : ""}
+          ${view.problems.length ? `<h4>Problems</h4><div class="codebox">${esc(view.problems.join("\n"))}</div>` : ""}
+          ${view.halt_incident ? `<h4>Halt Incident</h4><div class="codebox">${esc(pretty(view.halt_incident))}</div>` : ""}
+          <h4>Diffs (${view.diffs.length})</h4><div class="codebox">${esc(pretty(view.diffs))}</div>
+        `;
+        openDrawer(`${view.ledger_id} / ${view.stream_key}`, html);
+      }
+
+      async function loadWorm(prefix = "") {
+        if (!state.appId) return;
+        state.wormPrefix = prefix;
+        const data = await api(`/api/apps/${enc(state.appId)}/worm/browse?prefix=${enc(prefix)}`);
+        $("wormBreadcrumbs").innerHTML = data.breadcrumbs.map((b, i) =>
+          `${i > 0 ? `<span class="dim">/</span>` : ""}<button class="crumb" data-worm-prefix="${esc(b.prefix)}">${esc(b.label)}</button>`
+        ).join("");
+        const rows = [];
+        for (const f of data.folders) {
+          rows.push(`<tr><td class="mono"><button class="crumb" data-worm-prefix="${esc(f)}">📁 ${esc(f)}</button></td><td class="dim">folder</td><td>—</td><td></td></tr>`);
+        }
+        for (const b of data.blobs) {
+          rows.push(`<tr><td class="mono">${esc(b.relative_path)}</td><td class="dim">${esc(b.size)} B</td><td class="dim mono">${esc(b.last_modified || "—")}</td><td><button class="btn btn-sm" data-worm-blob="${esc(b.relative_path)}">Open</button></td></tr>`);
+        }
+        $("wormListWrap").innerHTML = rows.length
+          ? `<table><thead><tr><th>Path</th><th>Size</th><th>Modified</th><th></th></tr></thead><tbody>${rows.join("")}</tbody></table>`
+          : `<div class="muted" style="padding:12px;">No WORM objects under this prefix.</div>`;
+      }
+
+      async function openWormBlob(path, decrypt = false) {
+        const data = await api(`/api/apps/${enc(state.appId)}/worm/blob?path=${enc(path)}&decrypt=${decrypt ? "true" : "false"}`);
+        state.wormBlob = data;
+        $("wormBlobPanel").hidden = false;
+        $("wormBlobTitle").textContent = data.blob_path;
+        $("wormBlobMeta").textContent = `${data.source} · ${data.size} B · sha256=${data.sha256}`;
+        $("wormDecryptBtn").hidden = !canDecrypt();
+        $("wormDecryptedTab").hidden = !decrypt && !data.decrypted_entry;
+        state.wormView = decrypt ? "decrypted" : "pretty";
+        renderWormView();
+      }
+
+      function renderWormView() {
+        const d = state.wormBlob;
+        if (!d) return;
+        for (const btn of document.querySelectorAll("#wormViewTabs .subtab")) {
+          btn.classList.toggle("active", btn.dataset.wview === state.wormView);
+        }
+        if (state.wormView === "pretty") {
+          $("wormViewBody").innerHTML = `<div class="codebox">${esc(pretty(d.record))}</div>`;
+        } else if (state.wormView === "raw") {
+          $("wormViewBody").innerHTML = `<div class="codebox">${esc(d.raw_wire)}${d.raw_wire_truncated ? "\n... [truncated]" : ""}</div>`;
+        } else if (state.wormView === "compare") {
+          const cmp = d.db_compare || {};
+          $("wormViewBody").innerHTML = `<div class="split">
+            <div><div class="dim">WORM Entry Hash</div><div class="codebox">${esc(cmp.worm_entry_hash || "—")}</div></div>
+            <div><div class="dim">DB Entry Hash (${esc(cmp.status || "n/a")})</div><div class="codebox">${esc(cmp.db_entry_hash || "—")}</div></div>
+          </div>`;
+        } else {
+          $("wormViewBody").innerHTML = `<div class="codebox">${esc(pretty({
+            decrypted_entry: d.decrypted_entry,
+            shredded_subject_ids: d.shredded_subject_ids,
+            redacted_payload_paths: d.redacted_payload_paths,
+            privacy_error: d.privacy_error,
+          }))}</div>`;
+        }
+      }
+
+      async function loadPrivacy() {
+        const meta = currentAppMeta();
+        const enabled = Boolean(meta && meta.privacy_enabled);
+        $("privacyDisabledBanner").hidden = enabled;
+        $("privacyDisabledBanner").textContent = enabled ? "" : `Privacy is not enabled for app ${state.appId}.`;
+        renderPrivacyModeBadges();
+        renderPrivacyForm();
+        if (!enabled) {
+          $("kekInventoryBody").innerHTML = `<span class="muted">Privacy disabled for this app.</span>`;
+          $("subjectsTableWrap").innerHTML = "";
+          $("crTableWrap").innerHTML = "";
+          return;
+        }
+        await Promise.all([loadKekInventory(), loadSubjects(), loadChangeRequests()]);
+      }
+
+      function renderPrivacyModeBadges() {
+        const parts = [];
+        parts.push(statusPill(canPrivacyWrite(), canPrivacyWrite() ? "privacy write ON" : "privacy write OFF"));
+        if (state.me && state.me.dual_approval_required) {
+          parts.push(`<span class="pill pill-warn">dual-approval enforced</span>`);
+        } else {
+          parts.push(`<span class="pill pill-neutral">inline 2-step allowed</span>`);
+        }
+        $("privacyModeBadges").innerHTML = parts.join("");
+      }
+
+      async function loadKekInventory() {
+        const inv = await api(`/api/apps/${enc(state.appId)}/kek-inventory`);
+        const palette = ["#22d3ee", "#10b981", "#f59e0b", "#a78bfa", "#f472b6", "#60a5fa"];
+        const keys = Object.keys(inv.counts);
+        const total = Math.max(1, inv.total_subjects);
+        const bar = keys.map((k, i) =>
+          `<div class="kek-seg" style="width:${(inv.counts[k] / total * 100).toFixed(2)}%;background:${palette[i % palette.length]}" title="${esc(k)}: ${esc(inv.counts[k])}"></div>`
+        ).join("");
+        $("kekInventoryBody").innerHTML = `
+          <div class="kek-bar">${bar}</div>
+          <div class="row" style="margin-top:8px;">
+            <span class="pill pill-neutral">total: ${esc(inv.total_subjects)}</span>
+            <span class="pill pill-accent">active: ${esc(inv.active_key_id || "—")}</span>
+            ${inv.safe_to_retire_key_ids.map((k) => `<span class="pill pill-ok">safe to retire: ${esc(k)}</span>`).join("")}
+            ${inv.unloaded_warning_key_ids.map((k) => `<span class="pill pill-bad">unloaded: ${esc(k)}</span>`).join("")}
+          </div>
+          <div class="dim mono" style="margin-top:6px;">${esc(pretty(inv.counts))} · cache_epoch=${esc(inv.cache_epoch)}</div>`;
+      }
+
+      async function loadSubjects() {
+        const q = new URLSearchParams({ limit: "50" });
+        const sr = $("subjectQuery").value.trim();
+        const kf = $("subjectKekFilter").value.trim();
+        if (sr) q.set("query", sr);
+        if (kf) q.set("kek_key_id", kf);
+        const page = await api(`/api/apps/${enc(state.appId)}/subjects?${q}`);
+        $("subjectsTableWrap").innerHTML = page.items.length
+          ? `<table><thead><tr><th>Subject ID</th><th>External ID</th><th>KEK Key</th><th>Epochs</th><th></th></tr></thead><tbody>${page.items.map((s) => `<tr>
+              <td class="mono">${esc(s.subject_id)}</td>
+              <td class="mono">${esc(s.external_id)}</td>
+              <td class="mono">${esc(s.kek_key_id || "—")}</td>
+              <td class="dim mono">${esc(JSON.stringify(s.stream_epochs))}</td>
+              <td><button class="btn btn-sm" data-subject-detail="${esc(s.subject_id)}">Detail</button></td>
+            </tr>`).join("")}</tbody></table>`
+          : `<div class="muted" style="padding:12px;">No subjects found.</div>`;
+      }
+
+      async function openSubjectDetail(sid) {
+        const d = await api(`/api/apps/${enc(state.appId)}/subjects/${enc(sid)}`);
+        openDrawer(`Subject ${d.subject_id}`, `
+          <div class="row"><span class="pill pill-accent mono">${esc(d.external_id)}</span><span class="pill pill-neutral">KEK: ${esc(d.kek_key_id || "—")}</span><span class="pill pill-neutral">epoch=${esc(d.cache_epoch)}</span></div>
+          <div class="table-wrap" style="margin-top:10px;"><table><thead><tr><th>Ledger</th><th>Stream Key</th><th>Epoch</th><th>Head</th><th>Pub</th><th>Lag</th><th>WM</th></tr></thead><tbody>
+          ${d.streams.map((s) => `<tr>
+            <td class="mono">${esc(s.ledger_id)}</td><td class="mono">${esc(s.stream_key)}</td>
+            <td><span class="pill ${s.epoch_label === "active" ? "pill-ok" : "pill-neutral"}">${esc(s.epoch_label)}</span></td>
+            <td class="mono">${esc(s.head_version)}</td><td class="mono">${esc(s.published_through)}</td>
+            <td class="mono">${esc(s.unpublished_count)}</td><td class="mono">${esc(s.watermark_version ?? "—")}</td>
+          </tr>`).join("")}</tbody></table></div>`);
+      }
+
+      function renderPrivacyForm() {
+        const a = state.privacyAction;
+        for (const btn of document.querySelectorAll("#privacyActionTabs .subtab")) {
+          btn.classList.toggle("active", btn.dataset.paction === a);
+        }
+        const disabled = canPrivacyWrite() ? "" : " disabled";
+        const dual = Boolean(state.me && state.me.dual_approval_required);
+        const crEnabled = Boolean(state.me && state.me.change_requests_enabled);
+        let fields = "";
+        if (a === "rename") {
+          fields = `
+            <div class="field"><label>Old External ID</label><input type="text" id="pOldExt" placeholder="alice@example.com"></div>
+            <div class="field"><label>New External ID</label><input type="text" id="pNewExt" placeholder="alice.new@example.com"></div>`;
+        } else if (a === "erase") {
+          fields = `
+            <div class="field"><label>Subject ID (preferred)</label><input type="text" id="pSubjId" placeholder="subj_..."></div>
+            <div class="field"><label>Or External ID</label><input type="text" id="pExtId" placeholder="alice@example.com"></div>`;
+        } else {
+          fields = `
+            <div class="field"><label>Source KEK key_id (blank = any)</label><input type="text" id="pSrcKek" placeholder="kek-v1"></div>
+            <div class="field"><label>Batch Size</label><input type="number" id="pBatchSize" value="200" min="1"></div>`;
+        }
+        $("privacyFormArea").innerHTML = `
+          <div class="form-grid">${fields}
+            <div class="field"><label>Reason (required)</label><input type="text" id="pReason" placeholder="Ticket / GDPR reference"></div>
+            <div class="field"><label>Scheduled For (optional UTC ISO)</label><input type="text" id="pSched" placeholder="2027-01-15T02:00:00Z"></div>
+          </div>
+          <div class="row" style="margin-top:10px;">
+            ${crEnabled ? `<button class="btn btn-primary btn-sm" id="pSubmitCrBtn"${disabled}>Submit Dual-Approval / Scheduled Request</button>` : ""}
+            ${!dual ? `<button class="btn btn-warn btn-sm" id="pPlanInlineBtn"${disabled}>Inline Plan (2-Step)</button>` : ""}
+          </div>`;
+        $("privacyPlanResult").innerHTML = "";
+        const crBtn = $("pSubmitCrBtn");
+        if (crBtn) crBtn.addEventListener("click", submitPrivacyRequest);
+        const plBtn = $("pPlanInlineBtn");
+        if (plBtn) plBtn.addEventListener("click", planPrivacyInline);
+      }
+
+      function privacyPayload(isRequest) {
+        const a = state.privacyAction;
+        const reason = $("pReason").value.trim();
+        const sched = $("pSched").value.trim() || null;
+        if (a === "rename") {
+          const base = { old_external_id: $("pOldExt").value.trim(), new_external_id: $("pNewExt").value.trim() };
+          return isRequest ? { ...base, reason, scheduled_for: sched } : base;
+        }
+        if (a === "erase") {
+          const sid = $("pSubjId").value.trim() || null;
+          const eid = $("pExtId").value.trim() || null;
+          const base = sid ? { subject_id: sid } : { external_id: eid };
+          return isRequest ? { ...base, reason, scheduled_for: sched } : base;
+        }
+        const sk = $("pSrcKek").value.trim() || null;
+        const bs = Number($("pBatchSize").value || 200);
+        const base = { source_key_id: sk, batch_size: bs };
+        return isRequest ? { ...base, reason, scheduled_for: sched } : base;
+      }
+
+      async function submitPrivacyRequest() {
+        try {
+          const ep = state.privacyAction;
+          const res = await api(`/api/apps/${enc(state.appId)}/subject-requests/${ep}`, { method: "POST", body: privacyPayload(true) });
+          toast(`Submitted request ${res.request_id} (${res.status})`, "ok");
+          await loadChangeRequests();
+        } catch (err) { toast(err.message, "bad"); }
+      }
+
+      async function planPrivacyInline() {
+        try {
+          const ep = state.privacyAction === "rewrap" ? "kek/rewrap" : `subjects/${state.privacyAction}`;
+          const body = privacyPayload(false);
+          const plan = await api(`/api/apps/${enc(state.appId)}/${ep}/plan`, { method: "POST", body });
+          state.lastPlan = { ep, body, plan };
+          $("privacyPlanResult").innerHTML = `
+            <div class="banner banner-warn">Plan ready (expires ${esc(plan.expires_at)})</div>
+            <div class="codebox" style="margin-top:6px;">${esc(pretty(plan))}</div>
+            <div class="row" style="margin-top:8px;">
+              <button class="btn btn-bad btn-sm" id="pExecInlineBtn">Confirm &amp; Execute</button>
+            </div>`;
+          $("pExecInlineBtn").addEventListener("click", async () => {
+            try {
+              const reason = $("pReason").value.trim();
+              const execBody = state.privacyAction === "erase"
+                ? { subject_id: plan.target, confirm_token: plan.confirm_token, reason }
+                : { ...body, confirm_token: plan.confirm_token, reason };
+              const res = await api(`/api/apps/${enc(state.appId)}/${ep}/execute`, { method: "POST", body: execBody });
+              $("privacyPlanResult").innerHTML = `<div class="banner banner-ok">Executed (${esc(res.target_ref)})</div><div class="codebox">${esc(pretty(res))}</div>`;
+              await Promise.all([loadKekInventory(), loadSubjects()]);
+            } catch (err) { toast(err.message, "bad"); }
+          });
+        } catch (err) { toast(err.message, "bad"); }
+      }
+
+      async function loadChangeRequests() {
+        if (!state.me || !state.me.change_requests_enabled) {
+          $("crTableWrap").innerHTML = `<div class="muted" style="padding:12px;">Change-request store is not configured.</div>`;
+          return;
+        }
+        const st = $("crStatusFilter").value;
+        const q = st ? `?status=${enc(st)}` : "";
+        const data = await api(`/api/apps/${enc(state.appId)}/subject-requests${q}`);
+        const curActor = state.me.actor.toLowerCase();
+        $("crTableWrap").innerHTML = data.items.length
+          ? `<table><thead><tr><th>Request ID</th><th>Action</th><th>Status</th><th>Target</th><th>Requested</th><th>Scheduled</th><th>Approver</th><th>Actions</th></tr></thead><tbody>${data.items.map((r) => {
+              const isSelf = r.requested_by.toLowerCase() === curActor;
+              const btns = [];
+              if (r.status === "pending_approval" && canApprove()) {
+                btns.push(`<button class="btn btn-ok btn-sm" data-cr-approve="${esc(r.request_id)}"${isSelf ? ' disabled title="Second admin required"' : ""}>Approve</button>`);
+                btns.push(`<button class="btn btn-bad btn-sm" data-cr-reject="${esc(r.request_id)}"${isSelf ? ' disabled title="Second admin required"' : ""}>Reject</button>`);
+              }
+              if (r.status === "approved" && canApprove()) {
+                btns.push(`<button class="btn btn-primary btn-sm" data-cr-exec="${esc(r.request_id)}">Execute if Due</button>`);
+              }
+              if ((r.status === "pending_approval" || r.status === "approved") && canPrivacyWrite()) {
+                btns.push(`<button class="btn btn-sm" data-cr-cancel="${esc(r.request_id)}">Cancel</button>`);
+              }
+              return `<tr>
+                <td class="mono">${esc(r.request_id.slice(0, 12))}</td>
+                <td>${esc(r.action)}</td>
+                <td><span class="pill ${r.status === "executed" ? "pill-ok" : r.status === "failed" || r.status === "rejected" ? "pill-bad" : "pill-warn"}">${esc(r.status)}</span></td>
+                <td class="mono">${esc(r.subject_id || r.source_key_id || "all")}</td>
+                <td class="dim">${esc(r.requested_by)}<br>${esc(r.requested_at)}</td>
+                <td class="dim mono">${esc(r.scheduled_for || "immediate")}</td>
+                <td class="dim">${esc(r.approved_by || r.rejected_by || "—")}</td>
+                <td><div class="row">${btns.join("")}</div></td>
+              </tr>`;
+            }).join("")}</tbody></table>`
+          : `<div class="muted" style="padding:12px;">No change requests found.</div>`;
+      }
+
+      async function loadRecovery() {
+        $("runVerifyBtn").disabled = !canVerify();
+        $("recoveryCapBadge").innerHTML = statusPill(canRecoveryWrite(), canRecoveryWrite() ? "recovery write ON" : "recovery write OFF");
+        $("createSnapsBtn").disabled = !canRecoveryWrite();
+        renderRecoveryWizard();
+        await Promise.all([loadRuns(), loadChainReset(), loadSnapshots()]);
+      }
+
+      async function loadRuns() {
+        const data = await api(`/api/apps/${enc(state.appId)}/runs`);
+        if (!data.enabled) {
+          $("runsTableWrap").innerHTML = `<div class="muted" style="padding:12px;">Report store is not configured.</div>`;
+          return;
+        }
+        $("runsTableWrap").innerHTML = data.items.length
+          ? `<table><thead><tr><th>Run ID</th><th>Mode</th><th>Trigger</th><th>Status</th><th>Streams</th><th>Finished</th><th>Duration</th></tr></thead><tbody>${data.items.map((r) => `<tr>
+              <td class="mono">${esc(r.run_id.slice(0, 12))}</td>
+              <td>${esc(r.mode)}${r.full_verify ? " (full)" : ""}</td>
+              <td class="dim">${esc(r.trigger)} / ${esc(r.triggered_by)}</td>
+              <td>${statusPill(r.ok, r.ok ? "ok" : "issues")}</td>
+              <td class="mono">${esc(r.total_streams)} (${esc(r.problem_streams)} bad)</td>
+              <td class="dim mono">${esc(r.finished_at)}</td>
+              <td class="mono">${esc(r.duration_ms.toFixed(0))} ms</td>
+            </tr>`).join("")}</tbody></table>`
+          : `<div class="muted" style="padding:12px;">No verification runs recorded yet.</div>`;
+      }
+
+      function renderRecoveryWizard() {
+        const w = state.recoveryWizard;
+        for (const btn of document.querySelectorAll("#recoveryWizardTabs .subtab")) {
+          btn.classList.toggle("active", btn.dataset.rwiz === w);
+        }
+        const dis = canRecoveryWrite() ? "" : " disabled";
+        let html = "";
+        if (w === "restore") {
+          html = `<div class="form-grid">
+            <div class="field"><label>Ledger ID (blank = all)</label><input type="text" id="rwLedger"></div>
+            <div class="field"><label>Stream Keys (comma-sep, optional)</label><input type="text" id="rwStreams"></div>
+            <div class="field"><label>Reason</label><input type="text" id="rwReason" placeholder="Incident ticket"></div>
+            <div class="field"><label><input type="checkbox" id="rwForceLeases"> force_ignore_leases</label></div>
+          </div>`;
+        } else if (w === "replay") {
+          html = `<div class="form-grid">
+            <div class="field"><label>Ledger ID (blank = all)</label><input type="text" id="rwLedger"></div>
+            <div class="field"><label>Stream Keys (comma-sep, optional)</label><input type="text" id="rwStreams"></div>
+            <div class="field"><label>Reason</label><input type="text" id="rwReason" placeholder="Incident ticket"></div>
+            <div class="field"><label><input type="checkbox" id="rwFull"> full_verify</label></div>
+          </div>`;
+        } else if (w === "cutover") {
+          html = `<div class="form-grid">
+            <div class="field"><label>Ledger ID</label><input type="text" id="rwLedger" value="${esc(state.ledgerId)}"></div>
+            <div class="field"><label>Old Stream Key</label><input type="text" id="rwOldSk"></div>
+            <div class="field"><label>New Stream Key (optional)</label><input type="text" id="rwNewSk"></div>
+            <div class="field"><label>Reason</label><input type="text" id="rwReason" placeholder="Cutover reason"></div>
+          </div>
+          <div class="field" style="margin-top:8px;"><label>Optional extra_payload JSON (override anchor fields)</label><textarea id="rwExtraJson" placeholder="{}"></textarea></div>`;
+        } else {
+          html = `<div class="form-grid">
+            <div class="field"><label>Ledger ID (blank = all)</label><input type="text" id="rwLedger"></div>
+            <div class="field"><label>Stream Key (optional)</label><input type="text" id="rwOldSk"></div>
+            <div class="field"><label>Reason</label><input type="text" id="rwReason" placeholder="Reset reason"></div>
+          </div>`;
+        }
+        $("recoveryWizardForm").innerHTML = `${html}<div class="row" style="margin-top:10px;"><button class="btn btn-primary btn-sm" id="rwPlanBtn"${dis}>Step 1: Generate Plan</button></div>`;
+        $("recoveryWizardPlan").innerHTML = "";
+        $("rwPlanBtn").addEventListener("click", runRecoveryPlan);
+      }
+
+      async function runRecoveryPlan() {
+        try {
+          const w = state.recoveryWizard;
+          const lid = $("rwLedger").value.trim() || null;
+          const splitStreams = () => {
+            const raw = $("rwStreams") ? $("rwStreams").value.trim() : "";
+            return raw ? raw.split(",").map((s) => s.trim()).filter(Boolean) : null;
+          };
+          let ep = "", body = {};
+          if (w === "restore") { ep = "restore"; body = { ledger_ids: lid ? [lid] : null, stream_keys: splitStreams() }; }
+          else if (w === "replay") { ep = "replay-ahead"; body = { ledger_ids: lid ? [lid] : null, stream_keys: splitStreams(), full_verify: $("rwFull").checked }; }
+          else if (w === "cutover") {
+            const rawJson = $("rwExtraJson").value.trim();
+            body = {
+              ledger_id: lid,
+              stream_key: $("rwOldSk").value.trim(),
+              new_stream_key: $("rwNewSk").value.trim() || null,
+              extra_payload: rawJson ? JSON.parse(rawJson) : null,
+            };
+            ep = "cutover";
+          } else {
+            ep = "watermarks/reset";
+            body = { ledger_id: lid, stream_key: $("rwOldSk").value.trim() || null };
+          }
+          const plan = await api(`/api/apps/${enc(state.appId)}/${ep}/plan`, { method: "POST", body });
+          const blocked = plan.blockers && plan.blockers.length > 0;
+          $("recoveryWizardPlan").innerHTML = `
+            <div class="banner ${blocked ? "banner-bad" : "banner-warn"}">${blocked ? `Blocked: ${esc(plan.blockers.join("; "))}` : `Plan ready · expires ${esc(plan.expires_at)}`}</div>
+            <div class="codebox" style="margin-top:6px;">${esc(pretty(plan))}</div>
+            ${!blocked && plan.confirm_token ? `<div class="row" style="margin-top:8px;"><button class="btn btn-bad btn-sm" id="rwExecBtn">Step 2: Confirm &amp; Execute</button></div>` : ""}`;
+          const execBtn = $("rwExecBtn");
+          if (execBtn) execBtn.addEventListener("click", async () => {
+            try {
+              const reason = $("rwReason").value.trim();
+              const execBody = { ...body, confirm_token: plan.confirm_token, reason };
+              if (w === "restore") execBody.force_ignore_leases = $("rwForceLeases").checked;
+              const res = await api(`/api/apps/${enc(state.appId)}/${ep}/execute`, { method: "POST", body: execBody });
+              $("recoveryWizardPlan").innerHTML = `<div class="banner banner-ok">Executed (${esc(res.target_ref)})</div><div class="codebox">${esc(pretty(res))}</div>`;
+              await loadRuns();
+            } catch (err) { toast(err.message, "bad"); }
+          });
+        } catch (err) { toast(err.message, "bad"); }
+      }
+
+      async function loadChainReset() {
+        const lid = $("govLedgerSelect").value || state.ledgerId;
+        if (!lid) return;
+        const d = await api(`/api/apps/${enc(state.appId)}/ledgers/${enc(lid)}/chain-reset`);
+        state.allowlistSnippet = pretty(d.allowlist_snippet);
+        $("chainResetBody").innerHTML = `
+          <div class="row" style="margin-bottom:8px;">
+            <span class="pill ${d.allows_chain_reset ? "pill-warn" : "pill-ok"}">${esc(d.policy_state)}</span>
+            <span class="dim">${esc(d.historical_reset_hashes.length)} reset hash(es)</span>
+          </div>
+          <div class="codebox">${esc(state.allowlistSnippet)}</div>`;
+      }
+
+      async function loadSnapshots() {
+        const lid = $("govLedgerSelect").value || state.ledgerId;
+        if (!lid) return;
+        const d = await api(`/api/apps/${enc(state.appId)}/ledgers/${enc(lid)}/snapshots`);
+        $("snapshotsTableWrap").innerHTML = d.items.length
+          ? `<table><thead><tr><th>Stream Key</th><th>Head</th><th>Snapshot</th><th>Gap</th></tr></thead><tbody>${d.items.map((r) => `<tr>
+              <td class="mono">${esc(r.stream_key)}</td><td class="mono">${esc(r.head_version)}</td>
+              <td class="mono">${esc(r.latest_snapshot_version ?? "—")}</td><td class="mono">${esc(r.snapshot_gap)}</td>
+            </tr>`).join("")}</tbody></table>`
+          : `<div class="muted" style="padding:12px;">No streams found.</div>`;
+      }
+
+      async function loadAudit() {
+        const q = new URLSearchParams({ limit: "100" });
+        const af = $("auditAppFilter").value.trim();
+        const ac = $("auditActionFilter").value.trim();
+        if (af) q.set("app_id", af);
+        if (ac) q.set("action", ac);
+        const d = await api(`/api/audit?${q}`);
+        if (!d.enabled) {
+          $("auditTableWrap").innerHTML = `<div class="muted" style="padding:12px;">Ops audit trail is disabled.</div>`;
+          return;
+        }
+        $("auditTableWrap").innerHTML = d.items.length
+          ? `<table><thead><tr><th>Timestamp</th><th>Action</th><th>Actor</th><th>App</th><th>Target Ref</th><th>Outcome</th><th>Reason</th></tr></thead><tbody>${d.items.map((e) => `<tr>
+              <td class="dim mono">${esc(e.timestamp)}</td>
+              <td class="mono">${esc(e.payload.action)}</td>
+              <td>${esc(e.payload.operator_actor)}</td>
+              <td class="mono">${esc(e.payload.target_app_id)}</td>
+              <td class="mono">${esc(e.payload.target_ref)}</td>
+              <td>${statusPill(e.payload.outcome === "succeeded", e.payload.outcome)}</td>
+              <td>${esc(e.payload.reason)}</td>
+            </tr>`).join("")}</tbody></table>`
+          : `<div class="muted" style="padding:12px;">No audit entries recorded.</div>`;
+      }
+
+      function bindEvents() {
+        $("themeBtn").addEventListener("click", () => {
+          applyTheme(document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark");
+        });
+        $("refreshBtn").addEventListener("click", refreshActiveTab);
+        $("authBtn").addEventListener("click", () => {
+          $("authTokenInput").value = sessionStorage.getItem(TOKEN_KEY) || "";
+          $("authModalBackdrop").hidden = false;
+        });
+        $("authCloseBtn").addEventListener("click", () => { $("authModalBackdrop").hidden = true; });
+        $("authClearBtn").addEventListener("click", () => {
+          sessionStorage.removeItem(TOKEN_KEY);
+          $("authTokenInput").value = "";
+        });
+        $("authSaveBtn").addEventListener("click", async () => {
+          const val = $("authTokenInput").value.trim();
+          if (val) sessionStorage.setItem(TOKEN_KEY, val); else sessionStorage.removeItem(TOKEN_KEY);
+          $("authModalBackdrop").hidden = true;
+          await bootstrap();
+        });
+        $("drawerCloseBtn").addEventListener("click", closeDrawer);
+        $("drawerBackdrop").addEventListener("click", (e) => { if (e.target === $("drawerBackdrop")) closeDrawer(); });
+
+        $("appSwitcher").addEventListener("change", (e) => {
+          state.appId = e.target.value;
+          state.streamOffset = 0;
+          state.wormPrefix = "";
+          populateSelectors();
+          refreshActiveTab();
+        });
+        $("ledgerSelect").addEventListener("change", (e) => {
+          state.ledgerId = e.target.value;
+          state.streamOffset = 0;
+          loadStreams().catch((err) => toast(err.message, "bad"));
+        });
+        $("govLedgerSelect").addEventListener("change", () => {
+          Promise.all([loadChainReset(), loadSnapshots()]).catch((err) => toast(err.message, "bad"));
+        });
+        $("streamLoadBtn").addEventListener("click", () => { state.streamOffset = 0; loadStreams().catch((e) => toast(e.message, "bad")); });
+        $("streamPrevBtn").addEventListener("click", () => { state.streamOffset = Math.max(0, state.streamOffset - state.streamLimit); loadStreams().catch((e) => toast(e.message, "bad")); });
+        $("streamNextBtn").addEventListener("click", () => { state.streamOffset += state.streamLimit; loadStreams().catch((e) => toast(e.message, "bad")); });
+
+        $("mainTabs").addEventListener("click", (e) => {
+          const b = e.target.closest("[data-tab]");
+          if (b) switchTab(b.dataset.tab);
+        });
+        $("appCards").addEventListener("click", (e) => {
+          const c = e.target.closest("[data-select-app]");
+          if (!c) return;
+          state.appId = c.dataset.selectApp;
+          populateSelectors();
+          loadFleet().catch((err) => toast(err.message, "bad"));
+        });
+        $("streamsTableWrap").addEventListener("click", (e) => {
+          const b = e.target.closest("[data-inspect-stream]");
+          if (b) inspectStream(b.dataset.inspectStream).catch((err) => toast(err.message, "bad"));
+        });
+        $("drawerBody").addEventListener("click", (e) => {
+          const b = e.target.closest("[data-jump-action]");
+          if (!b) return;
+          const act = b.dataset.jumpAction;
+          const sk = b.dataset.jumpStream;
+          closeDrawer();
+          state.recoveryWizard = act === "worm_restore" ? "restore" : act === "replay_ahead" ? "replay" : act === "epoch_cutover" ? "cutover" : "watermark";
+          switchTab("recovery");
+          setTimeout(() => {
+            if ($("rwOldSk")) $("rwOldSk").value = sk;
+            else if ($("rwStreams")) $("rwStreams").value = sk;
+          }, 50);
+        });
+        $("wormBreadcrumbs").addEventListener("click", (e) => {
+          const b = e.target.closest("[data-worm-prefix]");
+          if (b) loadWorm(b.dataset.wormPrefix).catch((err) => toast(err.message, "bad"));
+        });
+        $("wormListWrap").addEventListener("click", (e) => {
+          const p = e.target.closest("[data-worm-prefix]");
+          if (p) { loadWorm(p.dataset.wormPrefix).catch((err) => toast(err.message, "bad")); return; }
+          const b = e.target.closest("[data-worm-blob]");
+          if (b) openWormBlob(b.dataset.wormBlob, false).catch((err) => toast(err.message, "bad"));
+        });
+        $("wormViewTabs").addEventListener("click", (e) => {
+          const b = e.target.closest("[data-wview]");
+          if (b) { state.wormView = b.dataset.wview; renderWormView(); }
+        });
+        $("wormDecryptBtn").addEventListener("click", () => {
+          if (state.wormBlob) openWormBlob(state.wormBlob.relative_path, true).catch((err) => toast(err.message, "bad"));
+        });
+        $("wormCloseBtn").addEventListener("click", () => { $("wormBlobPanel").hidden = true; });
+        $("kekRefreshBtn").addEventListener("click", () => loadKekInventory().catch((e) => toast(e.message, "bad")));
+        $("subjectSearchBtn").addEventListener("click", () => loadSubjects().catch((e) => toast(e.message, "bad")));
+        $("subjectsTableWrap").addEventListener("click", (e) => {
+          const b = e.target.closest("[data-subject-detail]");
+          if (b) openSubjectDetail(b.dataset.subjectDetail).catch((err) => toast(err.message, "bad"));
+        });
+        $("privacyActionTabs").addEventListener("click", (e) => {
+          const b = e.target.closest("[data-paction]");
+          if (b) { state.privacyAction = b.dataset.paction; renderPrivacyForm(); }
+        });
+        $("crRefreshBtn").addEventListener("click", () => loadChangeRequests().catch((e) => toast(e.message, "bad")));
+        $("crStatusFilter").addEventListener("change", () => loadChangeRequests().catch((e) => toast(e.message, "bad")));
+        $("crTableWrap").addEventListener("click", async (e) => {
+          const ap = e.target.closest("[data-cr-approve]");
+          const rj = e.target.closest("[data-cr-reject]");
+          const ex = e.target.closest("[data-cr-exec]");
+          const ca = e.target.closest("[data-cr-cancel]");
+          try {
+            if (ap) await api(`/api/apps/${enc(state.appId)}/subject-requests/${enc(ap.dataset.crApprove)}/approve`, { method: "POST", body: {} });
+            else if (rj) {
+              const reason = window.prompt("Rejection reason:");
+              if (!reason) return;
+              await api(`/api/apps/${enc(state.appId)}/subject-requests/${enc(rj.dataset.crReject)}/reject`, { method: "POST", body: { reason } });
+            } else if (ex) await api(`/api/apps/${enc(state.appId)}/subject-requests/${enc(ex.dataset.crExec)}/execute`, { method: "POST" });
+            else if (ca) {
+              const reason = window.prompt("Cancellation reason:");
+              if (!reason) return;
+              await api(`/api/apps/${enc(state.appId)}/subject-requests/${enc(ca.dataset.crCancel)}/cancel`, { method: "POST", body: { reason } });
+            } else return;
+            toast("Request updated", "ok");
+            await loadChangeRequests();
+          } catch (err) { toast(err.message, "bad"); }
+        });
+        $("runVerifyBtn").addEventListener("click", async () => {
+          try {
+            const res = await api(`/api/apps/${enc(state.appId)}/verify`, { method: "POST", body: { full_verify: $("verifyFullChk").checked } });
+            toast(`Verify completed: ${res.ok ? "OK" : "ISSUES FOUND"}`, res.ok ? "ok" : "warn");
+            await loadRuns();
+          } catch (err) { toast(err.message, "bad"); }
+        });
+        $("recoveryWizardTabs").addEventListener("click", (e) => {
+          const b = e.target.closest("[data-rwiz]");
+          if (b) { state.recoveryWizard = b.dataset.rwiz; renderRecoveryWizard(); }
+        });
+        $("copyAllowlistBtn").addEventListener("click", async () => {
+          try {
+            await navigator.clipboard.writeText(state.allowlistSnippet);
+            toast("Allowlist JSON copied", "ok");
+          } catch { toast("Clipboard unavailable", "warn"); }
+        });
+        $("createSnapsBtn").addEventListener("click", async () => {
+          try {
+            const lid = $("govLedgerSelect").value || state.ledgerId;
+            const res = await api(`/api/apps/${enc(state.appId)}/snapshots/create`, { method: "POST", body: { ledger_id: lid, min_gap: Number($("snapMinGap").value || 100) } });
+            toast(`Created ${res.created.length} snapshot(s)`, "ok");
+            await loadSnapshots();
+          } catch (err) { toast(err.message, "bad"); }
+        });
+        $("auditLoadBtn").addEventListener("click", () => loadAudit().catch((e) => toast(e.message, "bad")));
+        $("auditVerifyBtn").addEventListener("click", async () => {
+          try {
+            const res = await api("/api/audit/verify", { method: "POST" });
+            const el = $("auditVerifyBanner");
+            el.hidden = false;
+            el.className = `banner ${res.ok ? "banner-ok" : "banner-bad"}`;
+            el.textContent = res.ok ? `Audit chain valid (${res.streams.length} stream(s) checked)` : "Audit chain integrity failure detected!";
+          } catch (err) { toast(err.message, "bad"); }
+        });
+      }
+
+      async function bootstrap() {
+        try {
+          state.me = await api("/api/me");
+          renderActorBadges();
+          populateSelectors();
+          await refreshActiveTab();
+        } catch (err) {
+          showBanner(err.message, "warn");
+        }
+      }
+
+      applyTheme(localStorage.getItem(THEME_KEY) || "dark");
+      bindEvents();
+      bootstrap();
+    })();
+  </script>
+</body>
+</html>

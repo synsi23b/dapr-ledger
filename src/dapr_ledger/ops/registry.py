@@ -35,6 +35,12 @@ from dapr_ledger.privacy_stores import (
 )
 from dapr_ledger.publisher import EventPublisher, NullPublisher
 from dapr_ledger.receiver_client import CheckpointReceiverClient
+from dapr_ledger.reconcile_reports import (
+    AzureBlobReportStore,
+    FileReportStore,
+    InMemoryReportStore,
+    VerificationReportStore,
+)
 from dapr_ledger.signing import (
     KeyResolver,
     LocalPemKeyResolver,
@@ -105,6 +111,7 @@ class OpsTransports:
     key_wrappers_by_app: Mapping[str, KeyWrapper] = field(default_factory=dict)
     audit_storage: LedgerStorage | None = None
     audit_publisher: EventPublisher | None = None
+    report_store: VerificationReportStore | None = None
     change_request_store: ChangeRequestStore | None = None
     mongo_client_factory: Callable[..., Any] | None = None
     postgres_pool_factory: Callable[..., Any] | None = None
@@ -149,6 +156,7 @@ class ManagedAppRegistry:
         self._blob_pool: dict[tuple[str | None, str | None], AzureBlobClient] = {}
         self._close_fns: list[_CloseFn] = []
         self._audit_trail: OpsAuditTrail | None = None
+        self._report_store: VerificationReportStore | None = None
         self._change_request_store: ChangeRequestStore | None = None
         self._opened = False
 
@@ -192,6 +200,7 @@ class ManagedAppRegistry:
         self._apps.clear()
         self._blob_pool.clear()
         self._audit_trail = None
+        self._report_store = None
         self._change_request_store = None
         self._opened = False
         first_exc: BaseException | None = None
@@ -671,4 +680,35 @@ class ManagedAppRegistry:
             )
             store = AzureBlobChangeRequestStore(blobs=blobs, container_name=cr.container)
         self._change_request_store = store
+        return store
+
+    def build_report_store(self) -> VerificationReportStore | None:
+        """Build (and cache) the VerificationReportStore sharing pooled Azure Blob clients."""
+        if self._transports.report_store is not None:
+            return self._transports.report_store
+        rep = self._config.reports
+        if rep.backend == "none":
+            return None
+        if self._report_store is not None:
+            return self._report_store
+        if rep.backend == "memory":
+            store: VerificationReportStore = InMemoryReportStore(
+                max_runs_per_app=rep.max_runs_per_app
+            )
+        elif rep.backend == "file":
+            if rep.report_dir is None:
+                raise ValueError("reports.report_dir is required when reports.backend='file'")
+            store = FileReportStore(rep.report_dir, max_runs_per_app=rep.max_runs_per_app)
+        else:
+            blobs = self._get_blob_client(
+                account_url=rep.azure_account_url,
+                conn_str_env=rep.azure_connection_string_env,
+                label="reports azure",
+            )
+            store = AzureBlobReportStore(
+                blobs=blobs,
+                container_name=rep.container,
+                max_runs_per_app=rep.max_runs_per_app,
+            )
+        self._report_store = store
         return store
