@@ -63,6 +63,7 @@ from dapr_ledger.reconcile_io import (
     open_gate_resources,
 )
 from dapr_ledger.reconcile_io import GateResources as GateResources
+from dapr_ledger.reconcile_reports import maybe_save_gate_run
 from dapr_ledger.signing import KeyResolver
 from dapr_ledger.storage import (
     LedgerStorage,
@@ -1435,6 +1436,7 @@ async def async_main(
     except (ValueError, OSError) as exc:
         return 1, {"ok": False, "error": type(exc).__name__, "detail": str(exc)}
     try:
+        started_at = datetime.now(UTC)
         async with open_resources(cfg) as res:
             reconciler = Reconciler(
                 app_id=cfg.app_id,
@@ -1464,7 +1466,16 @@ async def async_main(
                     max_ahead_age_seconds=cfg.max_ahead_age_seconds,
                     full_verify=cfg.full_verify,
                 )
-        return (0 if report.ok else 2), report.model_dump(mode="json")
+            exit_code = 0 if report.ok else 2
+            await maybe_save_gate_run(
+                cfg,
+                report,
+                exit_code=exit_code,
+                started_at=started_at,
+                environ=environ,
+                resources=res,
+            )
+        return exit_code, report.model_dump(mode="json")
     except LedgerTamperedError as exc:
         return 2, {
             "ok": False,

@@ -64,6 +64,7 @@ ADAPTER_MODULES: frozenset[str] = frozenset(
         "receiver_client.py",
         "reconcile.py",
         "reconcile_io.py",
+        "reconcile_reports.py",
         "storage_ops.py",
         "subscriber.py",
         "testing.py",

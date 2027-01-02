@@ -162,6 +162,10 @@ class OpsAuditTrail:
             "has_more": offset + len(page) < total,
         }
 
+    async def stream_count(self) -> int:
+        """Return the number of audit streams stored in the audit ledger."""
+        return len(await self._ledger.list_streams())
+
     async def verify_all(self) -> list[dict[str, Any]]:
         """Verify integrity across every audit stream and return serialized summaries."""
         summaries = await self._ledger.verify_all()

@@ -39,6 +39,24 @@ from dapr_ledger.ops.config import (
 from dapr_ledger.ops.config import (
     resolve_kek_wrapper as resolve_kek_wrapper,
 )
+from dapr_ledger.ops.diagnostics import (
+    AppHealthSummary as AppHealthSummary,
+)
+from dapr_ledger.ops.diagnostics import (
+    DiagnosticsService as DiagnosticsService,
+)
+from dapr_ledger.ops.diagnostics import (
+    FleetOverview as FleetOverview,
+)
+from dapr_ledger.ops.diagnostics import (
+    LedgerStreamsPage as LedgerStreamsPage,
+)
+from dapr_ledger.ops.diagnostics import (
+    StreamDiagnosticRow as StreamDiagnosticRow,
+)
+from dapr_ledger.ops.diagnostics import (
+    StreamForensicView as StreamForensicView,
+)
 from dapr_ledger.ops.registry import (
     AppResources as AppResources,
 )
@@ -63,15 +81,22 @@ from dapr_ledger.ops.tokens import (
 from dapr_ledger.ops.tokens import (
     compute_plan_digest as compute_plan_digest,
 )
+from dapr_ledger.ops.worm_browser import (
+    WormBrowserService as WormBrowserService,
+)
 
 __all__ = [
     "FORBIDDEN_PRIVACY_SUMMARY_KEYS",
     "PRIVACY_AUDIT_ACTIONS",
+    "AppHealthSummary",
     "AppResources",
     "CapabilityConfig",
     "CommandCenterConfig",
     "ConfirmationTokenManager",
+    "DiagnosticsService",
+    "FleetOverview",
     "IssuedConfirmationToken",
+    "LedgerStreamsPage",
     "ManagedAppConfig",
     "ManagedAppRegistry",
     "ManagedLedgerConfig",
@@ -81,8 +106,11 @@ __all__ = [
     "OpsTransports",
     "ReportStoreConfig",
     "RoleConfig",
+    "StreamDiagnosticRow",
+    "StreamForensicView",
     "TokenError",
     "VerifiedPlanToken",
+    "WormBrowserService",
     "compute_plan_digest",
     "insecure_ops_settings",
     "resolve_kek_wrapper",
