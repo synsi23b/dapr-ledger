@@ -697,6 +697,32 @@ class TestPackageImports(unittest.TestCase):
             )
             self.fail(f"policy.py must remain isolated from receiver modules:\n{details}")
 
+    def test_non_ops_modules_do_not_import_ops(self) -> None:
+        core_modules = {
+            PACKAGE_NAME if name == "__init__.py" else f"{PACKAGE_NAME}.{name[:-3]}"
+            for name in CORE_MODULES
+        }
+        adapter_modules = {f"{PACKAGE_NAME}.{name[:-3]}" for name in ADAPTER_MODULES}
+        reference_modules = {
+            m
+            for m in self.modules
+            if m == f"{PACKAGE_NAME}.reference" or m.startswith(f"{PACKAGE_NAME}.reference.")
+        }
+        ops_modules = {
+            m
+            for m in self.modules
+            if m == f"{PACKAGE_NAME}.ops" or m.startswith(f"{PACKAGE_NAME}.ops.")
+        }
+        non_ops = core_modules | adapter_modules | reference_modules
+        violations = [e for e in self.edges if e.source in non_ops and e.target in ops_modules]
+        if violations:
+            details = "\n".join(
+                f"  {e.source}:L{e.lineno} ({e.kind}) -> {e.target}" for e in violations
+            )
+            self.fail(
+                f"Core, adapter, and reference modules must not import dapr_ledger.ops:\n{details}"
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

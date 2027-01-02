@@ -13,12 +13,14 @@ except ImportError:
 
 SRC_DIR = Path(__file__).resolve().parents[1] / "src" / "dapr_ledger"
 REFERENCE_DIR = SRC_DIR / "reference"
+OPS_DIR = SRC_DIR / "ops"
 
 # Coarse architectural tier budgets (~10-15% headroom above current size).
 # Re-baseline deliberately on releases rather than bumping on every commit.
 MAX_CORE_SLOC = 10500
 MAX_ADAPTER_SLOC = 14500
 MAX_REFERENCE_SLOC = 2000
+MAX_OPS_SLOC = 4800
 
 # Uniform per-file SLOC ceiling for all modules under src/dapr_ledger/.
 # Keeps individual modules focused and encourages splitting instead of piling on.
@@ -105,6 +107,12 @@ class TestSlocBudget(unittest.TestCase):
             p for p in REFERENCE_DIR.rglob("*.py") if "__pycache__" not in p.parts
         )
         reference_total = sum(count_sloc(p) for p in reference_files)
+        ops_files = (
+            sorted(p for p in OPS_DIR.rglob("*.py") if "__pycache__" not in p.parts)
+            if OPS_DIR.is_dir()
+            else []
+        )
+        ops_total = sum(count_sloc(p) for p in ops_files)
 
         over: list[str] = []
         if core_total > MAX_CORE_SLOC:
@@ -121,6 +129,11 @@ class TestSlocBudget(unittest.TestCase):
             over.append(
                 f"  REFERENCE: {reference_total} SLOC > MAX_REFERENCE_SLOC {MAX_REFERENCE_SLOC} "
                 f"(+{reference_total - MAX_REFERENCE_SLOC})"
+            )
+        if ops_total > MAX_OPS_SLOC:
+            over.append(
+                f"  OPS: {ops_total} SLOC > MAX_OPS_SLOC {MAX_OPS_SLOC} "
+                f"(+{ops_total - MAX_OPS_SLOC})"
             )
 
         if over:
